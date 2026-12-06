@@ -101,15 +101,50 @@ export function TerminalPlayground({ initialProjectId }: { initialProjectId?: st
       .catch(() => {});
   }, [initialProjectId]);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (
+      window.location.protocol === "http:" &&
+      !["localhost", "127.0.0.1"].includes(window.location.hostname)
+    ) {
+      const httpsUrl = `https://${window.location.host}${window.location.pathname}${window.location.search}${window.location.hash}`;
+      window.location.replace(httpsUrl);
+      return;
+    }
+    const guardKey = `se_coi_reload_${window.location.pathname}`;
+    if (window.crossOriginIsolated) {
+      try {
+        window.sessionStorage.removeItem(guardKey);
+      } catch {}
+      return;
+    }
+    if (window.isSecureContext) {
+      try {
+        if (!window.sessionStorage.getItem(guardKey)) {
+          window.sessionStorage.setItem(guardKey, "1");
+          window.location.replace(window.location.href);
+        }
+      } catch {}
+    }
+  }, []);
+
   const currentProject = projects.find((p) => p.id === selectedId) || SCRATCHPAD_PROJECT;
 
   const bootShell = useCallback(
     async (projectFiles: Record<string, string>, projectTitle: string) => {
       if (typeof window === "undefined" || !window.crossOriginIsolated) {
+        if (
+          typeof window !== "undefined" &&
+          window.location.protocol === "http:" &&
+          !["localhost", "127.0.0.1"].includes(window.location.hostname)
+        ) {
+          window.location.replace(
+            `https://${window.location.host}${window.location.pathname}${window.location.search}${window.location.hash}`
+          );
+          return;
+        }
         setStatus("error");
-        setStatusMsg(
-          "Interactive WebContainer terminal requires Cross-Origin Isolation (COOP/COEP headers). Open /playground directly over localhost or HTTPS."
-        );
+        setStatusMsg("This terminal needs a secure isolated browser session. Reload the workspace to enable it.");
         return;
       }
 
@@ -274,7 +309,7 @@ export function TerminalPlayground({ initialProjectId }: { initialProjectId?: st
                   className="min-h-[34px] px-3 inline-flex items-center gap-1.5 text-xs font-medium text-[var(--neutral-800)] border border-[var(--neutral-300)] bg-white hover:bg-[var(--neutral-100)] rounded-[var(--radius-sm)] cursor-pointer"
                 >
                   <Save className="w-3.5 h-3.5" />
-                  <span>{savedNotice ? "Saved to VM" : "Save File"}</span>
+                  <span>{savedNotice ? "Saved" : "Save File"}</span>
                 </button>
                 <button
                   type="button"
@@ -295,10 +330,10 @@ export function TerminalPlayground({ initialProjectId }: { initialProjectId?: st
               <TerminalIcon className="w-3.5 h-3.5" />
               <span>
                 {status === "booting"
-                  ? "Booting Shell..."
+                  ? "Starting terminal..."
                   : status === "ready"
-                    ? "Remount Project"
-                    : "Boot Interactive Shell"}
+                    ? "Reload Project"
+                    : "Start Terminal"}
               </span>
             </button>
           </div>
@@ -315,6 +350,15 @@ export function TerminalPlayground({ initialProjectId }: { initialProjectId?: st
         <div className="flex-1 bg-[#171614] p-3 flex flex-col gap-2 min-h-[290px]">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#d2ccc0] px-1">
             <span>{statusMsg}</span>
+            {status === "error" && (
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="px-2.5 py-1 rounded bg-[#1e3a5f] hover:bg-[#162c49] text-white text-xs font-semibold cursor-pointer"
+              >
+                Reload workspace
+              </button>
+            )}
             {status === "ready" && (
               <div className="flex items-center gap-1.5">
                 {["ls -la", "node -v", "clear"].map((cmd) => (

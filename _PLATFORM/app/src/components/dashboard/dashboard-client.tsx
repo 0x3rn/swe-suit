@@ -98,27 +98,27 @@ export function DashboardClient({
                 <Code2 className="w-3.5 h-3.5 text-[var(--accent-600)]" />
                 Python Lab
               </Link>
-              <Link
+              <a
                 href="/playground?tab=postgres"
                 className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-[var(--radius-sm)] bg-[var(--neutral-50)] border border-[var(--neutral-200)] hover:border-[var(--accent-600)] text-[var(--neutral-800)]"
               >
                 <Code2 className="w-3.5 h-3.5 text-[var(--accent-600)]" />
                 PostgreSQL
-              </Link>
-              <Link
+              </a>
+              <a
                 href="/playground?tab=mongodb"
                 className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-[var(--radius-sm)] bg-[var(--neutral-50)] border border-[var(--neutral-200)] hover:border-[var(--accent-600)] text-[var(--neutral-800)]"
               >
                 <Code2 className="w-3.5 h-3.5 text-[var(--accent-600)]" />
                 MongoDB
-              </Link>
-              <Link
+              </a>
+              <a
                 href="/playground?tab=terminal"
                 className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-[var(--radius-sm)] bg-[var(--neutral-50)] border border-[var(--neutral-200)] hover:border-[var(--accent-600)] text-[var(--neutral-800)]"
               >
                 <Code2 className="w-3.5 h-3.5 text-[var(--accent-600)]" />
                 Node.js Terminal
-              </Link>
+              </a>
               <Link
                 href="/practice"
                 className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-[var(--radius-sm)] bg-[var(--neutral-50)] border border-[var(--neutral-200)] hover:border-[var(--accent-600)] text-[var(--neutral-800)]"

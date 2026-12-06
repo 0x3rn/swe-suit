@@ -89,29 +89,53 @@ export function GlobalSearch({
               No matching tracks, lessons, or labs for &ldquo;{query}&rdquo;.
             </div>
           ) : (
-            results.map((item) => (
-              <Link
-                key={`${item.kind}-${item.href}`}
-                href={item.href}
-                onClick={onClose}
-                className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-[var(--neutral-50)] transition-colors"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded bg-[var(--accent-100)] text-[var(--accent-600)] shrink-0">
-                      {item.badge}
-                    </span>
-                    <span className="text-sm font-medium text-[var(--neutral-900)] truncate">
-                      {item.title}
-                    </span>
+            results.map((item) =>
+              item.href.startsWith("/playground") || item.href.startsWith("/labs/webcontainer-") ? (
+                <a
+                  key={`${item.kind}-${item.href}`}
+                  href={item.href}
+                  onClick={onClose}
+                  className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-[var(--neutral-50)] transition-colors"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded bg-[var(--accent-100)] text-[var(--accent-600)] shrink-0">
+                        {item.badge}
+                      </span>
+                      <span className="text-sm font-medium text-[var(--neutral-900)] truncate">
+                        {item.title}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[var(--neutral-500)] truncate mt-0.5">
+                      {item.subtitle}
+                    </p>
                   </div>
-                  <p className="text-xs text-[var(--neutral-500)] truncate mt-0.5">
-                    {item.subtitle}
-                  </p>
-                </div>
-                <ArrowRight className="w-4 h-4 text-[var(--neutral-400)] shrink-0" />
-              </Link>
-            ))
+                  <ArrowRight className="w-4 h-4 text-[var(--neutral-400)] shrink-0" />
+                </a>
+              ) : (
+                <Link
+                  key={`${item.kind}-${item.href}`}
+                  href={item.href}
+                  onClick={onClose}
+                  className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-[var(--neutral-50)] transition-colors"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded bg-[var(--accent-100)] text-[var(--accent-600)] shrink-0">
+                        {item.badge}
+                      </span>
+                      <span className="text-sm font-medium text-[var(--neutral-900)] truncate">
+                        {item.title}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[var(--neutral-500)] truncate mt-0.5">
+                      {item.subtitle}
+                    </p>
+                  </div>
+                  <ArrowRight className="w-4 h-4 text-[var(--neutral-400)] shrink-0" />
+                </Link>
+              )
+            )
           )}
         </div>
       </div>

@@ -47,13 +47,13 @@ export default async function HomePage() {
                     <span>Start learning</span>
                     <ArrowRight className="w-4 h-4" />
                   </Link>
-                  <Link
+                  <a
                     href="/playground"
                     className="inline-flex min-h-[44px] px-5 items-center gap-2 text-sm font-medium text-[var(--neutral-800)] bg-white border border-[var(--neutral-300)] hover:bg-[var(--neutral-100)] rounded-[var(--radius-sm)] transition-colors"
                   >
                     <Terminal className="w-4 h-4 text-[var(--accent-600)]" />
                     <span>Open playground</span>
-                  </Link>
+                  </a>
                 </div>
 
                 <p className="text-sm text-[var(--neutral-600)] tabular-nums">

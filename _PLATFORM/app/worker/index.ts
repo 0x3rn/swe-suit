@@ -69,6 +69,11 @@ export default {
     const request = stripSpoofedMiddlewareHeaders(incomingRequest);
     const url = new URL(request.url);
 
+    if (isProd && url.protocol === "http:") {
+      url.protocol = "https:";
+      return Response.redirect(url.toString(), 301);
+    }
+
     if (isProtectedAssetPath(url.pathname)) {
       const authorized = await authorizeRequest(request, env, isProd);
       if (!authorized) {

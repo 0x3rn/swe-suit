@@ -36,34 +36,43 @@ export default async function LabsIndexPage() {
             <h2 className="text-xl font-medium">Browser Labs ({tierA.length})</h2>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {tierA.map((lab) => (
-              <Link
-                key={lab.id}
-                href={`/labs/${lab.id}`}
-                className="rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-white hover:border-[var(--accent-600)] p-5 transition-colors flex flex-col justify-between gap-4"
-              >
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="font-semibold px-2 py-0.5 rounded bg-[var(--accent-100)] text-[var(--accent-600)]">
-                      {lab.runtime}
-                    </span>
-                    <span className="text-[var(--neutral-500)]">
-                      {lab.difficulty} · {lab.estimatedMinutes} min
-                    </span>
+            {tierA.map((lab) => {
+              const cardClasses =
+                "rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-white hover:border-[var(--accent-600)] p-5 transition-colors flex flex-col justify-between gap-4";
+              const cardInner = (
+                <>
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-semibold px-2 py-0.5 rounded bg-[var(--accent-100)] text-[var(--accent-600)]">
+                        {lab.runtime}
+                      </span>
+                      <span className="text-[var(--neutral-500)]">
+                        {lab.difficulty} · {lab.estimatedMinutes} min
+                      </span>
+                    </div>
+                    <h3 className="text-lg font-medium text-[var(--neutral-900)]">
+                      <FormattedText text={lab.title} />
+                    </h3>
+                    <p className="text-sm text-[var(--neutral-600)] leading-relaxed">
+                      <FormattedText text={lab.summary} />
+                    </p>
                   </div>
-                  <h3 className="text-lg font-medium text-[var(--neutral-900)]">
-                    <FormattedText text={lab.title} />
-                  </h3>
-                  <p className="text-sm text-[var(--neutral-600)] leading-relaxed">
-                    <FormattedText text={lab.summary} />
-                  </p>
-                </div>
-                <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--accent-600)]">
-                  <span>Open editor &amp; run</span>
-                  <ArrowRight className="w-4 h-4" />
-                </span>
-              </Link>
-            ))}
+                  <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--accent-600)]">
+                    <span>Open editor &amp; run</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </span>
+                </>
+              );
+              return lab.runtime === "webcontainer" ? (
+                <a key={lab.id} href={`/labs/${lab.id}`} className={cardClasses}>
+                  {cardInner}
+                </a>
+              ) : (
+                <Link key={lab.id} href={`/labs/${lab.id}`} className={cardClasses}>
+                  {cardInner}
+                </Link>
+              );
+            })}
           </div>
         </section>
 

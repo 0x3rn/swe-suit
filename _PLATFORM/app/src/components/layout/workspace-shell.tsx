@@ -176,28 +176,46 @@ export function WorkspaceShell({
         {items.map((item) => {
           const active = item.match(pathname);
           const Icon = item.icon;
+          const classes = `min-h-[38px] px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-sm transition-colors duration-150 ${
+            compact ? "justify-center" : ""
+          } ${
+            active
+              ? "bg-[var(--accent-100)] text-[var(--accent-600)] font-semibold"
+              : "text-[var(--neutral-700)] font-medium hover:bg-[var(--neutral-100)] hover:text-[var(--neutral-900)]"
+          }`;
+          const inner = (
+            <>
+              <Icon
+                className={`w-[17px] h-[17px] shrink-0 ${
+                  active ? "text-[var(--accent-600)]" : "text-[var(--neutral-500)]"
+                }`}
+              />
+              {!compact && <span className="truncate">{item.label}</span>}
+            </>
+          );
           return (
             <li key={item.href}>
-              <Link
-                href={item.href}
-                onClick={onNav}
-                title={compact ? item.label : undefined}
-                aria-current={active ? "page" : undefined}
-                className={`min-h-[38px] px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-sm transition-colors duration-150 ${
-                  compact ? "justify-center" : ""
-                } ${
-                  active
-                    ? "bg-[var(--accent-100)] text-[var(--accent-600)] font-semibold"
-                    : "text-[var(--neutral-700)] font-medium hover:bg-[var(--neutral-100)] hover:text-[var(--neutral-900)]"
-                }`}
-              >
-                <Icon
-                  className={`w-[17px] h-[17px] shrink-0 ${
-                    active ? "text-[var(--accent-600)]" : "text-[var(--neutral-500)]"
-                  }`}
-                />
-                {!compact && <span className="truncate">{item.label}</span>}
-              </Link>
+              {item.href.startsWith("/playground") ? (
+                <a
+                  href={item.href}
+                  onClick={onNav}
+                  title={compact ? item.label : undefined}
+                  aria-current={active ? "page" : undefined}
+                  className={classes}
+                >
+                  {inner}
+                </a>
+              ) : (
+                <Link
+                  href={item.href}
+                  onClick={onNav}
+                  title={compact ? item.label : undefined}
+                  aria-current={active ? "page" : undefined}
+                  className={classes}
+                >
+                  {inner}
+                </Link>
+              )}
             </li>
           );
         })}
@@ -340,14 +358,14 @@ export function WorkspaceShell({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <Link
+            <a
               href="/playground"
               className="min-h-[36px] px-3 inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-white bg-[var(--accent-600)] hover:bg-[var(--accent-700)] rounded-[var(--radius-sm)] transition-colors"
             >
               <Terminal className="w-4 h-4" />
               <span className="hidden sm:inline">Open Playground</span>
               <span className="sm:hidden">Sandbox</span>
-            </Link>
+            </a>
           </div>
         </header>
 
@@ -370,16 +388,22 @@ export function WorkspaceShell({
         {MOBILE_TABS.map((item) => {
           const active = item.match(pathname);
           const Icon = item.icon;
-          return (
-            <Link
-              key={item.href}
-              href={item.href}
-              className={`flex flex-col items-center gap-0.5 px-3 py-1 rounded-[var(--radius-sm)] text-[11px] font-medium ${
-                active ? "text-[var(--accent-600)] font-semibold" : "text-[var(--neutral-500)]"
-              }`}
-            >
+          const classes = `flex flex-col items-center gap-0.5 px-3 py-1 rounded-[var(--radius-sm)] text-[11px] font-medium ${
+            active ? "text-[var(--accent-600)] font-semibold" : "text-[var(--neutral-500)]"
+          }`;
+          const inner = (
+            <>
               <Icon className="w-5 h-5" />
               <span>{item.label}</span>
+            </>
+          );
+          return item.href.startsWith("/playground") ? (
+            <a key={item.href} href={item.href} className={classes}>
+              {inner}
+            </a>
+          ) : (
+            <Link key={item.href} href={item.href} className={classes}>
+              {inner}
             </Link>
           );
         })}

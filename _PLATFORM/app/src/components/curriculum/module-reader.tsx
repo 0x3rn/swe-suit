@@ -429,13 +429,13 @@ export function ModuleReader({
                 <span className="font-mono text-xs text-[var(--neutral-500)]">{mod.qaCount}</span>
               </Link>
             )}
-            <Link
+            <a
               href={playgroundHref}
               className="w-full px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-sm text-[var(--neutral-700)] hover:bg-[var(--neutral-100)]"
             >
               <Terminal className="w-4 h-4 shrink-0" />
               <span>Open Playground</span>
-            </Link>
+            </a>
           </div>
         )}
       </div>

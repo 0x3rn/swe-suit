@@ -29,9 +29,9 @@ export function SiteFooter() {
           <Link href="/labs" className="hover:text-[var(--neutral-900)]">
             Code Labs
           </Link>
-          <Link href="/playground" className="hover:text-[var(--neutral-900)]">
+          <a href="/playground" className="hover:text-[var(--neutral-900)]">
             Playground
-          </Link>
+          </a>
           <Link href="/practice" className="hover:text-[var(--neutral-900)]">
             Interview Practice
           </Link>

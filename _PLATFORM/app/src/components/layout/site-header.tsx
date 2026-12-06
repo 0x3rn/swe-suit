@@ -30,12 +30,12 @@ export function SiteHeader({ user }: { user?: PublicUser | null }) {
           >
             Code Labs
           </Link>
-          <Link
+          <a
             href="/playground"
             className="min-h-[44px] px-2.5 lg:px-3 inline-flex items-center text-sm font-medium text-[var(--neutral-700)] hover:text-[var(--neutral-900)] rounded-[var(--radius-sm)] transition-colors whitespace-nowrap"
           >
             Playground
-          </Link>
+          </a>
           <Link
             href="/practice"
             className="min-h-[44px] px-2.5 lg:px-3 inline-flex items-center text-sm font-medium text-[var(--neutral-700)] hover:text-[var(--neutral-900)] rounded-[var(--radius-sm)] transition-colors whitespace-nowrap"

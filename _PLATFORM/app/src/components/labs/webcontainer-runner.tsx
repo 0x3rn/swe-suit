@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, Play, RotateCcw, Terminal, XCircle } from "lucide-react";
 import type { LabManifest } from "@/lib/content";
 import { markLabPassed } from "@/lib/progress";
@@ -29,18 +29,55 @@ export function WebContainerRunner({ lab }: { lab: LabManifest }) {
   ]);
   const mountedOnce = useRef(false);
 
-  async function runInWebContainer() {
-    setStatus("booting");
-    setOutput(["Checking browser cross-origin isolation (SharedArrayBuffer)..."]);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (
+      window.location.protocol === "http:" &&
+      !["localhost", "127.0.0.1"].includes(window.location.hostname)
+    ) {
+      const httpsUrl = `https://${window.location.host}${window.location.pathname}${window.location.search}${window.location.hash}`;
+      window.location.replace(httpsUrl);
+      return;
+    }
+    const guardKey = `se_coi_reload_${window.location.pathname}`;
+    if (window.crossOriginIsolated) {
+      try {
+        window.sessionStorage.removeItem(guardKey);
+      } catch {}
+      return;
+    }
+    if (window.isSecureContext) {
+      try {
+        if (!window.sessionStorage.getItem(guardKey)) {
+          window.sessionStorage.setItem(guardKey, "1");
+          window.location.replace(window.location.href);
+        }
+      } catch {}
+    }
+  }, []);
 
+  async function runInWebContainer() {
     if (typeof window === "undefined" || !window.crossOriginIsolated) {
+      if (
+        typeof window !== "undefined" &&
+        window.location.protocol === "http:" &&
+        !["localhost", "127.0.0.1"].includes(window.location.hostname)
+      ) {
+        window.location.replace(
+          `https://${window.location.host}${window.location.pathname}${window.location.search}${window.location.hash}`
+        );
+        return;
+      }
       setStatus("failed");
       setOutput([
-        "WebContainers requires cross-origin isolation headers (COOP: same-origin + COEP: credentialless).",
-        "Make sure you opened this route directly (not inside a non-isolated iframe) over localhost or HTTPS.",
+        "This in-browser Node.js runner needs a freshly loaded HTTPS session.",
+        "Reload this page to enable the runtime.",
       ]);
       return;
     }
+
+    setStatus("booting");
+    setOutput(["Starting in-browser Node.js environment..."]);
 
     try {
       const { WebContainer } = await import("@webcontainer/api");
