@@ -359,7 +359,7 @@ export function ModuleReader({
         )}
       </div>
 
-      <div className="flex-1 overflow-y-auto p-3 space-y-4">
+      <div className="flex-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden p-3 space-y-4">
         <div>
           <p className="px-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--neutral-400)] mb-1.5">
             Lessons
@@ -564,7 +564,7 @@ export function ModuleReader({
       {/* Main Content Area: Toggleable Lesson Drawer + Centered Reading Canvas */}
       <div className="flex flex-1 w-full">
         {desktopDrawerOpen && (
-          <aside className="hidden lg:block w-72 shrink-0 border-r border-[var(--neutral-200)] bg-white sticky top-[112px] max-h-[calc(100vh-112px)] overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          <aside className="hidden lg:flex lg:flex-col w-72 shrink-0 border-r border-[var(--neutral-200)] bg-white sticky top-[112px] h-[calc(100vh-112px)] overflow-hidden">
             {renderLessonDrawerContent()}
           </aside>
         )}
@@ -590,7 +590,7 @@ export function ModuleReader({
                   <X className="w-4 h-4" />
                 </button>
               </div>
-              <div className="flex-1 overflow-y-auto">{renderLessonDrawerContent()}</div>
+              <div className="flex-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">{renderLessonDrawerContent()}</div>
             </aside>
           </div>
         )}
