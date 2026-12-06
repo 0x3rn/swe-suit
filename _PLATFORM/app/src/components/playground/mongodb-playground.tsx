@@ -62,7 +62,7 @@ export function MongoPlayground() {
       <aside className="xl:col-span-3 border-b xl:border-b-0 xl:border-r border-[var(--neutral-200)] bg-white p-4 space-y-4">
         <div className="space-y-2">
           <span className="text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)] block">
-            Document Collections (mingo)
+            Document Collections
           </span>
           <div className="space-y-1.5">
             {Object.entries(collections).map(([name, docs]) => (

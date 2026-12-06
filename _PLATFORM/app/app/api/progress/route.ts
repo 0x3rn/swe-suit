@@ -56,7 +56,7 @@ async function loadUserProgress(db: NonNullable<ReturnType<typeof getWorkerRunti
 
 export async function GET() {
   const { db } = getWorkerRuntime();
-  if (!db) return jsonNoStore({ error: "D1 binding unavailable." }, 503);
+  if (!db) return jsonNoStore({ error: "Progress sync is temporarily unavailable." }, 503);
   const user = await getCurrentUser();
   if (!user) return jsonNoStore({ error: "Authentication required." }, 401);
 
@@ -69,7 +69,7 @@ export async function POST(request: Request) {
     return jsonNoStore({ error: "Cross-origin request rejected." }, 403);
   }
   const { db } = getWorkerRuntime();
-  if (!db) return jsonNoStore({ error: "D1 binding unavailable." }, 503);
+  if (!db) return jsonNoStore({ error: "Progress sync is temporarily unavailable." }, 503);
   const user = await getCurrentUser();
   if (!user) return jsonNoStore({ error: "Authentication required." }, 401);
 

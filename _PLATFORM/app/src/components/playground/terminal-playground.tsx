@@ -114,7 +114,7 @@ export function TerminalPlayground({ initialProjectId }: { initialProjectId?: st
       }
 
       setStatus("booting");
-      setStatusMsg(`Booting WebContainer & mounting ${projectTitle}...`);
+      setStatusMsg(`Starting workspace and loading ${projectTitle}...`);
 
       try {
         const [{ WebContainer }, { Terminal }, { FitAddon }] = await Promise.all([

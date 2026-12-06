@@ -254,13 +254,8 @@ json.dumps({"stdout": _buf.getvalue(), "checks": results})
       if (!res.ok || !data.configured || !data.token || !data.runnerWsUrl) {
         setWsStatus("error");
         setTerminalLines([
-          data.detail || "Tier B Docker runner is not configured.",
-          "",
-          "To enable Tier B locally with Docker running:",
-          "  cd _PLATFORM/runner",
-          "  docker build -f Dockerfile.sandbox -t lab-node .",
-          "  RUNNER_TOKEN=dev node server.js",
-          "Then set RUNNER_TOKEN=dev in _PLATFORM/app/.dev.vars and click Connect again.",
+          data.detail || "Remote container terminals are not enabled on this server yet.",
+          "In-browser code labs and playgrounds remain ready to use.",
         ]);
         return;
       }
@@ -488,7 +483,7 @@ json.dumps({"stdout": _buf.getvalue(), "checks": results})
           {lab.tier === "B" ? (
             <div className="space-y-2">
               <p className="text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
-                Tier B Remote Container Terminal ({lab.image})
+                Remote Container Terminal ({lab.image})
               </p>
               <pre className="m-0 rounded-[var(--radius-sm)] bg-[#171614] text-[#f3f1ec] p-4 text-xs leading-relaxed min-h-[140px] max-h-64 overflow-y-auto whitespace-pre-wrap">
                 {terminalLines.length > 0

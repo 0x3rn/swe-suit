@@ -12,6 +12,7 @@ const signUpSchema = z.object({
   name: z.string().trim().min(2, "Name must be at least 2 characters.").max(80),
   email: z.string().trim().email("Enter a valid email address."),
   password: z.string().min(10, "Password must be at least 10 characters.").max(128),
+  confirmPassword: z.string().optional(),
 });
 
 export async function POST(request: Request) {
@@ -20,7 +21,7 @@ export async function POST(request: Request) {
   }
   const { db, isProd } = getWorkerRuntime();
   if (!db) {
-    return jsonNoStore({ error: "D1 database binding (DB) is not configured." }, 503);
+    return jsonNoStore({ error: "Account service is temporarily unavailable." }, 503);
   }
 
   let body: unknown;
@@ -33,6 +34,9 @@ export async function POST(request: Request) {
   const parsed = signUpSchema.safeParse(body);
   if (!parsed.success) {
     return jsonNoStore({ error: parsed.error.issues[0]?.message || "Invalid input." }, 422);
+  }
+  if (parsed.data.confirmPassword !== undefined && parsed.data.confirmPassword !== parsed.data.password) {
+    return jsonNoStore({ error: "Passwords do not match. Enter the same password in both fields." }, 422);
   }
 
   const result = await registerUser(db, {

@@ -21,7 +21,7 @@ export async function GET() {
       {
         configured: false,
         detail:
-          "Tier B Docker runner is not configured in this environment. Set RUNNER_WS_URL and RUNNER_TOKEN to enable remote container terminals; Tier A browser labs work immediately without a server.",
+          "Remote container terminals are not enabled on this server. In-browser code labs and playgrounds remain ready to use.",
       },
       503
     );

@@ -19,7 +19,7 @@ export async function POST(request: Request) {
   }
   const { db, isProd } = getWorkerRuntime();
   if (!db) {
-    return jsonNoStore({ error: "D1 database binding (DB) is not configured." }, 503);
+    return jsonNoStore({ error: "Account service is temporarily unavailable." }, 503);
   }
 
   let body: unknown;

@@ -25,7 +25,7 @@ export function WebContainerRunner({ lab }: { lab: LabManifest }) {
   const [activeFile, setActiveFile] = useState<string>(fileNames[0] || "");
   const [status, setStatus] = useState<"idle" | "booting" | "running" | "passed" | "failed">("idle");
   const [output, setOutput] = useState<string[]>([
-    'Click "Boot WebContainer & Run Tests" to mount these files into a real in-browser Node.js runtime and execute node --test.',
+    'Click "Run Project & Tests" to execute these files in an in-browser Node.js runtime.',
   ]);
   const mountedOnce = useRef(false);
 
@@ -45,7 +45,7 @@ export function WebContainerRunner({ lab }: { lab: LabManifest }) {
     try {
       const { WebContainer } = await import("@webcontainer/api");
       if (!sharedContainerPromise) {
-        setOutput(["Booting WebContainer in-browser Node.js VM (one-time startup)..."]);
+        setOutput(["Starting in-browser Node.js environment (one-time setup)..."]);
         sharedContainerPromise = WebContainer.boot() as unknown as Promise<WebContainerInstance>;
       }
       const container = await sharedContainerPromise;
@@ -84,7 +84,7 @@ export function WebContainerRunner({ lab }: { lab: LabManifest }) {
       }
     } catch (err) {
       setStatus("failed");
-      setOutput([`WebContainer error: ${err instanceof Error ? err.message : String(err)}`]);
+      setOutput([`Runtime error: ${err instanceof Error ? err.message : String(err)}`]);
     }
   }
 
@@ -129,10 +129,10 @@ export function WebContainerRunner({ lab }: { lab: LabManifest }) {
             <Play className="w-3.5 h-3.5" />
             <span>
               {status === "booting"
-                ? "Booting Node VM..."
+                ? "Starting Node runtime..."
                 : status === "running"
                   ? "Running tests..."
-                  : "Boot WebContainer & Run Tests"}
+                  : "Run Project & Tests"}
             </span>
           </button>
         </div>
@@ -152,7 +152,7 @@ export function WebContainerRunner({ lab }: { lab: LabManifest }) {
         <div className="flex items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
             <Terminal className="w-3.5 h-3.5" />
-            <span>WebContainer Node.js Output</span>
+            <span>Node.js Runtime Output</span>
           </span>
           {status === "passed" && (
             <span className="inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded bg-[var(--success-bg)] text-[var(--success-text)] border border-[var(--success-border)]">

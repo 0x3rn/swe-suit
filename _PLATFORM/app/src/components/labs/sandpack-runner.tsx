@@ -29,7 +29,7 @@ export function SandpackRunner({ lab }: { lab: LabManifest }) {
     <div className="flex flex-col h-full bg-white">
       <div className="border-b border-[var(--neutral-200)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-white">
         <span className="text-xs font-semibold text-[var(--neutral-600)]">
-          Live Multi-File React + TypeScript Sandbox (Sandpack)
+          Interactive React + TypeScript Sandbox
         </span>
         <button
           type="button"
