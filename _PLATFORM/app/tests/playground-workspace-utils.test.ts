@@ -45,7 +45,29 @@ describe("Playground workspace utilities", () => {
       js: "const tag = '</script>';",
     });
 
+    const tag = "<\\/script";
     expect(doc).toContain("<\\/style");
-    expect(doc).toContain("<\\/script");
+    expect(doc).toContain(tag);
+  });
+
+  it("supports html-only and html-css preview modes without injecting unwanted layers", () => {
+    const htmlOnly = buildWebScratchpadSrcDoc({
+      html: "<h1>Raw Heading</h1>",
+      css: "h1 { color: red; }",
+      js: 'console.log("should not run");',
+      mode: "html",
+    });
+    expect(htmlOnly).toContain("<h1>Raw Heading</h1>");
+    expect(htmlOnly).not.toContain("<style>");
+    expect(htmlOnly).not.toContain("should not run");
+
+    const htmlCssOnly = buildWebScratchpadSrcDoc({
+      html: "<h1>Styled Heading</h1>",
+      css: "h1 { color: #1E3A5F; }",
+      js: 'console.log("should not run");',
+      mode: "html-css",
+    });
+    expect(htmlCssOnly).toContain("<style>h1 { color: #1E3A5F; }</style>");
+    expect(htmlCssOnly).not.toContain("should not run");
   });
 });

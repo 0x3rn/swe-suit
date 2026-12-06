@@ -333,7 +333,7 @@ export function TerminalPlayground({
   const fileList = Object.keys(files);
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-12 min-h-[650px]">
+    <div className="flex-1 grid grid-cols-1 xl:grid-cols-12 min-h-[650px]">
       {/* Left Project & File Explorer */}
       <aside className="xl:col-span-3 border-b xl:border-b-0 xl:border-r border-[var(--neutral-200)] bg-white p-4 space-y-4">
         <div className="space-y-1.5">

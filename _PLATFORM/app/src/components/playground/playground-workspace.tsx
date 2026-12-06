@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Code2, Database, RotateCcw, Terminal } from "lucide-react";
 import { MongoPlayground } from "@/components/playground/mongodb-playground";
 import { PostgresPlayground } from "@/components/playground/postgres-playground";
@@ -12,6 +12,7 @@ import {
   buildPlaygroundPath,
   buildWebScratchpadSrcDoc,
   type PlaygroundTab,
+  type WebPreviewMode,
 } from "@/lib/playground/workspace-utils";
 
 export type { PlaygroundTab };
@@ -19,8 +20,8 @@ export type { PlaygroundTab };
 const DEFAULT_WEB_FILES = {
   "index.html": `<section class="box">
   <h2>HTML, CSS & JS Scratchpad</h2>
-  <p id="msg">Click the button to run live JavaScript from script.js.</p>
-  <button id="btn" type="button">Run Script</button>
+  <p id="msg">Click the counter button or edit any file to update the preview.</p>
+  <button id="btn" type="button">Update Counter</button>
 </section>`,
   "styles.css": `body {
   font-family: system-ui, sans-serif;
@@ -58,24 +59,63 @@ const message = document.getElementById("msg");
 if (button && message) {
   button.addEventListener("click", () => {
     clicks += 1;
-    message.textContent =
+    const text =
       "Clicked " + clicks + (clicks === 1 ? " time at " : " times at ") + new Date().toLocaleTimeString();
+    message.textContent = text;
+    console.log(text);
   });
 }`,
 } as const;
 
 type WebFileKey = keyof typeof DEFAULT_WEB_FILES;
 const WEB_FILE_TABS: WebFileKey[] = ["index.html", "styles.css", "script.js"];
+const PREVIEW_MODES: Array<{ id: WebPreviewMode; label: string }> = [
+  { id: "all", label: "All Files" },
+  { id: "html", label: "HTML Only" },
+  { id: "html-css", label: "HTML + CSS" },
+];
+
+type ConsoleEntry = { id: number; level: string; text: string };
 
 function HtmlCssJsScratchpad() {
   const [files, setFiles] = useState<Record<WebFileKey, string>>({ ...DEFAULT_WEB_FILES });
   const [activeFile, setActiveFile] = useState<WebFileKey>("index.html");
+  const [previewMode, setPreviewMode] = useState<WebPreviewMode>("all");
+  const [consoleLogs, setConsoleLogs] = useState<ConsoleEntry[]>([]);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const logSeqRef = useRef(0);
+  const channelId = useId();
 
-  const srcDoc = buildWebScratchpadSrcDoc({
-    html: files["index.html"],
-    css: files["styles.css"],
-    js: files["script.js"],
-  });
+  const srcDoc = useMemo(
+    () =>
+      buildWebScratchpadSrcDoc({
+        html: files["index.html"],
+        css: files["styles.css"],
+        js: files["script.js"],
+        mode: previewMode,
+        channelId,
+      }),
+    [files, previewMode, channelId]
+  );
+
+  useEffect(() => {
+    setConsoleLogs([]);
+  }, [srcDoc]);
+
+  useEffect(() => {
+    function onMessage(event: MessageEvent) {
+      if (event.source !== iframeRef.current?.contentWindow) return;
+      const data = event.data as { type?: string; channelId?: string; level?: string; text?: string } | null;
+      if (!data || data.type !== "se-web-console" || data.channelId !== channelId) return;
+      const nextId = ++logSeqRef.current;
+      setConsoleLogs((prev) => [
+        ...prev.slice(-24),
+        { id: nextId, level: String(data.level || "log"), text: String(data.text || "") },
+      ]);
+    }
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [channelId]);
 
   function updateActiveFile(value: string) {
     setFiles((prev) => ({ ...prev, [activeFile]: value }));
@@ -83,13 +123,15 @@ function HtmlCssJsScratchpad() {
 
   function resetFiles() {
     setFiles({ ...DEFAULT_WEB_FILES });
+    setPreviewMode("all");
+    setConsoleLogs([]);
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 min-h-[580px]">
+    <div className="flex-1 grid grid-cols-1 lg:grid-cols-2 min-h-[580px]">
       <div className="flex flex-col border-b lg:border-b-0 lg:border-r border-[var(--neutral-200)]">
-        <div className="border-b border-[var(--neutral-200)] bg-white px-4 py-2 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5" role="tablist" aria-label="Web scratchpad files">
+        <div className="border-b border-[var(--neutral-200)] bg-white px-4 py-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 overflow-x-auto" role="tablist" aria-label="Web scratchpad files">
             {WEB_FILE_TABS.map((file) => {
               const selected = activeFile === file;
               return (
@@ -99,7 +141,7 @@ function HtmlCssJsScratchpad() {
                   role="tab"
                   aria-selected={selected}
                   onClick={() => setActiveFile(file)}
-                  className={`px-3 py-1.5 text-xs font-mono rounded-[var(--radius-sm)] border cursor-pointer transition-colors ${
+                  className={`px-3 py-1.5 text-xs font-mono rounded-[var(--radius-sm)] border whitespace-nowrap cursor-pointer transition-colors ${
                     selected
                       ? "bg-[var(--accent-100)] border-[var(--accent-600)] text-[var(--accent-600)] font-semibold"
                       : "bg-[var(--neutral-50)] border-[var(--neutral-200)] text-[var(--neutral-700)] hover:text-[var(--neutral-900)]"
@@ -110,20 +152,22 @@ function HtmlCssJsScratchpad() {
               );
             })}
           </div>
-          <div className="flex items-center gap-3">
-            <span className="text-xs font-mono text-[var(--neutral-500)]" data-testid="web-file-path">
-              /workspace/web/{activeFile}
-            </span>
-            <button
-              type="button"
-              onClick={resetFiles}
-              className="min-h-[30px] px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-[var(--neutral-700)] border border-[var(--neutral-300)] bg-white hover:bg-[var(--neutral-100)] rounded-[var(--radius-sm)] cursor-pointer"
-            >
-              <RotateCcw className="w-3 h-3" />
-              <span>Reset</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={resetFiles}
+            className="shrink-0 min-h-[30px] px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-[var(--neutral-700)] border border-[var(--neutral-300)] bg-white hover:bg-[var(--neutral-100)] rounded-[var(--radius-sm)] cursor-pointer"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>Reset</span>
+          </button>
         </div>
+
+        <div className="border-b border-[var(--neutral-200)] bg-[var(--neutral-50)] px-4 py-1.5 flex items-center justify-between">
+          <span className="text-xs font-mono text-[var(--neutral-600)] truncate" data-testid="web-file-path">
+            /workspace/web/{activeFile}
+          </span>
+        </div>
+
         <textarea
           aria-label={`Code editor for ${activeFile}`}
           spellCheck={false}
@@ -132,19 +176,82 @@ function HtmlCssJsScratchpad() {
           className="flex-1 w-full min-h-[460px] p-4 bg-[#171614] text-[#f3f1ec] font-mono text-xs sm:text-sm leading-relaxed outline-none"
         />
       </div>
+
       <div className="bg-white flex flex-col">
-        <div className="px-4 py-2.5 flex items-center justify-between border-b border-[var(--neutral-200)]">
+        <div className="px-4 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--neutral-200)] bg-white">
           <span className="text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
-            Live Browser Preview
+            Live Preview
           </span>
-          <span className="text-xs font-mono text-[var(--neutral-500)]">index.html + styles.css + script.js</span>
+          <div className="flex items-center gap-1" role="group" aria-label="Preview layers">
+            {PREVIEW_MODES.map((m) => {
+              const selected = previewMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setPreviewMode(m.id)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-[var(--radius-sm)] border cursor-pointer transition-colors ${
+                    selected
+                      ? "bg-[var(--accent-100)] border-[var(--accent-600)] text-[var(--accent-600)] font-semibold"
+                      : "bg-[var(--neutral-50)] border-[var(--neutral-200)] text-[var(--neutral-600)] hover:text-[var(--neutral-900)]"
+                  }`}
+                >
+                  {m.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
+
         <iframe
+          ref={iframeRef}
           title="Live HTML, CSS, and JavaScript preview"
           sandbox="allow-scripts"
           srcDoc={srcDoc}
-          className="flex-1 w-full min-h-[460px] border-0 bg-white"
+          className="flex-1 w-full min-h-[360px] border-0 bg-white"
         />
+
+        <div className="border-t border-[var(--neutral-200)] bg-[var(--neutral-50)]">
+          <div className="px-4 py-1.5 border-b border-[var(--neutral-200)] flex items-center justify-between">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
+              JS Console Output
+            </span>
+            {consoleLogs.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setConsoleLogs([])}
+                className="text-[11px] font-medium text-[var(--neutral-600)] hover:text-[var(--neutral-900)] cursor-pointer"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          <div className="px-4 py-2 max-h-28 overflow-y-auto font-mono text-xs text-[var(--neutral-700)] space-y-1">
+            {consoleLogs.length === 0 ? (
+              <span className="text-[var(--neutral-500)]">
+                {previewMode === "all"
+                  ? "console.log output and runtime errors appear here."
+                  : "JavaScript is paused in this preview mode."}
+              </span>
+            ) : (
+              consoleLogs.map((entry) => (
+                <div
+                  key={entry.id}
+                  className={
+                    entry.level === "error"
+                      ? "text-[var(--error-text)]"
+                      : entry.level === "warn"
+                        ? "text-[#92400e]"
+                        : "text-[var(--neutral-800)]"
+                  }
+                >
+                  {entry.text}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -225,7 +332,7 @@ export function PlaygroundWorkspace({
         </div>
       </div>
 
-      <div className="flex-1 bg-[var(--neutral-50)]">
+      <div className="flex-1 flex flex-col bg-[var(--neutral-50)]">
         {tab === "terminal" && (
           <TerminalPlayground initialProjectId={projectId} onProjectChange={setProjectId} />
         )}

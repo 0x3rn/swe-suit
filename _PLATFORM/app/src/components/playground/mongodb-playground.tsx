@@ -58,7 +58,7 @@ export function MongoPlayground() {
   }
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-12 min-h-[600px]">
+    <div className="flex-1 grid grid-cols-1 xl:grid-cols-12 min-h-[600px]">
       <aside className="xl:col-span-3 border-b xl:border-b-0 xl:border-r border-[var(--neutral-200)] bg-white p-4 space-y-4">
         <div className="space-y-2">
           <span className="text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)] block">

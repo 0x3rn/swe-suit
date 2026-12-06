@@ -105,10 +105,10 @@ export function ReactPlayground() {
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 min-h-[580px]">
+    <div className="flex-1 grid grid-cols-1 lg:grid-cols-2 min-h-[580px]">
       <div className="flex flex-col border-b lg:border-b-0 lg:border-r border-[var(--neutral-200)]">
-        <div className="border-b border-[var(--neutral-200)] bg-white px-4 py-2 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5" role="tablist" aria-label="React scratchpad files">
+        <div className="border-b border-[var(--neutral-200)] bg-white px-4 py-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 overflow-x-auto" role="tablist" aria-label="React scratchpad files">
             {REACT_FILE_TABS.map((file) => {
               const selected = activeFile === file;
               return (
@@ -118,7 +118,7 @@ export function ReactPlayground() {
                   role="tab"
                   aria-selected={selected}
                   onClick={() => setActiveFile(file)}
-                  className={`px-3 py-1.5 text-xs font-mono rounded-[var(--radius-sm)] border cursor-pointer transition-colors ${
+                  className={`px-3 py-1.5 text-xs font-mono rounded-[var(--radius-sm)] border whitespace-nowrap cursor-pointer transition-colors ${
                     selected
                       ? "bg-[var(--accent-100)] border-[var(--accent-600)] text-[var(--accent-600)] font-semibold"
                       : "bg-[var(--neutral-50)] border-[var(--neutral-200)] text-[var(--neutral-700)] hover:text-[var(--neutral-900)]"
@@ -129,19 +129,20 @@ export function ReactPlayground() {
               );
             })}
           </div>
-          <div className="flex items-center gap-3">
-            <span className="text-xs font-mono text-[var(--neutral-500)]" data-testid="react-file-path">
-              /workspace/react/{activeFile}
-            </span>
-            <button
-              type="button"
-              onClick={resetFiles}
-              className="min-h-[30px] px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-[var(--neutral-700)] border border-[var(--neutral-300)] bg-white hover:bg-[var(--neutral-100)] rounded-[var(--radius-sm)] cursor-pointer"
-            >
-              <RotateCcw className="w-3 h-3" />
-              <span>Reset</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={resetFiles}
+            className="shrink-0 min-h-[30px] px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-[var(--neutral-700)] border border-[var(--neutral-300)] bg-white hover:bg-[var(--neutral-100)] rounded-[var(--radius-sm)] cursor-pointer"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>Reset</span>
+          </button>
+        </div>
+
+        <div className="border-b border-[var(--neutral-200)] bg-[var(--neutral-50)] px-4 py-1.5 flex items-center justify-between">
+          <span className="text-xs font-mono text-[var(--neutral-600)] truncate" data-testid="react-file-path">
+            /workspace/react/{activeFile}
+          </span>
         </div>
 
         <textarea

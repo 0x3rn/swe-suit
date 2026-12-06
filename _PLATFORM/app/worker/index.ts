@@ -105,6 +105,7 @@ export default {
     }
 
     const response = await handler.fetch(request);
-    return withSecurityHeaders(request, response, isProd);
+    const contentType = response.headers.get("content-type") || "";
+    return withSecurityHeaders(request, response, isProd, contentType.includes("text/html"));
   },
 };
