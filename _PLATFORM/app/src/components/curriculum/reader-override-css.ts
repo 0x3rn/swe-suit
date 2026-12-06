@@ -800,6 +800,39 @@ html.in-suite-reader .se-snippet-output iframe.se-snippet-frame {
   display: block !important;
 }
 
+/* Ensure standalone Tailwind dark-slate arcade panels match readable Collate contrast */
+html.in-suite-reader body.bg-slate-950 {
+  background: #ffffff !important;
+  color: #171614 !important;
+}
+
+html.in-suite-reader section.bg-slate-900,
+html.in-suite-reader div.rounded-xl.bg-slate-900,
+html.in-suite-reader div.rounded-2xl.bg-slate-900 {
+  background: #faf9f7 !important;
+  border: 1px solid #d2ccc0 !important;
+  color: #171614 !important;
+}
+
+html.in-suite-reader body.bg-slate-950 p,
+html.in-suite-reader body.bg-slate-950 span:not([class*="bg-"]),
+html.in-suite-reader body.bg-slate-950 h2,
+html.in-suite-reader body.bg-slate-950 h3 {
+  color: #171614 !important;
+}
+
+html.in-suite-reader body.bg-slate-950 input.bg-slate-950 {
+  background: #ffffff !important;
+  color: #171614 !important;
+  border-color: #d2ccc0 !important;
+}
+
+html.in-suite-reader body.bg-slate-950 button.bg-slate-800 {
+  background: #f3f1ec !important;
+  color: #171614 !important;
+  border: 1px solid #d2ccc0 !important;
+}
+
 @media (max-width: 680px) {
   html.in-suite-reader main.container,
   html.in-suite-reader .container {

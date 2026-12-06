@@ -217,7 +217,8 @@ function createSandboxDocument() {
 export async function runJsOrTsSnippet(
   rawCode: string,
   kind: "js" | "ts",
-  onLog?: (line: string, level?: "log" | "warn" | "error") => void
+  onLog?: (line: string, level?: "log" | "warn" | "error") => void,
+  preludeSnippets?: string[]
 ): Promise<{ lines: Array<{ text: string; level: "log" | "warn" | "error" }>; note?: string }> {
   const lines: Array<{ text: string; level: "log" | "warn" | "error" }> = [];
   const emit = (text: string, level: "log" | "warn" | "error" = "log") => {
@@ -251,52 +252,57 @@ export async function runJsOrTsSnippet(
     };
   }
 
-  const sandboxDoc = createSandboxDocument();
-  const capturedConsole = {
-    log: (...args: unknown[]) => emit(args.map((a) => formatRuntimeValue(a)).join(" ")),
-    info: (...args: unknown[]) => emit(args.map((a) => formatRuntimeValue(a)).join(" ")),
-    dir: (val: unknown) => emit(formatRuntimeValue(val)),
-    table: (val: unknown) => emit(formatRuntimeValue(val)),
-    warn: (...args: unknown[]) => emit(args.map((a) => formatRuntimeValue(a)).join(" "), "warn"),
-    error: (...args: unknown[]) => emit(args.map((a) => formatRuntimeValue(a)).join(" "), "error"),
-  };
+  const runPrepared = async (sourceToRun: string, captureLogs: boolean) => {
+    const localLines: Array<{ text: string; level: "log" | "warn" | "error" }> = [];
+    const pushLine = (text: string, level: "log" | "warn" | "error" = "log") => {
+      if (!captureLogs) return;
+      localLines.push({ text, level });
+    };
 
-  const sandboxRequire = (id: string) => {
-    if (id.includes("runtimeValidation")) {
-      return {
-        ok: (value: unknown) => ({ ok: true, value }),
-        err: (error: unknown) => ({ ok: false, error }),
-      };
-    }
-    return new Proxy(
-      {},
-      {
-        get: (_t, prop) => (..._args: unknown[]) => `[mock ${String(prop)}]`,
+    const sandboxDoc = createSandboxDocument();
+    const capturedConsole = {
+      log: (...args: unknown[]) => pushLine(args.map((a) => formatRuntimeValue(a)).join(" ")),
+      info: (...args: unknown[]) => pushLine(args.map((a) => formatRuntimeValue(a)).join(" ")),
+      dir: (val: unknown) => pushLine(formatRuntimeValue(val)),
+      table: (val: unknown) => pushLine(formatRuntimeValue(val)),
+      warn: (...args: unknown[]) => pushLine(args.map((a) => formatRuntimeValue(a)).join(" "), "warn"),
+      error: (...args: unknown[]) => pushLine(args.map((a) => formatRuntimeValue(a)).join(" "), "error"),
+    };
+
+    const sandboxRequire = (id: string) => {
+      if (id.includes("runtimeValidation")) {
+        return {
+          ok: (value: unknown) => ({ ok: true, value }),
+          err: (error: unknown) => ({ ok: false, error }),
+        };
       }
-    );
-  };
+      return new Proxy(
+        {},
+        {
+          get: (_t, prop) => (..._args: unknown[]) => `[mock ${String(prop)}]`,
+        }
+      );
+    };
 
-  const exportsObj: Record<string, unknown> = {};
-  const moduleObj = { exports: exportsObj };
-  const activeTimers: number[] = [];
+    const exportsObj: Record<string, unknown> = {};
+    const moduleObj = { exports: exportsObj };
 
-  const safeSetTimeout = (cb: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) => {
-    const capped = Math.min(Number(ms) || 0, 2500);
-    const id = globalThis.setTimeout(() => {
-      try {
-        cb(...args);
-      } catch (err) {
-        emit(err instanceof Error ? `${err.name}: ${err.message}` : String(err), "error");
-      }
-    }, capped) as unknown as number;
-    activeTimers.push(id);
-    return id;
-  };
+    const safeSetTimeout = (cb: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) => {
+      const capped = Math.min(Number(ms) || 0, 2500);
+      return globalThis.setTimeout(() => {
+        try {
+          cb(...args);
+        } catch (err) {
+          const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+          lines.push({ text: msg, level: "error" });
+          onLog?.(msg, "error");
+        }
+      }, capped) as unknown as number;
+    };
 
-  const sandboxAlert = (msg?: unknown) => emit(`[alert] ${formatRuntimeValue(msg)}`);
+    const sandboxAlert = (msg?: unknown) => pushLine(`[alert] ${formatRuntimeValue(msg)}`);
 
-  try {
-    const hasTopLevelAwait = /\bawait\b/.test(meaningfulRuntime) && !/\basync\s+function\b/.test(meaningfulRuntime);
+    const hasTopLevelAwait = /\bawait\b/.test(sourceToRun) && !/\basync\s+function\b/.test(sourceToRun);
     const AsyncFn = Object.getPrototypeOf(async function () {}).constructor as new (
       ...args: string[]
     ) => (...vals: unknown[]) => Promise<unknown>;
@@ -309,7 +315,7 @@ export async function runJsOrTsSnippet(
           "document",
           "alert",
           "setTimeout",
-          `"use strict";\n${compiled}`
+          `"use strict";\n${sourceToRun}`
         )
       : (new Function(
           "console",
@@ -319,7 +325,7 @@ export async function runJsOrTsSnippet(
           "document",
           "alert",
           "setTimeout",
-          `"use strict";\n${compiled}`
+          `"use strict";\n${sourceToRun}`
         ) as (...vals: unknown[]) => unknown);
 
     await fn(
@@ -332,11 +338,18 @@ export async function runJsOrTsSnippet(
       safeSetTimeout
     );
 
+    return { localLines, exportsObj };
+  };
+
+  try {
+    const res = await runPrepared(compiled, true);
+    for (const entry of res.localLines) emit(entry.text, entry.level);
+
     if (lines.length === 0) {
-      const exportedNames = Object.keys(exportsObj);
+      const exportedNames = Object.keys(res.exportsObj);
       if (exportedNames.length > 0) {
         const preview = exportedNames
-          .map((name) => `${name}: ${formatRuntimeValue(exportsObj[name])}`)
+          .map((name) => `${name}: ${formatRuntimeValue(res.exportsObj[name])}`)
           .join("\n");
         emit(preview);
       } else {
@@ -344,6 +357,67 @@ export async function runJsOrTsSnippet(
       }
     }
   } catch (err) {
+    // If a snippet references a variable declared in an earlier snippet of the same lesson,
+    // replay non-conflicting prelude snippets silently before running this snippet.
+    if (err instanceof ReferenceError && preludeSnippets && preludeSnippets.length > 0) {
+      const silentPrelude: string[] = [];
+      for (const prevRaw of preludeSnippets) {
+        try {
+          const prevCompiled = sucraseTransform(prevRaw, {
+            transforms: kind === "ts" ? ["typescript", "imports"] : ["imports"],
+            production: true,
+          }).code.replace(/^"use strict";\s*/g, "");
+          silentPrelude.push(prevCompiled);
+        } catch {}
+      }
+      if (silentPrelude.length > 0) {
+        try {
+          const combined = `${silentPrelude.join("\n")}\n__activateCapture();\n${compiled.replace(/^"use strict";\s*/g, "")}`;
+          const capturedLines: Array<{ text: string; level: "log" | "warn" | "error" }> = [];
+          let captureActive = false;
+          const gatedConsole = {
+            log: (...args: unknown[]) => captureActive && capturedLines.push({ text: args.map((a) => formatRuntimeValue(a)).join(" "), level: "log" }),
+            info: (...args: unknown[]) => captureActive && capturedLines.push({ text: args.map((a) => formatRuntimeValue(a)).join(" "), level: "log" }),
+            dir: (val: unknown) => captureActive && capturedLines.push({ text: formatRuntimeValue(val), level: "log" }),
+            table: (val: unknown) => captureActive && capturedLines.push({ text: formatRuntimeValue(val), level: "log" }),
+            warn: (...args: unknown[]) => captureActive && capturedLines.push({ text: args.map((a) => formatRuntimeValue(a)).join(" "), level: "warn" }),
+            error: (...args: unknown[]) => captureActive && capturedLines.push({ text: args.map((a) => formatRuntimeValue(a)).join(" "), level: "error" }),
+          };
+          const exportsObj: Record<string, unknown> = {};
+          const moduleObj = { exports: exportsObj };
+          const sandboxDoc = createSandboxDocument();
+          const fn = new Function(
+            "console",
+            "require",
+            "exports",
+            "module",
+            "document",
+            "alert",
+            "setTimeout",
+            "__activateCapture",
+            `"use strict";\n${combined}`
+          );
+          await fn(
+            gatedConsole,
+            () => ({}),
+            exportsObj,
+            moduleObj,
+            sandboxDoc,
+            (msg?: unknown) => captureActive && capturedLines.push({ text: `[alert] ${formatRuntimeValue(msg)}`, level: "log" }),
+            (cb: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) =>
+              captureActive ? globalThis.setTimeout(cb, Math.min(Number(ms) || 0, 2500), ...args) : 0,
+            () => {
+              captureActive = true;
+            }
+          );
+          for (const entry of capturedLines) emit(entry.text, entry.level);
+          if (lines.length === 0) {
+            return { lines, note: "Script executed cleanly (add console.log(...) to print values)." };
+          }
+          return { lines };
+        } catch {}
+      }
+    }
     emit(err instanceof Error ? `${err.name}: ${err.message}` : String(err), "error");
   }
 
@@ -738,14 +812,31 @@ export function attachLessonSnippetRunners(
       outPre.className = "se-snippet-log";
       outputBox.appendChild(outPre);
 
-      const res = await runJsOrTsSnippet(rawCode, meta.kind, (text, level) => {
-        const lineEl = doc.createElement("div");
-        if (level === "error") lineEl.className = "se-snippet-log-error";
-        else if (level === "warn") lineEl.className = "se-snippet-log-warn";
-        lineEl.textContent = text;
-        outPre.appendChild(lineEl);
-        ctx.onHeightChange?.();
-      });
+      // Collect preceding code snippets of matching kind in this lesson for ReferenceError fallback
+      const allWraps = Array.from(doc.querySelectorAll(".se-snippet-wrap"));
+      const idx = allWraps.indexOf(wrap);
+      const preludeSnippets =
+        idx > 0
+          ? allWraps
+              .slice(0, idx)
+              .filter((w) => w.getAttribute("data-se-kind") === meta.kind)
+              .map((w) => w.querySelector(":scope > pre code, :scope > pre")?.textContent || "")
+              .filter(Boolean)
+          : [];
+
+      const res = await runJsOrTsSnippet(
+        rawCode,
+        meta.kind,
+        (text, level) => {
+          const lineEl = doc.createElement("div");
+          if (level === "error") lineEl.className = "se-snippet-log-error";
+          else if (level === "warn") lineEl.className = "se-snippet-log-warn";
+          lineEl.textContent = text;
+          outPre.appendChild(lineEl);
+          ctx.onHeightChange?.();
+        },
+        preludeSnippets
+      );
 
       if (res.note && outPre.childElementCount === 0) {
         const noteEl = doc.createElement("div");

@@ -58,6 +58,14 @@ describe("Inline lesson snippet classifier and runner", () => {
       "ts"
     );
     expect(tsTypeOnly.note).toContain("erased");
+
+    const crossSnippetOut = await runJsOrTsSnippet(
+      `console.log(a + b);`,
+      "js",
+      undefined,
+      [`let a = 10;\nlet b = 3;\nconsole.log("prelude ignored");`]
+    );
+    expect(crossSnippetOut.lines.map((l) => l.text)).toEqual(["13"]);
   });
 
   it("builds HTML, CSS, and React JSX live preview documents cleanly", () => {
