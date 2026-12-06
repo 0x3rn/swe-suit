@@ -1,7 +1,7 @@
 "use client";
 
-import { useState } from "react";
-import { Code2, Database, Terminal } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Code2, Database, RotateCcw, Terminal } from "lucide-react";
 import { SandpackRunner } from "@/components/labs/sandpack-runner";
 import { MongoPlayground } from "@/components/playground/mongodb-playground";
 import { PostgresPlayground } from "@/components/playground/postgres-playground";
@@ -9,8 +9,13 @@ import { PythonPlayground } from "@/components/playground/python-playground";
 import { SqlitePlayground } from "@/components/playground/sqlite-playground";
 import { TerminalPlayground } from "@/components/playground/terminal-playground";
 import type { LabManifest } from "@/lib/content";
+import {
+  buildPlaygroundPath,
+  buildWebScratchpadSrcDoc,
+  type PlaygroundTab,
+} from "@/lib/playground/workspace-utils";
 
-export type PlaygroundTab = "terminal" | "postgres" | "sqlite" | "mongodb" | "python" | "react" | "web";
+export type { PlaygroundTab };
 
 const FREEFORM_REACT_LAB: LabManifest = {
   id: "playground-react-scratchpad",
@@ -45,45 +50,131 @@ export default function App() {
   },
 };
 
+const DEFAULT_WEB_FILES = {
+  "index.html": `<section class="box">
+  <h2>HTML, CSS & JS Scratchpad</h2>
+  <p id="msg">Click the button to run live JavaScript from script.js.</p>
+  <button id="btn" type="button">Run Script</button>
+</section>`,
+  "styles.css": `body {
+  font-family: system-ui, sans-serif;
+  background: #FAF9F7;
+  color: #171614;
+  padding: 24px;
+}
+
+.box {
+  max-width: 460px;
+  background: #fff;
+  border: 1px solid #E6E2DA;
+  border-radius: 10px;
+  padding: 20px;
+}
+
+button {
+  min-height: 40px;
+  padding: 0 16px;
+  border: none;
+  border-radius: 6px;
+  background: #1E3A5F;
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button:hover {
+  background: #162C49;
+}`,
+  "script.js": `let clicks = 0;
+const button = document.getElementById("btn");
+const message = document.getElementById("msg");
+
+if (button && message) {
+  button.addEventListener("click", () => {
+    clicks += 1;
+    message.textContent =
+      "Clicked " + clicks + (clicks === 1 ? " time at " : " times at ") + new Date().toLocaleTimeString();
+  });
+}`,
+} as const;
+
+type WebFileKey = keyof typeof DEFAULT_WEB_FILES;
+const WEB_FILE_TABS: WebFileKey[] = ["index.html", "styles.css", "script.js"];
+
 function HtmlCssJsScratchpad() {
-  const [html, setHtml] = useState(
-    `<section class="box">\n  <h2>HTML / CSS / JS Scratchpad</h2>\n  <p id="msg">Click the button to run live JavaScript.</p>\n  <button id="btn">Run Script</button>\n</section>\n<script>\n  let n = 0;\n  document.getElementById('btn').onclick = () => {\n    n += 1;\n    document.getElementById('msg').textContent = 'Clicked ' + n + ' time(s) at ' + new Date().toLocaleTimeString();\n  };\n</script>`
-  );
-  const [css, setCss] = useState(
-    `body { font-family: system-ui, sans-serif; background: #FAF9F7; color: #171614; padding: 24px; }\n.box { max-width: 460px; background: #fff; border: 1px solid #E6E2DA; border-radius: 10px; padding: 20px; }\nbutton { min-height: 40px; padding: 0 16px; border: none; border-radius: 6px; background: #1E3A5F; color: #fff; font-weight: 600; cursor: pointer; }`
-  );
-  const srcDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${css}</style></head><body>${html}</body></html>`;
+  const [files, setFiles] = useState<Record<WebFileKey, string>>({ ...DEFAULT_WEB_FILES });
+  const [activeFile, setActiveFile] = useState<WebFileKey>("index.html");
+
+  const srcDoc = buildWebScratchpadSrcDoc({
+    html: files["index.html"],
+    css: files["styles.css"],
+    js: files["script.js"],
+  });
+
+  function updateActiveFile(value: string) {
+    setFiles((prev) => ({ ...prev, [activeFile]: value }));
+  }
+
+  function resetFiles() {
+    setFiles({ ...DEFAULT_WEB_FILES });
+  }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 min-h-[560px]">
+    <div className="grid grid-cols-1 lg:grid-cols-2 min-h-[580px]">
       <div className="flex flex-col border-b lg:border-b-0 lg:border-r border-[var(--neutral-200)]">
-        <div className="px-4 py-2 text-xs font-mono font-semibold bg-white border-b border-[var(--neutral-200)] text-[var(--neutral-600)]">
-          index.html
+        <div className="border-b border-[var(--neutral-200)] bg-white px-4 py-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5" role="tablist" aria-label="Web scratchpad files">
+            {WEB_FILE_TABS.map((file) => {
+              const selected = activeFile === file;
+              return (
+                <button
+                  key={file}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => setActiveFile(file)}
+                  className={`px-3 py-1.5 text-xs font-mono rounded-[var(--radius-sm)] border cursor-pointer transition-colors ${
+                    selected
+                      ? "bg-[var(--accent-100)] border-[var(--accent-600)] text-[var(--accent-600)] font-semibold"
+                      : "bg-[var(--neutral-50)] border-[var(--neutral-200)] text-[var(--neutral-700)] hover:text-[var(--neutral-900)]"
+                  }`}
+                >
+                  {file}
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex items-center gap-3">
+            <span className="text-xs font-mono text-[var(--neutral-500)]" data-testid="web-file-path">
+              /workspace/web/{activeFile}
+            </span>
+            <button
+              type="button"
+              onClick={resetFiles}
+              className="min-h-[30px] px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-[var(--neutral-700)] border border-[var(--neutral-300)] bg-white hover:bg-[var(--neutral-100)] rounded-[var(--radius-sm)] cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Reset</span>
+            </button>
+          </div>
         </div>
         <textarea
-          aria-label="HTML and JS editor"
+          aria-label={`Code editor for ${activeFile}`}
           spellCheck={false}
-          value={html}
-          onChange={(e) => setHtml(e.target.value)}
-          className="flex-1 min-h-[240px] p-4 bg-[#171614] text-[#f3f1ec] font-mono text-xs leading-relaxed outline-none border-b border-[var(--neutral-200)]"
-        />
-        <div className="px-4 py-2 text-xs font-mono font-semibold bg-white border-b border-[var(--neutral-200)] text-[var(--neutral-600)]">
-          styles.css
-        </div>
-        <textarea
-          aria-label="CSS editor"
-          spellCheck={false}
-          value={css}
-          onChange={(e) => setCss(e.target.value)}
-          className="flex-1 min-h-[180px] p-4 bg-[#171614] text-[#f3f1ec] font-mono text-xs leading-relaxed outline-none"
+          value={files[activeFile]}
+          onChange={(e) => updateActiveFile(e.target.value)}
+          className="flex-1 w-full min-h-[460px] p-4 bg-[#171614] text-[#f3f1ec] font-mono text-xs sm:text-sm leading-relaxed outline-none"
         />
       </div>
       <div className="bg-white flex flex-col">
-        <div className="px-4 py-2 text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)] border-b border-[var(--neutral-200)]">
-          Live Sandboxed Preview
+        <div className="px-4 py-2.5 flex items-center justify-between border-b border-[var(--neutral-200)]">
+          <span className="text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
+            Live Browser Preview
+          </span>
+          <span className="text-xs font-mono text-[var(--neutral-500)]">index.html + styles.css + script.js</span>
         </div>
         <iframe
-          title="Live HTML/CSS/JS scratchpad"
+          title="Live HTML, CSS, and JavaScript preview"
           sandbox="allow-scripts"
           srcDoc={srcDoc}
           className="flex-1 w-full min-h-[460px] border-0 bg-white"
@@ -111,6 +202,14 @@ export function PlaygroundWorkspace({
   initialProjectId?: string;
 }) {
   const [tab, setTab] = useState<PlaygroundTab>(initialTab);
+  const [projectId, setProjectId] = useState<string | undefined>(initialProjectId);
+
+  const currentPath = buildPlaygroundPath(tab, projectId);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    window.history.replaceState(null, "", currentPath);
+  }, [currentPath]);
 
   return (
     <div className="flex flex-col min-h-[calc(100vh-60px)]">
@@ -118,9 +217,17 @@ export function PlaygroundWorkspace({
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-2 pb-3">
           <div>
             <p className="text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
-              Interactive Sandbox
+              Interactive Workspace
             </p>
-            <h1 className="text-2xl font-medium">Developer Playground</h1>
+            <div className="flex flex-wrap items-center gap-3">
+              <h1 className="text-2xl font-medium">Developer Playground</h1>
+              <span
+                className="text-xs font-mono px-2.5 py-0.5 rounded-[var(--radius-sm)] border border-[var(--neutral-200)] bg-[var(--neutral-50)] text-[var(--neutral-600)]"
+                data-testid="playground-route-path"
+              >
+                {currentPath}
+              </span>
+            </div>
           </div>
           <p className="text-xs text-[var(--neutral-600)]">
             Experiment freely with a Linux shell, live databases, Python, React, and imported course projects.
@@ -153,7 +260,9 @@ export function PlaygroundWorkspace({
       </div>
 
       <div className="flex-1 bg-[var(--neutral-50)]">
-        {tab === "terminal" && <TerminalPlayground initialProjectId={initialProjectId} />}
+        {tab === "terminal" && (
+          <TerminalPlayground initialProjectId={projectId} onProjectChange={setProjectId} />
+        )}
         {tab === "postgres" && <PostgresPlayground />}
         {tab === "sqlite" && <SqlitePlayground />}
         {tab === "mongodb" && <MongoPlayground />}

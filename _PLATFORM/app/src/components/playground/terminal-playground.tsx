@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import "@xterm/xterm/css/xterm.css";
-import { FolderOpen, Play, Save, Terminal as TerminalIcon } from "lucide-react";
+import { FolderOpen, Play, Save, Square, Terminal as TerminalIcon } from "lucide-react";
 import { FormattedText } from "@/components/ui/formatted-text";
 
 export interface ImportedProject {
@@ -56,6 +56,13 @@ function buildFileSystemTree(flatFiles: Record<string, string>): FsTree {
   return root;
 }
 
+type WebContainerShell = {
+  output: ReadableStream<string>;
+  input: WritableStream<string>;
+  resize?: (dims: { cols: number; rows: number }) => void;
+  kill?: () => void;
+};
+
 type WebContainerApi = {
   mount: (tree: FsTree) => Promise<void>;
   fs: { writeFile: (path: string, content: string) => Promise<void> };
@@ -63,28 +70,34 @@ type WebContainerApi = {
     cmd: string,
     args: string[],
     opts?: { terminal?: { cols: number; rows: number } }
-  ) => Promise<{
-    output: ReadableStream<string>;
-    input: WritableStream<string>;
-    resize?: (dims: { cols: number; rows: number }) => void;
-  }>;
+  ) => Promise<WebContainerShell>;
+  teardown?: () => void;
 };
 
 let sharedPlaygroundContainer: Promise<WebContainerApi> | null = null;
 
-export function TerminalPlayground({ initialProjectId }: { initialProjectId?: string }) {
+export function TerminalPlayground({
+  initialProjectId,
+  onProjectChange,
+}: {
+  initialProjectId?: string;
+  onProjectChange?: (projectId: string) => void;
+}) {
   const [projects, setProjects] = useState<ImportedProject[]>([SCRATCHPAD_PROJECT]);
   const [selectedId, setSelectedId] = useState<string>(initialProjectId || SCRATCHPAD_PROJECT.id);
   const [files, setFiles] = useState<Record<string, string>>(SCRATCHPAD_PROJECT.files);
   const [activeFile, setActiveFile] = useState<string>("index.mjs");
   const [status, setStatus] = useState<"idle" | "booting" | "ready" | "error">("idle");
-  const [statusMsg, setStatusMsg] = useState("Click Boot Interactive Shell to launch a live Node.js terminal in your browser.");
+  const [statusMsg, setStatusMsg] = useState("Click Start Terminal to launch a live Node.js shell in your browser.");
   const [savedNotice, setSavedNotice] = useState(false);
 
   const termMountRef = useRef<HTMLDivElement>(null);
   const writerRef = useRef<WritableStreamDefaultWriter<string> | null>(null);
+  const shellRef = useRef<WebContainerShell | null>(null);
   const containerRef = useRef<WebContainerApi | null>(null);
   const xtermRef = useRef<{ write: (data: string) => void; dispose: () => void } | null>(null);
+  const resizeHandlerRef = useRef<(() => void) | null>(null);
+  const bootSeqRef = useRef(0);
 
   useEffect(() => {
     fetch("/data/projects-index.json")
@@ -130,6 +143,56 @@ export function TerminalPlayground({ initialProjectId }: { initialProjectId?: st
 
   const currentProject = projects.find((p) => p.id === selectedId) || SCRATCHPAD_PROJECT;
 
+  const cleanupShellResources = useCallback(() => {
+    try {
+      shellRef.current?.kill?.();
+    } catch {}
+    shellRef.current = null;
+
+    const writer = writerRef.current;
+    writerRef.current = null;
+    if (writer) {
+      try {
+        writer.releaseLock();
+      } catch {}
+    }
+
+    if (resizeHandlerRef.current && typeof window !== "undefined") {
+      window.removeEventListener("resize", resizeHandlerRef.current);
+      resizeHandlerRef.current = null;
+    }
+
+    try {
+      xtermRef.current?.dispose();
+    } catch {}
+    xtermRef.current = null;
+
+    if (termMountRef.current) {
+      termMountRef.current.innerHTML = "";
+    }
+
+    const container = containerRef.current;
+    containerRef.current = null;
+    try {
+      container?.teardown?.();
+    } catch {}
+    sharedPlaygroundContainer = null;
+  }, []);
+
+  const stopShell = useCallback(() => {
+    bootSeqRef.current += 1;
+    cleanupShellResources();
+    setStatus("idle");
+    setStatusMsg("Terminal stopped. Click Start Terminal to launch a fresh session.");
+  }, [cleanupShellResources]);
+
+  useEffect(() => {
+    return () => {
+      bootSeqRef.current += 1;
+      cleanupShellResources();
+    };
+  }, [cleanupShellResources]);
+
   const bootShell = useCallback(
     async (projectFiles: Record<string, string>, projectTitle: string) => {
       if (typeof window === "undefined" || !window.crossOriginIsolated) {
@@ -148,6 +211,7 @@ export function TerminalPlayground({ initialProjectId }: { initialProjectId?: st
         return;
       }
 
+      const seq = ++bootSeqRef.current;
       setStatus("booting");
       setStatusMsg(`Starting workspace and loading ${projectTitle}...`);
 
@@ -157,13 +221,22 @@ export function TerminalPlayground({ initialProjectId }: { initialProjectId?: st
           import("@xterm/xterm"),
           import("@xterm/addon-fit"),
         ]);
+        if (bootSeqRef.current !== seq) return;
 
         if (!sharedPlaygroundContainer) {
           sharedPlaygroundContainer = WebContainer.boot() as unknown as Promise<WebContainerApi>;
         }
         const container = await sharedPlaygroundContainer;
+        if (bootSeqRef.current !== seq) {
+          try {
+            container.teardown?.();
+          } catch {}
+          sharedPlaygroundContainer = null;
+          return;
+        }
         containerRef.current = container;
         await container.mount(buildFileSystemTree(projectFiles));
+        if (bootSeqRef.current !== seq) return;
 
         if (!xtermRef.current && termMountRef.current) {
           termMountRef.current.innerHTML = "";
@@ -186,33 +259,46 @@ export function TerminalPlayground({ initialProjectId }: { initialProjectId?: st
           const shell = await container.spawn("jsh", [], {
             terminal: { cols: term.cols, rows: term.rows },
           });
+          if (bootSeqRef.current !== seq) {
+            try {
+              shell.kill?.();
+            } catch {}
+            return;
+          }
+          shellRef.current = shell;
           const writer = shell.input.getWriter();
           writerRef.current = writer;
 
-          void shell.output.pipeTo(
-            new WritableStream({
-              write(data) {
-                term.write(data);
-              },
-            })
-          );
+          void shell.output
+            .pipeTo(
+              new WritableStream({
+                write(data) {
+                  term.write(data);
+                },
+              })
+            )
+            .catch(() => {});
 
           term.onData((data) => {
             void writer.write(data);
           });
 
-          window.addEventListener("resize", () => {
+          const onResize = () => {
             fit.fit();
             shell.resize?.({ cols: term.cols, rows: term.rows });
-          });
+          };
+          resizeHandlerRef.current = onResize;
+          window.addEventListener("resize", onResize);
         } else if (writerRef.current) {
           xtermRef.current?.write(`\r\n\x1b[36m[Mounted ${projectTitle} — run \`ls\` to explore]\x1b[0m\r\n`);
           await writerRef.current.write("ls\n");
         }
 
+        if (bootSeqRef.current !== seq) return;
         setStatus("ready");
         setStatusMsg(`Interactive shell ready (${Object.keys(projectFiles).length} files mounted). Type any command below.`);
       } catch (err) {
+        if (bootSeqRef.current !== seq) return;
         setStatus("error");
         setStatusMsg(`Failed to start terminal: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -223,6 +309,7 @@ export function TerminalPlayground({ initialProjectId }: { initialProjectId?: st
   async function switchProject(nextId: string) {
     const next = projects.find((p) => p.id === nextId) || SCRATCHPAD_PROJECT;
     setSelectedId(next.id);
+    onProjectChange?.(next.id);
     setFiles({ ...next.files });
     const keys = Object.keys(next.files);
     setActiveFile(keys.find((k) => k.endsWith(".mjs") || k.endsWith(".tsx") || k.endsWith(".jsx")) || keys[0] || "");
@@ -296,8 +383,8 @@ export function TerminalPlayground({ initialProjectId }: { initialProjectId?: st
       {/* Right Split: File Editor + Live Interactive xterm.js Shell */}
       <div className="xl:col-span-9 flex flex-col bg-[var(--neutral-50)]">
         <div className="border-b border-[var(--neutral-200)] bg-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs font-mono font-semibold text-[var(--neutral-700)] truncate">
-            {activeFile || "No file selected"}
+          <span className="text-xs font-mono font-semibold text-[var(--neutral-700)] truncate" data-testid="terminal-file-path">
+            {activeFile ? `/workspace/${selectedId}/${activeFile}` : `/workspace/${selectedId}`}
           </span>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -320,6 +407,16 @@ export function TerminalPlayground({ initialProjectId }: { initialProjectId?: st
                   <span className="font-mono">{currentProject.startCommand}</span>
                 </button>
               </>
+            )}
+            {(status === "ready" || status === "booting") && (
+              <button
+                type="button"
+                onClick={stopShell}
+                className="min-h-[34px] px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--error-text)] bg-white border border-[var(--error-border)] hover:bg-[var(--error-bg)] rounded-[var(--radius-sm)] cursor-pointer"
+              >
+                <Square className="w-3 h-3 fill-current" />
+                <span>Stop Terminal</span>
+              </button>
             )}
             <button
               type="button"

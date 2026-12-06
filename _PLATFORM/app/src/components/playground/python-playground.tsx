@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { Play, RotateCcw } from "lucide-react";
 
-const DEFAULT_PYTHON = `# Free-form Python 3 Playground (Pyodide WebAssembly)
+const DEFAULT_PYTHON = `# Python 3 Scratchpad
 from collections import Counter
 
 events = [
@@ -29,7 +29,7 @@ function loadPyodideScript(): Promise<void> {
     s.src = src;
     s.async = true;
     s.onload = () => resolve();
-    s.onerror = () => reject(new Error("Failed to load Pyodide runtime"));
+    s.onerror = () => reject(new Error("Failed to load Python runtime"));
     document.head.appendChild(s);
   });
 }
@@ -37,14 +37,14 @@ function loadPyodideScript(): Promise<void> {
 export function PythonPlayground() {
   const [code, setCode] = useState(DEFAULT_PYTHON);
   const [running, setRunning] = useState(false);
-  const [output, setOutput] = useState('Click "Run Python 3" to execute code directly in your browser via Pyodide WASM.');
+  const [output, setOutput] = useState('Click "Run Python 3" to run code directly in your browser.');
 
   async function runPython() {
     setRunning(true);
-    setOutput("Loading Python 3 (Pyodide WebAssembly)...");
+    setOutput("Loading Python 3 runtime...");
     try {
       await loadPyodideScript();
-      if (!window.loadPyodide) throw new Error("Pyodide unavailable");
+      if (!window.loadPyodide) throw new Error("Python runtime unavailable");
       const pyodide = await window.loadPyodide({
         indexURL: "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/",
       });
@@ -74,7 +74,7 @@ _buf.getvalue()
   return (
     <div className="flex flex-col min-h-[560px]">
       <div className="border-b border-[var(--neutral-200)] bg-white px-4 py-2.5 flex items-center justify-between gap-2">
-        <span className="text-xs font-mono font-semibold text-[var(--neutral-600)]">scratchpad.py · Python 3 WASM</span>
+        <span className="text-xs font-mono font-semibold text-[var(--neutral-600)]">/workspace/scratchpad.py · Python 3</span>
         <div className="flex items-center gap-2">
           <button
             type="button"

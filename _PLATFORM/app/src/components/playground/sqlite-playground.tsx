@@ -21,7 +21,7 @@ function loadSqlJsScript(): Promise<void> {
     script.src = src;
     script.async = true;
     script.onload = () => resolve();
-    script.onerror = () => reject(new Error("Failed to load sql.js WASM"));
+    script.onerror = () => reject(new Error("Failed to load SQLite engine"));
     document.head.appendChild(script);
   });
 }
@@ -96,7 +96,7 @@ export function SqlitePlayground() {
       <aside className="xl:col-span-3 border-b xl:border-b-0 xl:border-r border-[var(--neutral-200)] bg-white p-4 space-y-4">
         <div className="space-y-1.5">
           <label className="text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)] block">
-            Dummy Dataset
+            Sample Dataset
           </label>
           <select
             value={datasetId}

@@ -1,14 +1,13 @@
 import { WorkspaceShell } from "@/components/layout/workspace-shell";
-import { PlaygroundWorkspace, type PlaygroundTab } from "@/components/playground/playground-workspace";
+import { PlaygroundWorkspace } from "@/components/playground/playground-workspace";
 import { requireAuthenticatedUser } from "@/lib/auth/server";
+import { VALID_PLAYGROUND_TABS, type PlaygroundTab } from "@/lib/playground/workspace-utils";
 
 export const dynamic = "force-dynamic";
 
 export const metadata = {
   title: "Free-Form Playground",
 };
-
-const VALID_TABS = new Set<PlaygroundTab>(["terminal", "postgres", "sqlite", "mongodb", "python", "react", "web"]);
 
 export default async function PlaygroundPage({
   searchParams,
@@ -23,7 +22,7 @@ export default async function PlaygroundPage({
   const user = await requireAuthenticatedUser(queryStr ? `/playground?${queryStr}` : "/playground");
 
   const initialTab: PlaygroundTab =
-    tab && VALID_TABS.has(tab as PlaygroundTab) ? (tab as PlaygroundTab) : "terminal";
+    tab && VALID_PLAYGROUND_TABS.has(tab as PlaygroundTab) ? (tab as PlaygroundTab) : "terminal";
 
   return (
     <WorkspaceShell fullWidth initialUser={user}>

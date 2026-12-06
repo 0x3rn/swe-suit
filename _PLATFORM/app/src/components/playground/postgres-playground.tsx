@@ -109,7 +109,7 @@ export function PostgresPlayground() {
       <aside className="xl:col-span-3 border-b xl:border-b-0 xl:border-r border-[var(--neutral-200)] bg-white p-4 space-y-4">
         <div className="space-y-1.5">
           <label className="text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)] block">
-            Dummy Dataset
+            Sample Dataset
           </label>
           <select
             value={datasetId}
@@ -194,7 +194,7 @@ export function PostgresPlayground() {
               className="min-h-[34px] px-4 inline-flex items-center gap-1.5 text-xs font-semibold text-white bg-[var(--accent-600)] hover:bg-[var(--accent-700)] rounded-[var(--radius-sm)] disabled:opacity-60 cursor-pointer"
             >
               <Play className="w-3.5 h-3.5" />
-              <span>{booting ? "Booting Postgres..." : running ? "Running..." : "Run PostgreSQL"}</span>
+              <span>{booting ? "Starting PostgreSQL..." : running ? "Running..." : "Run PostgreSQL"}</span>
             </button>
           </div>
         </div>
