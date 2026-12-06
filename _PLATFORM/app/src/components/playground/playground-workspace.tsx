@@ -2,13 +2,12 @@
 
 import { useEffect, useState } from "react";
 import { Code2, Database, RotateCcw, Terminal } from "lucide-react";
-import { SandpackRunner } from "@/components/labs/sandpack-runner";
 import { MongoPlayground } from "@/components/playground/mongodb-playground";
 import { PostgresPlayground } from "@/components/playground/postgres-playground";
 import { PythonPlayground } from "@/components/playground/python-playground";
+import { ReactPlayground } from "@/components/playground/react-playground";
 import { SqlitePlayground } from "@/components/playground/sqlite-playground";
 import { TerminalPlayground } from "@/components/playground/terminal-playground";
-import type { LabManifest } from "@/lib/content";
 import {
   buildPlaygroundPath,
   buildWebScratchpadSrcDoc,
@@ -16,39 +15,6 @@ import {
 } from "@/lib/playground/workspace-utils";
 
 export type { PlaygroundTab };
-
-const FREEFORM_REACT_LAB: LabManifest = {
-  id: "playground-react-scratchpad",
-  title: "Free-Form React + TypeScript Sandbox",
-  track: "01-frontend",
-  tier: "A",
-  runtime: "react-sandpack",
-  difficulty: "Beginner",
-  estimatedMinutes: 0,
-  summary: "Experiment freely with React components, hooks, and TypeScript.",
-  instructions: [],
-  files: {
-    "/App.tsx": `import { useState } from 'react';
-
-export default function App() {
-  const [count, setCount] = useState(0);
-  return (
-    <main style={{ fontFamily: 'system-ui', padding: 24, background: '#FAF9F7', minHeight: '100vh' }}>
-      <h1 style={{ marginTop: 0 }}>React + TypeScript Scratchpad</h1>
-      <p>Edit <code>App.tsx</code> and watch live updates immediately.</p>
-      <button
-        type="button"
-        onClick={() => setCount((c) => c + 1)}
-        style={{ padding: '10px 16px', background: '#1E3A5F', color: '#fff', border: 'none', borderRadius: 6, fontWeight: 600, cursor: 'pointer' }}
-      >
-        Clicked {count} {count === 1 ? 'time' : 'times'}
-      </button>
-    </main>
-  );
-}
-`,
-  },
-};
 
 const DEFAULT_WEB_FILES = {
   "index.html": `<section class="box">
@@ -267,7 +233,7 @@ export function PlaygroundWorkspace({
         {tab === "sqlite" && <SqlitePlayground />}
         {tab === "mongodb" && <MongoPlayground />}
         {tab === "python" && <PythonPlayground />}
-        {tab === "react" && <SandpackRunner lab={FREEFORM_REACT_LAB} />}
+        {tab === "react" && <ReactPlayground />}
         {tab === "web" && <HtmlCssJsScratchpad />}
       </div>
     </div>
