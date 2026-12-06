@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Locking, Deadlocks, SKIP LOCKED, Advisory Locks &amp; SSI</title>
+  <link rel="stylesheet" href="postgres-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 03 — PostgreSQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 06 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="5.%20queryPlannerExplainAnalyzeBuffersAndJoinStrategies.html">← Lesson 05</a>
+      <a href="../index.html">Hub</a>
+      <a href="7.%20partitioningFullTextSearchTrigramsAndPgvector.html">Next: Partitioning, FTS &amp; pgvector →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-postgres-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · Concurrency Control, Migration Safety &amp; Serializable Isolation</span>
+      <h1>Locking, Deadlocks, <code>SKIP LOCKED</code>, Advisory Locks &amp; SSI</h1>
+      <p>
+        Even though PostgreSQL MVCC lets readers and writers run concurrently, schema migrations, concurrent row
+        updates, job queues, and financial invariants all rely on PostgreSQL's lock manager. Master all 8 table lock
+        modes, row lock strength, migration lock-queue outages, deadlock prevention, <code>FOR UPDATE SKIP LOCKED</code>,
+        advisory locks, and Serializable Snapshot Isolation (SSI).
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Lock Queues, Row Contention &amp; Deadlock Avoidance</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Imagine 50 passengers breezing through TSA PreCheck (<code>SELECT</code> queries holding <code>ACCESS SHARE</code>).
+        A slow traveler with a 3-minute bag check (a reporting query) is still inside. Now a maintenance crew arrives
+        to mop the entire terminal floor (<code>ALTER TABLE</code> requesting <code>ACCESS EXCLUSIVE</code>). Even if
+        the mop job itself only takes <strong>2 milliseconds</strong>, it must wait in line behind the slow traveler —
+        and while waiting, <strong>EVERY NEW <code>SELECT</code> AND <code>INSERT</code></strong> queues up behind the
+        maintenance crew! Within 10 seconds, your entire web API times out — all because a "fast" migration didn't set
+        <code>lock_timeout</code>!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. All 8 PostgreSQL Table Lock Modes</h2>
+      <table>
+        <thead>
+          <tr><th>#</th><th>Lock Mode</th><th>Acquired By</th><th>Conflicts With</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>1</td><td><code>ACCESS SHARE</code></td><td><code>SELECT</code></td><td><code>ACCESS EXCLUSIVE</code> only</td></tr>
+          <tr><td>2</td><td><code>ROW SHARE</code></td><td><code>SELECT FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE</code></td><td><code>EXCLUSIVE</code>, <code>ACCESS EXCLUSIVE</code></td></tr>
+          <tr><td>3</td><td><code>ROW EXCLUSIVE</code></td><td><code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, <code>MERGE</code></td><td><code>SHARE</code>, <code>SHARE ROW EXCLUSIVE</code>, <code>EXCLUSIVE</code>, <code>ACCESS EXCLUSIVE</code></td></tr>
+          <tr><td>4</td><td><code>SHARE UPDATE EXCLUSIVE</code></td><td><code>VACUUM</code> (non-FULL), <code>ANALYZE</code>, <code>CREATE INDEX CONCURRENTLY</code>, <code>ALTER TABLE VALIDATE CONSTRAINT</code></td><td>Modes 4–8 (allows normal reads &amp; writes!)</td></tr>
+          <tr><td>5</td><td><code>SHARE</code></td><td><code>CREATE INDEX</code> (non-concurrent!)</td><td>Modes 3, 4, 6, 7, 8 (<strong>blocks all writes!</strong>)</td></tr>
+          <tr><td>6</td><td><code>SHARE ROW EXCLUSIVE</code></td><td><code>CREATE TRIGGER</code>, some <code>ALTER TABLE</code> (e.g., adding FK)</td><td>Modes 3–8 (blocks all writes)</td></tr>
+          <tr><td>7</td><td><code>EXCLUSIVE</code></td><td><code>REFRESH MATERIALIZED VIEW CONCURRENTLY</code> (internal)</td><td>Modes 2–8 (allows plain <code>SELECT</code> only)</td></tr>
+          <tr><td>8</td><td><code>ACCESS EXCLUSIVE</code></td><td><code>DROP TABLE</code>, <code>TRUNCATE</code>, <code>VACUUM FULL</code>, most <code>ALTER TABLE</code></td><td><strong>ALL modes (1–8) — blocks EVERYTHING!</strong></td></tr>
+        </tbody>
+      </table>
+
+      <div class="danger-box">
+        <strong>Production Migration Golden Rule: ALWAYS Set <code>lock_timeout</code></strong>
+        Never run <code>ALTER TABLE</code> without a short <code>lock_timeout</code> (e.g., <code>2s</code>) plus a
+        retry loop with backoff! If the lock isn't acquired within 2 seconds, the migration aborts cleanly instead of
+        causing a site-wide lock-queue pileup:
+      </div>
+      <pre><code>-- Zero-downtime migration pattern (fail fast, retry cleanly, never pile up traffic!)
+SET lock_timeout = '2s';
+SET statement_timeout = '30s';
+
+-- Adding a nullable column or column with non-volatile DEFAULT (PG 11+) is metadata-only (&lt;1ms),
+-- BUT still needs ACCESS EXCLUSIVE briefly — so lock_timeout is mandatory!
+ALTER TABLE orders ADD COLUMN priority SMALLINT NOT NULL DEFAULT 0;
+
+-- Adding a CHECK constraint without blocking writes for a full table scan:
+ALTER TABLE orders ADD CONSTRAINT chk_pos_total CHECK (total_cents &gt;= 0) NOT VALID; -- brief metadata lock
+ALTER TABLE orders VALIDATE CONSTRAINT chk_pos_total; -- SHARE UPDATE EXCLUSIVE (reads &amp; writes allowed!)</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Row-Level Locks, Deadlocks &amp; <code>FOR UPDATE SKIP LOCKED</code></h2>
+      <p>
+        PostgreSQL has <strong>four</strong> row-level lock strengths (weakest to strongest):
+        <code>FOR KEY SHARE</code> → <code>FOR SHARE</code> → <code>FOR NO KEY UPDATE</code> (used automatically by
+        normal <code>UPDATE</code>s that don't touch primary/unique key columns — allowing concurrent child FK inserts!)
+        → <code>FOR UPDATE</code> (strongest; blocks all other row locks and FK checks).
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Preventing Deadlocks (SQLSTATE <code>40P01</code>)</h4>
+          <p>Deadlocks happen when Tx A locks row 1 then requests row 2, while Tx B locks row 2 then requests row 1. Postgres detects the cycle after <code>deadlock_timeout</code> (default 1s) and aborts one transaction. <strong>Prevention:</strong> always acquire row locks in a deterministic canonical order (e.g., <code>ORDER BY id ASC</code>)!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Advisory Locks (<code>pg_advisory_xact_lock</code>)</h4>
+          <p>Application-defined cooperative locks keyed by a 64-bit integer (or pair of 32-bit ints) without touching any table row! Prefer <strong>transaction-scoped</strong> <code>pg_advisory_xact_lock(key)</code> over session-scoped locks because PgBouncer transaction pooling safely releases it on <code>COMMIT</code>/<code>ROLLBACK</code>!</p>
+        </div>
+      </div>
+
+      <pre><code>-- Production-grade PostgreSQL Job Queue using FOR UPDATE SKIP LOCKED
+-- Multiple workers pull distinct jobs concurrently with ZERO lock contention!
+WITH next_job AS (
+  SELECT id
+  FROM background_jobs
+  WHERE status = 'queued' AND run_at &lt;= now()
+  ORDER BY run_at ASC, id ASC
+  FOR UPDATE SKIP LOCKED
+  LIMIT 1
+)
+UPDATE background_jobs j
+SET status = 'running', started_at = now(), attempts = attempts + 1
+FROM next_job
+WHERE j.id = next_job.id
+RETURNING j.*;
+
+-- Deterministic lock ordering to eliminate transfer deadlocks:
+SELECT id, balance FROM accounts
+WHERE id IN ($1, $2)
+ORDER BY id ASC
+FOR NO KEY UPDATE;
+
+-- Transaction-scoped Advisory Lock (safe with PgBouncer transaction mode!)
+BEGIN;
+SELECT pg_advisory_xact_lock(hashtext('billing-rollup:' || $1));
+-- Only one worker at a time runs rollup for tenant $1; auto-released on COMMIT/ROLLBACK!
+COMMIT;</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Serializable Snapshot Isolation (SSI) &amp; <code>40001</code> Retries</h2>
+      <p>
+        PostgreSQL's <code>REPEATABLE READ</code> prevents dirty reads, non-repeatable reads, and phantom reads —
+        <strong>but still allows Write Skew</strong> (e.g., two on-call doctors both see 2 doctors on duty and both
+        go off-call simultaneously, leaving 0 doctors on duty!).
+      </p>
+      <p>
+        <strong><code>SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;</code></strong> uses <strong>SSI (Serializable
+        Snapshot Isolation)</strong>: instead of heavy blocking locks, Postgres tracks lightweight predicate
+        <em>SIREAD</em> locks to detect dangerous read-write dependency cycles. When a cycle forms, Postgres aborts
+        one transaction with SQLSTATE <strong><code>40001</code> (<code>serialization_failure</code>)</strong>.
+      </p>
+      <div class="success-box">
+        <strong>Mandatory Rule for <code>SERIALIZABLE</code> (and <code>REPEATABLE READ</code>):</strong>
+        Your application MUST wrap the transaction in an idempotent retry loop catching SQLSTATE <code>40001</code>
+        (and <code>40P01</code> for deadlocks) with short jittered exponential backoff!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: PostgreSQL Table Lock Conflict Matrix</h3>
+        <span class="lab-tag">Conflict Checker</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Pick what Session A is currently holding (e.g., an active query or migration) and what Session B is trying to
+        run next to test whether Session B proceeds immediately or blocks!
+      </p>
+      <div class="controls">
+        <label>Session A (Currently Running)
+          <select id="lockA">
+            <option value="0" selected>SELECT (ACCESS SHARE)</option>
+            <option value="1">SELECT ... FOR UPDATE (ROW SHARE)</option>
+            <option value="2">INSERT / UPDATE / DELETE (ROW EXCLUSIVE)</option>
+            <option value="3">VACUUM / CREATE INDEX CONCURRENTLY (SHARE UPDATE EXCLUSIVE)</option>
+            <option value="4">CREATE INDEX [non-concurrent!] (SHARE)</option>
+            <option value="5">CREATE TRIGGER / ADD FK (SHARE ROW EXCLUSIVE)</option>
+            <option value="6">REFRESH MATVIEW CONCURRENTLY (EXCLUSIVE)</option>
+            <option value="7">ALTER TABLE / DROP / VACUUM FULL (ACCESS EXCLUSIVE)</option>
+          </select>
+        </label>
+        <label>Session B (Incoming Statement)
+          <select id="lockB">
+            <option value="0">SELECT (ACCESS SHARE)</option>
+            <option value="1">SELECT ... FOR UPDATE (ROW SHARE)</option>
+            <option value="2" selected>INSERT / UPDATE / DELETE (ROW EXCLUSIVE)</option>
+            <option value="3">VACUUM / CREATE INDEX CONCURRENTLY (SHARE UPDATE EXCLUSIVE)</option>
+            <option value="4">CREATE INDEX [non-concurrent!] (SHARE)</option>
+            <option value="5">CREATE TRIGGER / ADD FK (SHARE ROW EXCLUSIVE)</option>
+            <option value="6">REFRESH MATVIEW CONCURRENTLY (EXCLUSIVE)</option>
+            <option value="7">ALTER TABLE / DROP / VACUUM FULL (ACCESS EXCLUSIVE)</option>
+          </select>
+        </label>
+        <button class="btn" id="checkLockBtn" type="button">Check Lock Conflict</button>
+      </div>
+      <div class="output-box" id="lockOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20queryPlannerExplainAnalyzeBuffersAndJoinStrategies.html">← Lesson 05: Query Planner &amp; EXPLAIN</a>
+      <a href="7.%20partitioningFullTextSearchTrigramsAndPgvector.html">Lesson 07: Partitioning, FTS &amp; pgvector →</a>
+    </footer>
+  </main>
+
+  <script>
+    var lockNames = [
+      "ACCESS SHARE",
+      "ROW SHARE",
+      "ROW EXCLUSIVE",
+      "SHARE UPDATE EXCLUSIVE",
+      "SHARE",
+      "SHARE ROW EXCLUSIVE",
+      "EXCLUSIVE",
+      "ACCESS EXCLUSIVE"
+    ];
+
+    // Official PostgreSQL 8x8 table lock conflict matrix (1 = conflict, 0 = compatible)
+    var conflictMatrix = [
+      [0, 0, 0, 0, 0, 0, 0, 1], // 0 ACCESS SHARE
+      [0, 0, 0, 0, 0, 0, 1, 1], // 1 ROW SHARE
+      [0, 0, 0, 0, 1, 1, 1, 1], // 2 ROW EXCLUSIVE
+      [0, 0, 0, 1, 1, 1, 1, 1], // 3 SHARE UPDATE EXCLUSIVE
+      [0, 0, 1, 1, 0, 1, 1, 1], // 4 SHARE
+      [0, 0, 1, 1, 1, 1, 1, 1], // 5 SHARE ROW EXCLUSIVE
+      [0, 1, 1, 1, 1, 1, 1, 1], // 6 EXCLUSIVE
+      [1, 1, 1, 1, 1, 1, 1, 1]  // 7 ACCESS EXCLUSIVE
+    ];
+
+    function checkLockConflict() {
+      var a = parseInt(document.getElementById("lockA").value, 10);
+      var b = parseInt(document.getElementById("lockB").value, 10);
+      var conflicts = conflictMatrix[a][b] === 1;
+      var msg = "";
+      if (conflicts) {
+        msg = "CONFLICT! Session B (" + lockNames[b] + ") WILL BLOCK waiting for Session A (" + lockNames[a] + ") to commit or rollback!\n\n";
+        if (b === 7) {
+          msg += "CRITICAL PRODUCTION WARNING: While Session B waits for ACCESS EXCLUSIVE, EVERY subsequent SELECT, INSERT, UPDATE, and DELETE on this table will pile up behind Session B! Always set lock_timeout = '2s' before running DDL!";
+        } else if (a === 4 || b === 4) {
+          msg += "FIX: Replace bare CREATE INDEX (SHARE lock) with CREATE INDEX CONCURRENTLY (SHARE UPDATE EXCLUSIVE), which does NOT conflict with INSERT/UPDATE/DELETE!";
+        } else if (a === 3 && b === 3) {
+          msg += "NOTE: Only one SHARE UPDATE EXCLUSIVE operation (e.g., VACUUM, ANALYZE, CREATE INDEX CONCURRENTLY) can run on the same table at a time, though normal application reads/writes are completely unaffected.";
+        } else {
+          msg += "Inspect live blockers in production with:\n  SELECT pid, pg_blocking_pids(pid) AS blocked_by, wait_event, left(query, 70) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0;";
+        }
+      } else {
+        msg = "COMPATIBLE (NO BLOCKING)! Session B (" + lockNames[b] + ") runs concurrently alongside Session A (" + lockNames[a] + ").\n\n";
+        if (a === 2 && b === 2) {
+          msg += "Note: Table-level ROW EXCLUSIVE locks do not conflict with each other — individual row-level conflicts still apply if both sessions UPDATE the exact same row!";
+        } else {
+          msg += "Safe for concurrent online traffic.";
+        }
+      }
+      document.getElementById("lockOut").textContent = msg;
+    }
+
+    document.getElementById("checkLockBtn").addEventListener("click", checkLockConflict);
+    document.getElementById("lockA").addEventListener("change", checkLockConflict);
+    document.getElementById("lockB").addEventListener("change", checkLockConflict);
+    checkLockConflict();
+  </script>
+</body>
+</html>

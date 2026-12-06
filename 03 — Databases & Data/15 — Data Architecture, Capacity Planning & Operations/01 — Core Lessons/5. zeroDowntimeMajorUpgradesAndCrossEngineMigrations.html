@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Zero-Downtime Major Upgrades &amp; Cross-Engine Migrations</title>
+  <link rel="stylesheet" href="data-ops-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 15 — Data Architecture &amp; Ops Hub</span>
+      <span class="topbar-badge">Lesson 05 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="4.%20highAvailabilityFailoverMultiRegionPatroniAndSplitBrain.html">← Lesson 04</a>
+      <a href="6.%20incidentResponsePlaybooksCpuDiskLocksLagAndWraparound.html">Next: Incident Playbooks →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-data-ops-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Blue-Green Cutovers &amp; Engine Migrations</span>
+      <h1>Zero-Downtime Major Upgrades &amp; Cross-Engine Migrations</h1>
+      <p>
+        Upgrading a 4 TB production PostgreSQL cluster from PG 14 to PG 17 — or migrating off MySQL/MongoDB — without waking
+        customers is the ultimate DBRE test. Compare <strong><code>pg_upgrade --link</code> vs. Logical Replication Blue-Green</strong>,
+        master <strong>dual-write + shadow-read diffing</strong>, never forget <strong><code>setval()</code> sequence syncing</strong>,
+        and always keep an <strong>instant rollback escape hatch</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Blue-Green Upgrades and Cross-Engine Cutovers</h2>
+      <div class="analogy">
+        <strong>Upgrade Strategy:</strong> Unlike in-place upgrades that require extended downtime windows, logical-replication Blue-Green upgrades synchronize a parallel target cluster continuously until replication lag approaches zero, cutting over cleanly in seconds while preserving an instant rollback path.
+      </div>
+      <table>
+        <thead>
+          <tr><th>Upgrade Strategy</th><th>Write Downtime</th><th>Rollback Speed</th><th>Best Use Case &amp; Hidden Traps</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>In-Place <code>pg_upgrade --link</code></strong></td>
+            <td><strong>5–30 minutes</strong> (stop writes + catalog rewrite + <code>vacuumdb --analyze-in-stages</code> + standby rsync)</td>
+            <td><strong>Slow (Hours)</strong> — hard links mutate old data directory; rollback requires restoring snapshot!</td>
+            <td>Acceptable ONLY when maintenance windows are permitted. Remember: <code>pg_upgrade</code> does NOT copy planner statistics — without <code>ANALYZE</code>, queries will plan catastrophically!</td>
+          </tr>
+          <tr>
+            <td><strong>Logical Replication Blue-Green</strong><br><small>(Native PG / RDS Blue-Green)</small></td>
+            <td><strong>&lt;5–15 seconds</strong> (PgBouncer <code>PAUSE</code> -&gt; drain lag -&gt; sync sequences -&gt; flip -&gt; <code>RESUME</code>)</td>
+            <td><strong>Instant (&lt;15 sec)</strong> if reverse logical replication is configured back to Blue!</td>
+            <td>Production standard for 24/7 systems. Requires <code>wal_level = logical</code>, primary keys/<code>REPLICA IDENTITY</code> on all tables, DDL freeze during sync, and manual <strong>sequence sync</strong>!</td>
+          </tr>
+          <tr>
+            <td><strong>Cross-Engine (MySQL/Mongo -&gt; PG)</strong></td>
+            <td><strong>Near-zero</strong> via CDC (Debezium / AWS DMS) + Dual-Write + Shadow-Read verification</td>
+            <td><strong>Instant</strong> while dual-write or reverse CDC stays active</td>
+            <td>Requires type/null/collation mapping, idempotent backfill, continuous row-hash diffing, and phased read/write traffic shifting.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Logical Replication Blue-Green &amp; The Sequence Sync Trap</h2>
+      <p>
+        PostgreSQL logical replication streams row-level <code>INSERT</code>, <code>UPDATE</code>, and <code>DELETE</code> changes across
+        different major versions (e.g., PG 14 to PG 17), different OS architectures (x86_64 to ARM64 Graviton), and even different glibc collations.
+      </p>
+      <div class="danger-box">
+        <strong>The #1 Cutover Disaster: Forgetting <code>setval()</code> Sequence Syncing</strong>
+        PostgreSQL logical replication replicates <strong>table rows</strong>, NOT <strong><code>SEQUENCE</code> state</strong> (prior to sequence sync tooling)!
+        If you cut over writes to the new Green cluster without advancing every sequence past the Blue cluster's current value,
+        the very first <code>INSERT INTO orders</code> will generate <code>id = 1</code> and explode with
+        <code>ERROR: duplicate key value violates unique constraint "orders_pkey"</code>!
+      </div>
+      <pre><code>-- STEP 1 (On Blue Primary - PG 14): Create publication for all tables
+CREATE PUBLICATION blue_to_green FOR ALL TABLES;
+
+-- STEP 2 (On Green Target - PG 17): Import schema-only dump (pg_dump --schema-only),
+-- then subscribe (initial snapshot + continuous WAL streaming):
+CREATE SUBSCRIPTION green_sub
+  CONNECTION 'host=blue-primary.internal port=5432 dbname=app user=replicator'
+  PUBLICATION blue_to_green
+  WITH (copy_data = true, streaming = on);
+
+-- STEP 3 (Cutover Freeze Window - 5 to 15 seconds):
+-- a) Pause writes cleanly at PgBouncer: PAUSE app_prod;
+-- b) Wait until pg_stat_replication sent_lsn = flush_lsn = replay_lsn (0 bytes lag!)
+-- c) Run generated setval() script on Green with a +10,000 safety buffer:
+SELECT format(
+  'SELECT setval(%L, %s, true);',
+  schemaname || '.' || sequencename,
+  COALESCE(last_value, 1) + 10000
+)
+FROM pg_sequences
+WHERE schemaname NOT IN ('pg_catalog', 'information_schema');
+
+-- d) Drop subscription on Green, pre-run ANALYZE (already done pre-cutover!),
+-- e) Point PgBouncer to Green primary and run: RELOAD; RESUME app_prod;</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Cross-Engine Migrations: Dual-Write, Backfill &amp; Shadow-Read Diffing</h2>
+      <p>
+        Migrating from <strong>MySQL → PostgreSQL</strong> or <strong>MongoDB → PostgreSQL</strong> cannot rely on native PostgreSQL logical replication.
+        Principal engineers follow the <strong>5-Phase Expand-Verify-Cutover Pattern</strong>:
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Phases 1–2: CDC Stream + Idempotent Backfill</h4>
+          <p>Provision Postgres schema (explicit types, foreign keys, UTC timestamps). Start CDC (Debezium / AWS DMS) or application dual-write (Primary = Legacy, Secondary = Postgres async) and run an idempotent batched backfill (<code>ON CONFLICT DO NOTHING</code> or version-timestamp guarded upsert) so older rows never overwrite newer live writes.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Phases 3–4: Shadow Reads + Automated Diffing</h4>
+          <p>Enable <strong>dark/shadow reads</strong> on 1% → 10% → 100% of read endpoints: serve the response from Legacy DB while asynchronously querying Postgres and logging any payload mismatch (NULL vs empty string, timezone drift, float rounding, missing rows). Do not cut over until diff rate is <strong>0.000%</strong> for 48+ hours!</p>
+        </div>
+      </div>
+      <div class="warn-box">
+        <strong>Watch Out for Glibc Collation Corruption on OS Upgrades:</strong>
+        Upgrading Ubuntu/Debian/Amazon Linux (changing <code>glibc</code> version) alongside a major PostgreSQL upgrade can silently alter
+        string sort order — corrupting existing <code>text</code>/<code>varchar</code> B-tree indexes! Logical replication rebuilds every index cleanly
+        on the target OS, avoiding silent index corruption automatically.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Instant Rollback Architecture</h2>
+      <p>
+        Every zero-downtime upgrade needs a pre-tested <strong>reverse escape hatch</strong>. Before flipping traffic to Green,
+        keep Blue online (read-only) and prepare a <strong>reverse logical replication slot</strong> from Green back to Blue (available when
+        both are Postgres or via reverse CDC). If a subtle PG 17 optimizer regression breaks p99 latency 20 minutes after cutover,
+        you pause PgBouncer for 5 seconds, verify reverse lag = 0, sync sequences on Blue, and roll back cleanly with <strong>zero lost customer orders</strong>!
+      </p>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Upgrade Strategy &amp; Cutover Planner</h3>
+        <span class="lab-tag">Migration Architect</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Enter your migration scenario and SLA constraints to generate an actionable cutover architecture, freeze-window checklist, and rollback plan.
+      </p>
+      <div class="controls">
+        <label>Migration Type
+          <select id="migType">
+            <option value="pg_major">PostgreSQL Major Upgrade (e.g., PG 14 -&gt; PG 17)</option>
+            <option value="mysql_pg">Cross-Engine: MySQL 8 -&gt; PostgreSQL 17</option>
+            <option value="mongo_pg">Cross-Engine: MongoDB -&gt; PostgreSQL 17</option>
+          </select>
+        </label>
+        <label>Database Size (GB)
+          <input type="number" id="migSizeGb" value="1800" min="10" max="50000" />
+        </label>
+        <label>Max Allowed Downtime (Seconds)
+          <input type="number" id="migDowntimeSec" value="15" min="0" max="7200" />
+        </label>
+        <label>Peak Write TPS
+          <input type="number" id="migWriteTps" value="2500" min="10" max="100000" />
+        </label>
+        <button class="btn" id="migPlanBtn" type="button">Generate Cutover Plan</button>
+      </div>
+      <div class="output-box" id="migOutput">Click "Generate Cutover Plan" to build your cutover runbook.</div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20highAvailabilityFailoverMultiRegionPatroniAndSplitBrain.html">← Lesson 04: High Availability &amp; Patroni</a>
+      <a href="6.%20incidentResponsePlaybooksCpuDiskLocksLagAndWraparound.html">Lesson 06: 6 On-Call Incident Playbooks →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      function buildPlan() {
+        const type = document.getElementById("migType").value;
+        const sizeGb = Math.max(10, Number(document.getElementById("migSizeGb").value) || 1800);
+        const maxDown = Math.max(0, Number(document.getElementById("migDowntimeSec").value) || 15);
+        const writeTps = Math.max(10, Number(document.getElementById("migWriteTps").value) || 2500);
+
+        const initialSyncHours = (sizeGb / 180).toFixed(1); // ~50 MB/s sustained logical copy
+        const steps = [];
+        let strategy = "";
+        let rollback = "";
+
+        if (type === "pg_major" && maxDown >= 1200 && sizeGb < 500) {
+          strategy = "In-Place pg_upgrade --link (Maintenance Window Allowed: " + maxDown + "s)";
+          steps.push("1. Take verified snapshot backup BEFORE touching production.");
+          steps.push("2. Stop application traffic; run pg_upgrade --check first, then pg_upgrade --link.");
+          steps.push("3. CRITICAL: Run vacuumdb --all --analyze-in-stages immediately so planner statistics are rebuilt!");
+          steps.push("4. Rebuild standbys via rsync or pg_basebackup; resume traffic and monitor pg_stat_statements.");
+          rollback = "Snapshot restore required (minutes to hours) — --link modifies old data directory metadata.";
+        } else if (type === "pg_major") {
+          strategy = "Zero-Downtime Logical Replication Blue-Green (Target Cutover: 5–12 seconds)";
+          steps.push("1. Pre-flight: Confirm wal_level=logical, primary keys on all tables, and freeze schema DDL.");
+          steps.push("2. Provision Green PG 17 cluster, load --schema-only (defer non-unique indexes until after initial copy if >1 TB).");
+          steps.push("3. Start CREATE SUBSCRIPTION; estimated initial sync for " + sizeGb + " GB: ~" + initialSyncHours + " hours.");
+          steps.push("4. Pre-warm Green cache (pg_prewarm) and run ANALYZE on all tables BEFORE cutover.");
+          steps.push("5. Freeze Window: PgBouncer PAUSE -> wait for replay lag = 0 -> run setval(+10000) on ALL sequences -> drop sub -> flip PgBouncer -> RESUME.");
+          rollback = "Instant (<15s): Reverse logical replication slot from Green -> Blue keeps Blue hot for 24–48h post-cutover.";
+        } else if (type === "mysql_pg") {
+          strategy = "CDC (Debezium / AWS DMS) + Shadow-Read Diffing + Phased Cutover";
+          steps.push("1. Map MySQL types carefully: UNSIGNED ints -> bigint/numeric, zero dates '0000-00-00' -> NULL, UTF8MB4 -> UTF8, boolean/tinyint(1).");
+          steps.push("2. Stream binlog (ROW format) via Debezium/DMS into Postgres; run batched idempotent backfill (~" + initialSyncHours + " hrs).");
+          steps.push("3. Enable shadow reads (1% -> 25% -> 100%) comparing MySQL vs Postgres responses + run row-checksum verifier until 0 diffs.");
+          steps.push("4. Cutover Window: Brief read-only maintenance (5–15s), drain CDC lag to 0, sync Postgres sequences with setval(), switch write flag to Postgres.");
+          rollback = "Keep reverse CDC (Postgres -> MySQL) active for 48h so flipping the feature flag rolls back safely.";
+        } else {
+          strategy = "Schema Normalization + Application Dual-Write + Idempotent Backfill + Shadow-Read Verifier";
+          steps.push("1. Design normalized relational tables + JSONB only for genuinely dynamic attributes; enforce strict PK/FK/NOT NULL invariants.");
+          steps.push("2. Deploy Phase 1 Dual-Write (write to MongoDB + idempotent upsert to Postgres keyed by _id + updated_at version guard).");
+          steps.push("3. Backfill " + sizeGb + " GB of historical documents with rate-limited workers so MongoDB primary isn't saturated.");
+          steps.push("4. Run shadow reads comparing normalized Postgres projections against MongoDB payloads until 0.000% diff for 48h.");
+          steps.push("5. Switch reads to Postgres -> stop writes for 5s -> promote Postgres as sole writer -> retire MongoDB dual-write.");
+          rollback = "Reverse dual-write (Postgres -> MongoDB) during soak window lets you flip reads/writes back immediately.";
+        }
+
+        const lines = [
+          "=== RECOMMENDED MIGRATION ARCHITECTURE ===",
+          "Strategy:       " + strategy,
+          "Data Volume:    " + sizeGb + " GB   |   Peak Writes: " + writeTps + " TPS   |   SLA Budget: " + maxDown + "s",
+          "",
+          "=== STEP-BY-STEP EXECUTION RUNBOOK ===",
+          ...steps,
+          "",
+          "=== ROLLBACK PLAN ===",
+          rollback,
+          writeTps > 5000 ? "\nHIGH-WRITE NOTE: At " + writeTps + " TPS, split large tables across multiple logical publications/slots to avoid single-worker apply lag!" : ""
+        ].filter(Boolean);
+
+        document.getElementById("migOutput").textContent = lines.join("\n");
+      }
+
+      document.getElementById("migPlanBtn").addEventListener("click", buildPlan);
+      buildPlan();
+    })();
+  </script>
+</body>
+</html>

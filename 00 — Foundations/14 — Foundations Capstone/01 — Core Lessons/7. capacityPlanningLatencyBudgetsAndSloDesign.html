@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 7 — Capacity Planning, Latency Budgets &amp; SLO Design | EdgePulse</title>
+  <link rel="stylesheet" href="capstone-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Milestone 14</span>
+        <span>EdgePulse Capstone — Lesson 7 of 10</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a href="6.%20threatModelStrideSsrfDefenseAndSignedWebhooks.html">&larr; Prev: Lesson 6</a>
+        <a href="../index.html">Capstone Hub</a>
+        <a href="8.%20testingStrategyUnitContractPropertyAndFaultInjection.html">Next: Lesson 8 &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-inner">
+      <div class="lesson-eyebrow">Capstone Blueprint 07 &bull; Modules 12 &amp; 13</div>
+      <h1>Capacity Planning, Little's Law Concurrency, Latency Budgets &amp; 99.9% SLOs</h1>
+      <p>
+        Before spinning up servers, senior engineers do 5 minutes of back-of-the-envelope math to know whether
+        EdgePulse needs 2 workers or 200, whether storage costs $50/month or $50,000/month, and how many minutes of
+        downtime a 99.9% SLO actually permits.
+      </p>
+      <div class="hero-meta">
+        <span class="meta-pill">50,000 Monitors / 60s</span>
+        <span class="meta-pill">Little's Law (L = &lambda;W)</span>
+        <span class="meta-pill">99.9% Error Budget</span>
+        <span class="meta-pill">Interactive Capacity Calculator</span>
+      </div>
+    </div>
+  </section>
+
+  <main class="container">
+    <article class="section-card">
+      <h2>1. Step-by-Step Back-of-the-Envelope Math for EdgePulse</h2>
+      <p>
+        Suppose EdgePulse launches with <strong>50,000 active monitors</strong> checked every <strong>60 seconds</strong>,
+        with a 3&times; peak burst multiplier (during regional ISP hiccups or staggered retry waves), average probe
+        duration <code>W = 0.25s</code> (250 ms), and <code>512 bytes</code> per stored check result row.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th>Formula</th>
+              <th>EdgePulse Calculation</th>
+              <th>Engineering Meaning</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Average Probe QPS (&lambda;)</strong></td>
+              <td><code>Monitors / IntervalSec</code></td>
+              <td><code>50,000 / 60 = 833.3 QPS</code></td>
+              <td>Steady baseline load across all prober workers.</td>
+            </tr>
+            <tr>
+              <td><strong>Peak Burst QPS (3&times;)</strong></td>
+              <td><code>AvgQPS &times; 3</code></td>
+              <td><code>833.3 &times; 3 = 2,500 QPS</code></td>
+              <td>Design target so bursty retries don't cause dispatch lag.</td>
+            </tr>
+            <tr>
+              <td><strong>Peak In-Flight Sockets (L)</strong></td>
+              <td>Little's Law: <code>L = &lambda; &times; W</code></td>
+              <td><code>2,500 &times; 0.25s = 625 sockets</code></td>
+              <td>At <code>W = 2.0s</code> outage slowdown, <code>L</code> spikes to <code>5,000 sockets</code>!</td>
+            </tr>
+            <tr>
+              <td><strong>Yearly Raw Storage</strong></td>
+              <td><code>AvgQPS &times; 86,400 &times; 365 &times; 512 B</code></td>
+              <td><code>~26.28B rows &times; 512 B = 13.45 TB/yr</code></td>
+              <td>Too big to keep forever in hot SSD — use 30-day hot retention + rollups!</td>
+            </tr>
+            <tr>
+              <td><strong>Egress + Ingress Bandwidth</strong></td>
+              <td><code>PeakQPS &times; 12 KB avg probe</code></td>
+              <td><code>2,500 &times; 12 KB = 30 MB/s (~240 Mbps)</code></td>
+              <td>Fits comfortably on 2–4 small prober nodes with 1 Gbps NICs.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout warn">
+        <strong>Why Little's Law Explains Outage Cascades!</strong>
+        Look at <code>L = &lambda; &times; W</code>. Normally <code>W = 0.25s</code>, so 2,500 QPS holds only 625
+        sockets open. If a major cloud region stalls and targets take <code>W = 5.0s</code> to time out, your in-flight
+        sockets jump <strong>20&times;</strong> to <code>12,500 open sockets</code> — hitting OS file-descriptor limits
+        unless you enforce strict timeouts and connection pool caps!
+      </div>
+    </article>
+
+    <article class="section-card">
+      <h2>2. Latency Budgets &amp; Percentile Discipline (p50 vs. p95 vs. p99)</h2>
+      <p>
+        Never measure monitoring health by <em>average</em> latency. If 99 probes take 20ms and 1 probe hangs for
+        10,000ms, the average is ~120ms ("looks fine!"), while your p99 users are timing out. EdgePulse tracks
+        internal latency budgets explicitly:
+      </p>
+      <ul>
+        <li><strong>Scheduler Dispatch Lag (p99 &lt; 250 ms):</strong> Time between <code>nextRunMs</code> and actual socket start.</li>
+        <li><strong>Internal Prober Overhead (p99 &lt; 25 ms):</strong> SSRF CIDR check + LRU lookup + result enqueueing (excluding external target latency).</li>
+        <li><strong>Webhook First-Attempt Dispatch (p99 &lt; 1,000 ms):</strong> Time from detecting <code>UP &rarr; DOWN</code> to sending the signed HTTPS POST.</li>
+      </ul>
+    </article>
+
+    <article class="section-card">
+      <h2>3. Defining SLIs, SLOs &amp; the 99.9% Error Budget</h2>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>SLI (Indicator)</h4>
+          <p>The exact ratio measured: <code>(Scheduled probes executed within 5s of due time) / (Total scheduled probes)</code>.</p>
+        </div>
+        <div class="mini-card">
+          <h4>SLO (Objective)</h4>
+          <p>The reliability target: <code>99.9%</code> over a rolling 30-day window (43,200 minutes).</p>
+        </div>
+        <div class="mini-card">
+          <h4>Error Budget</h4>
+          <p><code>43,200 &times; 0.001 = 43.2 minutes</code> of allowed downtime per 30 days. If burned, freeze feature launches and focus on stability!</p>
+        </div>
+      </div>
+
+      <div class="callout analogy">
+        <strong>Concept Overview</strong>
+        An error budget turns endless fights between product teams ("ship faster!") and ops teams ("never change
+        anything!") into objective math. Plenty of budget left? Ship bold features. Burned 80% of your 43.2 minutes
+        after a socket incident? Freeze risky releases and invest in reliability first.
+      </div>
+    </article>
+
+    <section class="lab-box" aria-labelledby="lab7-title">
+      <div class="lab-header">
+        <h2 id="lab7-title">Interactive Lab: EdgePulse Capacity, Little's Law &amp; SLO Error Budget Calculator</h2>
+        <span class="lab-tag">Capacity Planner</span>
+      </div>
+      <p>
+        Tune EdgePulse's workload and simulate an external slowdown (try raising Average Probe Duration from
+        <code>0.25s</code> to <code>4.0s</code>!) to see live QPS, Little's Law socket concurrency, worker count,
+        storage growth, and 30-day error budget.
+      </p>
+
+      <div class="lab-controls">
+        <div class="field">
+          <label for="capMonitors">Active Monitors</label>
+          <input id="capMonitors" type="number" value="50000" min="100" step="1000">
+        </div>
+        <div class="field">
+          <label for="capInterval">Check Interval (seconds)</label>
+          <input id="capInterval" type="number" value="60" min="5" max="3600">
+        </div>
+        <div class="field">
+          <label for="capBurst">Peak Burst Multiplier</label>
+          <input id="capBurst" type="number" value="3" min="1" max="10" step="0.5">
+        </div>
+        <div class="field">
+          <label for="capW">Avg Probe Duration W (sec)</label>
+          <input id="capW" type="number" value="0.25" min="0.05" max="10" step="0.05">
+        </div>
+        <div class="field">
+          <label for="capBytes">Bytes / Result Row</label>
+          <input id="capBytes" type="number" value="512" min="64" max="8192" step="64">
+        </div>
+        <div class="field">
+          <label for="capSlo">30-Day SLO Target</label>
+          <select id="capSlo">
+            <option value="0.99">99.0% (Two Nines)</option>
+            <option value="0.999" selected>99.9% (Three Nines — EdgePulse)</option>
+            <option value="0.9995">99.95% (Three &amp; Half Nines)</option>
+            <option value="0.9999">99.99% (Four Nines)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn gold" id="calcCapBtn" type="button">Recalculate Capacity &amp; SLO</button>
+        <button class="btn danger" id="outageSlowBtn" type="button">Simulate Regional Slowdown (W = 4.0s)</button>
+        <button class="btn secondary" id="resetCapBtn" type="button">Reset Baseline (50k / 60s)</button>
+      </div>
+
+      <div class="metric-grid" id="capMetrics"></div>
+      <div class="lab-output" id="capOutput"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="secondary-link" href="6.%20threatModelStrideSsrfDefenseAndSignedWebhooks.html">&larr; Lesson 6: Threat Model, SSRF &amp; HMAC</a>
+      <a href="8.%20testingStrategyUnitContractPropertyAndFaultInjection.html">Lesson 8: Testing &amp; Fault Injection &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      function calc() {
+        var monitors = Math.max(1, Number(document.getElementById('capMonitors').value) || 50000);
+        var interval = Math.max(1, Number(document.getElementById('capInterval').value) || 60);
+        var burst = Math.max(1, Number(document.getElementById('capBurst').value) || 3);
+        var w = Math.max(0.01, Number(document.getElementById('capW').value) || 0.25);
+        var rowBytes = Math.max(32, Number(document.getElementById('capBytes').value) || 512);
+        var slo = Number(document.getElementById('capSlo').value) || 0.999;
+
+        var avgQps = monitors / interval;
+        var peakQps = avgQps * burst;
+        var avgL = avgQps * w;
+        var peakL = peakQps * w;
+        var workersNeeded = Math.max(2, Math.ceil(peakL / 500)); // 500 active sockets safe per worker + N+1 redundancy
+        var checksPerYear = avgQps * 86400 * 365;
+        var rawGbYear = (checksPerYear * rowBytes) / 1e9;
+        var hot30DayGb = (avgQps * 86400 * 30 * rowBytes) / 1e9;
+        var peakMbps = (peakQps * 12 * 1024 * 8) / 1e6; // ~12KB per probe roundtrip
+        var errBudgetMin = 30 * 24 * 60 * (1 - slo);
+
+        document.getElementById('capMetrics').innerHTML =
+          '<div class="metric-box"><div class="metric-val">' + avgQps.toFixed(1) + ' / ' + peakQps.toFixed(0) + '</div><div class="metric-lbl">Avg / Peak QPS</div></div>' +
+          '<div class="metric-box"><div class="metric-val">' + Math.ceil(peakL) + '</div><div class="metric-lbl">Peak Open Sockets (L = &lambda;W)</div></div>' +
+          '<div class="metric-box"><div class="metric-val">' + (workersNeeded + 1) + ' nodes</div><div class="metric-lbl">Recommended Probers (N+1)</div></div>' +
+          '<div class="metric-box"><div class="metric-val">' + errBudgetMin.toFixed(2) + ' min</div><div class="metric-lbl">30-Day Error Budget</div></div>';
+
+        var socketWarn = peakL > 2000
+          ? 'WARNING: High socket concurrency (' + Math.ceil(peakL) + ')! Ensure OS ulimit -n >= 65536 and enforce strict 3s/5s/10s timeouts.'
+          : 'OK: Peak socket concurrency fits comfortably inside bounded worker pools.';
+
+        document.getElementById('capOutput').textContent =
+          '=== EDGEPULSE CAPACITY & SIZING REPORT ===\n' +
+          '  Monitors:                ' + monitors.toLocaleString() + ' every ' + interval + 's\n' +
+          '  Steady / Peak QPS:       ' + avgQps.toFixed(2) + ' QPS / ' + peakQps.toFixed(2) + ' QPS (' + burst + 'x burst)\n' +
+          '  Little\'s Law Concurrency: avg L = ' + avgL.toFixed(1) + ' sockets | peak L = ' + peakL.toFixed(1) + ' sockets (W = ' + w + 's)\n' +
+          '  Prober Fleet Sizing:     ' + workersNeeded + ' active + 1 standby = ' + (workersNeeded + 1) + ' workers (cap 500 sockets/worker)\n' +
+          '  Estimated Bandwidth:     ' + peakMbps.toFixed(1) + ' Mbps at peak (~12 KB/probe)\n' +
+          '  Storage (30-Day Hot):    ' + hot30DayGb.toFixed(1) + ' GB (before index/replication)\n' +
+          '  Storage (1-Year Raw):    ' + (rawGbYear / 1000).toFixed(2) + ' TB (' + rawGbYear.toFixed(0) + ' GB) -> use hourly rollups after 30 days!\n' +
+          '  30-Day SLO (' + (slo * 100).toFixed(2) + '%):   ' + errBudgetMin.toFixed(2) + ' minutes (' + (errBudgetMin * 60).toFixed(0) + ' sec) error budget\n\n' +
+          'HEALTH ASSESSMENT:\n  ' + socketWarn;
+      }
+
+      document.getElementById('calcCapBtn').addEventListener('click', calc);
+      document.getElementById('outageSlowBtn').addEventListener('click', function () {
+        document.getElementById('capW').value = '4.0';
+        calc();
+      });
+      document.getElementById('resetCapBtn').addEventListener('click', function () {
+        document.getElementById('capMonitors').value = '50000';
+        document.getElementById('capInterval').value = '60';
+        document.getElementById('capBurst').value = '3';
+        document.getElementById('capW').value = '0.25';
+        document.getElementById('capBytes').value = '512';
+        document.getElementById('capSlo').value = '0.999';
+        calc();
+      });
+
+      calc();
+    })();
+  </script>
+</body>
+</html>

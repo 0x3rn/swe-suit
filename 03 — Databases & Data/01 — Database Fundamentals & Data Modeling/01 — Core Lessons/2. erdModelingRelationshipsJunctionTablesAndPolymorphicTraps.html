@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 02 — ERD Modeling, Relationships, Junction Tables &amp; Polymorphic Traps</title>
+  <link rel="stylesheet" href="modeling-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 01 — Database Fundamentals &amp; Data Modeling</span>
+      <span class="topbar-badge">Lesson 02 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="1.%20relationalModelKeysUuidV7UlidAndReferentialIntegrity.html">← Prev: Keys &amp; UUIDv7</a>
+      <a href="../index.html">Hub</a>
+      <a href="3.%20normalization1nf2nf3nfBcnfAndIntentionalDenormalization.html">Next: Normalization →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 02 · Entity-Relationship Design &amp; Relational Integrity</span>
+      <h1>ERD Modeling, Relationships, Junction Tables &amp; Polymorphic Traps</h1>
+      <p>
+        Great schemas start on a whiteboard before a single <code>CREATE TABLE</code> runs. Learn how to move cleanly from
+        Conceptual to Logical to Physical ERDs, design rich M:N junction tables and self-referencing trees, and avoid the
+        notorious polymorphic association anti-pattern that silently destroys foreign key integrity.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Conceptual → Logical → Physical ERD</h2>
+      <div class="analogy">
+        <strong>Modeling Progression:</strong> Schema design moves through three tiers: Conceptual ERDs capture domain entities and business rules, Logical ERDs establish attributes, cardinalities, and normalized keys independently of engine vendor, and Physical ERDs map concrete engine types, indexes, and constraints.
+      </div>
+      <table>
+        <thead>
+          <tr><th>Stage</th><th>Audience</th><th>What It Contains</th><th>What It Omits</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Conceptual</strong></td>
+            <td>Stakeholders, PMs, Engineers</td>
+            <td>Core business entities (<code>Customer</code>, <code>Order</code>, <code>Product</code>) and high-level relationships (M:N allowed).</td>
+            <td>Junction tables, data types, indexes, surrogate keys.</td>
+          </tr>
+          <tr>
+            <td><strong>Logical</strong></td>
+            <td>Architects, Backend &amp; Data Engineers</td>
+            <td>All entities resolved (M:N expanded into junction tables), PKs, FKs, candidate keys, cardinality (Crow's Foot), normalization rules.</td>
+            <td>Engine-specific types (<code>JSONB</code>, <code>CITEXT</code>), partitioning, tablespaces, index fillfactor.</td>
+          </tr>
+          <tr>
+            <td><strong>Physical</strong></td>
+            <td>DBAs, Production Engineers</td>
+            <td>Exact SQL DDL, column sizes, <code>CHECK</code>/<code>EXCLUDE</code> constraints, B-Tree/GIN indexes, <code>ON DELETE</code> rules, RLS policies.</td>
+            <td>Nothing — this is the exact schema deployed via versioned migrations.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Cardinality Patterns: 1:1, 1:N, M:N Junction Tables &amp; Self-Referencing Trees</h2>
+      <div class="diagram-box">Crow's Foot Cardinality Cheat Sheet
+  |o----  Zero or One (Optional)       ||----  Exactly One (Mandatory)
+  &gt;o----  Zero or Many                 &gt;|----  One or Many
+
+  [organizations] ||--------o&lt; [users]                 (1:N — FK lives on the MANY side: users.organization_id)
+  [users]         ||--------o| [user_kyc_profiles]     (1:0..1 — FK + UNIQUE or shared PK on child table)
+  [students]      ||----o&lt; [enrollments] &gt;o----|| [courses]   (M:N resolved via payload junction table)</div>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>1:1 Relationships (Vertical Partitioning)</h4>
+          <p>Enforce 1:1 by making the child table's <code>PRIMARY KEY</code> ALSO a <code>FOREIGN KEY</code> to the parent (e.g., <code>user_kyc_profiles.user_id PRIMARY KEY REFERENCES users(id)</code>), or by placing a <code>UNIQUE</code> constraint on the FK. Use 1:1 to isolate sensitive PII, huge rarely-read blobs, or optional sparse columns from a hot core table.</p>
+        </div>
+        <div class="mini-card">
+          <h4>1:N Relationships (The Workhorse)</h4>
+          <p>The foreign key ALWAYS belongs on the <strong>Many (N)</strong> side. Decide optionality intentionally: <code>NOT NULL</code> enforces mandatory participation (<code>1..N</code> or <code>1..*</code>), while nullable FK models <code>0..1</code> parent membership.</p>
+        </div>
+      </div>
+
+      <h3>M:N Junction Tables with Payload Attributes</h3>
+      <p>
+        Relational databases cannot represent Many-to-Many directly without violating First Normal Form. Instead, introduce an associative
+        <strong>junction table</strong>. In real production systems, junction tables almost always carry critical <strong>payload attributes</strong>
+        (timestamps, roles, unit prices, status, audit user) — turning the relationship itself into a first-class domain entity!
+      </p>
+      <pre><code>-- M:N Junction table with rich payload attributes
+CREATE TABLE team_memberships (
+  team_id     UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  user_id     UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role        TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'viewer')),
+  invited_by  UUID REFERENCES users(id) ON DELETE SET NULL,
+  joined_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (team_id, user_id)   -- Prevents duplicate membership AND indexes lookups by team_id!
+);
+
+-- Secondary index for the reverse lookup direction ("all teams for a user")
+CREATE INDEX idx_team_memberships_user_id ON team_memberships (user_id);</code></pre>
+
+      <h3>Self-Referencing Hierarchies (Org Charts, Categories, Threaded Comments)</h3>
+      <p>A table can reference its own primary key (<code>parent_id REFERENCES categories(id)</code>) to model arbitrary trees:</p>
+      <table>
+        <thead>
+          <tr><th>Hierarchy Pattern</th><th>Schema Design</th><th>Read Speed</th><th>Write / Move Cost</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Adjacency List</strong></td>
+            <td><code>parent_id REFERENCES nodes(id)</code></td>
+            <td>Requires Recursive CTE (<code>WITH RECURSIVE</code>) for subtrees.</td>
+            <td>O(1) single-row update to move a subtree! Best general default.</td>
+          </tr>
+          <tr>
+            <td><strong>Materialized Path</strong></td>
+            <td><code>path TEXT</code> (e.g., <code>'1/4/19/'</code> or PG <code>ltree</code>)</td>
+            <td>Fast prefix index lookup (<code>LIKE '1/4/%'</code> or GiST <code>ltree</code>).</td>
+            <td>Moving a branch requires updating path strings of all descendants.</td>
+          </tr>
+          <tr>
+            <td><strong>Closure Table</strong></td>
+            <td>Separate table <code>(ancestor_id, descendant_id, depth)</code></td>
+            <td>Single indexed join gets full subtree or ancestors at any depth.</td>
+            <td>Higher row count (O(N * depth)); moderate updates on subtree moves.</td>
+          </tr>
+          <tr>
+            <td><strong>Nested Sets</strong></td>
+            <td><code>lft INT, rgt INT</code> bounds per node</td>
+            <td>Single range query <code>WHERE lft BETWEEN p.lft AND p.rgt</code>.</td>
+            <td>Expensive! Inserting/moving renumbers ~half the table under locks. Use only for near-static trees.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. The Polymorphic Association Trap &amp; Its 3 Clean Alternatives</h2>
+      <div class="danger-box">
+        <strong>Why Polymorphic <code>(entity_type, entity_id)</code> Breaks Relational Integrity:</strong>
+        Popularized by ORM shortcuts (e.g., <code>comments(commentable_type, commentable_id)</code>), a single column <code>commentable_id</code>
+        cannot have a database <code>FOREIGN KEY</code> pointing to multiple tables (<code>posts</code>, <code>orders</code>, <code>tickets</code>).
+        The database can NO LONGER prevent dangling IDs, typos like <code>'Post'</code> vs <code>'post'</code>, orphaned rows after deletes,
+        or type mismatches — shifting data integrity entirely onto fallible application code!
+      </div>
+
+      <h3>Alternative 1: Exclusive Arcs (Nullable Typed FKs + CHECK Constraint)</h3>
+      <p>Best when a child attaches to a small, bounded number of parent tables (2 to 5 types) and you want strict database-enforced FKs in one table.</p>
+      <pre><code>CREATE TABLE comments (
+  id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  author_id   UUID NOT NULL REFERENCES users(id),
+  body        TEXT NOT NULL,
+  post_id     UUID REFERENCES posts(id) ON DELETE CASCADE,
+  ticket_id   UUID REFERENCES tickets(id) ON DELETE CASCADE,
+  invoice_id  BIGINT REFERENCES invoices(id) ON DELETE CASCADE,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- Strictly enforce that EXACTLY ONE parent foreign key is populated!
+  CONSTRAINT chk_comments_single_parent CHECK (
+    num_nonnulls(post_id, ticket_id, invoice_id) = 1
+  )
+);
+
+CREATE INDEX idx_comments_post_id    ON comments (post_id)    WHERE post_id IS NOT NULL;
+CREATE INDEX idx_comments_ticket_id  ON comments (ticket_id)  WHERE ticket_id IS NOT NULL;
+CREATE INDEX idx_comments_invoice_id ON comments (invoice_id) WHERE invoice_id IS NOT NULL;</code></pre>
+
+      <h3>Alternative 2: Class-Table Inheritance / Shared Supertype Table</h3>
+      <p>Best when many entity types share common behavior (comments, tags, attachments, permissions) or new attachable types are added frequently.</p>
+      <pre><code>-- Shared supertype table gives every commentable resource a canonical FK target
+CREATE TABLE commentable_entities (
+  id           UUID PRIMARY KEY,
+  entity_kind  TEXT NOT NULL CHECK (entity_kind IN ('post', 'ticket', 'invoice')),
+  UNIQUE (id, entity_kind)
+);
+
+CREATE TABLE posts (
+  id           UUID PRIMARY KEY,
+  entity_kind  TEXT NOT NULL DEFAULT 'post' CHECK (entity_kind = 'post'),
+  title        TEXT NOT NULL,
+  FOREIGN KEY (id, entity_kind) REFERENCES commentable_entities(id, entity_kind) ON DELETE CASCADE
+);
+
+CREATE TABLE comments (
+  id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  entity_id  UUID NOT NULL REFERENCES commentable_entities(id) ON DELETE CASCADE,
+  body       TEXT NOT NULL
+);</code></pre>
+
+      <h3>Alternative 3: Separate Join Tables or Typed JSONB Sub-Payloads</h3>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Dedicated Join Tables (<code>post_comments</code>, <code>ticket_comments</code>)</h4>
+          <p>Zero nullable FK columns, clean 100% FK integrity, and clean partitioning per domain. Ideal when comment rules or retention policies differ between entity types.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Discriminator + Validated <code>JSONB</code> (For Variant Attributes)</h4>
+          <p>When polymorphism is about <em>varying attributes</em> rather than parent FKs (e.g., <code>payment_methods</code> where cards have <code>last4/exp</code> and ACH has <code>routing/account_mask</code>), keep common relational columns strongly typed and store subtype-specific non-FK attributes in <code>JSONB</code> with <code>CHECK</code> validation (or Class-Table Inheritance).</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Relationship &amp; Cardinality Modeler</h3>
+        <span class="lab-tag">Schema Generator</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Pick a domain relationship scenario to inspect its Crow's Foot cardinality, foreign key placement, clean PostgreSQL DDL, and trap warnings.
+      </p>
+      <div class="controls">
+        <label>Relationship Scenario
+          <select id="relScenario">
+            <option value="1n">1:N — Organization has many Projects</option>
+            <option value="11">1:0..1 — User has optional KYC Verification Record</option>
+            <option value="mn" selected>M:N — Orders contain Products (with qty &amp; snapshot price)</option>
+            <option value="tree">Hierarchy — Nested Categories (Adjacency List + Recursive CTE)</option>
+            <option value="arc">Polymorphic Fix — Attachments on 3 Parent Types (Exclusive Arc)</option>
+            <option value="super">Polymorphic Fix — Comments across 10+ Entity Types (Supertype Table)</option>
+          </select>
+        </label>
+        <button class="btn" id="renderRelBtn" type="button">Generate Model &amp; DDL</button>
+      </div>
+      <div class="output-box" id="relOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="1.%20relationalModelKeysUuidV7UlidAndReferentialIntegrity.html">← Lesson 01: Relational Model &amp; Keys</a>
+      <a href="3.%20normalization1nf2nf3nfBcnfAndIntentionalDenormalization.html">Lesson 03: Normalization &amp; Denormalization →</a>
+    </footer>
+  </main>
+
+  <script>
+    var REL_MODELS = {
+      "1n": {
+        title: "1:N Mandatory Parent — Organization -> Projects",
+        diagram: "[organizations] ||----------o< [projects]",
+        rule: "FK lives on the MANY side (projects.organization_id NOT NULL). Add a B-Tree index on projects(organization_id).",
+        ddl: [
+          "CREATE TABLE projects (",
+          "  id              UUID PRIMARY KEY,",
+          "  organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,",
+          "  name            TEXT NOT NULL,",
+          "  UNIQUE (organization_id, name)",
+          ");",
+          "CREATE INDEX idx_projects_org_id ON projects (organization_id);"
+        ].join("\n"),
+        pitfall: "Never store an array of project_ids inside organizations — arrays destroy foreign key enforcement and lock contention."
+      },
+      "11": {
+        title: "1:0..1 Vertical Split — User -> KYC Profile",
+        diagram: "[users] ||----------o| [user_kyc_profiles]",
+        rule: "Make user_kyc_profiles.user_id BOTH the PRIMARY KEY and the FOREIGN KEY to users(id) so more than one row per user is physically impossible.",
+        ddl: [
+          "CREATE TABLE user_kyc_profiles (",
+          "  user_id      UUID PRIMARY KEY REFERENCES users(id) ON DELETE RESTRICT,",
+          "  status       TEXT NOT NULL CHECK (status IN ('pending', 'verified', 'rejected')),",
+          "  verified_at  TIMESTAMPTZ,",
+          "  doc_hash     BYTEA NOT NULL",
+          ");"
+        ].join("\n"),
+        pitfall: "Forgetting UNIQUE/PK on the child FK silently turns a 1:1 design into a buggy 1:N table."
+      },
+      "mn": {
+        title: "M:N Associative Junction Table with Payload — Orders <-> Products",
+        diagram: "[orders] ||----|< [order_items] >o----|| [products]",
+        rule: "Resolve M:N with order_items carrying quantity and unit_price_cents (snapshotted at purchase time so catalog price changes never rewrite historical orders!).",
+        ddl: [
+          "CREATE TABLE order_items (",
+          "  order_id         UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,",
+          "  product_id       UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,",
+          "  quantity         INTEGER NOT NULL CHECK (quantity > 0),",
+          "  unit_price_cents BIGINT NOT NULL CHECK (unit_price_cents >= 0),",
+          "  PRIMARY KEY (order_id, product_id)",
+          ");",
+          "CREATE INDEX idx_order_items_product_id ON order_items (product_id);"
+        ].join("\n"),
+        pitfall: "Forgetting the reverse index on (product_id) makes 'all orders for product X' scan the entire order_items table."
+      },
+      "tree": {
+        title: "Self-Referencing Hierarchy — Categories (Adjacency List)",
+        diagram: "[categories] o|----+ (parent_id -> id)\n                   +--o< [categories]",
+        rule: "Use parent_id NULL for root nodes, CHECK (parent_id <> id) to block trivial self-cycles, and query subtrees with WITH RECURSIVE (adding a cycle guard or max depth).",
+        ddl: [
+          "CREATE TABLE categories (",
+          "  id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,",
+          "  parent_id  BIGINT REFERENCES categories(id) ON DELETE RESTRICT,",
+          "  name       TEXT NOT NULL,",
+          "  CHECK (parent_id IS DISTINCT FROM id)",
+          ");",
+          "CREATE INDEX idx_categories_parent_id ON categories (parent_id);"
+        ].join("\n"),
+        pitfall: "Always guard recursive CTEs with PostgreSQL CYCLE clause or depth limits so a bad cycle never causes an infinite query loop."
+      },
+      "arc": {
+        title: "Polymorphic Fix #1 — Exclusive Arc (2-5 Parent Tables)",
+        diagram: "[posts]    ||--o<\n[tickets]  ||--o< [attachments]  (CHECK num_nonnulls(...) = 1)\n[messages] ||--o<",
+        rule: "One nullable FK per parent + CHECK constraint guaranteeing exactly one parent is set + partial indexes per FK.",
+        ddl: [
+          "CREATE TABLE attachments (",
+          "  id          UUID PRIMARY KEY,",
+          "  storage_key TEXT NOT NULL,",
+          "  post_id     UUID REFERENCES posts(id) ON DELETE CASCADE,",
+          "  ticket_id   UUID REFERENCES tickets(id) ON DELETE CASCADE,",
+          "  message_id  UUID REFERENCES messages(id) ON DELETE CASCADE,",
+          "  CHECK (num_nonnulls(post_id, ticket_id, message_id) = 1)",
+          ");",
+          "CREATE INDEX idx_att_post    ON attachments(post_id)    WHERE post_id IS NOT NULL;",
+          "CREATE INDEX idx_att_ticket  ON attachments(ticket_id)  WHERE ticket_id IS NOT NULL;",
+          "CREATE INDEX idx_att_message ON attachments(message_id) WHERE message_id IS NOT NULL;"
+        ].join("\n"),
+        pitfall: "Do not add 20 nullable FK columns here — if you have 6+ polymorphic parent types, use a Supertype Table or per-parent join tables."
+      },
+      "super": {
+        title: "Polymorphic Fix #2 — Shared Supertype Table (Many Parent Types)",
+        diagram: "[posts] --|> [commentable_entities] ||----o< [comments]\n[tasks] --|> [commentable_entities]",
+        rule: "Every attachable entity registers an immutable ID in a shared supertype table; comments hold a single strict NOT NULL FK to that supertype.",
+        ddl: [
+          "CREATE TABLE commentable_entities (",
+          "  id          UUID PRIMARY KEY,",
+          "  entity_kind TEXT NOT NULL,",
+          "  UNIQUE (id, entity_kind)",
+          ");",
+          "CREATE TABLE comments (",
+          "  id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,",
+          "  entity_id   UUID NOT NULL REFERENCES commentable_entities(id) ON DELETE CASCADE,",
+          "  body        TEXT NOT NULL",
+          ");"
+        ].join("\n"),
+        pitfall: "Create the supertype row and subtype row inside the SAME database transaction so orphaned supertype rows cannot exist."
+      }
+    };
+
+    function renderRelModel() {
+      var key = document.getElementById("relScenario").value;
+      var m = REL_MODELS[key];
+      document.getElementById("relOut").textContent =
+        "Pattern    : " + m.title + "\n\n" +
+        "Crow's Foot:\n" + m.diagram + "\n\n" +
+        "Design Rule: " + m.rule + "\n\n" +
+        "Production DDL:\n" + m.ddl + "\n\n" +
+        "Watch Out  : " + m.pitfall;
+    }
+
+    document.getElementById("renderRelBtn").addEventListener("click", renderRelModel);
+    document.getElementById("relScenario").addEventListener("change", renderRelModel);
+    renderRelModel();
+  </script>
+</body>
+</html>

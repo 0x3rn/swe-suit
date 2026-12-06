@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — EXPLAIN QUERY PLAN, Indexes &amp; 100k+/sec Bulk Writes</title>
+  <link rel="stylesheet" href="sqlite-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 04 — SQLite Production Hub</span>
+      <span class="topbar-badge">Lesson 06 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="5.%20json1Fts5FullTextSearchRTreeAndVirtualTables.html">← Lesson 05</a>
+      <a href="../index.html">Hub</a>
+      <a href="7.%20modernProductionSqliteLitestreamLitefsTursoD1AndWasm.html">Next: Litestream, Turso &amp; D1 →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · Query Planner, Index Mastery &amp; Write Throughput</span>
+      <h1><code>EXPLAIN QUERY PLAN</code>, Indexes &amp; 100k+/s Bulk Writes</h1>
+      <p>
+        Most "SQLite is slow" complaints come from two completely solvable mistakes: missing indexes causing silent
+        full table <code>SCAN</code>s, or running 10,000 <code>INSERT</code> statements in auto-commit mode (50 writes/sec)
+        instead of wrapping them in one explicit transaction (100,000+ writes/sec). Learn to read SQLite's query plans like an X-ray.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Reading <code>EXPLAIN QUERY PLAN</code></h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Prefixing any SQL query with <code>EXPLAIN QUERY PLAN</code> asks SQLite to tell you its exact execution strategy BEFORE running it.
+        <code>SCAN orders</code> means walking every single page of the table from start to finish (O(N)).
+        <code>SEARCH orders USING INDEX</code> means jumping straight to the matching B-Tree leaf in O(log N) hops.
+        <code>SEARCH orders USING COVERING INDEX</code> means the index card itself already contains every column requested — SQLite never even opens the main table page!
+      </div>
+
+      <table>
+        <thead>
+          <tr><th><code>EXPLAIN QUERY PLAN</code> Output</th><th>What It Means</th><th>Verdict</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>SCAN orders</code></td><td>Full table scan reading every row in the table B-Tree.</td><td>Red flag on large tables! Add an index.</td></tr>
+          <tr><td><code>SEARCH orders USING INTEGER PRIMARY KEY (rowid=?)</code></td><td>Direct clustered B-Tree lookup by <code>rowid</code>.</td><td>Fastest possible lookup in SQLite.</td></tr>
+          <tr><td><code>SEARCH orders USING INDEX idx_org (org_id=?)</code></td><td>Index B-Tree lookup followed by table B-Tree lookup by <code>rowid</code>.</td><td>Great — O(log N) + small row fetch.</td></tr>
+          <tr><td><code>SEARCH orders USING COVERING INDEX idx_cov (org_id=?)</code></td><td>Every column in <code>SELECT</code> &amp; <code>WHERE</code> lives inside the index! Zero table lookup!</td><td>Gold standard for hot read paths!</td></tr>
+          <tr><td><code>USE TEMP B-TREE FOR ORDER BY</code></td><td>Index did not match the <code>ORDER BY</code> direction/columns, so SQLite sorts all matching rows in a temp B-Tree.</td><td>Add the <code>ORDER BY</code> column to the right side of your composite index!</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Composite, Covering, Partial &amp; Expression Indexes</h2>
+      <p>
+        Remember the <strong>Equality-First, Range-Last (Leftmost Prefix) Rule</strong> for composite B-Tree indexes:
+        put exact equality columns (<code>=</code>) first, followed by range/sort columns (<code>&gt;</code>, <code>BETWEEN</code>, <code>ORDER BY</code>),
+        followed by extra payload columns if you want a <strong>covering index</strong>.
+      </p>
+      <pre><code>-- Hot query: fetch the 25 newest open invoices for one org (only id, total_cents, created_at)
+SELECT id, total_cents, created_at
+FROM invoices
+WHERE org_id = ? AND status = 'open'
+ORDER BY created_at DESC
+LIMIT 25;
+
+-- 1. Partial + Covering Index (tiny on disk, zero table lookup, zero TEMP B-TREE sort!):
+CREATE INDEX idx_invoices_open_feed
+ON invoices (org_id, created_at DESC, total_cents)
+WHERE status = 'open';
+
+-- Verify with EXPLAIN QUERY PLAN:
+EXPLAIN QUERY PLAN
+SELECT id, total_cents, created_at
+FROM invoices
+WHERE org_id = 42 AND status = 'open'
+ORDER BY created_at DESC
+LIMIT 25;
+-- Result: SEARCH invoices USING COVERING INDEX idx_invoices_open_feed (org_id=?)
+
+-- 2. Expression Index for case-insensitive email lookup:
+CREATE UNIQUE INDEX idx_users_lower_email ON users (lower(email));
+-- Uses index ONLY when query writes WHERE lower(email) = lower(?);</code></pre>
+      <div class="warn-box">
+        <strong>Partial Index Gotcha:</strong>
+        For SQLite to use a partial index like <code>WHERE deleted_at IS NULL</code>, your <code>SELECT</code> query MUST include
+        <code>AND deleted_at IS NULL</code> in its <code>WHERE</code> clause! Also remember: every extra index slows down <code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code>, so index intentionally based on actual queries.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Why Unbatched Inserts Crawl at ~50/sec While One Transaction Hits 100,000+/sec</h2>
+      <p>
+        In SQLite, every statement executed outside an explicit <code>BEGIN ... COMMIT</code> runs inside its own
+        <strong>implicit auto-commit transaction</strong>. In default <code>DELETE</code> journal + <code>FULL</code> sync mode,
+        each commit must flush changes and call OS <code>fsync()</code> to guarantee durability on physical disk platters/flash controllers —
+        typically limited to <strong>40 – 150 fsyncs per second</strong>!
+      </p>
+      <pre><code>// SLOW (~50–200 rows/sec): 10,000 implicit transactions + re-parsing SQL 10,000 times!
+for (const row of rows) {
+  db.exec(`INSERT INTO metrics(ts, val) VALUES (${row.ts}, ${row.val})`); // ALSO SQL INJECTION RISK!
+}
+
+// FAST (100,000 – 400,000+ rows/sec): 1 prepared statement + 1 explicit BEGIN IMMEDIATE transaction!
+const insertStmt = db.prepare("INSERT INTO metrics (ts, val) VALUES (?, ?)");
+
+const insertBatch = db.transaction((batch) =&gt; {
+  for (const row of batch) {
+    insertStmt.run(row.ts, row.val);
+  }
+});
+
+// Chunk huge imports into batches of 5,000–25,000 rows so WAL stays bounded and readers never starve:
+insertBatch.immediate(rows);</code></pre>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Prepared Statement Reuse</h4>
+          <p>Calling <code>db.prepare(...)</code> once compiles the SQL into VDBE bytecode once. Reusing that prepared statement inside a loop skips tokenization, parsing, and query planning on every single row AND completely prevents SQL injection via bound parameters (<code>?</code>, <code>:name</code>).</p>
+        </div>
+        <div class="mini-card">
+          <h4>Chunk Massive Imports</h4>
+          <p>Never hold one write transaction open for 10 million rows on a live web server — other writers will time out! Chunk bulk imports into <strong>1,000–10,000 row</strong> transactions so live traffic interleaves smoothly.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Bulk Write Throughput Calculator</h3>
+        <span class="lab-tag">Performance Estimator</span>
+      </div>
+      <p>Compare total ingestion time for inserting N rows across Auto-Commit vs. Batched Transactions, Journal Mode, Synchronous level, and Prepared Statement reuse.</p>
+      <div class="controls">
+        <label>Total Rows to Insert
+          <input id="bwRows" type="number" min="100" max="5000000" step="1000" value="50000" style="width:120px;" />
+        </label>
+        <label>Batch Size (Rows / Tx)
+          <select id="bwBatch">
+            <option value="1">1 (Auto-Commit — No BEGIN/COMMIT!)</option>
+            <option value="100">100 rows per transaction</option>
+            <option value="5000" selected>5,000 rows per transaction (Recommended)</option>
+            <option value="50000">Single Giant Transaction</option>
+          </select>
+        </label>
+        <label>Durability Mode
+          <select id="bwMode">
+            <option value="delete_full">DELETE + synchronous=FULL (Default)</option>
+            <option value="wal_full">WAL + synchronous=FULL</option>
+            <option value="wal_normal" selected>WAL + synchronous=NORMAL (Production)</option>
+          </select>
+        </label>
+        <label class="check-label">
+          <input id="bwPrep" type="checkbox" checked /> Reuse Prepared Statement
+        </label>
+        <button class="btn" id="calcBwBtn" type="button">Calculate Throughput</button>
+      </div>
+      <div class="output-box" id="bwOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20json1Fts5FullTextSearchRTreeAndVirtualTables.html">← Lesson 05: JSON1, FTS5 &amp; R-Tree</a>
+      <a href="7.%20modernProductionSqliteLitestreamLitefsTursoD1AndWasm.html">Lesson 07: Litestream, Turso, D1 &amp; WASM →</a>
+    </footer>
+  </main>
+
+  <script>
+    function calcBulkWrites() {
+      const rows = Math.max(100, parseInt(document.getElementById("bwRows").value, 10) || 50000);
+      const batchVal = parseInt(document.getElementById("bwBatch").value, 10) || 5000;
+      const batch = Math.min(rows, batchVal);
+      const mode = document.getElementById("bwMode").value;
+      const prep = document.getElementById("bwPrep").checked;
+
+      const txCount = Math.ceil(rows / batch);
+      // Realistic commodity NVMe cost model (ms)
+      const commitCostMs = mode === "delete_full" ? 12.0 : (mode === "wal_full" ? 3.5 : 0.15);
+      const perRowCostMs = prep ? 0.004 : 0.032; // prepared VDBE vs re-parse SQL each row
+
+      const totalMs = (txCount * commitCostMs) + (rows * perRowCostMs);
+      const totalSec = totalMs / 1000;
+      const rowsPerSec = Math.round(rows / Math.max(0.001, totalSec));
+
+      let advice = "";
+      if (batch === 1) {
+        advice = "SEVERE BOTTLENECK! Every row triggers its own implicit transaction (" + txCount.toLocaleString() + " commits!). Wrap writes in BEGIN IMMEDIATE ... COMMIT.";
+      } else if (!prep) {
+        advice = "GOOD BATCHING, BUT SQL IS RE-PARSED " + rows.toLocaleString() + " TIMES! Reuse db.prepare(...) for ~3x-8x faster CPU execution.";
+      } else if (batch >= 50000 && rows >= 50000) {
+        advice = "BLAZING FAST for offline loads! For live web servers, chunk into 2,000-10,000 row batches so concurrent writers don't hit busy_timeout.";
+      } else {
+        advice = "OPTIMAL PRODUCTION SETUP: High throughput + bounded WAL frames + fair interleaving for concurrent requests!";
+      }
+
+      document.getElementById("bwOut").textContent =
+        "Total Rows             : " + rows.toLocaleString() + "\n" +
+        "Transactions Executed  : " + txCount.toLocaleString() + " (" + batch.toLocaleString() + " rows/tx)\n" +
+        "Estimated Total Time   : " + (totalSec >= 1 ? totalSec.toFixed(2) + " seconds" : Math.round(totalMs) + " ms") + "\n" +
+        "Estimated Throughput   : ~" + rowsPerSec.toLocaleString() + " rows / second\n" +
+        "------------------------------------------------------------------\n" +
+        "ENGINEERING VERDICT    : " + advice;
+    }
+
+    document.getElementById("calcBwBtn").addEventListener("click", calcBulkWrites);
+    ["bwRows", "bwBatch", "bwMode", "bwPrep"].forEach(function (id) {
+      document.getElementById(id).addEventListener("change", calcBulkWrites);
+    });
+    calcBulkWrites();
+  </script>
+</body>
+</html>

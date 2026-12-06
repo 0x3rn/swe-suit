@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Realtime Listeners, Offline Cache &amp; Cost Optimization</title>
+  <link rel="stylesheet" href="firestore-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 11 — Firebase &amp; Cloud Firestore</span>
+      <span class="topbar-badge">Lesson 06 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="5.%20firestoreSecurityRulesAuthRbacValidationAndQuotas.html">← Lesson 05</a>
+      <a href="../index.html">Hub</a>
+      <a href="7.%20cloudFunctionsV2TriggersFirebaseAuthStorageAndDataConnect.html">Next: Cloud Functions v2 &amp; Data Connect →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · Live Streams, Bundles &amp; FinOps Engineering</span>
+      <h1>Realtime Listeners (<code>onSnapshot</code>), Offline Cache &amp; Cost Optimization</h1>
+      <p>
+        Cloud Firestore's pay-per-operation pricing lets startups run almost free — AND lets careless code rack up a
+        <strong>$5,000 weekend bill</strong> from a single leaked listener or unbounded query. Mastering
+        <code>onSnapshot()</code>, <code>docChanges()</code>, CDN <strong>Data Bundles</strong>, and Firestore's
+        exact billing rules keeps your latency low and your cloud invoice tiny.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. <code>onSnapshot()</code>, <code>docChanges()</code> &amp; Mandatory Unsubscribing</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Calling <code>getDocs()</code> every 5 seconds in a <code>setInterval</code> polling loop re-buys the entire
+        100-page stack of documents over and over. An active <code>onSnapshot()</code> listener pays for the initial
+        result set ONCE, and thereafter receives (and is billed for!) <strong>ONLY the incremental documents that are
+        <code>added</code>, <code>modified</code>, or <code>removed</code></strong>! However, just like a forgotten
+        subscription, forgetting to call <code>unsubscribe()</code> leaks browser memory AND keeps silently charging
+        reads in the background!
+      </div>
+
+      <pre><code>import { collection, query, where, orderBy, limit, onSnapshot } from "firebase/firestore";
+
+// ALWAYS bind a bounded query (limit!) AND return the unsubscribe cleanup!
+export function subscribeToRoomMessages(db, roomId, onDelta) {
+  const q = query(
+    collection(db, "rooms", roomId, "messages"),
+    orderBy("createdAt", "desc"),
+    limit(50) // Never attach an unbounded listener!
+  );
+
+  const unsubscribe = onSnapshot(
+    q,
+    { includeMetadataChanges: false }, // Set true ONLY if you render "Sending..." pending UI
+    (snapshot) =&gt; {
+      // Process ONLY incremental changes instead of re-rendering the entire array
+      for (const change of snapshot.docChanges()) {
+        onDelta({
+          type: change.type, // "added" | "modified" | "removed"
+          id: change.doc.id,
+          data: change.doc.data(),
+          fromCache: snapshot.metadata.fromCache,
+          hasPendingWrites: change.doc.metadata.hasPendingWrites
+        });
+      }
+    },
+    (error) =&gt; {
+      console.error("Listener detached due to error:", error.code, error.message);
+    }
+  );
+
+  // In React useEffect: return () =&gt; unsubscribe();
+  return unsubscribe;
+}</code></pre>
+      <div class="warn-box">
+        <strong>The 30-Minute Disconnect Window Trap:</strong> If a client stays connected to an <code>onSnapshot()</code>
+        listener, you pay only for changed docs. If the user's phone goes offline and reconnects within
+        <strong>30 minutes</strong>, Firestore resumes the stream seamlessly. If disconnected for
+        <strong>&gt;30 minutes</strong> (or if the listener is unmounted &amp; remounted without local cache match),
+        Firestore must re-execute the full query and re-bill every document in the result set!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Zero-Read Catalog Distribution with Firestore Bundles (<code>loadBundle</code>)</h2>
+      <p>
+        Imagine 100,000 daily visitors loading your homepage's 50 featured products or blog posts. Direct Firestore
+        queries cost <code>100,000 × 50 = 5,000,000</code> reads/day! Instead, build a <strong>Firestore Data Bundle</strong>
+        on a Cloud Function once every 10 minutes, cache it on <strong>Firebase Hosting / Cloud CDN</strong> with
+        <code>Cache-Control: public, max-age=600, s-maxage=600</code>, and load it into the client's local Firestore
+        cache via <code>loadBundle()</code>:
+      </p>
+      <pre><code>// SERVER (Cloud Function / API): builds bundle ONCE per 10 minutes (50 reads total!)
+import { getFirestore } from "firebase-admin/firestore";
+
+export async function serveCatalogBundle(req, res) {
+  const db = getFirestore();
+  const snap = await db.collection("products").where("featured", "==", true).limit(50).get();
+  const bundleBuffer = db.bundle("featured-catalog-v1").add("featured-products", snap).build();
+
+  res.set("Cache-Control", "public, max-age=300, s-maxage=600");
+  res.status(200).send(bundleBuffer);
+}
+
+// CLIENT (Browser / Mobile): loads from CDN -> ZERO Firestore document reads per visitor!
+import { loadBundle, namedQuery, getDocsFromCache } from "firebase/firestore";
+
+const resp = await fetch("/api/catalog-bundle");
+await loadBundle(db, await resp.arrayBuffer());
+const q = await namedQuery(db, "featured-products");
+const cachedSnap = await getDocsFromCache(q); // 0 Firestore reads!</code></pre>
+      <div class="success-box">
+        <strong>Impact of Bundles:</strong> Dropping 5,000,000 daily reads down to ~7,200 daily reads (144 CDN refreshes ×
+        50 docs) cuts catalog read bills by <strong>99.85%</strong> while serving responses at edge CDN speed!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. The 6 Most Expensive Firestore Billing Traps</h2>
+      <table>
+        <thead>
+          <tr><th>Billing Trap</th><th>Why It Hurts</th><th>Production Fix</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1. Empty Queries Cost 1 Read</strong></td>
+            <td>Even when a query matches <strong>0 documents</strong>, Firestore charges a minimum of <strong>1 document read</strong>! Polling an empty inbox every 2 seconds across 10,000 users burns 432M reads/day!</td>
+            <td>Use <code>onSnapshot()</code> instead of polling, or only query after checking a flag/timestamp.</td>
+          </tr>
+          <tr>
+            <td><strong>2. <code>offset(N)</code> Pagination</strong></td>
+            <td>Every skipped document is billed as a full read.</td>
+            <td>ALWAYS use cursor pagination (<code>startAfter(lastDoc)</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>3. Unbounded Listeners / Queries</strong></td>
+            <td>Listening to <code>messages</code> without <code>limit(50)</code> downloads thousands of historical docs on every page load.</td>
+            <td>Enforce <code>limit()</code> in client queries AND enforce <code>request.query.limit &lt;= 100</code> in Security Rules!</td>
+          </tr>
+          <tr>
+            <td><strong>4. Expensive <code>get()</code> in Security Rules</strong></td>
+            <td>Every <code>get()</code> / <code>exists()</code> inside <code>firestore.rules</code> bills 1 extra read per request (even on denied requests!).</td>
+            <td>Move roles/tenantIds into Firebase Auth <strong>Custom Claims</strong> (0 extra reads!).</td>
+          </tr>
+          <tr>
+            <td><strong>5. Leaked / Re-Subscribed Listeners</strong></td>
+            <td>Putting an unstable query object inside React <code>useEffect([q])</code> tears down and recreates the listener on every render, re-billing the entire snapshot repeatedly!</td>
+            <td>Memoize queries / pass primitive deps (<code>[roomId]</code>) and always return <code>unsubscribe</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>6. Unused Indexes &amp; Unpruned Logs</strong></td>
+            <td>Every indexed field duplicates data across ascending/descending/composite index entries, inflating storage &amp; write overhead.</td>
+            <td>Add <code>fieldOverrides</code> index exemptions on big text/blob fields and configure <strong>Firestore TTL Policies</strong> to auto-delete expired sessions/logs!</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Monthly Firestore Cost &amp; Trap Calculator</h3>
+        <span class="lab-tag">FinOps Estimator</span>
+      </div>
+      <p>Estimate monthly Firestore bill (using standard multi-region/US reference rates: $0.06 / 100k reads, $0.18 / 100k writes, $0.02 / 100k deletes, minus Spark/Blaze daily free tier of 50k reads, 20k writes, 20k deletes/day) and see how <strong>Bundles</strong> &amp; <strong>Custom Claims</strong> slash your spend.</p>
+      <div class="controls">
+        <label>Daily Active Users (DAU)
+          <input id="costDau" type="number" min="10" max="5000000" value="25000" />
+        </label>
+        <label>Avg Doc Reads / User / Day
+          <input id="costRpu" type="number" min="1" max="5000" value="120" />
+        </label>
+        <label>Avg Doc Writes / User / Day
+          <input id="costWpu" type="number" min="0" max="1000" value="15" />
+        </label>
+        <label>Rule <code>get()</code> Calls per Op
+          <select id="costRuleGets">
+            <option value="0">0 (Uses Auth Custom Claims)</option>
+            <option value="1" selected>1 extra get() per request</option>
+            <option value="2">2 extra get() calls per request</option>
+          </select>
+        </label>
+        <label>CDN Bundle Cache for Static Feeds?
+          <select id="costBundle">
+            <option value="no" selected>No (Direct Firestore Reads)</option>
+            <option value="yes">Yes (Offloads 70% of Reads to CDN Bundle)</option>
+          </select>
+        </label>
+        <button class="btn" id="calcCostBtn" type="button">Calculate Monthly Bill</button>
+      </div>
+      <div class="output-box" id="costOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20firestoreSecurityRulesAuthRbacValidationAndQuotas.html">← Lesson 05: Security Rules &amp; RBAC</a>
+      <a href="7.%20cloudFunctionsV2TriggersFirebaseAuthStorageAndDataConnect.html">Next: Lesson 07 — Cloud Functions v2, Auth, Storage &amp; Data Connect →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var dauEl = document.getElementById("costDau");
+      var rpuEl = document.getElementById("costRpu");
+      var wpuEl = document.getElementById("costWpu");
+      var getsEl = document.getElementById("costRuleGets");
+      var bundleEl = document.getElementById("costBundle");
+      var out = document.getElementById("costOut");
+
+      function calc() {
+        var dau = Math.max(0, Number(dauEl.value) || 0);
+        var rpu = Math.max(0, Number(rpuEl.value) || 0);
+        var wpu = Math.max(0, Number(wpuEl.value) || 0);
+        var ruleGets = Number(getsEl.value) || 0;
+        var useBundle = bundleEl.value === "yes";
+
+        var baseDailyReads = dau * rpu;
+        var effectiveDailyReads = useBundle ? Math.round(baseDailyReads * 0.30) : baseDailyReads;
+        var dailyWrites = dau * wpu;
+        // Rule get() adds reads on every direct client request (reads + writes)
+        var extraRuleReadsPerDay = ruleGets * (effectiveDailyReads + dailyWrites);
+        var totalDailyReads = effectiveDailyReads + extraRuleReadsPerDay;
+
+        // Free tier: 50,000 reads/day, 20,000 writes/day
+        var billableDailyReads = Math.max(0, totalDailyReads - 50000);
+        var billableDailyWrites = Math.max(0, dailyWrites - 20000);
+
+        var monthlyReads = billableDailyReads * 30;
+        var monthlyWrites = billableDailyWrites * 30;
+
+        // Multi-region nam5 reference rates ($0.06 per 100k reads, $0.18 per 100k writes)
+        var readCost = (monthlyReads / 100000) * 0.06;
+        var writeCost = (monthlyWrites / 100000) * 0.18;
+        var totalCost = readCost + writeCost;
+
+        // Compare against fully optimized baseline (Bundle ON + 0 Rule get()s)
+        var optBillableReads = Math.max(0, Math.round(baseDailyReads * 0.30) - 50000) * 30;
+        var optTotal = (optBillableReads / 100000) * 0.06 + writeCost;
+        var monthlySavings = Math.max(0, totalCost - optTotal);
+
+        var lines = [
+          "=== MONTHLY FIRESTORE COST BREAKDOWN (nam5 Reference Rates) ===",
+          "Direct Client Reads/Day:    " + effectiveDailyReads.toLocaleString() + (useBundle ? " (70% offloaded via CDN Bundle!)" : ""),
+          "Rule get() Overhead/Day:    " + extraRuleReadsPerDay.toLocaleString() + " extra billed reads/day",
+          "Total Daily Reads:          " + totalDailyReads.toLocaleString() + "  (Free tier: 50,000/day)",
+          "Total Daily Writes:         " + dailyWrites.toLocaleString() + "  (Free tier: 20,000/day)",
+          "",
+          "Billable Monthly Reads:     " + monthlyReads.toLocaleString() + "  -> $" + readCost.toFixed(2) + " / mo",
+          "Billable Monthly Writes:    " + monthlyWrites.toLocaleString() + "  -> $" + writeCost.toFixed(2) + " / mo",
+          "----------------------------------------------------------------",
+          "ESTIMATED MONTHLY OPS BILL: $" + totalCost.toFixed(2) + " / month (excl. storage & egress)",
+          ""
+        ];
+
+        if (monthlySavings > 1) {
+          lines.push("OPTIMIZATION OPPORTUNITY: Switching to CDN Bundles + Auth Custom Claims");
+          lines.push("drops your estimated bill to $" + optTotal.toFixed(2) + "/mo — saving $" + monthlySavings.toFixed(2) + "/mo!");
+        } else {
+          lines.push("GREAT FINOPS POSTURE: You are already avoiding Rule get() overhead and CDN-caching static reads!");
+        }
+
+        out.textContent = lines.join("\n");
+      }
+
+      document.getElementById("calcCostBtn").addEventListener("click", calc);
+      calc();
+    })();
+  </script>
+</body>
+</html>

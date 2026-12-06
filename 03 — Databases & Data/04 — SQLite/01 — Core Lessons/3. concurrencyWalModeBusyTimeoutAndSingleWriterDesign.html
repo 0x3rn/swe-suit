@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — WAL Mode, busy_timeout &amp; Single-Writer Concurrency Design</title>
+  <link rel="stylesheet" href="sqlite-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 04 — SQLite Production Hub</span>
+      <span class="topbar-badge">Lesson 03 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="2.%20dynamicTypeAffinityStrictTablesRowidAndGeneratedColumns.html">← Lesson 02</a>
+      <a href="../index.html">Hub</a>
+      <a href="4.%20productionPragmasForeignKeysCacheMmapAndOptimize.html">Next: Production PRAGMAs →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 03 · Concurrency, WAL Internals &amp; Lock Discipline</span>
+      <h1>WAL Mode, <code>busy_timeout</code> &amp; Single-Writer Concurrency</h1>
+      <p>
+        Out of the box, SQLite uses its legacy <strong>Rollback Journal</strong> (<code>DELETE</code> mode), where readers block writers
+        and writers block readers. Flipping one setting — <code>PRAGMA journal_mode = WAL</code> — transforms SQLite into a
+        snapshot-isolated concurrent engine. Learn how WAL works, why <code>BEGIN IMMEDIATE</code> eliminates the infamous
+        <code>SQLITE_BUSY</code> upgrade deadlock, and how checkpointing prevents runaway <code>-wal</code> growth.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Rollback Journal vs. Write-Ahead Logging (WAL)</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        In classic <strong>Rollback Journal</strong> mode, a writer copies original pages into a backup journal file, then edits the main
+        <code>app.db</code> file directly. Because the main file is being modified in place, nobody else is allowed to read while the writer commits!
+        <br /><br />
+        In <strong>WAL (Write-Ahead Logging)</strong> mode, the main <code>app.db</code> file stays untouched during writes!
+        Instead, the writer sequentially appends new modified pages to the end of <code>app.db-wal</code> (like laying transparent tracing sheets on top).
+        Every reader simply remembers an "end-mark" frame number when its transaction started — so <strong>many concurrent readers read consistent snapshots simultaneously while 1 writer appends new frames at full speed</strong>!
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>Behavior</th><th>Rollback Journal (<code>DELETE</code> — Default)</th><th>Write-Ahead Log (<code>WAL</code> — Production)</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Readers vs Writer</strong></td><td>Readers block writers; writer blocks ALL readers</td><td><strong>Readers NEVER block writers; writer NEVER blocks readers</strong></td></tr>
+          <tr><td><strong>Writer vs Writer</strong></td><td>Only 1 writer at a time</td><td>Only 1 writer at a time (still single-writer per DB file)</td></tr>
+          <tr><td><strong>Write I/O Pattern</strong></td><td>Random seeks + multiple <code>fsync()</code> calls per commit</td><td>Sequential appends to <code>-wal</code>; 0 fsyncs per commit with <code>synchronous = NORMAL</code>!</td></tr>
+          <tr><td><strong>Extra Files</strong></td><td>Temporary <code>app.db-journal</code></td><td><code>app.db-wal</code> + memory-mapped index <code>app.db-shm</code></td></tr>
+          <tr><td><strong>Persistence</strong></td><td>Default mode</td><td>Persists inside DB header once set (<code>PRAGMA journal_mode = WAL</code>)</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. The #1 SQLite Production Bug: <code>BEGIN</code> Upgrade Deadlock (and Why <code>BEGIN IMMEDIATE</code> Fixes It)</h2>
+      <p>
+        Even after developers set <code>PRAGMA journal_mode = WAL</code> and <code>PRAGMA busy_timeout = 5000</code>,
+        they still get stunned by <strong>instant <code>SQLITE_BUSY</code> errors returning in 0 milliseconds</strong> without ever waiting 5 seconds!
+        Why does SQLite ignore <code>busy_timeout</code>?
+      </p>
+      <div class="danger-box">
+        <strong>How the Deferred Upgrade Deadlock Happens:</strong>
+        1. Connection A executes bare <code>BEGIN</code> (which defaults to <code>BEGIN DEFERRED</code>) and runs a <code>SELECT</code>. It acquires a <strong>READ snapshot</strong>.<br />
+        2. Connection B also executes bare <code>BEGIN</code> and runs a <code>SELECT</code>. Both hold read snapshots.<br />
+        3. Connection A runs an <code>UPDATE</code> and upgrades cleanly to the <strong>WRITE lock</strong>.<br />
+        4. Connection B now tries to run an <code>UPDATE</code> inside its transaction — attempting to upgrade its stale read snapshot to a WRITE lock!<br />
+        5. Waiting cannot help Connection B, because its read snapshot is already behind A's uncommitted write! To preserve serializability, SQLite <strong>immediately aborts B with <code>SQLITE_BUSY</code> (skipping <code>busy_timeout</code>!)</strong>.
+      </div>
+      <pre><code>-- BAD: bare BEGIN (DEFERRED) for a read-then-write transaction!
+BEGIN;
+SELECT balance_cents FROM accounts WHERE id = ?;
+UPDATE accounts SET balance_cents = balance_cents - 500 WHERE id = ?;
+COMMIT;  -- Throws INSTANT SQLITE_BUSY under concurrent traffic!
+
+-- GOOD: ALWAYS use BEGIN IMMEDIATE for any transaction that will write!
+BEGIN IMMEDIATE;
+SELECT balance_cents FROM accounts WHERE id = ?;
+UPDATE accounts SET balance_cents = balance_cents - 500 WHERE id = ?;
+COMMIT;  -- Acquires RESERVED/WRITE lock upfront; respects busy_timeout cleanly!</code></pre>
+      <div class="success-box">
+        <strong>The Golden Concurrency Rule in SQLite:</strong>
+        Use <code>BEGIN DEFERRED</code> (or single statements) for <strong>read-only</strong> transactions, and ALWAYS use
+        <code>BEGIN IMMEDIATE</code> for <strong>any transaction that performs a write</strong>. Combined with
+        <code>PRAGMA busy_timeout = 5000</code>, concurrent writers queue politely instead of throwing instant deadlocks.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. <code>PRAGMA synchronous = NORMAL</code> &amp; WAL Checkpointing</h2>
+      <p>
+        In Rollback Journal mode, dropping <code>synchronous</code> from <code>FULL</code> to <code>NORMAL</code> risks database corruption on power loss.
+        <strong>In WAL mode, <code>PRAGMA synchronous = NORMAL</code> is completely crash-safe against database corruption!</strong>
+        SQLite skips calling <code>fsync()</code> on every individual commit and instead syncs only when checkpointing the <code>-wal</code> file back into <code>app.db</code>.
+        On an abrupt OS power cut, at most the most recent un-checkpointed transactions could roll back cleanly — the database file itself remains 100% consistent and uncorrupted.
+      </p>
+
+      <h3>How WAL Checkpointing Works (<code>PRAGMA wal_checkpoint(...)</code>)</h3>
+      <p>
+        By default, SQLite triggers an automatic <code>PASSIVE</code> checkpoint whenever <code>app.db-wal</code> reaches
+        <strong>1,000 pages (~4 MB)</strong> (<code>PRAGMA wal_autocheckpoint = 1000</code>). Checkpointing copies committed frames from <code>-wal</code> back into <code>app.db</code>.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Checkpoint Mode</th><th>Behavior &amp; Locking</th><th>When to Use</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>PASSIVE</code></td><td>Copies as many frames as possible without blocking any reader or writer; stops at active reader marks.</td><td>Default auto-checkpoint; safe during live traffic.</td></tr>
+          <tr><td><code>FULL</code></td><td>Waits (up to <code>busy_timeout</code>) for active writers, checkpoints all frames, then waits for older readers to finish.</td><td>Periodic maintenance when you want full WAL flush.</td></tr>
+          <tr><td><code>RESTART</code></td><td>Same as <code>FULL</code>, plus ensures the next writer resets and overwrites the <code>-wal</code> file from frame 1.</td><td>Keeping <code>-wal</code> size bounded without shrinking file on disk.</td></tr>
+          <tr><td><code>TRUNCATE</code></td><td>Same as <code>RESTART</code>, plus truncates <code>app.db-wal</code> to <strong>0 bytes</strong> on disk.</td><td>Maintenance windows, clean shutdown, or reclaiming disk space after massive bulk loads.</td></tr>
+        </tbody>
+      </table>
+      <div class="warn-box">
+        <strong>Watch Out for Checkpoint Starvation</strong>
+        If a forgotten background job or leaked cursor holds a read transaction open for hours, no checkpoint can move past that reader's snapshot mark.
+        Your <code>app.db-wal</code> file will grow to gigabytes and read performance will degrade as the <code>-shm</code> hash table swells!
+        <strong>Keep every read and write transaction short-lived.</strong>
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: WAL Lock &amp; Transaction Flow Simulator</h3>
+        <span class="lab-tag">Concurrency Simulator</span>
+      </div>
+      <p>Simulate two concurrent connections (Conn A &amp; Conn B) executing simultaneously under different journal modes, transaction styles, and <code>busy_timeout</code> settings.</p>
+      <div class="controls">
+        <label>Journal Mode
+          <select id="walJournal">
+            <option value="DELETE">DELETE (Default Rollback Journal)</option>
+            <option value="WAL" selected>WAL (Write-Ahead Logging)</option>
+          </select>
+        </label>
+        <label>Conn A Operation
+          <select id="walConnA">
+            <option value="read">Long SELECT (Read Transaction)</option>
+            <option value="deferred_rw" selected>BEGIN (DEFERRED) -&gt; SELECT -&gt; UPDATE</option>
+            <option value="immediate_rw">BEGIN IMMEDIATE -&gt; SELECT -&gt; UPDATE</option>
+          </select>
+        </label>
+        <label>Conn B Operation (Overlapping)
+          <select id="walConnB">
+            <option value="read">Concurrent SELECT (Read)</option>
+            <option value="deferred_rw" selected>BEGIN (DEFERRED) -&gt; SELECT -&gt; UPDATE</option>
+            <option value="immediate_rw">BEGIN IMMEDIATE -&gt; SELECT -&gt; UPDATE</option>
+          </select>
+        </label>
+        <label>busy_timeout (ms)
+          <input id="walBusy" type="number" min="0" max="30000" step="500" value="5000" style="width:100px;" />
+        </label>
+        <button class="btn" id="runWalSim" type="button">Run Concurrency Trace</button>
+      </div>
+      <div class="output-box" id="walOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="2.%20dynamicTypeAffinityStrictTablesRowidAndGeneratedColumns.html">← Lesson 02: Type Affinity &amp; STRICT</a>
+      <a href="4.%20productionPragmasForeignKeysCacheMmapAndOptimize.html">Lesson 04: Production PRAGMAs →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runWalSimulation() {
+      const jm = document.getElementById("walJournal").value;
+      const a = document.getElementById("walConnA").value;
+      const b = document.getElementById("walConnB").value;
+      const busy = Math.max(0, parseInt(document.getElementById("walBusy").value, 10) || 0);
+
+      let timeline = [];
+      let outcome = "";
+
+      timeline.push("CONFIG: PRAGMA journal_mode = " + jm + "; PRAGMA busy_timeout = " + busy + ";");
+      timeline.push("-------------------------------------------------------------------------");
+
+      if (a === "read" && b === "read") {
+        timeline.push("T1: Conn A acquires SHARED/READ lock.");
+        timeline.push("T2: Conn B acquires SHARED/READ lock simultaneously.");
+        outcome = "SUCCESS: Multiple concurrent readers NEVER block each other in either mode.";
+      } else if ((a === "read" && b !== "read") || (b === "read" && a !== "read")) {
+        if (jm === "WAL") {
+          timeline.push("T1: Reader pins snapshot end-mark in app.db-shm.");
+          timeline.push("T2: Writer appends new frames to app.db-wal concurrently.");
+          timeline.push("T3: Both complete in parallel with ZERO blocking!");
+          outcome = "SUCCESS (WAL SUPERPOWER): Readers and writer run concurrently without waiting!";
+        } else {
+          timeline.push("T1: Reader holds SHARED lock on app.db.");
+          timeline.push("T2: Writer needs EXCLUSIVE lock to flush rollback changes into app.db.");
+          if (busy > 0) {
+            timeline.push("T3: Writer pauses inside busy_timeout (" + busy + " ms) waiting for Reader to finish.");
+            outcome = "STALLED THEN COMPLETED (or SQLITE_BUSY if Reader exceeds " + busy + " ms). Switch to WAL!";
+          } else {
+            timeline.push("T3: busy_timeout = 0 -> Writer fails IMMEDIATELY with SQLITE_BUSY!");
+            outcome = "FAILED (SQLITE_BUSY): DELETE mode blocks writers during reads and busy_timeout is 0.";
+          }
+        }
+      } else if (a === "deferred_rw" && b === "deferred_rw") {
+        timeline.push("T1: Conn A runs BEGIN (DEFERRED) + SELECT -> holds READ snapshot.");
+        timeline.push("T2: Conn B runs BEGIN (DEFERRED) + SELECT -> holds READ snapshot.");
+        timeline.push("T3: Conn A runs UPDATE -> acquires WRITE lock.");
+        timeline.push("T4: Conn B runs UPDATE -> tries to upgrade stale READ snapshot to WRITE lock!");
+        timeline.push("T5: SQLite detects unresolvable snapshot upgrade deadlock -> IGNORES busy_timeout (" + busy + " ms)!");
+        outcome = "INSTANT DEADLOCK (SQLITE_BUSY in 0 ms)! FIX: Use BEGIN IMMEDIATE on BOTH write transactions!";
+      } else if (a === "immediate_rw" && b === "immediate_rw") {
+        timeline.push("T1: Conn A runs BEGIN IMMEDIATE -> acquires WRITE lock upfront.");
+        timeline.push("T2: Conn B runs BEGIN IMMEDIATE -> sees WRITE lock held by Conn A.");
+        if (busy > 0) {
+          timeline.push("T3: Conn B waits cleanly using busy_timeout (" + busy + " ms).");
+          timeline.push("T4: Conn A commits in ~2 ms and releases WRITE lock.");
+          timeline.push("T5: Conn B acquires WRITE lock, reads fresh data, updates, and commits cleanly!");
+          outcome = "PRODUCTION-SAFE SUCCESS: Zero deadlocks! Writes serialize politely via busy_timeout.";
+        } else {
+          timeline.push("T3: busy_timeout = 0 -> Conn B immediately returns SQLITE_BUSY.");
+          outcome = "FAILED (SQLITE_BUSY): BEGIN IMMEDIATE is right, but you MUST set PRAGMA busy_timeout = 5000!";
+        }
+      } else {
+        // Mixed deferred + immediate
+        timeline.push("T1: DEFERRED connection starts SELECT (holds READ snapshot).");
+        timeline.push("T2: IMMEDIATE connection acquires WRITE lock and modifies data.");
+        timeline.push("T3: DEFERRED connection attempts UPDATE -> stale snapshot cannot upgrade!");
+        outcome = "INSTANT DEADLOCK (SQLITE_BUSY)! Every writing connection MUST consistently use BEGIN IMMEDIATE.";
+      }
+
+      document.getElementById("walOut").textContent = timeline.join("\n") + "\n\nOUTCOME: " + outcome;
+    }
+
+    document.getElementById("runWalSim").addEventListener("click", runWalSimulation);
+    ["walJournal", "walConnA", "walConnB", "walBusy"].forEach(function (id) {
+      document.getElementById(id).addEventListener("change", runWalSimulation);
+    });
+    runWalSimulation();
+  </script>
+</body>
+</html>

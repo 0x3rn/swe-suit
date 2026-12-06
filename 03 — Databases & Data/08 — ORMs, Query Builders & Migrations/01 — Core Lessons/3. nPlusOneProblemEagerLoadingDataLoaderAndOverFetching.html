@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — The N+1 Problem, Eager Loading, DataLoader &amp; Over-Fetching</title>
+  <link rel="stylesheet" href="orms-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 08 — ORMs, Query Builders &amp; Migrations</span>
+      <span class="topbar-badge">Lesson 03 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="2.%20activeRecordVsDataMapperVsRepositoryPattern.html">← Lesson 02</a>
+      <a href="4.%20typeSafeQueryBuildersDrizzleAndKyselyDeepDive.html">Next: Drizzle &amp; Kysely →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-orms-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 03 · ORM Performance Engineering</span>
+      <h1>The N+1 Problem, Eager Loading, DataLoader &amp; Over-Fetching</h1>
+      <p>
+        The #1 cause of sudden production database collapses in ORM-backed apps is not a missing index — it is an
+        innocent-looking loop firing 101 sequential round-trips per HTTP request. Master diagnosing the
+        <strong>N+1 query catastrophe</strong>, choosing between <code>JOIN</code> and <code>IN (...)</code>
+        eager batching, per-request GraphQL <strong>DataLoader</strong> batching, avoiding <strong>Cartesian
+        product explosions</strong>, and eliminating column over-fetching with lean DTO projections.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Anatomy and Cost of the N+1 Query Problem</h2>
+      <div class="analogy">
+        <strong>Performance Defect:</strong> Fetching 100 parent records in 1 query and lazy-loading each child collection inside a loop executes 101 sequential database round-trips—compounding network latency and saturating connection pools.
+      </div>
+
+      <h3>What an N+1 Bug Looks Like in Production</h3>
+      <pre><code>// BAD: 1 query for 100 orders + 100 hidden queries for each order's customer!
+const orders = await Order.findAll({ limit: 100 }); // Query #1
+for (const order of orders) {
+  const user = await order.getUser();               // Queries #2 .. #101 !!
+  console.log(order.id, user.email);
+}
+// Total SQL round-trips = 1 + 100 = 101 queries for ONE API page!</code></pre>
+
+      <div class="danger-box">
+        <strong>Why Local Dev Hides N+1 Bugs:</strong> With 3 seed rows on <code>localhost</code> (0.1 ms latency), 4 queries take 0.4 ms — totally invisible! In production with 100 rows per page and 1.5 ms cross-AZ latency, 101 sequential queries explode to 150+ ms per request and saturate PostgreSQL CPU under 50 concurrent users.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Eager Loading: <code>JOIN</code> vs <code>IN (...)</code> Batching vs <code>preload</code>/<code>includes</code></h2>
+      <p>
+        There are two fundamental SQL strategies for eager loading relations. Picking the wrong one can trade an N+1 storm for an even worse <strong>Cartesian Product Explosion</strong>!
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Strategy</th>
+            <th>SQL Generated</th>
+            <th>ORM Equivalents</th>
+            <th>Best Used For</th>
+            <th>Danger Zone</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1. <code>LEFT JOIN</code> Eager Load</strong></td>
+            <td>1 query joining parent + child tables</td>
+            <td>SQLAlchemy <code>joinedload</code>, Rails <code>eager_load</code>, EF Core default <code>Include</code></td>
+            <td><strong>Many-to-One</strong> (<code>Order -&gt; User</code>) or <strong>One-to-One</strong> where row count never multiplies.</td>
+            <td>Joining 2+ One-to-Many collections causes a <strong>Cartesian explosion</strong>!</td>
+          </tr>
+          <tr>
+            <td><strong>2. <code>IN (...)</code> / <code>= ANY($1)</code> Batching</strong></td>
+            <td>2 queries: fetch parents, then <code>WHERE parent_id = ANY($1)</code></td>
+            <td>SQLAlchemy <code>selectinload</code>, Rails <code>preload</code> / <code>includes</code>, Prisma default <code>include</code>, EF Core <code>AsSplitQuery()</code></td>
+            <td><strong>One-to-Many</strong> &amp; <strong>Many-to-Many</strong> (<code>User -&gt; Orders</code> + <code>User -&gt; Tags</code>). Zero row duplication!</td>
+            <td>Very large parent pages (e.g., 50,000 IDs) should be paginated or chunked.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>The Cartesian Product Explosion (Multi-JOIN Trap)</h3>
+      <p>
+        Suppose 1 <code>Product</code> has <strong>50 Reviews</strong> and <strong>40 Images</strong>.
+        If you eagerly load both via two <code>LEFT JOIN</code>s in a single query, PostgreSQL must multiply every review by every image:
+        <code>1 &times; 50 &times; 40 = 2,000 duplicate rows</code> transferred over the wire for a single product!
+        Load 100 products on a page and you suddenly transfer <strong>200,000 bloated rows</strong> instead of <code>100 + 5,000 + 4,000 = 9,100</code> clean rows across 3 split <code>IN (...)</code> queries!
+      </p>
+
+      <pre><code>-- GOOD: Split IN / ANY batching (3 tiny queries, ZERO Cartesian multiplication!)
+-- Query 1: 100 rows
+SELECT id, sku, title FROM products ORDER BY id LIMIT 100;
+
+-- Query 2: 5,000 rows (1 index scan)
+SELECT id, product_id, rating, body FROM reviews WHERE product_id = ANY($1::bigint[]);
+
+-- Query 3: 4,000 rows (1 index scan)
+SELECT id, product_id, url FROM product_images WHERE product_id = ANY($1::bigint[]);</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. GraphQL &amp; Resolver Batching with DataLoader</h2>
+      <p>
+        In GraphQL (and modular service layers), each field resolver runs independently: <code>Order.user</code> has no idea it is being called 50 times inside a parent <code>orders</code> list. <strong>DataLoader</strong> solves this by collecting all <code>load(userId)</code> calls made during a single Node.js event-loop tick, deduplicating the keys, and executing ONE batched <code>WHERE id = ANY($1)</code> query.
+      </p>
+
+      <pre><code>import DataLoader from "dataloader";
+
+// CRITICAL: Create a FRESH DataLoader per HTTP request (inside request context)!
+export function createLoaders(db: DbClient) {
+  return {
+    userById: new DataLoader&lt;string, UserDto | null&gt;(async (userIds) =&gt; {
+      const rows = await db
+        .select({ id: users.id, email: users.email, name: users.name })
+        .from(users)
+        .where(inArray(users.id, [...userIds]));
+
+      // Map back in the EXACT order of userIds (DataLoader contract!)
+      const byId = new Map(rows.map((r) =&gt; [r.id, r]));
+      return userIds.map((id) =&gt; byId.get(id) ?? null);
+    }),
+  };
+}</code></pre>
+
+      <div class="danger-box">
+        <strong>Two Classic DataLoader Production Bugs:</strong>
+        (1) <strong>Global Singleton DataLoader:</strong> Sharing one DataLoader across HTTP requests leaks User A's private data to User B AND causes an unbounded memory leak because DataLoader caches every key forever! Always instantiate loaders <em>per request</em>.
+        (2) <strong>Wrong Return Order:</strong> SQL <code>WHERE id IN (...)</code> does NOT guarantee result order! You MUST reorder results via a <code>Map</code> to match the input <code>keys</code> array length and index 1:1.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Stopping Over-Fetching: Explicit DTO Projections</h2>
+      <p>
+        Default ORM queries run <code>SELECT *</code>, pulling massive <code>TEXT</code>/<code>JSONB</code> columns (like <code>raw_webhook_payload</code>, <code>bio_markdown</code>, or <code>password_hash</code>) across the network, blowing PostgreSQL TOAST decompression CPU, disabling <strong>Index-Only Scans</strong>, and risking accidental secret leaks into API responses!
+      </p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Over-Fetching Anti-Pattern (<code>SELECT *</code>)</h4>
+          <pre><code>// Pulls 28 columns including 80 KB JSONB audit_blob
+// + password_hash + breaks covering index scan!
+const users = await prisma.user.findMany({
+  where: { orgId },
+  take: 50,
+});</code></pre>
+        </div>
+        <div class="mini-card">
+          <h4>Lean DTO Projection (Exact Columns Only)</h4>
+          <pre><code>// Pulls 3 indexed columns -&gt; enables Index-Only Scan!
+const users = await prisma.user.findMany({
+  where: { orgId },
+  select: { id: true, email: true, role: true },
+  take: 50,
+});</code></pre>
+        </div>
+      </div>
+
+      <div class="success-box">
+        <strong>How to Catch N+1 Permanently:</strong> Enable strict lazy-load errors in development and tests (e.g., Rails <code>config.active_record.strict_loading_by_default = true</code>, SQLAlchemy <code>lazy="raise"</code>, or query-count assertions in CI tests). Make an accidental N+1 fail the pull request before it ever reaches production!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: N+1 Query Counter &amp; Cartesian Explosion Simulator</h3>
+        <span class="lab-tag">Performance Simulator</span>
+      </div>
+      <p>Simulate loading a page of parent records with two child collections (e.g., Products with Reviews and Images) and compare Naive N+1, Single Multi-JOIN, and Split <code>IN (...)</code> / DataLoader batching.</p>
+      <div class="controls">
+        <label>Parent Page Size (N)
+          <input id="nParents" type="number" min="5" max="500" value="100" />
+        </label>
+        <label>Avg Reviews / Product
+          <input id="nReviews" type="number" min="1" max="100" value="25" />
+        </label>
+        <label>Avg Images / Product
+          <input id="nImages" type="number" min="1" max="50" value="12" />
+        </label>
+        <label>Network RTT (ms)
+          <input id="nRtt" type="number" min="0.2" max="20" step="0.2" value="1.5" />
+        </label>
+        <button class="btn" id="runN1Btn" type="button">Simulate Strategies</button>
+      </div>
+      <div class="output-box" id="n1Output"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="2.%20activeRecordVsDataMapperVsRepositoryPattern.html">← Lesson 02: Active Record vs Data Mapper</a>
+      <a href="4.%20typeSafeQueryBuildersDrizzleAndKyselyDeepDive.html">Lesson 04: Drizzle ORM &amp; Kysely Deep Dive →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runN1Sim() {
+      var n = Math.max(1, parseInt(document.getElementById("nParents").value, 10) || 100);
+      var r = Math.max(1, parseInt(document.getElementById("nReviews").value, 10) || 25);
+      var im = Math.max(1, parseInt(document.getElementById("nImages").value, 10) || 12);
+      var rtt = Math.max(0.1, parseFloat(document.getElementById("nRtt").value) || 1.5);
+
+      var n1Queries = 1 + (2 * n);
+      var n1NetMs = (n1Queries * rtt).toFixed(1);
+      var n1Rows = n + (n * r) + (n * im);
+
+      var joinQueries = 1;
+      var joinNetMs = (joinQueries * rtt).toFixed(1);
+      var joinRows = n * r * im;
+
+      var splitQueries = 3;
+      var splitNetMs = (splitQueries * rtt).toFixed(1);
+      var splitRows = n + (n * r) + (n * im);
+
+      var blowupRatio = (joinRows / splitRows).toFixed(1);
+
+      var lines = [
+        "SCENARIO: " + n + " products, " + r + " reviews/product, " + im + " images/product (" + rtt + " ms DB RTT)",
+        "==========================================================================",
+        "1) NAIVE LAZY LOADING (N+1 CATASTROPHE)",
+        "   SQL Round-Trips : " + n1Queries + " queries (1 + " + n + " reviews + " + n + " images)",
+        "   Wire Rows       : " + n1Rows.toLocaleString() + " rows",
+        "   Pure Network RTT: " + n1NetMs + " ms (serial latency kills tail p99!)",
+        "   VERDICT         : FAIL - Saturates connection pool & destroys latency.",
+        "",
+        "2) SINGLE MULTI-LEFT JOIN EAGER LOAD (CARTESIAN EXPLOSION)",
+        "   SQL Round-Trips : " + joinQueries + " query",
+        "   Wire Rows       : " + joinRows.toLocaleString() + " DUPLICATED rows (" + blowupRatio + "x data bloat!)",
+        "   Pure Network RTT: " + joinNetMs + " ms (but massive RAM/JSON deserialization spike!)",
+        "   VERDICT         : DANGER - " + (joinRows > 10000 ? "SEVERE Cartesian product blowup!" : "Risky as child cardinality grows."),
+        "",
+        "3) SPLIT IN (...) / ANY($1) BATCHING OR PER-REQUEST DATALOADER",
+        "   SQL Round-Trips : " + splitQueries + " queries (1 products + 1 reviews + 1 images)",
+        "   Wire Rows       : " + splitRows.toLocaleString() + " clean rows (ZERO duplication!)",
+        "   Pure Network RTT: " + splitNetMs + " ms",
+        "   VERDICT         : OPTIMAL - Predictable O(1) queries & minimal wire bytes."
+      ];
+      document.getElementById("n1Output").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runN1Btn").addEventListener("click", runN1Sim);
+    document.getElementById("nParents").addEventListener("input", runN1Sim);
+    document.getElementById("nReviews").addEventListener("input", runN1Sim);
+    document.getElementById("nImages").addEventListener("input", runN1Sim);
+    document.getElementById("nRtt").addEventListener("input", runN1Sim);
+    runN1Sim();
+  </script>
+</body>
+</html>

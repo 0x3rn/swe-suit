@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Local Emulator Suite, Automated Rules Testing, Backups &amp; Monitoring</title>
+  <link rel="stylesheet" href="firestore-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 11 — Firebase &amp; Cloud Firestore</span>
+      <span class="topbar-badge">Lesson 08 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="7.%20cloudFunctionsV2TriggersFirebaseAuthStorageAndDataConnect.html">← Lesson 07</a>
+      <a href="../index.html">Hub</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-firestore-challenges.html">Next: Practice Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Production Engineering, CI Testing &amp; Disaster Recovery</span>
+      <h1>Local Emulator Suite, Automated Rules Testing, PITR Backups &amp; Monitoring</h1>
+      <p>
+        Shipping untested Security Rules to production is like deploying a firewall blindfolded. Production Firebase
+        teams run 100% local tests against the <strong>Firebase Local Emulator Suite</strong>, gate every PR on
+        automated <strong><code>@firebase/rules-unit-testing</code></strong> suites, protect data with
+        <strong>Point-in-Time Recovery (PITR)</strong> &amp; scheduled backups, and diagnose latency via
+        <strong>Query Explain</strong> and <strong>Cloud Audit Logs</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Firebase Local Emulator Suite (Zero Cost, Sub-Second CI)</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Pilots never test emergency engine shutdowns on a plane full of passengers. The <strong>Firebase Local Emulator
+        Suite</strong> boots faithful local copies of Auth, Cloud Firestore, Cloud Functions, Cloud Storage, Pub/Sub,
+        Hosting, and Data Connect right on your laptop or GitHub Actions runner — running Security Rules identically to
+        production with <strong>zero cloud latency, zero billing, and deterministic seed data</strong>!
+      </div>
+
+      <h3><code>firebase.json</code> Emulator Configuration &amp; Client Wiring</h3>
+      <pre><code>// firebase.json
+{
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "emulators": {
+    "auth":      { "port": 9099 },
+    "functions": { "port": 5001 },
+    "firestore": { "port": 8080 },
+    "storage":   { "port": 9199 },
+    "ui":        { "enabled": true, "port": 4000 },
+    "singleProjectMode": true
+  }
+}
+
+// Start locally with seed import &amp; auto-export on exit:
+// npx firebase emulators:start --import=./emulator-seed --export-on-exit=./emulator-seed
+
+// Run automated CI test suite inside ephemeral emulators (exits cleanly with test exit code!):
+// npx firebase emulators:exec --only firestore "npm test"</code></pre>
+
+      <pre><code>// Connecting Web SDK to local emulators ONLY in local dev
+import { connectFirestoreEmulator } from "firebase/firestore";
+import { connectAuthEmulator } from "firebase/auth";
+
+if (import.meta.env.DEV) {
+  connectFirestoreEmulator(db, "127.0.0.1", 8080);
+  connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Automated Security Rules Unit Testing (<code>@firebase/rules-unit-testing</code>)</h2>
+      <p>
+        Every Security Rule MUST have both <strong>positive tests</strong> (<code>assertSucceeds</code>) and
+        <strong>negative attack tests</strong> (<code>assertFails</code>) — especially horizontal privilege escalation
+        (User B editing User A's doc) and vertical privilege escalation (User A injecting <code>role: "admin"</code>).
+      </p>
+
+      <pre><code>import { readFileSync } from "node:fs";
+import { describe, before, after, beforeEach, it } from "node:test";
+import {
+  initializeTestEnvironment,
+  assertSucceeds,
+  assertFails
+} from "@firebase/rules-unit-testing";
+import { doc, getDoc, setDoc, updateDoc, serverTimestamp } from "firebase/firestore";
+
+let testEnv;
+
+before(async () =&gt; {
+  testEnv = await initializeTestEnvironment({
+    projectId: "demo-firestore-ci", // "demo-" prefix guarantees zero accidental prod calls!
+    firestore: {
+      rules: readFileSync("firestore.rules", "utf8"),
+      host: "127.0.0.1",
+      port: 8080
+    }
+  });
+});
+
+beforeEach(async () =&gt; {
+  await testEnv.clearFirestore();
+  // Seed initial fixture bypassing rules cleanly
+  await testEnv.withSecurityRulesDisabled(async (ctx) =&gt; {
+    await setDoc(doc(ctx.firestore(), "users/alice"), {
+      displayName: "Alice",
+      role: "member"
+    });
+  });
+});
+
+after(async () =&gt; {
+  await testEnv.cleanup();
+});
+
+describe("Users Security Rules", () =&gt; {
+  it("allows Alice to update her own displayName", async () =&gt; {
+    const aliceDb = testEnv.authenticatedContext("alice", { role: "member" }).firestore();
+    await assertSucceeds(updateDoc(doc(aliceDb, "users/alice"), { displayName: "Alice K." }));
+  });
+
+  it("blocks Alice from escalating her own role to admin", async () =&gt; {
+    const aliceDb = testEnv.authenticatedContext("alice", { role: "member" }).firestore();
+    await assertFails(updateDoc(doc(aliceDb, "users/alice"), { role: "admin" }));
+  });
+
+  it("blocks Bob from reading or updating Alice's profile", async () =&gt; {
+    const bobDb = testEnv.authenticatedContext("bob", { role: "member" }).firestore();
+    await assertFails(getDoc(doc(bobDb, "users/alice")));
+    await assertFails(updateDoc(doc(bobDb, "users/alice"), { displayName: "Pwned" }));
+  });
+
+  it("allows Admin Custom Claim to inspect Alice's profile", async () =&gt; {
+    const adminDb = testEnv.authenticatedContext("ops_1", { role: "admin" }).firestore();
+    await assertSucceeds(getDoc(doc(adminDb, "users/alice")));
+  });
+});</code></pre>
+      <div class="success-box">
+        <strong>Use the <code>demo-</code> Project ID Prefix in Tests</strong> The Firebase Emulator Suite treats any
+        project ID starting with <code>demo-</code> as strictly local-only, making it physically impossible for a
+        misconfigured CI run to touch your real Google Cloud staging or production database!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Disaster Recovery: Point-in-Time Recovery (PITR) &amp; Scheduled Backups</h2>
+      <p>
+        Multi-region Spanner replication protects against Google data-center outages — it does <strong>NOT</strong>
+        protect against a buggy migration script accidentally deleting 50,000 customer records! You need two layers
+        of recovery:
+      </p>
+      <table>
+        <thead>
+          <tr><th>Recovery Mechanism</th><th>Granularity &amp; Retention</th><th>When to Use It</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Point-in-Time Recovery (PITR)</strong></td>
+            <td><strong>1-minute granularity</strong> for up to <strong>7 days</strong> (continuous snapshots)</td>
+            <td>Fast surgical recovery after an accidental bulk delete or corrupt deployment! Read historical data at an exact past timestamp (<code>readTime</code>) without taking the live DB offline.</td>
+          </tr>
+          <tr>
+            <td><strong>Managed Backup Schedules</strong></td>
+            <td>Daily or weekly snapshots retained up to <strong>14 weeks</strong></td>
+            <td>Compliance retention &amp; full database restore into a new named Firestore database (<code>gcloud firestore databases restore</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>GCS Export (<code>gcloud firestore export</code>)</strong></td>
+            <td>Indefinite retention in Cloud Storage (with bucket lifecycle &amp; BigQuery load support)</td>
+            <td>Long-term archival, loading Firestore snapshots into <strong>BigQuery</strong> for analytics, or copying sanitized prod subsets into staging.</td>
+          </tr>
+        </tbody>
+      </table>
+      <pre><code># 1) Enable Point-in-Time Recovery (PITR) on default database
+gcloud firestore databases update --database="(default)" --enable-pitr
+
+# 2) Create a daily managed backup schedule retained for 4 weeks
+gcloud firestore backups schedules create \
+  --database="(default)" \
+  --recurrence=daily \
+  --retention=4w
+
+# 3) On-demand export of specific collections to Google Cloud Storage
+gcloud firestore export gs://my-prod-backups/2026-12-06 \
+  --collection-ids="users,orders"</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Production Observability: Cloud Monitoring, Query Explain &amp; Audit Logs</h2>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Cloud Monitoring Alerts</h4>
+          <p>Create budget &amp; metric alerts on <code>document/read_count</code>, <code>document/write_count</code>, <code>rules/evaluation_count</code> (watch for sudden <code>DENY</code> spikes indicating broken deploys or attacks!), and <code>network/active_connections</code>.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Query Explain (<code>explain()</code>)</h4>
+          <p>Run <code>await query.explain({ analyze: true })</code> in Admin SDK / gcloud to inspect exact <code>indexesUsed</code>, <code>indexEntriesScanned</code>, <code>documentsReturned</code>, and execution latency — proving whether a multi-field inequality scans 100k index entries to return 5 docs!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Cloud Audit Logs</h4>
+          <p>Admin Activity logs (schema/index/rules deploys, exports) are enabled by default. Enable Data Access logs (<code>DATA_READ</code> / <code>DATA_WRITE</code>) selectively for HIPAA/SOC2 compliance (watch Cloud Logging ingestion costs on high-traffic DBs!).</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Security Rules Test Case Builder</h3>
+        <span class="lab-tag">CI Test Generator</span>
+      </div>
+      <p>Pick a security invariant to generate a ready-to-paste <code>@firebase/rules-unit-testing</code> test case (with both positive and adversarial negative assertions).</p>
+      <div class="controls">
+        <label>Collection Path
+          <input id="tcCol" type="text" value="invoices" />
+        </label>
+        <label>Security Invariant to Verify
+          <select id="tcType">
+            <option value="ownership" selected>Owner-only read/write (block horizontal IDOR)</option>
+            <option value="immutable">Prevent client from mutating immutable/admin field (role/status)</option>
+            <option value="unauth_deny">Block unauthenticated access completely</option>
+            <option value="limit_cap">Enforce max query limit (&lt;= 50) to stop scraping</option>
+          </select>
+        </label>
+        <button class="btn" id="buildTcBtn" type="button">Generate Unit Test</button>
+      </div>
+      <div class="output-box" id="tcOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20cloudFunctionsV2TriggersFirebaseAuthStorageAndDataConnect.html">← Lesson 07: Cloud Functions v2 &amp; Data Connect</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-firestore-challenges.html">Launch Practice Arcade →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var colEl = document.getElementById("tcCol");
+      var typeEl = document.getElementById("tcType");
+      var out = document.getElementById("tcOut");
+
+      function buildTest() {
+        var col = (colEl.value || "invoices").replace(/[^a-zA-Z0-9_-]/g, "") || "invoices";
+        var t = typeEl.value;
+        var code = "";
+
+        if (t === "ownership") {
+          code = [
+            'it("enforces strict ownership on /' + col + '/{docId}", async () => {',
+            '  await testEnv.withSecurityRulesDisabled(async (ctx) => {',
+            '    await setDoc(doc(ctx.firestore(), "' + col + '/doc_1"), {',
+            '      ownerUid: "alice",',
+            '      title: "Q4 Statement"',
+            '    });',
+            '  });',
+            '',
+            '  const aliceDb = testEnv.authenticatedContext("alice").firestore();',
+            '  const bobDb   = testEnv.authenticatedContext("bob").firestore();',
+            '',
+            '  // Positive: Owner succeeds',
+            '  await assertSucceeds(getDoc(doc(aliceDb, "' + col + '/doc_1")));',
+            '  // Adversarial: Horizontal privilege escalation fails',
+            '  await assertFails(getDoc(doc(bobDb, "' + col + '/doc_1")));',
+            '  await assertFails(updateDoc(doc(bobDb, "' + col + '/doc_1"), { title: "Tampered" }));',
+            '});'
+          ].join("\n");
+        } else if (t === "immutable") {
+          code = [
+            'it("blocks owner from mutating protected status/ownerUid on /' + col + '/{docId}", async () => {',
+            '  await testEnv.withSecurityRulesDisabled(async (ctx) => {',
+            '    await setDoc(doc(ctx.firestore(), "' + col + '/doc_1"), {',
+            '      ownerUid: "alice",',
+            '      note: "Initial",',
+            '      status: "pending"',
+            '    });',
+            '  });',
+            '',
+            '  const aliceDb = testEnv.authenticatedContext("alice").firestore();',
+            '',
+            '  // Positive: Allowed field update succeeds',
+            '  await assertSucceeds(updateDoc(doc(aliceDb, "' + col + '/doc_1"), { note: "Updated note" }));',
+            '  // Adversarial: Protected fields rejected by affectedKeys().hasOnly([...])',
+            '  await assertFails(updateDoc(doc(aliceDb, "' + col + '/doc_1"), { status: "paid" }));',
+            '  await assertFails(updateDoc(doc(aliceDb, "' + col + '/doc_1"), { ownerUid: "bob" }));',
+            '});'
+          ].join("\n");
+        } else if (t === "unauth_deny") {
+          code = [
+            'it("rejects all unauthenticated reads and writes on /' + col + '", async () => {',
+            '  const anonDb = testEnv.unauthenticatedContext().firestore();',
+            '',
+            '  await assertFails(getDoc(doc(anonDb, "' + col + '/doc_1")));',
+            '  await assertFails(getDocs(query(collection(anonDb, "' + col + '"), limit(10))));',
+            '  await assertFails(setDoc(doc(anonDb, "' + col + '/doc_new"), { title: "Spam" }));',
+            '});'
+          ].join("\n");
+        } else {
+          code = [
+            'it("enforces request.query.limit <= 50 on /' + col + '", async () => {',
+            '  const aliceDb = testEnv.authenticatedContext("alice").firestore();',
+            '  const baseCol = collection(aliceDb, "' + col + '");',
+            '',
+            '  // Positive: Bounded query within limit succeeds',
+            '  await assertSucceeds(getDocs(query(baseCol, where("ownerUid", "==", "alice"), limit(50))));',
+            '  // Adversarial: Excessive limit or unbounded scrape denied!',
+            '  await assertFails(getDocs(query(baseCol, where("ownerUid", "==", "alice"), limit(500))));',
+            '  await assertFails(getDocs(query(baseCol, where("ownerUid", "==", "alice"))));',
+            '});'
+          ].join("\n");
+        }
+
+        out.textContent = code;
+      }
+
+      document.getElementById("buildTcBtn").addEventListener("click", buildTest);
+      buildTest();
+    })();
+  </script>
+</body>
+</html>

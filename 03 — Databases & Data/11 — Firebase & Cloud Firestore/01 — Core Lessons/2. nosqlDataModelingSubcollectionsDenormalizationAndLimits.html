@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 02 — NoSQL Data Modeling, Subcollections, Denormalization &amp; Hard Limits</title>
+  <link rel="stylesheet" href="firestore-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 11 — Firebase &amp; Cloud Firestore</span>
+      <span class="topbar-badge">Lesson 02 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="1.%20cloudFirestoreArchitectureHierarchyConsistencyAndOfflineSync.html">← Lesson 01</a>
+      <a href="../index.html">Hub</a>
+      <a href="3.%20queryingCompositeIndexesCollectionGroupsCursorsAndAggregations.html">Next: Querying &amp; Indexes →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 02 · Designing Around Firestore Physics</span>
+      <h1>NoSQL Data Modeling, Subcollections, Denormalization &amp; Hard Limits</h1>
+      <p>
+        In SQL you design tables around normalized entities and write JOINs later. In Cloud Firestore there are
+        <strong>no server-side JOINs</strong>, documents cap at <strong>1 MiB</strong>, and a single hot document
+        chokes past <strong>~1 sustained write/second</strong>. Great Firestore engineers design schemas directly
+        around <strong>UI read screens, security boundaries, and physical limits</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. The Non-Negotiable Firestore Hard Limits</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Think of every Firestore document as a sealed shipping crate with strict customs rules: it cannot weigh more
+        than <strong>1 MiB</strong>, it cannot hold more than <strong>20,000 labeled compartments</strong> (fields),
+        and only <strong>one forklift per second</strong> can safely rewrite that exact crate continuously without
+        traffic jams (transaction contention). Whenever an array inside a crate could grow forever (like comments,
+        followers, or audit logs), it MUST graduate into its own <strong>Subcollection</strong> or
+        <strong>Root Collection</strong>!
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>Limit</th><th>Exact Value</th><th>What Breaks If You Ignore It</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Max Document Size</strong></td><td><strong>1 MiB</strong> (1,048,576 bytes)</td><td>Writes fail with <code>INVALID_ARGUMENT</code>. Embedding unbounded comments, messages, or base64 images inside one doc will blow up in production!</td></tr>
+          <tr><td><strong>Max Fields per Document</strong></td><td><strong>20,000</strong> fields (including nested map keys)</td><td>Storing user-ID-keyed maps like <code>likes: { uid1: true, uid2: true, ... }</code> silently fails once a viral post exceeds 20,000 likes (or 1 MiB).</td></tr>
+          <tr><td><strong>Sustained Writes / Single Doc</strong></td><td><strong>~1 write/second</strong> (soft contention limit)</td><td>Updating a global <code>stats/homepage</code> counter or shared room doc 50 times/sec triggers <code>ABORTED</code> contention errors and massive tail latency. Fix with <strong>Sharded Counters</strong> (Lesson 04)!</td></tr>
+          <tr><td><strong>Max Index Entries / Document</strong></td><td><strong>40,000</strong> index entries</td><td>Arrays and maps automatically create single-field index entries. Large arrays + composite indexes can hit 40,000 entries and reject writes — use <strong>index exemptions</strong> on blobs/large maps.</td></tr>
+          <tr><td><strong>Subcollection Nesting Depth</strong></td><td><strong>100</strong> levels</td><td>Rarely hit in practice; keep paths 2–6 segments deep for clean Security Rules and readability.</td></tr>
+          <tr><td><strong>Max Writes per Batch / Tx</strong></td><td><strong>500</strong> writes (batch) / <strong>10 MiB</strong> total payload</td><td>Fan-out updates touching &gt;500 denormalized docs must be chunked into multiple batches or processed via Cloud Tasks / Pub/Sub.</td></tr>
+        </tbody>
+      </table>
+      <div class="danger-box">
+        <strong>Never Use Monotonically Increasing Document IDs Under Heavy Write Load:</strong>
+        Writing thousands of documents/sec with sequential IDs like <code>order_000001</code>, <code>order_000002</code>
+        or timestamp prefixes like <code>2026-12-06T12:00:01Z</code> concentrates all writes onto the <strong>exact same
+        Spanner tablet split</strong> (hotspot!), throttling your throughput. Always use Firestore's random auto-IDs
+        (<code>addDoc()</code> / <code>doc(collectionRef)</code>) or UUIDv4 for high-write collections!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Shallow Queries &amp; The Three Relationship Patterns</h2>
+      <p>
+        A foundational rule of Cloud Firestore is that <strong>queries are always shallow</strong>: fetching
+        <code>posts/post_7</code> downloads ONLY the fields on <code>post_7</code> — it <em>never</em> downloads
+        documents inside <code>posts/post_7/comments</code>. This lets you attach massive subcollections to lightweight
+        parent documents without slowing down parent list views!
+      </p>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>1. Embed (Maps / Small Bounded Arrays)</h4>
+          <p><strong>Use when:</strong> Strict 1:1 or tiny bounded 1:few (&lt;50 items) always displayed with the parent, e.g., shipping address, 5 product tags, author snippet (<code>{ uid, name, avatarUrl }</code>).</p>
+        </div>
+        <div class="mini-card">
+          <h4>2. Subcollection (<code>parent/{id}/child</code>)</h4>
+          <p><strong>Use when:</strong> Unbounded 1:many naturally scoped to one parent, e.g., <code>chats/{chatId}/messages</code>, <code>posts/{postId}/comments</code>. Easy ownership Security Rules and isolated pagination.</p>
+        </div>
+        <div class="mini-card">
+          <h4>3. Root Collection + Foreign ID</h4>
+          <p><strong>Use when:</strong> Many-to-many relationships or entities queried globally across parents, e.g., <code>orders</code> with <code>customerId</code> &amp; <code>merchantId</code>, or <code>memberships/{orgId}_{uid}</code>.</p>
+        </div>
+      </div>
+
+      <h3>Real-World Schema Blueprint: Multi-Tenant SaaS Workspace</h3>
+      <pre><code>// 1) Root collection for user profiles (1 doc per user)
+users/{uid} -> {
+  displayName: "Maya Lin",
+  avatarUrl: "https://cdn.example.com/u/maya.webp",
+  updatedAt: Timestamp
+}
+
+// 2) Root collection for organizations
+orgs/{orgId} -> {
+  name: "Acme Robotics",
+  plan: "pro",
+  memberCount: 14
+}
+
+// 3) Subcollection for org-scoped projects (shallow read of orgs/{orgId} stays tiny!)
+orgs/{orgId}/projects/{projectId} -> {
+  title: "Rover Firmware v3",
+  status: "active",
+  // Embedded denormalized snippet -> zero extra reads to render project cards!
+  lead: { uid: "u_42", displayName: "Maya Lin", avatarUrl: "..." },
+  updatedAt: Timestamp
+}
+
+// 4) Subcollection with deterministic composite ID for O(1) RBAC Security Rules lookups!
+orgs/{orgId}/members/{uid} -> {
+  role: "admin",
+  joinedAt: Timestamp
+}</code></pre>
+      <div class="success-box">
+        <strong>Deterministic Document IDs for O(1) Checks:</strong> Naming a membership document
+        <code>orgs/{orgId}/members/{uid}</code> (or <code>likes/{postId}_{uid}</code>) lets both your client app AND
+        Security Rules verify membership/uniqueness in a single <code>exists()</code> check — guaranteeing uniqueness
+        without needing SQL <code>UNIQUE</code> constraints!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Denormalization &amp; Fan-Out on Write</h2>
+      <p>
+        In NoSQL, <strong>reads vastly outnumber writes</strong> (often 100:1 or 1,000:1). Instead of fetching 25 posts
+        and then firing 25 separate <code>getDoc(users/{authorId})</code> calls (an N+1 read explosion!), you
+        <strong>denormalize</strong> lightweight display fields (<code>authorName</code>, <code>authorAvatar</code>)
+        directly onto each post document.
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>What to Denormalize</h4>
+          <p>Rarely changing, read-heavy snippets: author display name, avatar URL, product title, category slug, summary counters. Keep copies tiny and clearly scoped.</p>
+        </div>
+        <div class="mini-card">
+          <h4>How to Keep Copies Consistent</h4>
+          <p>Run an idempotent <strong>Cloud Functions v2 trigger</strong> (<code>onDocumentUpdated("users/{uid}")</code>) that queries affected documents in chunks of 400–500 writes using <code>writeBatch</code> when a user changes their name!</p>
+        </div>
+      </div>
+
+      <pre><code>// Chunked Fan-Out Helper (Respects the 500-op WriteBatch hard limit!)
+import { getFirestore } from "firebase-admin/firestore";
+
+export async function fanOutAuthorName(uid, newDisplayName) {
+  const db = getFirestore();
+  const snap = await db.collection("posts").where("author.uid", "==", uid).get();
+
+  const CHUNK_SIZE = 450; // Safe margin below 500-write batch limit
+  for (let i = 0; i &lt; snap.docs.length; i += CHUNK_SIZE) {
+    const batch = db.batch();
+    const slice = snap.docs.slice(i, i + CHUNK_SIZE);
+    for (const postDoc of slice) {
+      batch.update(postDoc.ref, { "author.displayName": newDisplayName });
+    }
+    await batch.commit();
+  }
+}</code></pre>
+      <div class="warn-box">
+        <strong>Watch Out for Phantom Parent Documents</strong> Writing <code>users/u_1/notes/n_1</code> works even if
+        <code>users/u_1</code> itself has never been created. In the Firebase Console, <code>u_1</code> appears in
+        <em>italics</em> (a non-existent ancestor). Querying the <code>users</code> collection will
+        <strong>NOT</strong> return italicized phantom docs! Also, deleting a parent document in Firestore does
+        <strong>NOT</strong> automatically delete its subcollections — use the Firebase CLI, recursive delete helper
+        (<code>db.recursiveDelete(docRef)</code> in Admin SDK), or the Delete User Data extension.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Document Limit &amp; Fan-Out Evaluator</h3>
+        <span class="lab-tag">Schema Stress Tester</span>
+      </div>
+      <p>Enter your planned schema metrics to detect 1 MiB overflow, 20,000-field traps, hot-document contention, and WriteBatch fan-out chunking requirements.</p>
+      <div class="controls">
+        <label>Embedded Items in Single Doc
+          <input id="embedCount" type="number" min="0" max="50000" value="3500" />
+        </label>
+        <label>Avg Bytes per Embedded Item
+          <input id="itemBytes" type="number" min="16" max="4096" value="320" />
+        </label>
+        <label>Peak Writes/Sec to Same Doc
+          <input id="wpsInput" type="number" min="0" max="500" step="0.5" value="12" />
+        </label>
+        <label>Denormalized Docs to Fan-Out
+          <input id="fanoutDocs" type="number" min="0" max="100000" value="1400" />
+        </label>
+        <button class="btn" id="evalModelBtn" type="button">Run Schema Audit</button>
+      </div>
+      <div class="output-box" id="modelOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="1.%20cloudFirestoreArchitectureHierarchyConsistencyAndOfflineSync.html">← Lesson 01: Architecture &amp; Sync</a>
+      <a href="3.%20queryingCompositeIndexesCollectionGroupsCursorsAndAggregations.html">Next: Lesson 03 — Querying, Indexes &amp; Cursors →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var embedEl = document.getElementById("embedCount");
+      var bytesEl = document.getElementById("itemBytes");
+      var wpsEl = document.getElementById("wpsInput");
+      var fanoutEl = document.getElementById("fanoutDocs");
+      var out = document.getElementById("modelOut");
+
+      function audit() {
+        var count = Math.max(0, Number(embedEl.value) || 0);
+        var bytesPer = Math.max(1, Number(bytesEl.value) || 1);
+        var wps = Math.max(0, Number(wpsEl.value) || 0);
+        var fanout = Math.max(0, Number(fanoutEl.value) || 0);
+
+        var overheadBytes = 256; // doc name + metadata overhead
+        var totalBytes = overheadBytes + count * bytesPer;
+        var totalKiB = (totalBytes / 1024).toFixed(1);
+        var pctMiB = ((totalBytes / 1048576) * 100).toFixed(1);
+        var estFields = count * 4 + 8; // assuming ~4 keys per embedded object
+        var batchesNeeded = fanout === 0 ? 0 : Math.ceil(fanout / 450);
+
+        var issues = [];
+        var passes = [];
+
+        if (totalBytes > 1048576) {
+          issues.push("[CRITICAL] Document Size: " + totalKiB + " KiB (" + pctMiB + "% of 1 MiB) — EXCEEDS 1 MiB HARD LIMIT! Move embedded items into a Subcollection immediately.");
+        } else if (totalBytes > 700000) {
+          issues.push("[WARNING] Document Size: " + totalKiB + " KiB (" + pctMiB + "% of 1 MiB) — dangerously close to 1 MiB cap. Extract growing arrays into a Subcollection.");
+        } else {
+          passes.push("[OK] Document Size: " + totalKiB + " KiB (" + pctMiB + "% of 1 MiB limit).");
+        }
+
+        if (estFields > 20000) {
+          issues.push("[CRITICAL] Field Count: ~" + estFields.toLocaleString() + " fields — EXCEEDS 20,000 field limit per document!");
+        } else if (estFields > 10000) {
+          issues.push("[WARNING] Field Count: ~" + estFields.toLocaleString() + " fields — risk of hitting 20k field limit or 40k index entry limit. Add index exemptions or normalize to a Subcollection.");
+        } else {
+          passes.push("[OK] Estimated Fields: ~" + estFields.toLocaleString() + " / 20,000 max.");
+        }
+
+        if (wps > 1) {
+          var recShards = Math.max(10, Math.ceil(wps * 2));
+          issues.push("[CRITICAL] Hot-Document Contention: " + wps + " writes/sec exceeds the ~1 sustained write/sec single-doc guideline! Shard writes across at least " + recShards + " distributed counter shards.");
+        } else {
+          passes.push("[OK] Single-Doc Write Rate: " + wps + " writes/sec (safe within <= 1 sustained write/sec).");
+        }
+
+        if (fanout > 500) {
+          issues.push("[ACTION] Fan-Out Strategy: " + fanout.toLocaleString() + " docs cannot fit in one 500-op WriteBatch. Split into " + batchesNeeded + " chunked batches (450 ops each) inside a background Cloud Function v2 / Cloud Tasks queue.");
+        } else if (fanout > 0) {
+          passes.push("[OK] Fan-Out Strategy: " + fanout + " docs fits inside a single atomic WriteBatch (<= 500 ops).");
+        } else {
+          passes.push("[OK] No fan-out required.");
+        }
+
+        var report = [];
+        report.push("=== FIRESTORE DATA MODEL STRESS REPORT ===");
+        report.push("");
+        if (issues.length > 0) {
+          report.push("FINDINGS TO FIX:");
+          issues.forEach(function (item) { report.push("  " + item); });
+          report.push("");
+        }
+        if (passes.length > 0) {
+          report.push("HEALTHY METRICS:");
+          passes.forEach(function (item) { report.push("  " + item); });
+        }
+        out.textContent = report.join("\n");
+      }
+
+      document.getElementById("evalModelBtn").addEventListener("click", audit);
+      audit();
+    })();
+  </script>
+</body>
+</html>

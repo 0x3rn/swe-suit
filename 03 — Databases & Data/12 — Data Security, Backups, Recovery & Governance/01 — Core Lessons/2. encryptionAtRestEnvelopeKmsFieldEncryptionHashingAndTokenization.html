@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 02 — Encryption at Rest, Envelope KMS, Field Encryption, Hashing &amp; Tokenization</title>
+  <link rel="stylesheet" href="data-security-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 12 — Data Security, Recovery &amp; Governance</span>
+      <span class="topbar-badge">Lesson 02 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="1.%20defenseInDepthNetworkIsolationTlsLeastPrivilegeAndIamAuth.html">← Lesson 01</a>
+      <a href="3.%20preventingBreachesSqlNoSqlInjectionTenantLeaksAndMasking.html">Next: Preventing Breaches →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-data-security-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 02 · Cryptography, Key Management &amp; Sensitive Data Protection</span>
+      <h1>Encryption at Rest, Envelope KMS, Field Encryption, Hashing &amp; Tokenization</h1>
+      <p>
+        Checking the "Encrypt EBS Volume" checkbox does NOT protect you from SQL injection or a rogue DBA.
+        Understanding the exact threat model of each encryption layer — volume/TDE, TLS in transit, application-level
+        Envelope Encryption with KMS, blind indexes, Argon2id password hashing, and tokenization vaults — separates
+        checkbox security from real data protection.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Layered Encryption and Envelope Key Management</h2>
+      <div class="analogy">
+        <strong>Layered Encryption:</strong> Disk/volume encryption protects against physical media theft, but authorized SQL queries read plaintext. Application-level Envelope Encryption wraps unique per-record Data Encryption Keys (DEKs) under Cloud KMS Master Keys (KEKs) so even raw table dumps yield only ciphertext.
+      </div>
+      <table>
+        <thead>
+          <tr><th>Encryption Layer</th><th>Protects Against</th><th>Does NOT Protect Against</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Volume / TDE (At Rest)</strong></td>
+            <td>Stolen physical drives, discarded SSDs, raw block snapshot theft without KMS key access.</td>
+            <td>SQL injection, compromised DB credentials, rogue DBA, or leaked logical <code>pg_dump</code>!</td>
+          </tr>
+          <tr>
+            <td><strong>TLS 1.3 (In Transit)</strong></td>
+            <td>Network sniffing, rogue switches, Wi-Fi/ISP eavesdropping, MITM spoofing (with <code>verify-full</code>).</td>
+            <td>Compromised application server, memory scraping, or unauthorized DB queries.</td>
+          </tr>
+          <tr>
+            <td><strong>Application-Level Field Encryption</strong></td>
+            <td>SQL injection dumps, rogue DBAs, leaked backups/replicas, accidental staging restores.</td>
+            <td>Compromised application runtime that holds valid KMS IAM permissions to decrypt.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Envelope Encryption with KMS (KEK + DEK + AES-256-GCM)</h2>
+      <p>
+        Why not send every database field directly to AWS KMS / GCP Cloud KMS to encrypt? Because KMS APIs have hard
+        payload limits (4 KB), network latency (~5–20 ms), API rate limits, and per-request cost.
+        <strong>Envelope Encryption</strong> solves all four:
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Write Path (Encrypt)</h4>
+          <p>
+            1) Call KMS <code>GenerateDataKey</code> (or reuse a short-lived per-tenant cached DEK) to obtain a plaintext 256-bit <code>DEK</code>
+            plus its KMS-encrypted twin (<code>encrypted_dek</code>).<br>
+            2) Generate a fresh 96-bit random <code>nonce</code> (IV) per encryption call.<br>
+            3) Encrypt the field locally at microsecond speed using <strong>AES-256-GCM</strong> with Associated Authenticated Data (AAD, e.g., <code>tenant_id:row_id:column</code>).<br>
+            4) Store <code>{ key_version, encrypted_dek, nonce, auth_tag, ciphertext }</code> in the DB and wipe plaintext DEK from memory.
+          </p>
+        </div>
+        <div class="mini-card">
+          <h4>Read Path (Decrypt)</h4>
+          <p>
+            1) Fetch the row's <code>encrypted_dek</code>, <code>nonce</code>, <code>auth_tag</code>, and <code>ciphertext</code>.<br>
+            2) Call KMS <code>Decrypt(encrypted_dek)</code> (the KEK NEVER leaves the HSM inside KMS!) to recover the plaintext <code>DEK</code>.<br>
+            3) Recompute the same AAD (<code>tenant_id:row_id:column</code>) and verify the GCM <code>auth_tag</code>.<br>
+            4) If a single bit of ciphertext, nonce, or AAD was tampered with — or if an attacker swapped ciphertext from Row A into Row B — decryption fails immediately!
+          </p>
+        </div>
+      </div>
+      <div class="danger-box">
+        <strong>Cardinal AES-GCM Rule:</strong> NEVER reuse a <code>(DEK, nonce)</code> pair! Reusing a 96-bit GCM nonce with the same key
+        catastrophically leaks XORed plaintexts and allows forging authentication tags. Generate a cryptographically random 12-byte nonce
+        every write (or use <code>XChaCha20-Poly1305</code> with 192-bit nonces) and rotate DEKs before approaching 2<sup>32</sup> encryptions.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Searching Encrypted Columns: Blind Indexes (HMAC-SHA256)</h2>
+      <p>
+        Proper randomized encryption produces different ciphertext every time you encrypt <code>alice@example.com</code> — which is great for
+        semantic security, but breaks <code>WHERE email = ?</code>! To support exact-match lookups without exposing plaintext:
+      </p>
+<pre><code>CREATE TABLE customers (
+  id                UUID PRIMARY KEY,
+  tenant_id         UUID NOT NULL,
+  -- Randomized AES-256-GCM envelope payload (key_id + nonce + tag + ciphertext)
+  email_ciphertext  BYTEA NOT NULL,
+  ssn_ciphertext    BYTEA,
+  encrypted_dek     BYTEA NOT NULL,
+  -- Blind index: keyed HMAC-SHA256(pepper_key, lower(trim(email)))
+  -- Uses a SEPARATE KMS-managed pepper key from the encryption DEK!
+  email_blind_idx   BYTEA NOT NULL,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Fast B-tree lookup on the blind index scoped to tenant
+CREATE UNIQUE INDEX idx_customers_tenant_email_blind
+  ON customers (tenant_id, email_blind_idx);</code></pre>
+      <div class="warn-box">
+        <strong>Blind Index Security Nuances:</strong> Always compute the blind index using a secret keyed <code>HMAC-SHA256</code>
+        (never plain unsalted SHA-256, which is trivially reversed via rainbow tables for low-entropy values like SSNs or phone numbers).
+        For very low-entropy fields (like 9-digit SSNs), truncate the blind index (e.g., first 32 bits) so multiple values collide into the same
+        bucket, then decrypt the small candidate set in application memory to find the exact match!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Passwords vs Secrets: Hashing (Argon2id) vs Tokenization Vaults</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>NEVER Encrypt Passwords — Hash with Argon2id</h4>
+          <p>
+            Passwords do NOT need to be decrypted. Use a memory-hard Password Hashing Function: <strong>Argon2id</strong>
+            (OWASP top pick, e.g., <code>m=19 MiB, t=2, p=1</code> or <code>m=46 MiB, t=1</code>) or <strong>scrypt</strong>,
+            with a unique 128-bit random salt per password. Plain SHA-256 is <em>billions</em> of times too fast on GPUs and must NEVER be used for passwords.
+          </p>
+        </div>
+        <div class="mini-card">
+          <h4>PCI / PII Tokenization Vaults</h4>
+          <p>
+            Instead of encrypting credit card numbers (PAN) inside your primary app database, send them directly from the browser
+            to a PCI-DSS Level 1 vault (Stripe, Adyen, Basis Theory, Skyflow) and store only an opaque, mathematically irreversible
+            surrogate token like <code>pm_1Q9xK2...</code>. If your database is stolen, the tokens have zero value outside the vault!
+          </p>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Data Type</th><th>Correct Primitive</th><th>Wrong Choice &amp; Why</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>User Password</td><td><strong>Argon2id</strong> (or scrypt / bcrypt) + per-user salt</td><td>AES encryption (reversible if key leaks) or SHA-256 (GPU crackable)</td></tr>
+          <tr><td>API Key / Session Token</td><td>High-entropy 256-bit random token stored as <code>SHA-256</code> or <code>HMAC</code> digest</td><td>Storing raw token in plaintext DB column</td></tr>
+          <tr><td>SSN / Tax ID / Health Note</td><td><strong>Envelope AES-256-GCM</strong> (KMS KEK + per-tenant DEK + AAD)</td><td>ECB mode (leaks patterns) or CBC without MAC (padding oracle attacks)</td></tr>
+          <tr><td>Credit Card PAN / CVV</td><td><strong>PSP Tokenization Vault</strong> (never store CVV at all!)</td><td>Rolling your own card table (triggers full PCI-DSS Level 1 audit)</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Envelope Encryption Flow Visualizer</h3>
+        <span class="lab-tag">KMS + AES-256-GCM Simulator</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Step through a real Envelope Encryption write &amp; decrypt cycle using deterministic browser cryptography simulation,
+        and test what happens if an attacker tampers with the ciphertext or swaps a row's AAD tenant binding!
+      </p>
+      <div class="controls">
+        <label>Tenant ID (AAD Binding)
+          <input id="envTenant" type="text" value="tenant_acme_42" />
+        </label>
+        <label>Sensitive Field Plaintext
+          <input id="envPlain" type="text" value="SSN: 123-45-6789" />
+        </label>
+        <label>KMS Master Key (KEK) Version
+          <select id="envKek">
+            <option value="kms/prod-kek-v3" selected>kms/prod-kek-v3 (Active)</option>
+            <option value="kms/prod-kek-v4">kms/prod-kek-v4 (Rotated)</option>
+          </select>
+        </label>
+        <button class="btn" id="btnEncrypt" type="button">1. Run Envelope Encrypt</button>
+        <button class="btn btn-secondary" id="btnDecryptOk" type="button">2. Decrypt (Valid AAD)</button>
+        <button class="btn btn-secondary" id="btnTamper" type="button">3. Simulate Cross-Tenant Row Swap</button>
+      </div>
+      <div class="output-box" id="envOutput"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="1.%20defenseInDepthNetworkIsolationTlsLeastPrivilegeAndIamAuth.html">← Lesson 01: Defense in Depth</a>
+      <a href="3.%20preventingBreachesSqlNoSqlInjectionTenantLeaksAndMasking.html">Next: Lesson 03 — Preventing Breaches, Injection &amp; Masking →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const tenantEl = document.getElementById("envTenant");
+      const plainEl = document.getElementById("envPlain");
+      const kekEl = document.getElementById("envKek");
+      const outEl = document.getElementById("envOutput");
+
+      let lastEnvelope = null;
+
+      function pseudoHex(seed, bytes) {
+        let h = 2166136261;
+        for (let i = 0; i < seed.length; i++) {
+          h ^= seed.charCodeAt(i);
+          h = Math.imul(h, 16777619) >>> 0;
+        }
+        let out = "";
+        for (let b = 0; b < bytes; b++) {
+          h = Math.imul(h ^ (b + 0x9e3779b9), 1664525) + 1013904223 >>> 0;
+          out += ((h >>> 16) & 0xff).toString(16).padStart(2, "0");
+        }
+        return out;
+      }
+
+      function encryptFlow() {
+        const tenant = tenantEl.value.trim() || "tenant_default";
+        const plain = plainEl.value || "";
+        const kek = kekEl.value;
+        const salt = String(Date.now() + Math.floor(Math.random() * 100000));
+        const dekPlain = pseudoHex("dek:" + kek + ":" + salt, 32);
+        const wrappedDek = pseudoHex("wrap:" + kek + ":" + dekPlain, 40);
+        const nonce = pseudoHex("nonce:" + salt, 12);
+        const aad = tenant + ":customers:ssn_ciphertext";
+        const ciphertext = pseudoHex("ct:" + dekPlain + ":" + nonce + ":" + plain, Math.max(16, plain.length));
+        const authTag = pseudoHex("gcm-tag:" + dekPlain + ":" + nonce + ":" + aad + ":" + ciphertext, 16);
+        const blindIdx = pseudoHex("hmac-pepper:" + plain.trim().toLowerCase(), 16);
+
+        lastEnvelope = { tenant, plain, kek, dekPlain, wrappedDek, nonce, aad, ciphertext, authTag, blindIdx };
+
+        outEl.textContent = [
+          "=== ENVELOPE ENCRYPTION WRITE PIPELINE ===",
+          "[Step 1] KMS GenerateDataKey(" + kek + ")",
+          "  -> Plaintext DEK (in RAM only, NEVER stored) : " + dekPlain.slice(0, 24) + "... (256-bit)",
+          "  -> Wrapped encrypted_dek (stored in DB row)  : " + wrappedDek.slice(0, 32) + "...",
+          "",
+          "[Step 2] Local AES-256-GCM Encryption (microsecond latency)",
+          "  -> Fresh 96-bit Nonce (IV) : " + nonce,
+          "  -> Authenticated AAD       : " + aad,
+          "  -> Ciphertext (hex)        : " + ciphertext.slice(0, 48) + "...",
+          "  -> 128-bit GCM Auth Tag    : " + authTag,
+          "",
+          "[Step 3] Blind Index (Separate Pepper Key) + RAM Zeroization",
+          "  -> HMAC Blind Index        : " + blindIdx + " (enables exact-match WHERE lookup)",
+          "  -> Plaintext DEK zeroed from app heap before DB COMMIT."
+        ].join("\n");
+      }
+
+      function decryptFlow(simulateSwap) {
+        if (!lastEnvelope) encryptFlow();
+        const env = lastEnvelope;
+        const attemptedAad = simulateSwap ? "tenant_EVIL_999:customers:ssn_ciphertext" : env.aad;
+        const expectedTag = pseudoHex("gcm-tag:" + env.dekPlain + ":" + env.nonce + ":" + attemptedAad + ":" + env.ciphertext, 16);
+
+        if (expectedTag === env.authTag) {
+          outEl.textContent = [
+            "=== ENVELOPE DECRYPTION READ PIPELINE (SUCCESS) ===",
+            "[Step 1] Fetch wrapped encrypted_dek + nonce + auth_tag + ciphertext from DB.",
+            "[Step 2] Call KMS Decrypt(encrypted_dek) using " + env.kek + " -> recovered DEK in RAM.",
+            "[Step 3] Recompute AAD = " + attemptedAad,
+            "[Step 4] Verify GCM Auth Tag: " + expectedTag + " === " + env.authTag + " [VALID]",
+            "",
+            "DECRYPTED PLAINTEXT: " + env.plain
+          ].join("\n");
+        } else {
+          outEl.textContent = [
+            "=== ENVELOPE DECRYPTION FAILED: AUTHENTICATION TAG MISMATCH ===",
+            "Attack Detected: Ciphertext was copied into another tenant's row (confused deputy / row-swap attack)!",
+            "  Stored AAD Context   : " + env.aad,
+            "  Attempted AAD Context: " + attemptedAad,
+            "  Stored GCM Auth Tag  : " + env.authTag,
+            "  Recomputed Auth Tag  : " + expectedTag,
+            "",
+            "RESULT: AES-256-GCM rejected decryption and returned ZERO plaintext bytes! Audit alert fired."
+          ].join("\n");
+        }
+      }
+
+      document.getElementById("btnEncrypt").addEventListener("click", encryptFlow);
+      document.getElementById("btnDecryptOk").addEventListener("click", function () { decryptFlow(false); });
+      document.getElementById("btnTamper").addEventListener("click", function () { decryptFlow(true); });
+      encryptFlow();
+    })();
+  </script>
+</body>
+</html>

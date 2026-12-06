@@ -1,0 +1,391 @@
+"use client";
+
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+import {
+  BookOpen,
+  CloudCheck,
+  Code2,
+  Compass,
+  HelpCircle,
+  Home,
+  LayoutDashboard,
+  LogIn,
+  LogOut,
+  Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
+  Terminal,
+  X,
+} from "lucide-react";
+import type { PublicUser } from "@/lib/auth/service";
+import { SuiteMark } from "@/components/brand/suite-mark";
+import { GlobalSearch } from "@/components/layout/global-search";
+import { SITE } from "@/config/site";
+import { hydrateProgressFromD1, setRemoteSyncEnabled } from "@/lib/progress";
+
+const SIDEBAR_KEY = "se_suite_sidebar_collapsed";
+const SIDEBAR_EVENT = "se-suite-sidebar-pref";
+
+function subscribeSidebar(onChange: () => void) {
+  window.addEventListener(SIDEBAR_EVENT, onChange);
+  window.addEventListener("storage", onChange);
+  return () => {
+    window.removeEventListener(SIDEBAR_EVENT, onChange);
+    window.removeEventListener("storage", onChange);
+  };
+}
+
+function readSidebarCollapsed() {
+  try {
+    return window.localStorage.getItem(SIDEBAR_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+const LEARN_NAV = [
+  { href: "/dashboard", label: "Overview", icon: LayoutDashboard, match: (p: string) => p === "/dashboard" },
+  {
+    href: "/curriculum",
+    label: "Curriculum",
+    icon: Compass,
+    match: (p: string) => p === "/curriculum" || p.startsWith("/curriculum/"),
+  },
+  {
+    href: "/labs",
+    label: "Code Labs",
+    icon: Code2,
+    match: (p: string) => p === "/labs" || p.startsWith("/labs/"),
+  },
+];
+
+const PRACTICE_NAV = [
+  {
+    href: "/playground",
+    label: "Playground",
+    icon: Terminal,
+    match: (p: string) => p === "/playground" || p.startsWith("/playground/"),
+  },
+  {
+    href: "/practice",
+    label: "Interview Practice",
+    icon: HelpCircle,
+    match: (p: string) => p === "/practice" || p.startsWith("/practice/"),
+  },
+  {
+    href: "/",
+    label: "Home",
+    icon: Home,
+    match: (p: string) => p === "/",
+  },
+];
+
+const MOBILE_TABS = [
+  { href: "/dashboard", label: "Overview", icon: LayoutDashboard, match: (p: string) => p === "/dashboard" },
+  { href: "/curriculum", label: "Curriculum", icon: Compass, match: (p: string) => p.startsWith("/curriculum") },
+  { href: "/playground", label: "Playground", icon: Terminal, match: (p: string) => p.startsWith("/playground") },
+  { href: "/practice", label: "Practice", icon: HelpCircle, match: (p: string) => p.startsWith("/practice") },
+];
+
+export function WorkspaceShell({
+  children,
+  fullWidth = false,
+  initialUser,
+}: {
+  children: ReactNode;
+  fullWidth?: boolean;
+  initialUser?: PublicUser | null;
+}) {
+  const pathname = usePathname() || "/";
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [user, setUser] = useState<{ id: string; name: string; email: string } | null>(initialUser ?? null);
+  const [signingOut, setSigningOut] = useState(false);
+  const collapsed = useSyncExternalStore(subscribeSidebar, readSidebarCollapsed, () => false);
+
+  useEffect(() => {
+    if (initialUser) {
+      setUser(initialUser);
+      setRemoteSyncEnabled(true);
+      void hydrateProgressFromD1(false);
+      return;
+    }
+    let active = true;
+    fetch("/api/auth/me")
+      .then((res) => (res.ok ? (res.json() as Promise<{ user: { id: string; name: string; email: string } | null }>) : { user: null }))
+      .then((data) => {
+        if (!active) return;
+        setUser(data.user);
+        setRemoteSyncEnabled(Boolean(data.user));
+        if (data.user) {
+          void hydrateProgressFromD1(false);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [initialUser]);
+
+  async function handleSignOut() {
+    setSigningOut(true);
+    try {
+      await fetch("/api/auth/sign-out", { method: "POST" });
+    } finally {
+      setRemoteSyncEnabled(false);
+      setUser(null);
+      setSigningOut(false);
+      window.location.href = "/sign-in";
+    }
+  }
+
+  const toggleCollapsed = () => {
+    try {
+      window.localStorage.setItem(SIDEBAR_KEY, collapsed ? "0" : "1");
+    } catch {}
+    window.dispatchEvent(new Event(SIDEBAR_EVENT));
+  };
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setSearchOpen((v) => !v);
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const renderLinks = (
+    heading: string,
+    items: typeof LEARN_NAV,
+    compact: boolean,
+    onNav?: () => void
+  ) => (
+    <div className="space-y-1">
+      {!compact && (
+        <p className="px-2.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--neutral-400)]">
+          {heading}
+        </p>
+      )}
+      <ul className="space-y-0.5 list-none p-0 m-0">
+        {items.map((item) => {
+          const active = item.match(pathname);
+          const Icon = item.icon;
+          return (
+            <li key={item.href}>
+              <Link
+                href={item.href}
+                onClick={onNav}
+                title={compact ? item.label : undefined}
+                aria-current={active ? "page" : undefined}
+                className={`min-h-[38px] px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-sm transition-colors duration-150 ${
+                  compact ? "justify-center" : ""
+                } ${
+                  active
+                    ? "bg-[var(--accent-100)] text-[var(--accent-600)] font-semibold"
+                    : "text-[var(--neutral-700)] font-medium hover:bg-[var(--neutral-100)] hover:text-[var(--neutral-900)]"
+                }`}
+              >
+                <Icon
+                  className={`w-[17px] h-[17px] shrink-0 ${
+                    active ? "text-[var(--accent-600)]" : "text-[var(--neutral-500)]"
+                  }`}
+                />
+                {!compact && <span className="truncate">{item.label}</span>}
+              </Link>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen flex bg-[var(--neutral-50)] text-[var(--neutral-900)]">
+      {/* Desktop collapsible sidebar (Avenpath + Collate) */}
+      <aside
+        className={`hidden lg:flex flex-col shrink-0 border-r border-[var(--neutral-200)] bg-white transition-[width] duration-200 sticky top-0 h-screen ${
+          collapsed ? "w-[68px]" : "w-[244px]"
+        }`}
+      >
+        <div className="h-15 border-b border-[var(--neutral-200)] px-3 flex items-center justify-between gap-2">
+          <Link
+            href="/dashboard"
+            className="inline-flex items-center gap-2 text-base font-semibold text-[var(--neutral-900)] min-w-0"
+            style={{ fontFamily: "var(--font-serif)" }}
+          >
+            <SuiteMark className="w-5 h-5 text-[var(--accent-600)] shrink-0" />
+            {!collapsed && <span className="truncate">{SITE.shortName}</span>}
+          </Link>
+          <button
+            type="button"
+            onClick={toggleCollapsed}
+            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className="p-1.5 rounded-[var(--radius-sm)] text-[var(--neutral-500)] hover:bg-[var(--neutral-100)] hover:text-[var(--neutral-900)]"
+          >
+            {collapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-3 space-y-6">
+          {renderLinks("Learn", LEARN_NAV, collapsed)}
+          {renderLinks("Practice & Sandbox", PRACTICE_NAV, collapsed)}
+        </div>
+
+        {!collapsed && (
+          <div className="p-3 border-t border-[var(--neutral-200)]">
+            {user ? (
+              <div className="rounded-[var(--radius-sm)] bg-[var(--neutral-50)] border border-[var(--neutral-200)] px-3 py-2.5 text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[var(--neutral-900)] truncate">{user.name}</span>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--success-text)] shrink-0">
+                    <CloudCheck className="w-3.5 h-3.5" />
+                    Synced
+                  </span>
+                </div>
+                <p className="text-[var(--neutral-500)] truncate">{user.email}</p>
+                <button
+                  type="button"
+                  disabled={signingOut}
+                  onClick={handleSignOut}
+                  className="w-full min-h-[32px] px-2.5 rounded-[var(--radius-sm)] border border-[var(--neutral-300)] bg-white hover:bg-[var(--neutral-100)] text-[var(--neutral-800)] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>{signingOut ? "Signing out..." : "Sign out"}</span>
+                </button>
+              </div>
+            ) : (
+              <div className="rounded-[var(--radius-sm)] bg-[var(--neutral-50)] border border-[var(--neutral-200)] px-3 py-2.5 text-xs text-[var(--neutral-600)] space-y-2">
+                <div className="flex items-center gap-1.5 font-semibold text-[var(--neutral-800)]">
+                  <BookOpen className="w-3.5 h-3.5 text-[var(--accent-600)]" />
+                  <span>Save progress</span>
+                </div>
+                <p className="leading-relaxed">
+                  Progress saves on this device. Sign in to sync across browsers.
+                </p>
+                <Link
+                  href="/sign-in"
+                  className="w-full min-h-[32px] px-2.5 rounded-[var(--radius-sm)] bg-[var(--accent-600)] hover:bg-[var(--accent-700)] text-white font-semibold inline-flex items-center justify-center gap-1.5"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Sign in or register</span>
+                </Link>
+              </div>
+            )}
+          </div>
+        )}
+      </aside>
+
+      {/* Mobile slide-over drawer */}
+      {mobileOpen && (
+        <div
+          className="fixed inset-0 z-50 lg:hidden flex bg-black/35"
+          onClick={() => setMobileOpen(false)}
+        >
+          <aside
+            className="w-72 max-w-[85vw] bg-white h-full border-r border-[var(--neutral-200)] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="h-15 border-b border-[var(--neutral-200)] px-4 flex items-center justify-between">
+              <span className="font-semibold text-base" style={{ fontFamily: "var(--font-serif)" }}>
+                {SITE.name}
+              </span>
+              <button
+                type="button"
+                onClick={() => setMobileOpen(false)}
+                aria-label="Close navigation"
+                className="p-2 rounded-[var(--radius-sm)] text-[var(--neutral-600)] hover:bg-[var(--neutral-100)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-3 space-y-6 flex-1 overflow-y-auto">
+              {renderLinks("Learn", LEARN_NAV, false, () => setMobileOpen(false))}
+              {renderLinks("Practice & Sandbox", PRACTICE_NAV, false, () => setMobileOpen(false))}
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Main Workspace Column */}
+      <div className="flex-1 flex flex-col min-w-0">
+        <header className="sticky top-0 z-30 h-15 border-b border-[var(--neutral-200)] bg-white px-4 sm:px-6 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <button
+              type="button"
+              onClick={() => setMobileOpen(true)}
+              aria-label="Open menu"
+              className="lg:hidden min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-[var(--radius-sm)] text-[var(--neutral-700)] hover:bg-[var(--neutral-100)]"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              className="min-h-[38px] px-3 rounded-[var(--radius-sm)] border border-[var(--neutral-200)] bg-[var(--neutral-50)] hover:bg-[var(--neutral-100)] text-sm text-[var(--neutral-600)] inline-flex items-center gap-2.5 transition-colors w-full sm:w-80 justify-between min-w-0"
+            >
+              <span className="inline-flex items-center gap-2 truncate">
+                <Search className="w-4 h-4 text-[var(--neutral-500)] shrink-0" />
+                <span className="truncate">Search lessons, tracks, or labs</span>
+              </span>
+              <kbd className="hidden sm:inline-block text-[11px] font-mono px-1.5 py-0.5 rounded border border-[var(--neutral-300)] bg-white text-[var(--neutral-500)] shrink-0">
+                Ctrl K
+              </kbd>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <Link
+              href="/playground"
+              className="min-h-[36px] px-3 inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-white bg-[var(--accent-600)] hover:bg-[var(--accent-700)] rounded-[var(--radius-sm)] transition-colors"
+            >
+              <Terminal className="w-4 h-4" />
+              <span className="hidden sm:inline">Open Playground</span>
+              <span className="sm:hidden">Sandbox</span>
+            </Link>
+          </div>
+        </header>
+
+        <main
+          className={`flex-1 page-enter ${
+            fullWidth
+              ? "w-full pb-20 lg:pb-0"
+              : "mx-auto w-full max-w-[1280px] px-4 sm:px-6 lg:px-8 py-6 sm:py-8 pb-24 lg:pb-10"
+          }`}
+        >
+          {children}
+        </main>
+      </div>
+
+      {/* Responsive mobile bottom bar (Avenpath pattern) */}
+      <nav
+        aria-label="Mobile quick navigation"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-[var(--neutral-200)] bg-white px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] flex items-center justify-around"
+      >
+        {MOBILE_TABS.map((item) => {
+          const active = item.match(pathname);
+          const Icon = item.icon;
+          return (
+            <Link
+              key={item.href}
+              href={item.href}
+              className={`flex flex-col items-center gap-0.5 px-3 py-1 rounded-[var(--radius-sm)] text-[11px] font-medium ${
+                active ? "text-[var(--accent-600)] font-semibold" : "text-[var(--neutral-500)]"
+              }`}
+            >
+              <Icon className="w-5 h-5" />
+              <span>{item.label}</span>
+            </Link>
+          );
+        })}
+      </nav>
+
+      <GlobalSearch open={searchOpen} onClose={() => setSearchOpen(false)} />
+    </div>
+  );
+}

@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — Production PRAGMAs: Foreign Keys, Cache, mmap &amp; PRAGMA optimize</title>
+  <link rel="stylesheet" href="sqlite-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 04 — SQLite Production Hub</span>
+      <span class="topbar-badge">Lesson 04 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="3.%20concurrencyWalModeBusyTimeoutAndSingleWriterDesign.html">← Lesson 03</a>
+      <a href="../index.html">Hub</a>
+      <a href="5.%20json1Fts5FullTextSearchRTreeAndVirtualTables.html">Next: JSON1, FTS5 &amp; R-Tree →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · Hardening Every SQLite Connection</span>
+      <h1>The Production SQLite <code>PRAGMA</code> Checklist</h1>
+      <p>
+        SQLite ships with ultra-conservative defaults dating back to 2000 for 100% backwards compatibility:
+        <strong>foreign keys are OFF</strong>, journal mode is <strong>DELETE</strong>, busy timeout is <strong>0 ms</strong>,
+        and page cache is tiny (~2 MB). Running this exact 8-pragma initialization sequence turns default SQLite into a
+        blazing-fast, integrity-enforcing production engine.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Persistent vs. Per-Connection PRAGMAs</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Some SQLite settings (like <code>journal_mode = WAL</code> and <code>page_size</code>) are engraved into the database file's 100-byte header —
+        like the engine tune of a car, they persist across restarts.
+        Other critical settings (like <code>foreign_keys = ON</code>, <code>busy_timeout</code>, <code>synchronous</code>, and <code>cache_size</code>)
+        are <strong>per-connection memory settings</strong> — like adjusting mirrors and seatbelts every single time a driver opens a door!
+        If your app opens a new connection pool handle without running your per-connection PRAGMAs, foreign key constraints will silently stop firing on that handle!
+      </div>
+
+      <div class="danger-box">
+        <strong>#1 Integrity Trap: <code>PRAGMA foreign_keys</code> Defaults to OFF on EVERY New Connection</strong>
+        Even if your <code>CREATE TABLE</code> declares <code>REFERENCES users(id) ON DELETE CASCADE</code>, SQLite will completely ignore
+        foreign key enforcement and cascading deletes unless THAT EXACT CONNECTION executes <code>PRAGMA foreign_keys = ON;</code> outside a transaction!
+        Always run it inside your database open hook and write an automated test asserting that invalid foreign key inserts fail!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Complete Production PRAGMA Reference Table</h2>
+      <table>
+        <thead>
+          <tr><th>PRAGMA</th><th>Recommended Value</th><th>Scope</th><th>Why It Matters in Production</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>journal_mode</code></td><td><code>WAL</code></td><td>Persistent (DB file)</td><td>Unlocks concurrent readers + 1 writer and sequential append writes.</td></tr>
+          <tr><td><code>foreign_keys</code></td><td><code>ON</code></td><td><strong>Per-Connection</strong></td><td>Enforces referential integrity &amp; <code>ON DELETE CASCADE</code>/<code>RESTRICT</code>.</td></tr>
+          <tr><td><code>synchronous</code></td><td><code>NORMAL</code></td><td><strong>Per-Connection</strong></td><td>Crash-safe in WAL mode while avoiding an <code>fsync()</code> on every single commit (5×–20× faster writes).</td></tr>
+          <tr><td><code>busy_timeout</code></td><td><code>5000</code> (ms)</td><td><strong>Per-Connection</strong></td><td>Tells SQLite to retry for up to 5 seconds when another connection holds the write lock instead of throwing <code>SQLITE_BUSY</code> instantly.</td></tr>
+          <tr><td><code>cache_size</code></td><td><code>-64000</code> (64 MB)</td><td><strong>Per-Connection</strong></td><td><strong>Negative number = KiB!</strong> Positive number = pages. <code>-64000</code> gives ~64 MB of hot B-Tree page cache per connection.</td></tr>
+          <tr><td><code>temp_store</code></td><td><code>MEMORY</code></td><td><strong>Per-Connection</strong></td><td>Keeps temporary sort B-Trees, transient indexes, and CTE materializations in RAM instead of writing temp files to disk.</td></tr>
+          <tr><td><code>mmap_size</code></td><td><code>268435456</code> (256 MB)</td><td><strong>Per-Connection</strong></td><td>Maps DB pages directly into virtual address space via OS <code>mmap()</code>, eliminating <code>read()</code> syscall copies on read-heavy workloads.</td></tr>
+          <tr><td><code>optimize</code></td><td><code>PRAGMA optimize;</code></td><td>Maintenance</td><td>Lightweight incremental <code>ANALYZE</code> that updates query planner statistics only on tables whose row counts shifted significantly.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>Canonical Initialization Sequence (SQL + Node.js)</h3>
+      <pre><code>-- Run immediately whenever ANY connection opens:
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+PRAGMA cache_size = -64000;
+PRAGMA temp_store = MEMORY;
+PRAGMA mmap_size = 268435456;
+
+-- SQLite 3.46+: run optimize on open with mask 0x10002 (checks un-analyzed tables):
+PRAGMA optimize = 0x10002;
+-- And run bare PRAGMA optimize; on graceful shutdown AND every 6-24 hours on long-lived connections!</code></pre>
+
+      <pre><code>// Node.js (better-sqlite3) production connection factory
+import Database from "better-sqlite3";
+
+export function openProductionDb(filePath) {
+  const db = new Database(filePath);
+  db.pragma("journal_mode = WAL");
+  db.pragma("synchronous = NORMAL");
+  db.pragma("busy_timeout = 5000");
+  db.pragma("foreign_keys = ON");
+  db.pragma("cache_size = -64000");
+  db.pragma("temp_store = MEMORY");
+  db.pragma("mmap_size = 268435456");
+
+  // Guardrail assertion: never allow silent FK disablement
+  const fk = db.pragma("foreign_keys", { simple: true });
+  if (fk !== 1) throw new Error("SQLite foreign_keys failed to enable");
+  return db;
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Deep Nuances: <code>mmap_size</code>, <code>cache_size</code> Math &amp; <code>PRAGMA optimize</code></h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Watch Out for <code>cache_size</code> Signs</h4>
+          <p><code>PRAGMA cache_size = 64000</code> (positive) means 64,000 × 4 KB = <strong>256 MB</strong>!
+          <code>PRAGMA cache_size = -64000</code> (negative) means <strong>64,000 KiB (~64 MB)</strong>.
+          Remember this per connection — if you open 20 connections with <code>-64000</code>, worst-case cache RAM is 20 × 64 MB = 1.28 GB.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>mmap_size</code> Caveats</h4>
+          <p>Memory-mapped I/O boosts read-heavy benchmarks dramatically, but if the underlying disk suffers an I/O hardware error, <code>mmap</code> can raise <code>SIGBUS</code> instead of a normal <code>SQLITE_IOERR</code>. Keep <code>mmap_size = 0</code> on flaky storage or memory-constrained containers.</p>
+        </div>
+      </div>
+
+      <div class="warn-box">
+        <strong>Why <code>PRAGMA optimize</code> Beats Blindly Running <code>ANALYZE</code>:</strong>
+        Running full <code>ANALYZE</code> scans every table and index, which can lock and stall a large live database.
+        <code>PRAGMA optimize</code> inspects which tables actually saw index usage during the connection's lifetime AND checks whether their row count grew/shrank by ~10×, running fast bounded analysis (<code>PRAGMA analysis_limit = 400</code>) only when needed. On long-running web servers that rarely close connections, run <code>PRAGMA optimize;</code> on a timer (e.g., every 12 hours).
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Production PRAGMA Generator</h3>
+        <span class="lab-tag">Config Builder</span>
+      </div>
+      <p>Configure your server RAM, runtime driver, and durability requirements to generate copy-pasteable production initialization code with exact memory budgets.</p>
+      <div class="controls">
+        <label>Runtime / Language
+          <select id="pgRuntime">
+            <option value="sql">Raw SQL</option>
+            <option value="better" selected>Node.js (better-sqlite3)</option>
+            <option value="nodesqlite">Node.js Built-In (node:sqlite)</option>
+            <option value="python">Python (sqlite3)</option>
+            <option value="go">Go (modernc / mattn DSN)</option>
+          </select>
+        </label>
+        <label>Workload Profile
+          <select id="pgProfile">
+            <option value="web" selected>Production Web API (Balanced)</option>
+            <option value="read_heavy">Read-Heavy Edge / Catalog (High RAM)</option>
+            <option value="low_ram">Low-RAM Container (256–512 MB)</option>
+            <option value="strict_dur">Financial / Strict Power-Loss Durability</option>
+          </select>
+        </label>
+        <label>Busy Timeout (ms)
+          <input id="pgBusy" type="number" min="1000" max="30000" step="1000" value="5000" style="width:95px;" />
+        </label>
+        <label class="check-label">
+          <input id="pgMmap" type="checkbox" checked /> Enable <code>mmap_size</code>
+        </label>
+        <button class="btn" id="genPgBtn" type="button">Generate Production Config</button>
+      </div>
+      <div class="output-box" id="pgOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="3.%20concurrencyWalModeBusyTimeoutAndSingleWriterDesign.html">← Lesson 03: WAL Mode &amp; Concurrency</a>
+      <a href="5.%20json1Fts5FullTextSearchRTreeAndVirtualTables.html">Lesson 05: JSON1, FTS5 &amp; R-Tree →</a>
+    </footer>
+  </main>
+
+  <script>
+    function generatePragmas() {
+      const rt = document.getElementById("pgRuntime").value;
+      const prof = document.getElementById("pgProfile").value;
+      const busy = Math.max(500, parseInt(document.getElementById("pgBusy").value, 10) || 5000);
+      const useMmap = document.getElementById("pgMmap").checked;
+
+      let sync = "NORMAL";
+      let cacheKib = -64000;
+      let mmapBytes = useMmap ? 268435456 : 0;
+
+      if (prof === "read_heavy") {
+        cacheKib = -131072; // 128 MB
+        mmapBytes = useMmap ? 1073741824 : 0; // 1 GB
+      } else if (prof === "low_ram") {
+        cacheKib = -16000; // 16 MB
+        mmapBytes = 0;
+      } else if (prof === "strict_dur") {
+        sync = "FULL";
+        cacheKib = -64000;
+        mmapBytes = useMmap ? 134217728 : 0;
+      }
+
+      const pragmas = [
+        "journal_mode = WAL",
+        "synchronous = " + sync,
+        "busy_timeout = " + busy,
+        "foreign_keys = ON",
+        "cache_size = " + cacheKib,
+        "temp_store = MEMORY",
+        "mmap_size = " + mmapBytes
+      ];
+
+      let code = "";
+      if (rt === "sql") {
+        code = pragmas.map(function (p) { return "PRAGMA " + p + ";"; }).join("\n") +
+          "\n-- On graceful close or 12h interval:\nPRAGMA optimize;";
+      } else if (rt === "better") {
+        code = "import Database from \"better-sqlite3\";\n\n" +
+          "const db = new Database(\"app.db\");\n" +
+          pragmas.map(function (p) { return "db.pragma(\"" + p + "\");"; }).join("\n") +
+          "\n// Run periodically (e.g., every 12h) and on shutdown:\n// db.pragma(\"optimize\");";
+      } else if (rt === "nodesqlite") {
+        code = "import { DatabaseSync } from \"node:sqlite\";\n\n" +
+          "const db = new DatabaseSync(\"app.db\");\n" +
+          "db.exec(`\n  " + pragmas.map(function (p) { return "PRAGMA " + p + ";"; }).join("\n  ") + "\n`);\n" +
+          "// On graceful shutdown:\n// db.exec(\"PRAGMA optimize;\"); db.close();";
+      } else if (rt === "python") {
+        code = "import sqlite3\n\n" +
+          "conn = sqlite3.connect(\"app.db\", timeout=" + (busy / 1000).toFixed(1) + ", isolation_level=None)\n" +
+          pragmas.map(function (p) { return "conn.execute(\"PRAGMA " + p + "\")"; }).join("\n") +
+          "\n# Note: isolation_level=None gives you explicit BEGIN IMMEDIATE control!";
+      } else {
+        code = "// Go sqlite DSN (e.g., modernc.org/sqlite or mattn/go-sqlite3)\n" +
+          "dsn := \"file:app.db?_pragma=journal_mode(WAL)&_pragma=synchronous(" + sync + ")" +
+          "&_pragma=busy_timeout(" + busy + ")&_pragma=foreign_keys(ON)" +
+          "&_pragma=cache_size(" + cacheKib + ")&_pragma=temp_store(MEMORY)" +
+          "&_pragma=mmap_size(" + mmapBytes + ")\"\n" +
+          "// Tip: Use separate sql.DB pools: 1 writer pool (SetMaxOpenConns(1)) + reader pool (SetMaxOpenConns(runtime.NumCPU()))!";
+      }
+
+      const ramNote = "Estimated per-connection cache RAM: ~" + Math.abs(cacheKib / 1000).toFixed(0) + " MB | mmap: " +
+        (mmapBytes > 0 ? Math.round(mmapBytes / 1048576) + " MB" : "OFF") + " | Durability: " + sync;
+
+      document.getElementById("pgOut").textContent = code + "\n\n// " + ramNote;
+    }
+
+    document.getElementById("genPgBtn").addEventListener("click", generatePragmas);
+    ["pgRuntime", "pgProfile", "pgBusy", "pgMmap"].forEach(function (id) {
+      document.getElementById(id).addEventListener("change", generatePragmas);
+    });
+    generatePragmas();
+  </script>
+</body>
+</html>

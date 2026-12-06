@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 09 — BackgroundService, Channel Queues, IServiceScopeFactory &amp; Graceful Shutdown</title>
+  <link rel="stylesheet" href="aspnet-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 13 — ASP.NET Core Hub</span>
+      <span class="topbar-badge">Lesson 09 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="8.%20realTimeServerSentEventsSignalRAuthRefreshAndGrpc.html">← Lesson 08</a>
+      <a href="../index.html">Hub</a>
+      <a href="10.%20testingWebApplicationFactoryIntegrationAndTestcontainers.html">Next: WebApplicationFactory &amp; Tests →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 09 · Reliable Background Processing &amp; Zero-Data-Loss Shutdown</span>
+      <h1><code>BackgroundService</code>, <code>Channel&lt;T&gt;</code> Workers, <code>IServiceScopeFactory</code> &amp; Graceful Shutdown</h1>
+      <p>
+        Never use fire-and-forget <code>_ = Task.Run(...)</code> inside an HTTP endpoint (it crashes silently, drops
+        work on pod restart, and uses disposed Scoped services!). Use <strong><code>BackgroundService</code></strong>,
+        bounded <code>Channel&lt;T&gt;</code> queues, and durable brokers properly.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Writing a Bulletproof <code>BackgroundService</code> with <code>IServiceScopeFactory</code></h2>
+      <p>
+        A <code>BackgroundService</code> is registered as a <strong>Singleton</strong>. To safely use Scoped services (like EF Core <code>DbContext</code>) inside each job or tick, inject <code>IServiceScopeFactory</code> and create a fresh scope per unit of work:
+      </p>
+      <pre><code>public sealed class OutboxRelayWorker(
+    IServiceScopeFactory scopeFactory,
+    ILogger&lt;OutboxRelayWorker&gt; logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        while (await timer.WaitForNextTickAsync(stoppingToken))
+        {
+            try
+            {
+                await using var scope = scopeFactory.CreateAsyncScope();
+                var relay = scope.ServiceProvider.GetRequiredService&lt;IOutboxRelay&gt;();
+                await relay.PublishPendingAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break; // Clean SIGTERM shutdown!
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Outbox tick failed; will retry next tick");
+            }
+        }
+    }
+}</code></pre>
+      <div class="danger-box">
+        <strong>In-Memory <code>Channel&lt;T&gt;</code> vs Durable Queue:</strong> An in-memory <code>Channel&lt;T&gt;</code> is great for non-critical work (metrics flushing, thumbnail cache warmups) that can be safely lost if a pod dies. For payments, emails, or order fulfillment that MUST NEVER be lost, persist to a <strong>Transactional Outbox</strong> or durable queue (RabbitMQ, Kafka, Azure Service Bus, Hangfire/MassTransit)!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Graceful Shutdown &amp; Unhandled Worker Exceptions</h2>
+      <ul>
+        <li><strong><code>HostOptions.BackgroundServiceExceptionBehavior</code>:</strong> By default in .NET 6+, an uncaught exception escaping <code>ExecuteAsync</code> <strong>stops the entire host</strong> so Kubernetes restarts the unhealthy pod cleanly (instead of silently running a zombie server with a dead worker!).</li>
+        <li><strong><code>HostOptions.ShutdownTimeout</code>:</strong> Defaults to 30 seconds — ensure your Kubernetes <code>terminationGracePeriodSeconds</code> (e.g., 45s) is larger than <code>preStop</code> + <code>ShutdownTimeout</code> so Kestrel and workers finish draining cleanly!</li>
+      </ul>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Background Job Reliability Classifier</h3>
+        <span class="lab-tag">Worker Architecture</span>
+      </div>
+      <div class="controls">
+        <label>Background Workload
+          <select id="bgCase">
+            <option value="fire_forget">_ = Task.Run(() =&gt; db.SaveChangesAsync()) inside Minimal API endpoint</option>
+            <option value="metrics" selected>Non-critical analytics batching (OK if last 2s lost on hard crash)</option>
+            <option value="invoice">Sending paid invoice PDF &amp; updating ledger (ZERO data loss allowed)</option>
+            <option value="scoped">Injecting AppDbContext directly into BackgroundService constructor</option>
+          </select>
+        </label>
+        <button class="btn" id="runBgLab" type="button">Audit Worker Pattern</button>
+      </div>
+      <div class="output-box" id="bgOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="8.%20realTimeServerSentEventsSignalRAuthRefreshAndGrpc.html">← Lesson 08: SSE, SignalR &amp; gRPC</a>
+      <a href="10.%20testingWebApplicationFactoryIntegrationAndTestcontainers.html">Lesson 10: WebApplicationFactory &amp; Testcontainers →</a>
+    </footer>
+  </main>
+
+  <script>
+    const bgGuide = {
+      fire_forget: "CRITICAL BUG: Request ends -> DI disposes 'db' immediately -> ObjectDisposedException inside detached Task.Run, and pod restarts silently drop work!",
+      metrics: "SAFE FIT: Bounded Channel<T> + BackgroundService consumer draining on stoppingToken — fast, backpressure-safe, zero external broker required.",
+      invoice: "MUST BE DURABLE: Use Transactional Outbox (Postgres) or RabbitMQ/Kafka/Service Bus (via MassTransit/Wolverine) with idempotent consumers — never trust in-memory queues for money!",
+      scoped: "CAPTIVE DEPENDENCY ERROR: BackgroundService is Singleton! Inject IServiceScopeFactory (or IDbContextFactory<AppDbContext>) and create a fresh scope per job."
+    };
+    function renderBg() {
+      document.getElementById("bgOut").textContent = bgGuide[document.getElementById("bgCase").value];
+    }
+    document.getElementById("runBgLab").addEventListener("click", renderBg);
+    document.getElementById("bgCase").addEventListener("change", renderBg);
+    renderBg();
+  </script>
+</body>
+</html>

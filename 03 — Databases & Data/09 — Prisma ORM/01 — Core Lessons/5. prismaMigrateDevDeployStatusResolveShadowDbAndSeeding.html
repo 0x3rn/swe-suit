@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Prisma Migrate: Dev, Deploy, Status, Resolve, Shadow DB &amp; Seeding</title>
+  <link rel="stylesheet" href="prisma-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span>▲ 09 — Prisma ORM Hub</span>
+      <span class="topbar-badge">Lesson 05 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="4.%20transactionsBatchInteractiveIsolationAndOptimisticConcurrency.html">← Prev</a>
+      <a href="6.%20rawSqlTypedSqlClientExtensionsAndSoftDeletes.html">Next: Raw SQL, TypedSQL &amp; Extensions →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-prisma-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Schema Evolution &amp; Safe Database Operations</span>
+      <h1>Prisma Migrate: <code>dev</code>, <code>deploy</code>, <code>status</code>, <code>resolve</code>, Shadow DB &amp; Seeding</h1>
+      <p>
+        Schema migrations are the highest-risk operation in backend engineering. Master the exact lifecycle of
+        <code>prisma migrate dev</code> vs <code>prisma migrate deploy</code>, why <code>db push</code> is strictly for
+        prototyping, how Prisma's <strong>Shadow Database</strong> detects drift, how to recover failed migrations with
+        <code>migrate resolve</code>, how to embed custom SQL (partial indexes, <code>CHECK</code> constraints, RLS),
+        and how to write idempotent <code>seed.ts</code> scripts.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Separating Development Diffing from Production Migrations</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        <code>prisma migrate dev</code> belongs exclusively in your local studio: it spins up a temporary
+        <strong>Shadow Database</strong>, replays every old migration, compares the result against your edited
+        <code>schema.prisma</code>, generates a new timestamped <code>migration.sql</code> file, and may offer to wipe
+        and reset your local DB if drift occurs. <code>prisma migrate deploy</code> belongs on the live construction site
+        (CI/CD &amp; Production): it NEVER reads <code>schema.prisma</code> for diffing, NEVER creates a shadow DB,
+        NEVER resets data, and strictly applies pending SQL files recorded in <code>_prisma_migrations</code>!
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>Command</th><th>Environment</th><th>Creates SQL File?</th><th>Uses Shadow DB?</th><th>Can Reset / Drop Data?</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>npx prisma migrate dev --name add_sku</code></td><td>Local development ONLY</td><td>Yes</td><td>Yes</td><td>Yes (prompts on drift)</td></tr>
+          <tr><td><code>npx prisma migrate dev --create-only</code></td><td>Local development (for custom SQL edits)</td><td>Yes (does not apply yet)</td><td>Yes</td><td>No until applied</td></tr>
+          <tr><td><code>npx prisma migrate deploy</code></td><td>Staging &amp; Production CI/CD</td><td>No</td><td>No</td><td><strong>NEVER</strong></td></tr>
+          <tr><td><code>npx prisma db push</code></td><td>Throwaway prototyping / MongoDB / ephemeral test DBs</td><td>No (no history!)</td><td>No</td><td>Yes (with <code>--accept-data-loss</code>)</td></tr>
+          <tr><td><code>npx prisma migrate status</code></td><td>Any environment (read-only audit)</td><td>No</td><td>No</td><td>No</td></tr>
+          <tr><td><code>npx prisma migrate resolve</code></td><td>Production incident recovery / baselining</td><td>No</td><td>No</td><td>Marks <code>_prisma_migrations</code> row only</td></tr>
+        </tbody>
+      </table>
+      <div class="danger-box">
+        <strong>GOLDEN PRODUCTION RULE: NEVER Run <code>prisma migrate dev</code> or <code>prisma db push</code> in Production</strong>
+        Running <code>migrate dev</code> against production can fail due to missing <code>CREATEDB</code> permissions for the shadow DB
+        or prompt to wipe production tables upon detecting manual drift. Always run <code>npx prisma migrate deploy</code>
+        using your <code>DIRECT_URL</code> (bypassing PgBouncer transaction pooling!).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Custom SQL Inside Prisma Migrations (Partial Indexes, CHECK, RLS)</h2>
+      <p>
+        PSL intentionally stays portable across databases, so PostgreSQL-specific superpowers like
+        <strong>partial unique indexes</strong> (crucial for soft deletes!), <code>CHECK</code> constraints,
+        <code>CREATE INDEX CONCURRENTLY</code>, triggers, and Row-Level Security policies are added by generating an
+        editable SQL migration with <code>--create-only</code>.
+      </p>
+<pre><code># Step 1: Generate migration SQL without applying it yet
+npx prisma migrate dev --create-only --name add_partial_unique_and_check
+
+# Step 2: Edit prisma/migrations/20260401120000_add_partial_unique_and_check/migration.sql</code></pre>
+<pre><code>-- Custom PostgreSQL invariants inside Prisma's versioned migration.sql!
+-- 1) CHECK constraint: total_amount must never be negative
+ALTER TABLE "orders"
+  ADD CONSTRAINT "orders_total_amount_non_negative"
+  CHECK ("total_amount" &gt;= 0);
+
+-- 2) Partial unique index: allow re-registering an email if prior row was soft-deleted
+CREATE UNIQUE INDEX "customers_active_email_unique"
+  ON "customers" ("email")
+  WHERE "deleted_at" IS NULL;
+
+-- 3) Enable PostgreSQL Row-Level Security (covered deeply in Lesson 08)
+ALTER TABLE "orders" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "orders" FORCE ROW LEVEL SECURITY;</code></pre>
+      <div class="warning-box">
+        <strong><code>CREATE INDEX CONCURRENTLY</code> Caveat:</strong>
+        Prisma Migrate wraps each <code>migration.sql</code> file inside a single database transaction by default, and
+        PostgreSQL forbids <code>CREATE INDEX CONCURRENTLY</code> inside a transaction block. For zero-lock index builds
+        on huge live tables, create the index via an out-of-band non-transactional SQL step or pgroll/CI step, then keep
+        the schema synced cleanly.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Recovering Failed Migrations with <code>migrate status</code> &amp; <code>migrate resolve</code></h2>
+      <p>
+        Every applied migration is logged in the <code>_prisma_migrations</code> table with a SHA-256 checksum,
+        <code>started_at</code>, and <code>finished_at</code>. If a migration crashes halfway in production (e.g., a
+        <code>NOT NULL</code> constraint failed because of unexpected dirty rows), Prisma marks that row as failed and
+        blocks subsequent <code>migrate deploy</code> runs until an engineer explicitly resolves it:
+      </p>
+<pre><code># 1) Diagnose which migration failed or is pending
+npx prisma migrate status
+
+# Option A: The DDL failed before altering state (or you manually undid partial DDL):
+# Mark failed attempt as rolled back, fix the data/migration, then re-run migrate deploy!
+npx prisma migrate resolve --rolled-back "20260401120000_add_not_null_sku"
+npx prisma migrate deploy
+
+# Option B: You manually fixed the database state and verified the migration's DDL is now complete:
+# Mark the migration as applied so migrate deploy skips it and proceeds to newer migrations.
+npx prisma migrate resolve --applied "20260401120000_add_not_null_sku"</code></pre>
+      <div class="success-box">
+        <strong>Baselining an Existing Production Database:</strong>
+        Adopting Prisma on a legacy database? Pull the schema with <code>npx prisma db pull</code>, generate an initial
+        migration SQL with <code>prisma migrate diff --from-empty --to-schema-datamodel ...</code>, and run
+        <code>npx prisma migrate resolve --applied 0_init</code> on production so Prisma treats existing tables as migrated without re-creating them.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Writing Idempotent <code>prisma/seed.ts</code></h2>
+      <p>
+        A good seed script can be executed 1 time or 10 times without crashing on unique constraint errors or duplicating rows.
+        Use <code>upsert</code> (or <code>createMany({ skipDuplicates: true })</code>) and always disconnect in a
+        <code>finally</code> block.
+      </p>
+<pre><code>// prisma/seed.ts — Configured via prisma.config.ts -> migrations.seed: "tsx prisma/seed.ts"
+import { PrismaClient } from "../generated/prisma/client";
+import { PrismaPg } from "@prisma/adapter-pg";
+import { Pool } from "pg";
+
+const pool = new Pool({ connectionString: process.env.DIRECT_URL ?? process.env.DATABASE_URL });
+const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
+
+async function main() {
+  const defaultTags = ["priority", "enterprise", "fragile"];
+  for (const slug of defaultTags) {
+    await prisma.tag.upsert({
+      where: { slug },
+      update: {},             // Already exists? Leave untouched!
+      create: { slug },       // Missing? Create cleanly!
+    });
+  }
+  console.log("Seed completed idempotently.");
+}
+
+main()
+  .catch((err) =&gt; {
+    console.error("Seed failed:", err);
+    process.exit(1);
+  })
+  .finally(async () =&gt; {
+    await prisma.$disconnect();
+    await pool.end();
+  });</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Prisma CLI &amp; Migration Command Chooser</h3>
+        <span class="lab-tag">CLI Ops Advisor</span>
+      </div>
+      <div class="controls">
+        <label>What Are You Trying To Do?
+          <select id="cliGoal">
+            <option value="dev_normal">Add a new model/column on my local dev machine</option>
+            <option value="dev_custom_sql">Add a partial unique index or CHECK constraint (not in PSL)</option>
+            <option value="prod_deploy">Run migrations inside GitHub Actions / Production CI/CD</option>
+            <option value="prototype">Rapidly iterate schema on a throwaway local SQLite sandbox</option>
+            <option value="failed_prod">A production migration failed halfway and blocked deploys</option>
+            <option value="baseline">Adopt Prisma Migrate on an existing production Postgres DB</option>
+          </select>
+        </label>
+        <button class="btn" id="runCliBtn" type="button">Get Exact Safe Commands</button>
+      </div>
+      <div class="output-box" id="cliOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20transactionsBatchInteractiveIsolationAndOptimisticConcurrency.html">← Lesson 04: Transactions &amp; Isolation</a>
+      <a href="6.%20rawSqlTypedSqlClientExtensionsAndSoftDeletes.html">Lesson 06: Raw SQL, TypedSQL &amp; Extensions →</a>
+    </footer>
+  </main>
+
+  <script>
+    function renderCliAdvice() {
+      const g = document.getElementById("cliGoal").value;
+      const advice = {
+        dev_normal: [
+          "COMMAND:",
+          "  npx prisma migrate dev --name add_billing_cycles",
+          "",
+          "WHAT HAPPENS:",
+          "  1. Replays existing migrations on a temporary Shadow DB to verify clean history.",
+          "  2. Diffs Shadow DB vs your updated schema.prisma.",
+          "  3. Creates prisma/migrations/<timestamp>_add_billing_cycles/migration.sql.",
+          "  4. Applies the migration to local DB and runs prisma generate."
+        ],
+        dev_custom_sql: [
+          "COMMANDS:",
+          "  npx prisma migrate dev --create-only --name add_active_email_partial_index",
+          "  # Edit the generated migration.sql to add CREATE UNIQUE INDEX ... WHERE deleted_at IS NULL;",
+          "  npx prisma migrate dev",
+          "",
+          "WHY --create-only:",
+          "  Lets you inject raw Postgres DDL (CHECK constraints, partial indexes, RLS, extensions) BEFORE Prisma applies and hashes the migration file."
+        ],
+        prod_deploy: [
+          "COMMANDS (CI/CD Pre-Deploy Job):",
+          "  npx prisma migrate status",
+          "  npx prisma migrate deploy",
+          "",
+          "CRITICAL GUARDRAILS:",
+          "  - Point directUrl in datasource to a direct Postgres connection (NOT PgBouncer transaction pooler!).",
+          "  - NEVER run 'migrate dev' or 'db push' in production."
+        ],
+        prototype: [
+          "COMMAND:",
+          "  npx prisma db push",
+          "",
+          "WHEN SAFE:",
+          "  Throwaway sandboxes, hackathon prototypes, or ephemeral CI test databases where migration history is unneeded.",
+          "  Before shipping to staging/prod, switch to 'prisma migrate dev' so every change is versioned SQL."
+        ],
+        failed_prod: [
+          "INCIDENT RECOVERY STEPS:",
+          "  1. Inspect exact state:      npx prisma migrate status",
+          "  2. Check DB tables/columns to confirm whether partial DDL took effect.",
+          "  3a. If rolled back / undone: npx prisma migrate resolve --rolled-back <migration_name>",
+          "  3b. If manually completed:   npx prisma migrate resolve --applied <migration_name>",
+          "  4. Re-run safe deploy:       npx prisma migrate deploy"
+        ],
+        baseline: [
+          "BASELINING EXISTING PRODUCTION DB:",
+          "  1. npx prisma db pull",
+          "  2. mkdir -p prisma/migrations/0_init",
+          "  3. npx prisma migrate diff --from-empty --to-schema-datamodel prisma/schema.prisma --script > prisma/migrations/0_init/migration.sql",
+          "  4. npx prisma migrate resolve --applied 0_init",
+          "",
+          "RESULT:",
+          "  Production keeps 100% of existing data while _prisma_migrations records 0_init as the clean starting baseline."
+        ]
+      };
+      document.getElementById("cliOut").textContent = advice[g].join("\n");
+    }
+
+    document.getElementById("runCliBtn").addEventListener("click", renderCliAdvice);
+    document.getElementById("cliGoal").addEventListener("change", renderCliAdvice);
+    renderCliAdvice();
+  </script>
+</body>
+</html>

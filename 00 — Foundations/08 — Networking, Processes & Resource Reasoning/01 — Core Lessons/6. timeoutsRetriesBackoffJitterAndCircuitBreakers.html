@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 6 — Timeouts, Retries, Backoff, Jitter &amp; Circuit Breakers</title>
+  <link rel="stylesheet" href="net-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Lesson 6 / 10</span>
+        <span>Timeouts, Retries, Backoff, Jitter &amp; Circuit Breakers</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a href="5.%20reverseProxiesLoadBalancersL4VsL7AndHealthChecks.html">&larr; Lesson 5</a>
+        <a href="../index.html">Hub Dashboard</a>
+        <a href="7.%20processModelsConnectionPoolsAndConcurrencyLimits.html">Next: Lesson 7 &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-shell">
+    <section class="hero">
+      <span class="hero-kicker">Module 08 • Lesson 06</span>
+      <h1>Timeouts, Retries, Backoff, Jitter &amp; Circuit Breakers</h1>
+      <p>
+        In distributed systems, slow dependencies kill far more production services than dead ones. A single missing timeout or naive retry loop can turn a 2-second hiccup into a full-blown cascading outage that takes down your entire company.
+      </p>
+      <div class="hero-meta">
+        <span class="hero-pill">Connect / Read / Total Timeouts</span>
+        <span class="hero-pill">Retry Storms &amp; Full Jitter</span>
+        <span class="hero-pill">Idempotency Keys</span>
+        <span class="hero-pill">Circuit Breakers &amp; Bulkheads</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>1. The Three Timeouts Every Network Client Must Set</h2>
+      <p>
+        Never leave an HTTP or database client at its default "infinite" timeout. Every outbound call should explicitly bound three separate clocks:
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Timeout Type</th>
+              <th>What It Bounds</th>
+              <th>Typical Production Value</th>
+              <th>What Happens If Missing</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Connect Timeout</strong></td>
+              <td>TCP 3-way handshake (+ TLS handshake)</td>
+              <td>200 ms – 2 seconds</td>
+              <td>When a host silently drops packets, Linux waits ~127 seconds retransmitting SYN!</td>
+            </tr>
+            <tr>
+              <td><strong>Read / Idle Timeout</strong></td>
+              <td>Max gap between consecutive bytes received</td>
+              <td>1 – 10 seconds</td>
+              <td>Half-open / frozen socket holds a thread or pool slot indefinitely.</td>
+            </tr>
+            <tr>
+              <td><strong>Total / Deadline Timeout</strong></td>
+              <td>End-to-end wall clock across DNS + connect + read + retries</td>
+              <td>Tighter than caller's SLA (e.g., 3s)</td>
+              <td>A server trickling 1 byte per second defeats read timeouts and hangs forever!</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>2. Retry Storms (Thundering Herd), Exponential Backoff &amp; Full Jitter</h2>
+      <p>
+        Suppose 10,000 clients hit your Payments API at <code>12:00:00</code> and a brief overload causes a 503 error. If every client immediately retries — or even if every client uses fixed exponential backoff (<code>1s, 2s, 4s</code>) — all 10,000 clients slam the recovering server in lockstep waves at <code>12:00:01</code>, <code>12:00:03</code>, and <code>12:00:07</code>! Worse, if a call chain is 3 services deep and each layer retries 3 times, 1 failed user request amplifies into <strong><code>3 &times; 3 &times; 3 = 27</code></strong> requests (<strong>retry amplification</strong>).
+      </p>
+      <div class="callout analogy">
+        <strong class="callout-title">The Cure: Capped Exponential Backoff + Full Jitter</strong>
+        Instead of sleeping exactly <code>sleep = min(cap, base * 2^attempt)</code>, multiply by a random number between 0 and 1:
+        <br><code>delay = random(0, min(cap, base * 2^attempt))</code> (AWS Architecture Blog "Full Jitter").
+        <br>Randomizing the wake-up time spreads the herd smoothly across the timeline so the recovering database actually has breathing room to catch up. Also enforce a <strong>retry budget</strong> (e.g., never let retries exceed 10% of total requests).
+      </div>
+
+      <h3>Idempotency Keys: Making Retries Safe</h3>
+      <p>
+        What if your client timed out waiting for the response to <code>POST /charges ($50)</code>, <em>after</em> the server already charged the credit card? Blindly retrying charges the user twice! Solve this by attaching a client-generated UUID in an <code>Idempotency-Key</code> header. The server stores the key + response atomically so retries return the original receipt without double-charging. Only retry transient errors (<code>429</code>, <code>502</code>, <code>503</code>, <code>504</code>, network resets) — never retry <code>400 Bad Request</code> or <code>401/403</code>!
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>3. Circuit Breakers &amp; Bulkheads</h2>
+      <p>
+        When a downstream service is completely down, waiting 5 seconds for every request to time out exhausts all your worker threads. A <strong>Circuit Breaker</strong> fails fast in &lt;1 millisecond until the dependency recovers:
+      </p>
+      <div class="diagram-box">         [failure rate &gt; threshold]
+  CLOSED --------------------------> OPEN (fail fast immediately, 0 calls to broken service)
+     ^                                 |
+     |                                 | [cooldown timer expires, e.g., 30s]
+     |                                 v
+     +--[probe requests succeed]--- HALF-OPEN (let a tiny trickle of probes through)
+                                       |
+                                       +---[probe fails]---> back to OPEN</div>
+      <ul>
+        <li><strong>Bulkheads (Ship Compartments):</strong> Isolate resource pools by dependency. Give the Recommendation Service its own 10-connection pool and the Checkout Service its own 40-connection pool. If Recommendations stalls, only its compartment floods — Checkout stays 100% online.</li>
+      </ul>
+    </section>
+
+    <section class="lab-panel" aria-label="Interactive Backoff, Jitter and Circuit Breaker Simulator">
+      <div class="lab-header">
+        <h2>Interactive Lab: Backoff, Jitter &amp; Circuit Breaker Simulator</h2>
+        <span class="lab-tag">Resilience Lab</span>
+      </div>
+      <p>Part A compares retry arrival waves across 50 failing clients (Fixed vs Exponential vs Full Jitter). Part B lets you manually fire successes and failures into a live Circuit Breaker state machine.</p>
+
+      <div class="lab-controls">
+        <div class="field-group">
+          <label for="baseMs">Base Delay (ms)</label>
+          <input type="number" id="baseMs" value="200" min="50" max="2000" step="50">
+        </div>
+        <div class="field-group">
+          <label for="capMs">Max Cap (ms)</label>
+          <input type="number" id="capMs" value="5000" min="500" max="30000" step="500">
+        </div>
+        <div class="field-group">
+          <label for="attempts">Retry Attempts</label>
+          <input type="number" id="attempts" value="5" min="1" max="8">
+        </div>
+        <div class="field-group">
+          <label for="jitterStrategy">Strategy</label>
+          <select id="jitterStrategy">
+            <option value="full">Exponential + Full Jitter (Best)</option>
+            <option value="equal">Exponential + Equal Jitter</option>
+            <option value="none">No Jitter (Thundering Herd!)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="btn-group">
+        <button class="btn btn-primary" id="runBackoffBtn" type="button">Simulate 50 Clients Retrying</button>
+      </div>
+      <pre class="lab-output" id="backoffOut"></pre>
+
+      <div class="lab-result-card" style="margin-top:1.1rem;">
+        <h4 style="margin:0 0 0.5rem;color:#134e4a;">Interactive Circuit Breaker State Machine (Threshold: 3 failures &rarr; OPEN)</h4>
+        <div class="metric-grid" id="cbMetrics"></div>
+        <div class="btn-group">
+          <button class="btn btn-primary btn-sm" id="cbOkBtn" type="button">Send Request (Downstream OK)</button>
+          <button class="btn btn-dark btn-sm" id="cbFailBtn" type="button">Send Request (Downstream 503)</button>
+          <button class="btn btn-secondary btn-sm" id="cbTickBtn" type="button">Advance Cooldown Timer (+30s)</button>
+          <button class="btn btn-secondary btn-sm" id="cbResetBtn" type="button">Reset Breaker</button>
+        </div>
+        <div id="cbLog" style="font-family:var(--font-mono);font-size:0.84rem;color:#334155;margin-top:0.5rem;"></div>
+      </div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="footer-link" href="5.%20reverseProxiesLoadBalancersL4VsL7AndHealthChecks.html">&larr; Lesson 5: Reverse Proxies &amp; LBs</a>
+      <a class="footer-link primary" href="7.%20processModelsConnectionPoolsAndConcurrencyLimits.html">Lesson 7: Process Models &amp; Connection Pools &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const baseEl = document.getElementById('baseMs');
+      const capEl = document.getElementById('capMs');
+      const attEl = document.getElementById('attempts');
+      const stratEl = document.getElementById('jitterStrategy');
+      const outEl = document.getElementById('backoffOut');
+
+      function runBackoff() {
+        const base = Math.max(10, parseInt(baseEl.value, 10) || 200);
+        const cap = Math.max(base, parseInt(capEl.value, 10) || 5000);
+        const attempts = Math.max(1, Math.min(8, parseInt(attEl.value, 10) || 5));
+        const strat = stratEl.value;
+        const clients = 50;
+
+        const lines = [];
+        lines.push('Strategy: ' + strat.toUpperCase() + ' | Base=' + base + 'ms | Cap=' + cap + 'ms | Clients=' + clients);
+        lines.push('--------------------------------------------------------------------');
+        lines.push('Attempt | Ceiling   | Min Delay | Max Delay | Peak Collisions (100ms bucket)');
+
+        for (let a = 0; a < attempts; a++) {
+          const ceiling = Math.min(cap, base * Math.pow(2, a));
+          const buckets = {};
+          let minD = Infinity;
+          let maxD = 0;
+          for (let c = 0; c < clients; c++) {
+            let d = ceiling;
+            if (strat === 'full') d = Math.round(Math.random() * ceiling);
+            else if (strat === 'equal') d = Math.round((ceiling / 2) + Math.random() * (ceiling / 2));
+            if (d < minD) minD = d;
+            if (d > maxD) maxD = d;
+            const b = Math.floor(d / 100);
+            buckets[b] = (buckets[b] || 0) + 1;
+          }
+          let peak = 0;
+          Object.keys(buckets).forEach(function (k) { if (buckets[k] > peak) peak = buckets[k]; });
+          const warn = peak >= 25 ? '  <-- THUNDERING HERD!' : (peak <= 8 ? '  (smoothly spread)' : '');
+          lines.push(
+            '   #' + (a + 1) + '   | ' +
+            String(ceiling + 'ms').padEnd(9) + ' | ' +
+            String(minD + 'ms').padEnd(9) + ' | ' +
+            String(maxD + 'ms').padEnd(9) + ' | ' +
+            peak + ' / ' + clients + ' clients' + warn
+          );
+        }
+        outEl.textContent = lines.join('\n');
+      }
+
+      document.getElementById('runBackoffBtn').addEventListener('click', runBackoff);
+      [baseEl, capEl, attEl, stratEl].forEach(function (el) { el.addEventListener('change', runBackoff); });
+      runBackoff();
+
+      // Circuit Breaker interactive state machine
+      let cbState = 'CLOSED';
+      let consecutiveFails = 0;
+      let blockedCount = 0;
+      let lastMsg = 'Breaker starts CLOSED. Requests flow normally to downstream.';
+      const cbMetricsEl = document.getElementById('cbMetrics');
+      const cbLogEl = document.getElementById('cbLog');
+
+      function renderCb() {
+        const badgeCls = cbState === 'CLOSED' ? 'badge-green' : (cbState === 'OPEN' ? 'badge-red' : 'badge-amber');
+        cbMetricsEl.innerHTML =
+          '<div class="metric-tile"><span class="m-label">Breaker State</span><span class="m-val"><span class="badge ' + badgeCls + '">' + cbState + '</span></span></div>' +
+          '<div class="metric-tile"><span class="m-label">Consecutive Fails</span><span class="m-val">' + consecutiveFails + ' / 3</span></div>' +
+          '<div class="metric-tile"><span class="m-label">Fast-Failed Calls</span><span class="m-val">' + blockedCount + '</span></div>';
+        cbLogEl.textContent = lastMsg;
+      }
+
+      document.getElementById('cbOkBtn').addEventListener('click', function () {
+        if (cbState === 'OPEN') {
+          blockedCount++;
+          lastMsg = 'OPEN: Request rejected locally in 0.2ms (downstream protected!). Advance cooldown timer to probe.';
+        } else if (cbState === 'HALF-OPEN') {
+          cbState = 'CLOSED';
+          consecutiveFails = 0;
+          lastMsg = 'HALF-OPEN probe SUCCEEDED! Breaker closes -> normal traffic resumed.';
+        } else {
+          consecutiveFails = 0;
+          lastMsg = 'CLOSED: Request succeeded (200 OK). Failure counter reset to 0.';
+        }
+        renderCb();
+      });
+
+      document.getElementById('cbFailBtn').addEventListener('click', function () {
+        if (cbState === 'OPEN') {
+          blockedCount++;
+          lastMsg = 'OPEN: Request rejected locally in 0.2ms (saved a 5s timeout!).';
+        } else if (cbState === 'HALF-OPEN') {
+          cbState = 'OPEN';
+          lastMsg = 'HALF-OPEN probe FAILED (503)! Breaker immediately trips back to OPEN.';
+        } else {
+          consecutiveFails++;
+          if (consecutiveFails >= 3) {
+            cbState = 'OPEN';
+            lastMsg = 'CLOSED: Hit 3 consecutive failures -> BREAKER TRIPPED TO OPEN! Failing fast for 30s.';
+          } else {
+            lastMsg = 'CLOSED: Request failed (503). Failure count = ' + consecutiveFails + '/3.';
+          }
+        }
+        renderCb();
+      });
+
+      document.getElementById('cbTickBtn').addEventListener('click', function () {
+        if (cbState === 'OPEN') {
+          cbState = 'HALF-OPEN';
+          lastMsg = 'Cooldown elapsed! Breaker enters HALF-OPEN: send 1 probe request to test downstream health.';
+        } else {
+          lastMsg = 'Timer ticked (breaker is currently ' + cbState + ', cooldown only applies in OPEN state).';
+        }
+        renderCb();
+      });
+
+      document.getElementById('cbResetBtn').addEventListener('click', function () {
+        cbState = 'CLOSED'; consecutiveFails = 0; blockedCount = 0;
+        lastMsg = 'Breaker reset to CLOSED.';
+        renderCb();
+      });
+
+      renderCb();
+    })();
+  </script>
+</body>
+</html>

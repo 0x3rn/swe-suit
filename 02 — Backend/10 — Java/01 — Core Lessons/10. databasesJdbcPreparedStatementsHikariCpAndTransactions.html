@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 10 — Hardened JDBC, HikariCP Pool Sizing &amp; ACID Transactions</title>
+  <link rel="stylesheet" href="java-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 10 — Modern Java Hub</span>
+      <span class="topbar-badge">Lesson 10 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="9.%20ioNio2HttpClientHttp3AndJsonSerialization.html">← Lesson 09</a>
+      <a href="../index.html">Hub</a>
+      <a href="11.%20buildToolsMavenGradleModulesJunit5AndTesting.html">Next: Maven, Gradle &amp; JUnit 5 →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 10 · Production Database Engineering on the JVM</span>
+      <h1>Hardened JDBC, HikariCP Connection Pool Math &amp; ACID Transactions</h1>
+      <p>
+        Every ORM (Hibernate/JPA, jOOQ, Spring Data JDBC) sits directly on top of <strong>JDBC</strong> and a
+        connection pool like <strong>HikariCP</strong>. Master parameterized queries, leak-proof resource cleanup,
+        why <em>smaller</em> connection pools beat oversized pools, and explicit transaction boundaries.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. SQL-Injection-Proof JDBC with <code>PreparedStatement</code></h2>
+      <div class="danger-box">
+        <strong>NEVER concatenate user input into SQL</strong> Writing <code>"SELECT * FROM users WHERE email = '" + email + "'"</code> hands attackers full database control via SQL Injection. Always bind parameters with <code>PreparedStatement</code> placeholders (<code>?</code>) — the database compiles the query structure separately from the untrusted data!
+      </div>
+      <pre><code>public Optional&lt;UserRecord&gt; findByEmail(DataSource ds, String email) throws SQLException {
+    String sql = """
+            SELECT id, email, created_at
+            FROM users
+            WHERE email = ?
+            """;
+    try (var conn = ds.getConnection();
+         var ps = conn.prepareStatement(sql)) {
+        ps.setString(1, email);
+        try (var rs = ps.executeQuery()) {
+            if (!rs.next()) return Optional.empty();
+            return Optional.of(new UserRecord(
+                rs.getLong("id"),
+                rs.getString("email"),
+                rs.getTimestamp("created_at").toInstant()
+            ));
+        }
+    }
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. ACID Transactions &amp; Batch Operations</h2>
+      <p>
+        By default, JDBC runs in <code>autoCommit = true</code> (every statement is its own mini-transaction). For money transfers or multi-table writes that must succeed or fail <strong>atomically</strong>, disable auto-commit, perform all writes, and explicitly <code>commit()</code> or <code>rollback()</code>:
+      </p>
+      <pre><code>public void transfer(DataSource ds, long fromId, long toId, long cents) throws SQLException {
+    try (var conn = ds.getConnection()) {
+        conn.setAutoCommit(false);
+        try {
+            // Lock rows in deterministic ID order to prevent deadlocks!
+            try (var debit = conn.prepareStatement(
+                    "UPDATE accounts SET balance_cents = balance_cents - ? WHERE id = ? AND balance_cents &gt;= ?")) {
+                debit.setLong(1, cents);
+                debit.setLong(2, fromId);
+                debit.setLong(3, cents);
+                if (debit.executeUpdate() != 1) {
+                    throw new IllegalStateException("Insufficient funds or missing account");
+                }
+            }
+            try (var credit = conn.prepareStatement(
+                    "UPDATE accounts SET balance_cents = balance_cents + ? WHERE id = ?")) {
+                credit.setLong(1, cents);
+                credit.setLong(2, toId);
+                if (credit.executeUpdate() != 1) {
+                    throw new IllegalStateException("Destination account not found");
+                }
+            }
+            conn.commit();
+        } catch (Exception ex) {
+            conn.rollback();
+            throw ex;
+        } finally {
+            conn.setAutoCommit(true); // Always restore state before returning to HikariCP!
+        }
+    }
+}</code></pre>
+      <div class="success-box">
+        <strong>Bulk Performance Tip:</strong> Inserting 10,000 rows one-by-one incurs 10,000 network round trips. Use <code>ps.addBatch()</code> + <code>ps.executeBatch()</code> in chunks of 500–1,000 (with <code>reWriteBatchedInserts=true</code> on PostgreSQL) to cut latency by 20–50x!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. HikariCP Connection Pool Sizing (Why 500 Connections Slows Your DB Down!)</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Opening 200 checkout lanes when you only have 4 cashiers (database CPU cores) makes every cashier run frantically between lanes (OS context switching + lock contention) — throughput <em>plummets</em>! Keeping a small pool of active connections lets each DB core finish queries fast and hand the connection straight to the next queued Virtual Thread.
+      </div>
+      <p>
+        The classic PostgreSQL / HikariCP starting formula for total connections across ALL app instances pointing at one DB:
+      </p>
+      <pre><code>// Classic HikariCP starting formula:
+//   total_pool_connections ≈ (db_cpu_cores * 2) + effective_spindle_count (1 for NVMe SSD)
+// Example: 8-core Postgres + 4 Java replicas => ~17–20 total connections => ~5 connections per replica!
+
+HikariConfig cfg = new HikariConfig();
+cfg.setJdbcUrl("jdbc:postgresql://db.internal:5432/orders");
+cfg.setMaximumPoolSize(10);
+cfg.setConnectionTimeout(3_000); // Fail fast in 3s instead of hanging 30s!
+cfg.setMaxLifetime(1_800_000);   // Recycle before DB/firewall kills idle TCP sockets
+cfg.setLeakDetectionThreshold(15_000); // Log stack trace if code forgets to close a connection!</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Choosing Your Java Data Access Layer: JDBC vs jOOQ vs JPA/Hibernate</h2>
+      <table>
+        <thead>
+          <tr><th>Tool</th><th>Strengths</th><th>Watch-Outs</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Raw JDBC / Spring <code>JdbcClient</code></strong></td><td>Zero magic, total SQL control, tiny memory overhead, trivial Virtual Thread behavior.</td><td>Manual mapping on very wide tables (though Java Records make it crisp!).</td></tr>
+          <tr><td><strong>jOOQ</strong></td><td>Type-safe SQL DSL generated directly from your real DB schema — catches column typos at compile time!</td><td>Requires schema codegen step in CI; commercial license for proprietary DBs (free for Postgres/MySQL).</td></tr>
+          <tr><td><strong>JPA / Hibernate</strong></td><td>Great for complex domain object graphs, dirty tracking, and rapid CRUD.</td><td>Watch for N+1 lazy-loading queries, accidental Cartesian joins, and holding transactions open during HTTP calls!</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: HikariCP Connection Pool Sizer</h3>
+        <span class="lab-tag">Capacity Calculator</span>
+      </div>
+      <div class="controls">
+        <label>Database CPU Cores
+          <input id="dbCores" type="number" min="1" max="128" value="8" />
+        </label>
+        <label>Number of Java App Replicas (Pods)
+          <input id="appPods" type="number" min="1" max="100" value="4" />
+        </label>
+        <label>Database <code>max_connections</code> Limit
+          <input id="dbMaxConn" type="number" min="20" max="5000" value="100" />
+        </label>
+        <button class="btn" id="runPoolCalc" type="button">Calculate Pool Size</button>
+      </div>
+      <div class="output-box" id="poolOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="9.%20ioNio2HttpClientHttp3AndJsonSerialization.html">← Lesson 09: NIO.2, HTTP/3 &amp; JSON</a>
+      <a href="11.%20buildToolsMavenGradleModulesJunit5AndTesting.html">Lesson 11: Maven vs Gradle, JUnit 5 &amp; Testcontainers →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runPoolCalc() {
+      const cores = Math.max(1, parseInt(document.getElementById("dbCores").value, 10) || 8);
+      const pods = Math.max(1, parseInt(document.getElementById("appPods").value, 10) || 4);
+      const maxConn = Math.max(20, parseInt(document.getElementById("dbMaxConn").value, 10) || 100);
+
+      const recommendedTotal = cores * 2 + 1;
+      const safeBudget = Math.floor(maxConn * 0.8); // Leave 20% for migrations/admin/monitoring
+      const effectiveTotal = Math.min(recommendedTotal * 2, safeBudget);
+      const perPod = Math.max(2, Math.floor(Math.min(recommendedTotal, safeBudget) / pods));
+      const totalAllocated = perPod * pods;
+      const needBouncer = pods * 5 > safeBudget;
+
+      document.getElementById("poolOut").textContent =
+        "HikariCP Formula Baseline : (" + cores + " cores * 2) + 1 = ~" + recommendedTotal + " active DB connections\n" +
+        "Safe DB Connection Budget : " + safeBudget + " (80% of max_connections=" + maxConn + ")\n" +
+        "Recommended per-pod pool  : maximumPoolSize = " + perPod + " (" + totalAllocated + " total across " + pods + " pods)\n" +
+        "Scaling Advisory          : " + (needBouncer
+          ? "HIGH POD COUNT! Put PgBouncer (transaction pooling) in front of Postgres so " + pods + " replicas don't exhaust DB connections."
+          : "Healthy direct pooling! Never hold a JDBC connection open while making external HTTP calls.") + "\n" +
+        "Recommended Timeouts      : connectionTimeout=3000ms, leakDetectionThreshold=15000ms";
+    }
+
+    document.getElementById("runPoolCalc").addEventListener("click", runPoolCalc);
+    runPoolCalc();
+  </script>
+</body>
+</html>

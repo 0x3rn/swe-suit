@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Databases: SQLAlchemy 2.0 Async, SQLModel &amp; Alembic</title>
+  <link rel="stylesheet" href="fastapi-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html">06 — FastAPI Hub <span class="topbar-badge">Lesson 07 / 12</span></a>
+    <nav class="topbar-nav">
+      <a href="6.%20asyncDefVsDefConcurrencyAndEventLoop.html">← Prev</a>
+      <a href="../index.html">Dashboard</a>
+      <a href="8.%20securityOAuth2JwtPwdlibAndRbac.html">Next: Security &amp; JWT →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Persistence &amp; Data Integrity</span>
+      <h1>Databases: SQLAlchemy 2.0 Async, SQLModel &amp; Alembic</h1>
+      <p>
+        FastAPI is database-agnostic, giving you full freedom—and full responsibility.
+        Master SQLAlchemy 2.0's <code>AsyncSession</code>, SQLModel's unified models, N+1 eager loading,
+        cursor pagination, and zero-downtime Alembic migrations.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. SQLAlchemy 2.0 Async vs SQLModel — Which Should You Pick?</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>SQLAlchemy 2.0 (Industry Production Standard)</h4>
+          <p>Mature, battle-tested ORM + SQL Core. Strict separation between SQLAlchemy table models (<code>Mapped[str]</code>) and Pydantic API schemas prevents accidental schema coupling.</p>
+        </div>
+        <div class="mini-card">
+          <h4>SQLModel (Built by FastAPI's Creator)</h4>
+          <p>Wraps SQLAlchemy + Pydantic into one class hierarchy (<code>class Hero(HeroBase, table=True)</code>). Great for fast prototypes and small-to-medium apps; still separate <code>HeroCreate</code> / <code>HeroPublic</code> from <code>table=True</code>!</p>
+        </div>
+      </div>
+
+      <h3>Production SQLAlchemy 2.0 Async Setup (PostgreSQL + <code>asyncpg</code>)</h3>
+      <pre><code>from collections.abc import AsyncIterator
+from typing import Annotated
+from fastapi import Depends
+from sqlalchemy import ForeignKey, String, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, selectinload
+
+DATABASE_URL = "postgresql+asyncpg://app:secret@localhost:5432/shop"
+
+engine = create_async_engine(
+    DATABASE_URL,
+    pool_size=10,
+    max_overflow=20,
+    pool_pre_ping=True,  # Detect stale/dropped DB connections automatically
+)
+
+# CRITICAL: expire_on_commit=False stops SQLAlchemy from trying lazy I/O after commit!
+AsyncSessionLocal = async_sessionmaker(
+    engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+)
+
+async def get_db() -&gt; AsyncIterator[AsyncSession]:
+    async with AsyncSessionLocal() as session:
+        yield session
+
+SessionDep = Annotated[AsyncSession, Depends(get_db)]
+
+class Base(DeclarativeBase):
+    pass
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    orders: Mapped[list["Order"]] = relationship(back_populates="user")
+
+class Order(Base):
+    __tablename__ = "orders"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    total_cents: Mapped[int]
+    user: Mapped["User"] = relationship(back_populates="orders")</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Solving <code>MissingGreenlet</code> &amp; N+1 Queries in Async SQLAlchemy</h2>
+      <div class="danger-box">
+        <strong>Why Async SQLAlchemy Forbids Implicit Lazy Loading:</strong>
+        In synchronous ORMs, reading <code>user.orders</code> silently triggers a hidden SQL query (causing the notorious N+1 bug).
+        In <strong>async</strong> SQLAlchemy, implicit lazy loading crashes immediately with <code>MissingGreenlet</code> because Python property access cannot <code>await</code>!
+        This is a blessing in disguise—it forces you to load relationships explicitly.
+      </div>
+      <pre><code># ✅ Explicit eager loading: 2 fast queries total (1 for users, 1 IN-clause for all orders)
+stmt = (
+    select(User)
+    .options(selectinload(User.orders))
+    .order_by(User.id)
+    .limit(50)
+)
+result = await db.execute(stmt)
+users = result.scalars().all()</code></pre>
+
+      <h3>Pagination: Offset vs Keyset (Cursor)</h3>
+      <table>
+        <thead>
+          <tr><th>Method</th><th>SQL Pattern</th><th>Trade-Off</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Offset Pagination</strong></td>
+            <td><code>OFFSET 50000 LIMIT 20</code></td>
+            <td>Simple for admin jump-to-page UIs, but slow on deep pages (DB must scan &amp; discard 50,000 rows) and duplicates rows if new items arrive.</td>
+          </tr>
+          <tr>
+            <td><strong>Cursor / Keyset Pagination</strong></td>
+            <td><code>WHERE id &gt; :last_id ORDER BY id LIMIT 20</code></td>
+            <td>Constant <code>O(log N)</code> index lookup even at page 10,000! Ideal for feeds, APIs, and infinite scroll.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. Alembic Migrations (Never Use <code>create_all()</code> in Production)</h2>
+      <p>
+        <code>Base.metadata.create_all()</code> only creates missing tables—it can never add a column, rename an index,
+        or backfill data safely. Use <strong>Alembic</strong> for versioned, reviewable migrations:
+      </p>
+      <pre><code># Initialize async Alembic template
+alembic init -t async alembic
+
+# Auto-generate migration from SQLAlchemy models (ALWAYS inspect the generated file!)
+alembic revision --autogenerate -m "add orders table"
+
+# Apply migrations to database (run as a release step in CI/CD, NOT inside every app worker!)
+alembic upgrade head</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: N+1 vs <code>selectinload</code> Query Counter</h3>
+        <span class="lab-tag">Interactive Exercise</span>
+      </div>
+      <div class="controls">
+        <label>Number of Users Loaded
+          <input id="nUsers" type="number" value="50" min="1" max="500" />
+        </label>
+        <label>Loading Strategy
+          <select id="loadStrat">
+            <option value="n1">❌ Implicit Lazy Load (N+1 Trap / MissingGreenlet)</option>
+            <option value="selectin">✅ selectinload(User.orders) (Best for 1-to-Many)</option>
+            <option value="joined">✅ joinedload(Order.user) (Best for Many-to-1)</option>
+          </select>
+        </label>
+        <button class="btn" onclick="simQueries()">Calculate SQL Round-Trips</button>
+      </div>
+      <div id="dbOut" class="output-box"></div>
+    </section>
+
+    <nav class="lesson-footer">
+      <a href="6.%20asyncDefVsDefConcurrencyAndEventLoop.html">← Lesson 06</a>
+      <a href="8.%20securityOAuth2JwtPwdlibAndRbac.html">Next: Lesson 08 — Security, OAuth2 &amp; JWT →</a>
+    </nav>
+  </main>
+
+  <script>
+    function simQueries() {
+      const n = Math.max(1, Math.min(500, Number(document.getElementById("nUsers").value) || 50));
+      const strat = document.getElementById("loadStrat").value;
+      let queries, dbMs, sqlPreview;
+      if (strat === "n1") {
+        queries = 1 + n;
+        dbMs = queries * 3;
+        sqlPreview = `1. SELECT * FROM users LIMIT ${n}\n2..${queries}. SELECT * FROM orders WHERE user_id = ?  (repeated ${n} times!)\n⚠️ In AsyncSession, this crashes immediately with MissingGreenlet!`;
+      } else if (strat === "selectin") {
+        queries = 2;
+        dbMs = 6;
+        sqlPreview = `1. SELECT * FROM users LIMIT ${n}\n2. SELECT * FROM orders WHERE user_id IN (1, 2, ..., ${n})\n✅ Only 2 queries total regardless of whether you fetch 10 or 500 users!`;
+      } else {
+        queries = 1;
+        dbMs = 4;
+        sqlPreview = `1. SELECT orders.*, users.* FROM orders LEFT OUTER JOIN users ON users.id = orders.user_id LIMIT ${n}\n✅ Single SQL round-trip! (Remember .unique() if joining 1-to-many rows.)`;
+      }
+      document.getElementById("dbOut").textContent =
+        `Total SQL Round-Trips: ${queries}  (~${dbMs} ms at 3 ms/query)\n\n${sqlPreview}`;
+    }
+    simQueries();
+  </script>
+</body>
+</html>

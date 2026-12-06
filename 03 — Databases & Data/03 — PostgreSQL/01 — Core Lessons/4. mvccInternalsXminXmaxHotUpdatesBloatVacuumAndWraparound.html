@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — MVCC Internals: xmin/xmax, HOT Updates, Bloat, Vacuum &amp; Wraparound</title>
+  <link rel="stylesheet" href="postgres-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 03 — PostgreSQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 04 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="3.%20postgresIndexingBTreePartialExpressionIncludeGinGistBrin.html">← Lesson 03</a>
+      <a href="../index.html">Hub</a>
+      <a href="5.%20queryPlannerExplainAnalyzeBuffersAndJoinStrategies.html">Next: Query Planner &amp; EXPLAIN →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-postgres-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · Multi-Version Concurrency Control &amp; Storage Hygiene</span>
+      <h1>MVCC Internals: <code>xmin</code>/<code>xmax</code>, HOT Updates, Bloat, <code>VACUUM</code> &amp; Wraparound</h1>
+      <p>
+        In PostgreSQL, readers never block writers and writers never block readers — because Postgres keeps
+        <strong>multiple versions of a row right inside the table heap</strong>. That architectural choice gives
+        Postgres instant rollbacks and rock-solid snapshot isolation, while introducing three concepts every senior
+        engineer must master: <strong>HOT updates</strong>, <strong>bloat &amp; autovacuum</strong>, and
+        <strong>Transaction ID (<code>xid</code>) wraparound</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Multi-Version Concurrency Control (MVCC) Storage Mechanics</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Unlike MySQL InnoDB (which overwrites a row in-place and pushes the old copy to an undo log), PostgreSQL
+        writes in permanent ink inside the table heap! Every row version (<strong>tuple</strong>) carries a 24-byte
+        header stamped with <code>xmin</code> ("created by transaction #104") and <code>xmax</code> ("expired/deleted
+        by transaction #109", or 0 if still alive), plus its physical address <code>ctid = (page, slot)</code>.
+        An <code>UPDATE</code> does NOT erase the old row — it stamps <code>xmax</code> on the old version and
+        <code>INSERT</code>s a brand-new version! Old readers with snapshot #105 still see the old version; new
+        readers see the new version. Once no active snapshot can see the old version anymore, it becomes a
+        <strong>dead tuple</strong> waiting for <code>VACUUM</code> to recycle its space!
+      </div>
+
+      <pre><code>-- Inspect hidden MVCC system columns on any live PostgreSQL table!
+SELECT ctid, xmin, xmax, id, balance
+FROM accounts
+WHERE id = 1;
+
+-- Before UPDATE (tx 500 inserted it):
+-- ctid = (0,1), xmin = 500, xmax = 0, balance = 100
+
+-- After UPDATE accounts SET balance = 150 WHERE id = 1 (in tx 505):
+-- Old dead tuple at (0,1): xmin = 500, xmax = 505, balance = 100  (invisible to tx &gt; 505)
+-- New live tuple at (0,2): xmin = 505, xmax = 0,   balance = 150  (visible to tx &gt;= 505)</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. HOT (Heap-Only Tuple) Updates &amp; <code>fillfactor</code></h2>
+      <p>
+        Normally, because an <code>UPDATE</code> creates a new tuple with a new physical <code>ctid</code>, Postgres
+        would have to insert a brand-new pointer into <strong>EVERY secondary index</strong> on the table (write
+        amplification!). PostgreSQL avoids this with its secret superpower: <strong>HOT (Heap-Only Tuple) Updates</strong>.
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>When Does a HOT Update Happen?</h4>
+          <p>BOTH conditions must hold: (1) <strong>NO indexed column</strong> was modified by the <code>UPDATE</code>, AND (2) there is enough <strong>free space on the exact same 8 KB heap page</strong> for the new tuple version. Indexes keep pointing to the original root slot, which follows a tiny in-page pointer chain!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Tuning <code>fillfactor</code> for Update-Heavy Tables</h4>
+          <p>By default, heap pages fill to <code>100%</code> — leaving zero room for HOT updates! Setting <code>fillfactor = 70</code> or <code>80</code> reserves 20–30% breathing room per page so hot counters, statuses, and timestamps stay 99% HOT and barely touch indexes!</p>
+        </div>
+      </div>
+
+      <pre><code>-- Reserve 25% free space per 8 KB page on an update-heavy table to unlock HOT updates
+ALTER TABLE user_sessions SET (fillfactor = 75);
+
+-- Verify your HOT update ratio in production!
+SELECT relname,
+       n_tup_upd,
+       n_tup_hot_upd,
+       ROUND(100.0 * n_tup_hot_upd / NULLIF(n_tup_upd, 0), 2) AS hot_pct
+FROM pg_stat_user_tables
+WHERE n_tup_upd &gt; 1000
+ORDER BY n_tup_upd DESC;</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Bloat, Visibility Map &amp; <code>VACUUM</code> vs <code>VACUUM FULL</code> vs <code>pg_repack</code></h2>
+      <p>
+        When dead tuples accumulate faster than autovacuum clears them — or when a single <strong>long-running idle-in-transaction
+        session</strong> pins the global oldest <code>xmin</code> horizon — tables and indexes swell with dead space
+        called <strong>bloat</strong>. Queries slow down because Postgres scans gigabytes of dead pages.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Tool / Operation</th><th>Table Lock Held</th><th>Returns Disk Space to OS?</th><th>Production Verdict</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong><code>VACUUM</code></strong> (and Autovacuum)</td>
+            <td><code>SHARE UPDATE EXCLUSIVE</code> (does NOT block reads or writes!)</td>
+            <td>Usually NO (marks dead space reusable inside Postgres Free Space Map; trims only completely empty trailing pages).</td>
+            <td><strong>Primary workhorse.</strong> Also updates the <strong>Visibility Map</strong> (unlocking fast Index-Only Scans!) and freezes old <code>xmin</code>s.</td>
+          </tr>
+          <tr>
+            <td><strong><code>VACUUM FULL</code></strong></td>
+            <td><strong><code>ACCESS EXCLUSIVE</code></strong> (blocks ALL <code>SELECT</code>, <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>!)</td>
+            <td>YES — rewrites entire table + all indexes into brand-new compact files (requires 2x free disk during rebuild).</td>
+            <td><strong>AVOID on live prod tables!</strong> Causes total downtime for that table during the rewrite.</td>
+          </tr>
+          <tr>
+            <td><strong><code>pg_repack</code></strong> (or <code>pg_squeeze</code>)</td>
+            <td>Brief metadata lock at start &amp; final swap only!</td>
+            <td>YES — clones table online using a log table + triggers, then swaps files atomically.</td>
+            <td><strong>Gold standard</strong> for reclaiming severe bloat online without downtime!</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Per-Table Autovacuum Tuning for Huge Hot Tables</h3>
+      <p>
+        Default autovacuum triggers when dead tuples exceed <code>50 + 0.20 * reltuples</code> (20% of the table!).
+        On a 100-million-row table, autovacuum won't even wake up until <strong>20 MILLION dead rows</strong> pile up!
+        Override thresholds per hot table:
+      </p>
+      <pre><code>-- Trigger autovacuum after 1% dead tuples (or 50,000 rows) instead of waiting for 20%!
+ALTER TABLE orders SET (
+  autovacuum_vacuum_scale_factor = 0.01,
+  autovacuum_vacuum_threshold = 50000,
+  autovacuum_analyze_scale_factor = 0.005,
+  autovacuum_vacuum_cost_limit = 2000
+);</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Transaction ID (<code>xid</code>) Wraparound &amp; Freezing</h2>
+      <p>
+        PostgreSQL transaction IDs (<code>xid</code>) are <strong>32-bit unsigned integers</strong> (~4.29 billion
+        values) arranged in a circular clock: 2 billion in the past, 2 billion in the future. If a live row's
+        <code>xmin</code> ever exceeds 2 billion transactions old without being marked <strong>frozen</strong>, it
+        would mathematically wrap into the future and vanish!
+      </p>
+      <div class="danger-box">
+        <strong>Wraparound Shutdown Emergency (<code>age(datfrozenxid)</code>):</strong>
+        At <code>autovacuum_freeze_max_age</code> (default 200 million), Postgres launches aggressive anti-wraparound
+        autovacuum (which ignores cancellation and runs even if autovacuum is disabled!). If wraparound approaches
+        ~2 billion (within ~3 million remaining XIDs), PostgreSQL <strong>refuses all new writes</strong> to protect
+        your data until manual single-user <code>VACUUM FREEZE</code> completes. Always monitor <code>age(datfrozenxid)</code>
+        and alert at 400M–500M!
+      </div>
+      <pre><code>-- Monitor XID wraparound headroom across databases (2,147,483,647 is the hard wall!)
+SELECT datname,
+       age(datfrozenxid) AS xid_age,
+       ROUND(100.0 * age(datfrozenxid) / 2000000000.0, 2) AS pct_towards_wraparound
+FROM pg_database
+ORDER BY xid_age DESC;
+
+-- Find long-running transactions or abandoned replication slots blocking VACUUM cleanup!
+SELECT pid, state, age(backend_xid) AS xid_age, now() - xact_start AS duration, left(query, 80)
+FROM pg_stat_activity
+WHERE backend_xmin IS NOT NULL
+ORDER BY duration DESC;</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: MVCC Tuple Lifecycle &amp; HOT Update Simulator</h3>
+        <span class="lab-tag">Heap Page Inspector</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Step through real PostgreSQL heap operations on a single 8 KB page (capacity: 6 tuple slots) and watch
+        <code>ctid</code>, <code>xmin</code>, <code>xmax</code>, HOT chains, open snapshots, and <code>VACUUM</code> in action!
+      </p>
+      <div class="controls">
+        <button class="btn" id="mvccUpdateNonIdx" type="button">UPDATE non-indexed col (HOT!)</button>
+        <button class="btn" id="mvccUpdateIdx" type="button">UPDATE indexed col (Non-HOT)</button>
+        <button class="btn btn-secondary" id="mvccToggleSnap" type="button">Open Long Reader Snapshot</button>
+        <button class="btn" id="mvccVacuum" type="button">Run VACUUM</button>
+        <button class="btn btn-secondary" id="mvccReset" type="button">Reset Page</button>
+      </div>
+      <div class="output-box" id="mvccOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="3.%20postgresIndexingBTreePartialExpressionIncludeGinGistBrin.html">← Lesson 03: Indexing</a>
+      <a href="5.%20queryPlannerExplainAnalyzeBuffersAndJoinStrategies.html">Lesson 05: Query Planner &amp; EXPLAIN →</a>
+    </footer>
+  </main>
+
+  <script>
+    var mvccState = {};
+
+    function resetMvcc() {
+      mvccState = {
+        nextXid: 101,
+        nextPage: 0,
+        slotsPerPage: 6,
+        indexEntries: 1,
+        longReaderXid: null,
+        log: "Initialized table 'accounts' with 1 live tuple inserted by xid=100.",
+        tuples: [
+          { page: 0, slot: 1, xmin: 100, xmax: 0, balance: 100, email: "ada@db.dev", hot: false, frozen: false }
+        ]
+      };
+      renderMvcc();
+    }
+
+    function activeTuplesOnPage(p) {
+      return mvccState.tuples.filter(function (t) { return t.page === p; }).length;
+    }
+
+    function doMvccUpdate(indexedChange) {
+      var xid = mvccState.nextXid++;
+      var live = mvccState.tuples.filter(function (t) { return t.xmax === 0; })[0];
+      if (!live) { return; }
+      live.xmax = xid;
+
+      var targetPage = live.page;
+      var samePageRoom = activeTuplesOnPage(targetPage) < mvccState.slotsPerPage;
+      var isHot = (!indexedChange) && samePageRoom;
+
+      if (!samePageRoom) {
+        mvccState.nextPage += 1;
+        targetPage = mvccState.nextPage;
+      }
+
+      var maxSlot = 0;
+      mvccState.tuples.forEach(function (t) {
+        if (t.page === targetPage && t.slot > maxSlot) { maxSlot = t.slot; }
+      });
+
+      var newTuple = {
+        page: targetPage,
+        slot: maxSlot + 1,
+        xmin: xid,
+        xmax: 0,
+        balance: live.balance + 25,
+        email: indexedChange ? ("ada+" + xid + "@db.dev") : live.email,
+        hot: isHot,
+        frozen: false
+      };
+      mvccState.tuples.push(newTuple);
+
+      if (isHot) {
+        mvccState.log = "Tx " + xid + " UPDATE balance (non-indexed): HOT UPDATE on page " + targetPage + "! Secondary index untouched (index entries still " + mvccState.indexEntries + ").";
+      } else {
+        mvccState.indexEntries += 1;
+        var reason = indexedChange ? "indexed column 'email' changed" : "page " + live.page + " was FULL (spilled to page " + targetPage + "; raise fillfactor headroom!)";
+        mvccState.log = "Tx " + xid + " UPDATE: NON-HOT update (" + reason + "). Inserted new index pointer (total index entries: " + mvccState.indexEntries + ").";
+      }
+      renderMvcc();
+    }
+
+    function toggleSnapshot() {
+      if (mvccState.longReaderXid === null) {
+        mvccState.longReaderXid = mvccState.nextXid - 1;
+        mvccState.log = "Opened idle-in-transaction reader holding snapshot xmin=" + mvccState.longReaderXid + "! Dead tuples with xmax > " + mvccState.longReaderXid + " CANNOT be reclaimed by VACUUM!";
+        document.getElementById("mvccToggleSnap").textContent = "Close Long Reader (xmin=" + mvccState.longReaderXid + ")";
+      } else {
+        var old = mvccState.longReaderXid;
+        mvccState.longReaderXid = null;
+        mvccState.log = "Closed long reader snapshot (was xmin=" + old + "). VACUUM is now unblocked to reclaim dead tuples!";
+        document.getElementById("mvccToggleSnap").textContent = "Open Long Reader Snapshot";
+      }
+      renderMvcc();
+    }
+
+    function runVacuum() {
+      var horizon = mvccState.longReaderXid !== null ? mvccState.longReaderXid : mvccState.nextXid;
+      var before = mvccState.tuples.length;
+      var removed = 0;
+      mvccState.tuples = mvccState.tuples.filter(function (t) {
+        if (t.xmax !== 0 && t.xmax <= horizon) {
+          removed += 1;
+          return false;
+        }
+        return true;
+      });
+      if (removed > 0) {
+        mvccState.indexEntries = Math.max(1, mvccState.tuples.filter(function (t) { return !t.hot; }).length);
+      }
+      var blockedDead = mvccState.tuples.filter(function (t) { return t.xmax !== 0; }).length;
+      if (blockedDead > 0) {
+        mvccState.log = "VACUUM reclaimed " + removed + " dead tuple(s), but " + blockedDead + " dead tuple(s) were PINNED by open reader snapshot (xmin=" + mvccState.longReaderXid + ") — BLOAT RISK!";
+      } else {
+        mvccState.tuples.forEach(function (t) { if (t.xmax === 0) { t.frozen = true; } });
+        mvccState.log = "VACUUM reclaimed " + removed + " dead tuple(s) out of " + before + " total, updated Visibility Map (all-visible!), and froze old live xmin safely!";
+      }
+      renderMvcc();
+    }
+
+    function renderMvcc() {
+      var lines = [];
+      lines.push("Last Action: " + mvccState.log);
+      lines.push("Next XID: " + mvccState.nextXid + " | Open Reader Horizon: " + (mvccState.longReaderXid === null ? "none" : "xid=" + mvccState.longReaderXid) + " | Secondary Index Pointers: " + mvccState.indexEntries);
+      lines.push("--------------------------------------------------------------------------------");
+      lines.push("CTID   | XMIN | XMAX | STATUS            | HOT? | PAYLOAD");
+      lines.push("--------------------------------------------------------------------------------");
+      mvccState.tuples.forEach(function (t) {
+        var ctid = "(" + t.page + "," + t.slot + ")";
+        var status = t.xmax === 0 ? (t.frozen ? "LIVE (FROZEN)" : "LIVE") : "DEAD (expired)";
+        var pad = function (s, n) { s = String(s); while (s.length < n) { s += " "; } return s; };
+        lines.push(
+          pad(ctid, 6) + " | " +
+          pad(t.xmin, 4) + " | " +
+          pad(t.xmax, 4) + " | " +
+          pad(status, 17) + " | " +
+          pad(t.hot ? "YES" : "NO", 4) + " | balance=" + t.balance + ", email=" + t.email
+        );
+      });
+      document.getElementById("mvccOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("mvccUpdateNonIdx").addEventListener("click", function () { doMvccUpdate(false); });
+    document.getElementById("mvccUpdateIdx").addEventListener("click", function () { doMvccUpdate(true); });
+    document.getElementById("mvccToggleSnap").addEventListener("click", toggleSnapshot);
+    document.getElementById("mvccVacuum").addEventListener("click", runVacuum);
+    document.getElementById("mvccReset").addEventListener("click", resetMvcc);
+    resetMvcc();
+  </script>
+</body>
+</html>

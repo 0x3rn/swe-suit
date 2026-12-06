@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Row-Level Security, Roles, Functions, Triggers &amp; LISTEN/NOTIFY</title>
+  <link rel="stylesheet" href="postgres-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 03 — PostgreSQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 08 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="7.%20partitioningFullTextSearchTrigramsAndPgvector.html">← Lesson 07</a>
+      <a href="../index.html">Hub</a>
+      <a href="9.%20connectionPoolingPgBouncerReplicationPitrAndObservability.html">Next: Pooling, Replication &amp; PITR →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-postgres-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Defense-in-Depth Multi-Tenancy &amp; Server-Side Programmability</span>
+      <h1>Row-Level Security (RLS), Roles, PL/pgSQL Functions, Triggers &amp; <code>LISTEN</code>/<code>NOTIFY</code></h1>
+      <p>
+        One forgotten <code>WHERE tenant_id = $1</code> in an application ORM query can leak every customer's data in a
+        multi-tenant SaaS app. PostgreSQL's <strong>Row-Level Security (RLS)</strong>, least-privilege role hierarchy,
+        hardened <code>SECURITY DEFINER</code> functions, atomic triggers, and transactional
+        <strong><code>LISTEN</code>/<code>NOTIFY</code></strong> let you enforce ironclad security and reactive workflows
+        directly inside the database engine.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Roles, Row-Level Security &amp; Transactional Events</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        <strong>Roles &amp; <code>GRANT</code>s</strong> are keycards deciding which floors (schemas/tables) you can
+        enter. <strong>Row-Level Security (RLS)</strong> is an invisible one-way glass wall inside the floor: even if an
+        engineer forgets to filter their query, Tenant A literally cannot see or write Tenant B's filing folders! And
+        <strong><code>LISTEN</code>/<code>NOTIFY</code></strong> is a building intercom that ONLY rings <em>after</em>
+        a transaction successfully <code>COMMIT</code>s — if the transaction rolls back, the bell never falsely fires!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Role Hierarchy &amp; Least-Privilege <code>GRANT</code> / <code>REVOKE</code></h2>
+      <p>
+        In PostgreSQL, users and groups are both <strong>Roles</strong> (a "user" is simply a role with the
+        <code>LOGIN</code> attribute). Separate your <strong>migration/owner role</strong> from your
+        <strong>runtime application role</strong> so the running web app can never drop tables or bypass RLS!
+      </p>
+      <pre><code>-- 1. Lock down PUBLIC schema creation (default secure since PG 15, explicit everywhere!)
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+
+-- 2. Create separate owner (migrations) and least-privilege app runtime role (NO SUPERUSER, NO BYPASSRLS!)
+CREATE ROLE app_migrator NOINHERIT LOGIN PASSWORD '...';
+CREATE ROLE app_rw NOLOGIN;
+CREATE ROLE app_service LOGIN IN ROLE app_rw PASSWORD '...';
+
+GRANT USAGE ON SCHEMA public TO app_rw;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_rw;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app_rw;
+
+-- Ensure future tables created by app_migrator automatically grant to app_rw:
+ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_rw;</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Row-Level Security (RLS): <code>USING</code> vs <code>WITH CHECK</code> &amp; <code>FORCE</code></h2>
+      <p>
+        Once RLS is enabled on a table, Postgres defaults to <strong>DENY ALL</strong> for non-owner roles until explicit
+        policies are attached. Understand the two policy clauses:
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4><code>USING (expr)</code> — Visibility Filter</h4>
+          <p>Controls which <strong>existing rows</strong> are visible to <code>SELECT</code>, <code>UPDATE</code>, and <code>DELETE</code>. Silently hides non-matching rows as if they didn't exist!</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>WITH CHECK (expr)</code> — Mutation Gatekeeper</h4>
+          <p>Validates <strong>new or modified rows</strong> on <code>INSERT</code> and <code>UPDATE</code>! If violated, Postgres raises a hard error (SQLSTATE <code>42501</code>), blocking Tenant A from writing a row with <code>tenant_id = B</code>!</p>
+        </div>
+      </div>
+
+      <pre><code>ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+-- Even the table owner obeys RLS when FORCE is enabled (SUPERUSER and BYPASSRLS still bypass!)
+ALTER TABLE invoices FORCE ROW LEVEL SECURITY;
+
+-- Policy reads transaction-local tenant context safely (2nd arg 'true' returns NULL instead of throwing if unset!)
+CREATE POLICY tenant_isolation_policy ON invoices
+  FOR ALL
+  TO app_rw
+  USING (
+    tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::BIGINT
+  )
+  WITH CHECK (
+    tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::BIGINT
+  );
+
+-- Application sets context per transaction (PgBouncer transaction-mode safe with SET LOCAL!):
+BEGIN;
+SELECT set_config('app.tenant_id', '42', true);  -- is_local = true (auto-clears on COMMIT/ROLLBACK!)
+SELECT id, total_cents FROM invoices;            -- Automatically filtered to tenant_id = 42!
+COMMIT;</code></pre>
+
+      <div class="danger-box">
+        <strong>Two Deadly Multi-Tenant RLS Pitfalls:</strong>
+        (1) <strong>Never connect your web app as a <code>SUPERUSER</code> or <code>BYPASSRLS</code> role</strong> —
+        RLS silently does NOTHING for them!
+        (2) <strong>Always use <code>SET LOCAL</code> / <code>set_config(..., true)</code></strong> inside a transaction!
+        Using session-level <code>SET app.tenant_id = '42'</code> with PgBouncer or an app connection pool leaks
+        Tenant 42's session variable onto Tenant 99's next HTTP request!
+        (3) Always index <code>tenant_id</code> so RLS predicates use index scans instead of sequential scans!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. PL/pgSQL Functions, <code>SECURITY DEFINER</code> Hardening &amp; Triggers</h2>
+      <p>
+        By default, functions run as <code>SECURITY INVOKER</code> (with the caller's permissions). If you mark a
+        function <code>SECURITY DEFINER</code> (runs with the privileges of the function's creator, like Unix
+        <code>setuid</code>), an attacker who controls <code>search_path</code> can shadow built-in operators or tables
+        and execute privilege escalation — unless you explicitly pin <code>SET search_path</code>!
+      </p>
+      <pre><code>-- Hardened SECURITY DEFINER function (ALWAYS pin search_path = pg_catalog, pg_temp or specific schema!)
+CREATE OR REPLACE FUNCTION app.record_audit_log(p_action TEXT, p_entity_id BIGINT)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, app
+AS $$
+BEGIN
+  INSERT INTO app.audit_logs (actor, action, entity_id, created_at)
+  VALUES (session_user, p_action, p_entity_id, now());
+END;
+$$;
+
+-- Trigger function: BEFORE UPDATE modifies NEW in-place; AFTER runs post-write (good for audit/NOTIFY!)
+CREATE OR REPLACE FUNCTION set_updated_at()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  NEW.updated_at := now();
+  RETURN NEW;  -- Returning NULL in a BEFORE trigger silently cancels the row operation!
+END;
+$$;
+
+CREATE TRIGGER trg_orders_updated_at
+  BEFORE UPDATE ON orders
+  FOR EACH ROW
+  WHEN (OLD IS DISTINCT FROM NEW)
+  EXECUTE FUNCTION set_updated_at();</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>5. Transactional Pub/Sub with <code>LISTEN</code> / <code>NOTIFY</code></h2>
+      <p>
+        <code>NOTIFY channel, 'payload'</code> is <strong>transaction-aware</strong>: messages are held until the
+        enclosing transaction commits (and discarded automatically if it rolls back!), and duplicate identical
+        notifications within the same transaction are deduplicated!
+      </p>
+      <pre><code>-- Inside an AFTER INSERT trigger (keep payload small: max 8,000 bytes — send an ID, NOT a giant blob!)
+CREATE OR REPLACE FUNCTION notify_new_job()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_notify('jobs_channel', json_build_object('job_id', NEW.id, 'queue', NEW.queue)::text);
+  RETURN NEW;
+END;
+$$;
+
+-- Worker holds a dedicated session connection (NOT PgBouncer transaction mode!):
+LISTEN jobs_channel;</code></pre>
+      <div class="warn-box">
+        <strong><code>LISTEN</code>/<code>NOTIFY</code> Is Ephemeral, Not a Durable Broker:</strong>
+        If no worker is listening when <code>NOTIFY</code> fires, the message is gone (no persistence or replay).
+        Production pattern: write the durable job row into a Postgres table (Transactional Outbox / Job Queue) AND emit
+        <code>pg_notify</code> merely as a low-latency "wake up now" nudge, paired with a fallback poll +
+        <code>FOR UPDATE SKIP LOCKED</code>!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Row-Level Security (RLS) Policy Tester</h3>
+        <span class="lab-tag">Multi-Tenant Simulator</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Simulate executing SQL against a multi-tenant <code>invoices</code> table (containing rows for Tenants 10 and 20)
+        under different roles, <code>FORCE RLS</code> settings, and <code>app.tenant_id</code> session contexts.
+      </p>
+      <div class="controls">
+        <label>Connected Role
+          <select id="rlsRole">
+            <option value="app_service" selected>app_service (normal app role, NO BYPASSRLS)</option>
+            <option value="table_owner">app_migrator (table owner)</option>
+            <option value="superuser">postgres (SUPERUSER)</option>
+          </select>
+        </label>
+        <label>FORCE ROW LEVEL SECURITY?
+          <select id="rlsForce">
+            <option value="yes" selected>Enabled (FORCE RLS = ON)</option>
+            <option value="no">Disabled (ENABLE RLS only)</option>
+          </select>
+        </label>
+        <label>SET LOCAL app.tenant_id
+          <select id="rlsTenant">
+            <option value="10" selected>'10' (Tenant 10)</option>
+            <option value="20">'20' (Tenant 20)</option>
+            <option value="">[UNSET / Empty]</option>
+          </select>
+        </label>
+        <label>SQL Operation
+          <select id="rlsOp">
+            <option value="select_all" selected>SELECT * FROM invoices; (forgot WHERE!)</option>
+            <option value="insert_own">INSERT INTO invoices (tenant_id, amt) VALUES (10, 500);</option>
+            <option value="insert_other">INSERT INTO invoices (tenant_id, amt) VALUES (20, 999);</option>
+          </select>
+        </label>
+        <button class="btn" id="runRlsLab" type="button">Execute Under RLS</button>
+      </div>
+      <div class="output-box" id="rlsOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20partitioningFullTextSearchTrigramsAndPgvector.html">← Lesson 07: Partitioning, FTS &amp; pgvector</a>
+      <a href="9.%20connectionPoolingPgBouncerReplicationPitrAndObservability.html">Lesson 09: Pooling, Replication, PITR &amp; Observability →</a>
+    </footer>
+  </main>
+
+  <script>
+    var sampleInvoices = [
+      { id: 1, tenant_id: 10, customer: "Acme Corp", total_cents: 12000 },
+      { id: 2, tenant_id: 10, customer: "Acme Labs", total_cents: 4500 },
+      { id: 3, tenant_id: 20, customer: "Globex Inc", total_cents: 89000 }
+    ];
+
+    function runRlsTest() {
+      var role = document.getElementById("rlsRole").value;
+      var force = document.getElementById("rlsForce").value === "yes";
+      var tenantStr = document.getElementById("rlsTenant").value;
+      var tenantId = tenantStr ? parseInt(tenantStr, 10) : null;
+      var op = document.getElementById("rlsOp").value;
+
+      var rlsBypassed = (role === "superuser") || (role === "table_owner" && !force);
+      var header = "Role: " + role + " | FORCE RLS: " + (force ? "ON" : "OFF") + " | app.tenant_id: " + (tenantId !== null ? tenantId : "NULL (unset)") + "\n";
+      header += "RLS Enforced? " + (rlsBypassed ? "NO (BYPASSED!)" : "YES (ACTIVE)") + "\n\n";
+
+      if (op === "select_all") {
+        var visible = rlsBypassed
+          ? sampleInvoices
+          : sampleInvoices.filter(function (r) { return r.tenant_id === tenantId; });
+        var note = rlsBypassed
+          ? "DANGER! Because RLS was bypassed, the un-filtered SELECT leaked ALL tenants' rows!"
+          : (tenantId === null
+              ? "FAIL-CLOSED SUCCESS! Because app.tenant_id was unset (NULL), USING evaluated to NULL/false and returned 0 rows instead of leaking data!"
+              : "ISOLATED! USING clause silently filtered out Tenant " + (tenantId === 10 ? 20 : 10) + "'s rows even though the query omitted WHERE!");
+        document.getElementById("rlsOut").textContent =
+          header + "Returned Rows (" + visible.length + "):\n" + JSON.stringify(visible, null, 2) + "\n\nVerdict:\n  " + note;
+      } else {
+        var targetTenant = op === "insert_own" ? 10 : 20;
+        var allowed = rlsBypassed || (tenantId !== null && tenantId === targetTenant);
+        if (allowed) {
+          var warn = rlsBypassed
+            ? "WARNING: INSERT succeeded ONLY because RLS was bypassed for role '" + role + "'!"
+            : "ALLOWED! WITH CHECK confirmed inserted tenant_id (" + targetTenant + ") == current_setting('app.tenant_id') (" + tenantId + ").";
+          document.getElementById("rlsOut").textContent =
+            header + "Result: INSERT 0 1 (Succeeded)\n\nVerdict:\n  " + warn;
+        } else {
+          document.getElementById("rlsOut").textContent =
+            header + "Result: ERROR 42501: new row violates row-level security policy for table \"invoices\"\n\nVerdict:\n  BLOCKED BY WITH CHECK! Prevented cross-tenant write (attempted tenant_id=" + targetTenant + " while session context=" + (tenantId !== null ? tenantId : "NULL") + ")!";
+        }
+      }
+    }
+
+    document.getElementById("runRlsLab").addEventListener("click", runRlsTest);
+    ["rlsRole", "rlsForce", "rlsTenant", "rlsOp"].forEach(function (id) {
+      document.getElementById(id).addEventListener("change", runRlsTest);
+    });
+    runRlsTest();
+  </script>
+</body>
+</html>

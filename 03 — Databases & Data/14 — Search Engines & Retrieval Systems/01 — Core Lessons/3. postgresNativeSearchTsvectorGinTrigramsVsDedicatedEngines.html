@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — PostgreSQL Native Search: tsvector, GIN, pg_trgm, ParadeDB vs Dedicated Engines</title>
+  <link rel="stylesheet" href="search-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 14 — Search &amp; Retrieval Hub</span>
+      <span class="topbar-badge">Lesson 03 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="2.%20relevanceRankingTfIdfBm25BoostingFreshnessAndTypoTolerance.html">← Lesson 02</a>
+      <a href="4.%20elasticsearchAndOpensearchArchitectureShardsMappingsQueryDsl.html">Next: Elasticsearch &amp; OpenSearch →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-search-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 03 · Pragmatic Search Architecture</span>
+      <h1>PostgreSQL Native Search: <code>tsvector</code>, GIN, <code>pg_trgm</code>, ParadeDB vs Dedicated Engines</h1>
+      <p>
+        Before spinning up a 3-node Elasticsearch cluster and a Debezium CDC pipeline, ask the senior-engineer question:
+        <strong>"Can PostgreSQL already handle this?"</strong> Master native Postgres full-text search, trigram substring indexes,
+        <strong>ParadeDB (<code>pg_search</code>)</strong> BM25, and the exact tipping points for adopting a dedicated engine.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Embedded PostgreSQL Search vs. Dedicated Search Clusters</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Standing up a separate search cluster means maintaining a <em>second distributed database</em>: sync pipelines, schema migrations,
+        replication lag, stale deleted records, split backups, and double the on-call alerts.
+        If your catalog has 200,000 products or 3 million support tickets, PostgreSQL's built-in <strong><code>tsvector</code> + GIN</strong>
+        gives you <strong>zero sync lag</strong>, <strong>ACID transactional consistency</strong> (a row is searchable the exact millisecond its
+        <code>COMMIT</code> succeeds!), and native SQL joins with Row-Level Security (RLS) — with zero extra infrastructure!
+      </div>
+
+      <div class="success-box">
+        <strong>The Production Postgres Search Golden Pattern:</strong>
+        Always store a precomputed <code>GENERATED ALWAYS AS (...) STORED</code> <code>tsvector</code> column with weighted fields
+        (<code>A</code> for title, <code>B</code> for tags, <code>C</code> for body), index it with <code>GIN</code>, and parse user input
+        using <strong><code>websearch_to_tsquery()</code></strong> (never raw <code>to_tsquery()</code>, which throws syntax errors on raw user strings!).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Production PostgreSQL Full-Text Search (<code>tsvector</code> + <code>GIN</code> + <code>setweight</code>)</h2>
+      <pre><code>-- 1. Create table with a STORED generated tsvector combining weighted fields
+CREATE TABLE docs (
+  id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  tenant_id   UUID NOT NULL,
+  title       TEXT NOT NULL,
+  tags        TEXT NOT NULL DEFAULT '',
+  body        TEXT NOT NULL,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  search_vec  TSVECTOR GENERATED ALWAYS AS (
+    setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
+    setweight(to_tsvector('english', coalesce(tags,  '')), 'B') ||
+    setweight(to_tsvector('english', coalesce(body,  '')), 'C')
+  ) STORED
+);
+
+-- 2. Build a GIN (Generalized Inverted Index) on the precomputed tsvector
+CREATE INDEX idx_docs_search_gin ON docs USING GIN (search_vec);
+-- Optional composite multi-tenant filter index using btree_gin:
+-- CREATE EXTENSION IF NOT EXISTS btree_gin;
+-- CREATE INDEX idx_docs_tenant_search ON docs USING GIN (tenant_id, search_vec);
+
+-- 3. Safe query using websearch_to_tsquery (handles quotes, OR, -negation, never crashes!)
+WITH q AS (
+  SELECT websearch_to_tsquery('english', $2) AS tsq
+)
+SELECT
+  d.id,
+  d.title,
+  ts_headline('english', d.body, q.tsq, 'MaxWords=28, MinWords=12') AS snippet,
+  ts_rank_cd('{0.1, 0.2, 0.4, 1.0}', d.search_vec, q.tsq, 32) AS rank_score
+FROM docs d, q
+WHERE d.tenant_id = $1
+  AND d.search_vec @@ q.tsq
+ORDER BY rank_score DESC
+LIMIT 20;</code></pre>
+
+      <div class="warn-box">
+        <strong>Two Critical PostgreSQL FTS Gotchas:</strong>
+        (1) <strong>No True Corpus-Wide BM25 IDF in Core Postgres:</strong> <code>ts_rank</code> and <code>ts_rank_cd</code> inspect only the individual row's <code>tsvector</code> (not corpus document frequencies <code>df</code>), so rare words don't automatically outrank moderately common words! (Flag <code>32</code> normalizes score by <code>score / (score + 1)</code>.)
+        (2) <strong><code>GIN</code> Write Amplification &amp; <code>fastupdate</code>:</strong> Updating a GIN index updates dozens of posting lists per row. Postgres buffers these in a pending list (<code>fastupdate = on</code>) which can cause sudden latency spikes when flushed! On write-heavy tables, tune <code>gin_pending_list_limit</code> or keep search indexes decoupled.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Fast Substrings &amp; Typos with <code>pg_trgm</code> + True BM25 with ParadeDB (<code>pg_search</code>)</h2>
+      <p>
+        Standard <code>tsvector</code> matches whole stemmed words — it CANNOT match partial SKUs like <code>LIKE '%8492%'</code> or typos like <code>postrges</code>.
+        Two battle-tested PostgreSQL extensions close those exact gaps:
+      </p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4><code>pg_trgm</code> (Trigram Indexing)</h4>
+          <p>Splits every string into 3-character sliding chunks: <code>"postgres" -&gt; {"  p", " po", "pos", "ost", "stg", "tgr", "gre", "res", "es "}</code>. With a <code>gin_trgm_ops</code> index, Postgres accelerates <strong><code>ILIKE '%term%'</code></strong>, regexes, and fuzzy typo matching via the <code>%</code> similarity operator and <code>&lt;-&gt;</code> KNN distance!</p>
+        </div>
+        <div class="mini-card">
+          <h4>ParadeDB (<code>pg_search</code> — BM25 in Postgres)</h4>
+          <p>Embeds Rust's high-speed <strong>Tantivy</strong> search engine (the Rust cousin of Lucene) directly as a PostgreSQL index access method (<code>USING bm25</code>). Gives you true <strong>BM25 IDF scoring</strong>, fuzzy search, faceted aggregations, and phrase queries inside Postgres ACID transactions!</p>
+        </div>
+      </div>
+
+      <pre><code>-- A. pg_trgm: Make ILIKE '%sub%' and fuzzy typo search 100x faster!
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+CREATE INDEX idx_products_name_trgm
+  ON products USING GIN (name gin_trgm_ops);
+
+-- Now BOTH leading-wildcard ILIKE and typo matching use the GIN index!
+SELECT id, name, similarity(name, 'postrges') AS sim
+FROM products
+WHERE name % 'postrges'                 -- uses gin_trgm_ops (default threshold 0.3)
+ORDER BY name &lt;-&gt; 'postrges' ASC
+LIMIT 10;
+
+-- B. ParadeDB pg_search: True Lucene/Tantivy BM25 directly inside PostgreSQL
+CREATE INDEX idx_products_bm25 ON products
+USING bm25 (id, title, description, category, price)
+WITH (key_field = 'id');
+
+SELECT id, title, paradedb.score(id) AS bm25_score
+FROM products
+WHERE title ||| 'wireless noise cancelling headphones'
+  AND price &lt;= 300
+ORDER BY bm25_score DESC
+LIMIT 20;</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Exact Tipping Points: Stay on PostgreSQL vs. Adopt a Dedicated Search Engine</h2>
+      <table>
+        <thead>
+          <tr><th>Dimension</th><th>Native Postgres (<code>tsvector</code> + <code>pg_trgm</code>)</th><th>Postgres + ParadeDB (<code>pg_search</code>)</th><th>Dedicated Engine (ES / OpenSearch / Typesense / Meilisearch)</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Corpus Scale</strong></td>
+            <td>Up to ~5M–15M rows comfortably on a single box</td>
+            <td>Up to ~20M–50M rows (single-node Postgres ceiling)</td>
+            <td>50M to 10B+ docs horizontally sharded across nodes</td>
+          </tr>
+          <tr>
+            <td><strong>Ranking Quality</strong></td>
+            <td>Basic (<code>ts_rank_cd</code>, no global IDF)</td>
+            <td>True BM25 + custom tokenizers + boosts</td>
+            <td>BM25 + multi-field tuning + Learning-to-Rank (LTR) + ML reranking</td>
+          </tr>
+          <tr>
+            <td><strong>Multi-Select Facets &amp; Counts</strong></td>
+            <td>Painful &amp; slow (<code>GROUP BY</code> across large result sets)</td>
+            <td>Supported natively via Tantivy aggregations</td>
+            <td>First-class millisecond facet counts, histograms, percentiles</td>
+          </tr>
+          <tr>
+            <td><strong>Instant Search-as-You-Type (&lt;30ms)</strong></td>
+            <td>Hard to tune under concurrent OLTP load</td>
+            <td>Good, shares Postgres CPU/RAM</td>
+            <td>Purpose-built (Typesense/Meilisearch/Algolia sub-20ms P99)</td>
+          </tr>
+          <tr>
+            <td><strong>Sync &amp; Consistency</strong></td>
+            <td><strong>Zero sync lag</strong> — 100% ACID transactional</td>
+            <td><strong>Zero sync lag</strong> — ACID with Postgres WAL</td>
+            <td>Eventual consistency (Outbox/CDC pipeline + refresh lag)</td>
+          </tr>
+          <tr>
+            <td><strong>OLTP Blast Radius</strong></td>
+            <td>Heavy search queries can starve checkout/OLTP CPU!</td>
+            <td>Shares Postgres instance resources (use read replica)</td>
+            <td><strong>Fully isolated</strong> — search traffic spikes never take down primary DB</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Postgres vs. Dedicated Search Engine Advisor</h3>
+        <span class="lab-tag">Architecture Decision Engine</span>
+      </div>
+      <div class="controls">
+        <label>Total Searchable Documents
+          <select id="advScale">
+            <option value="small">&lt; 1M documents</option>
+            <option value="medium" selected>1M – 20M documents</option>
+            <option value="large">50M – 500M+ documents</option>
+          </select>
+        </label>
+        <label>Peak Search QPS
+          <select id="advQps">
+            <option value="low">&lt; 50 QPS</option>
+            <option value="med" selected>50 – 500 QPS</option>
+            <option value="high">1,000+ QPS</option>
+          </select>
+        </label>
+        <label>Primary Search UX Need
+          <select id="advUx">
+            <option value="basic">Basic keyword filter + sort in SaaS dashboard</option>
+            <option value="ecommerce" selected>Instant typo-tolerant search + multi-select facets</option>
+            <option value="logs_analytics">Massive log analytics / complex nested aggregations</option>
+            <option value="rag_hybrid">Hybrid BM25 + Vector Semantic RAG + Reranking</option>
+          </select>
+        </label>
+        <label>Team Ops Capacity
+          <select id="advOps">
+            <option value="lean" selected>Lean team (1–5 engineers, avoid extra infra)</option>
+            <option value="platform">Dedicated Infra / Platform team</option>
+          </select>
+        </label>
+        <button class="btn" id="runAdvisor" type="button">Evaluate Architecture</button>
+      </div>
+      <div class="output-box" id="advisorOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="2.%20relevanceRankingTfIdfBm25BoostingFreshnessAndTypoTolerance.html">← Lesson 02: BM25 &amp; Relevance</a>
+      <a href="4.%20elasticsearchAndOpensearchArchitectureShardsMappingsQueryDsl.html">Lesson 04: Elasticsearch &amp; OpenSearch Internals →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runAdvisor() {
+      const scale = document.getElementById("advScale").value;
+      const qps = document.getElementById("advQps").value;
+      const ux = document.getElementById("advUx").value;
+      const ops = document.getElementById("advOps").value;
+
+      let rec = "";
+      let why = [];
+      let blueprint = "";
+
+      if (scale === "large" || ux === "logs_analytics" || (qps === "high" && scale !== "small")) {
+        rec = "DEDICATED DISTRIBUTED CLUSTER: Elasticsearch or OpenSearch";
+        why.push("Scale (" + scale + ") or heavy analytical/QPS workload exceeds single-node Postgres search ceilings.");
+        why.push("Horizontal primary sharding + replica scaling isolates search CPU/RAM from your OLTP primary database.");
+        why.push("Full inverted index + doc_values columnar aggregations + hybrid kNN/BM25 pipeline.");
+        blueprint = "Postgres (Source of Truth) -> Outbox / Debezium CDC -> Bulk Worker -> OpenSearch / Elasticsearch (Index Aliases)";
+      } else if (ux === "ecommerce" && (qps !== "low" || scale === "medium")) {
+        rec = ops === "lean"
+          ? "INSTANT SEARCH ENGINE: Typesense Cloud / Meilisearch Cloud (or Algolia)"
+          : "SELF-HOSTED TYPESENSE / MEILISEARCH (or ParadeDB on Read Replica)";
+        why.push("E-commerce / SaaS catalog search needs sub-30ms typo tolerance, highlighting, and instant multi-select facet counts.");
+        why.push("Dedicated instant engines deliver zero-config typo ranking + prefix matching without heavy Lucene tuning.");
+        blueprint = "Postgres -> Transactional Outbox Worker -> Typesense / Meilisearch collection (sync lag < 500ms)";
+      } else if (ux === "rag_hybrid" && scale !== "large") {
+        rec = "POSTGRESQL UNIFIED STACK: ParadeDB (pg_search BM25) + pgvector (HNSW) + RRF";
+        why.push("Combining BM25 lexical search + vector HNSW inside PostgreSQL eliminates dual-database drift and preserves Row-Level Security (RLS)!");
+        why.push("Run heavy search queries against a dedicated Postgres Read Replica if OLTP latency is strict.");
+        blueprint = "Single PostgreSQL 16/17 + pg_search (BM25) + pgvector (HNSW) + SQL Reciprocal Rank Fusion CTE";
+      } else if (scale === "small" && ux === "basic") {
+        rec = "NATIVE POSTGRESQL: Stored Generated tsvector + GIN + pg_trgm";
+        why.push("Zero extra infrastructure, zero CDC sync bugs, 100% ACID consistency, and native JOIN/RLS filtering.");
+        why.push("Add pg_trgm (gin_trgm_ops) for partial substring matching and typo tolerance on titles/SKUs.");
+        blueprint = "PostgreSQL table -> GENERATED ALWAYS AS (setweight(to_tsvector(...))) STORED + GIN index + websearch_to_tsquery()";
+      } else {
+        rec = "POSTGRESQL + PARADEDB (pg_search) ON READ REPLICA (or Typesense for instant facets)";
+        why.push("Medium scale benefits strongly from real BM25 IDF scoring (which native ts_rank lacks) without full Elasticsearch ops burden.");
+        why.push("Offload read-heavy search traffic to a streaming read replica to protect OLTP writes.");
+        blueprint = "PostgreSQL Primary -> Streaming Read Replica -> pg_search BM25 index (or upgrade to Typesense/OpenSearch past 25M docs)";
+      }
+
+      const out = [
+        "=== RECOMMENDED SEARCH ARCHITECTURE ===",
+        "Verdict: " + rec,
+        "",
+        "Engineering Rationale:",
+        ...why.map((w, i) => "  " + (i + 1) + ". " + w),
+        "",
+        "Reference Data Flow:",
+        "  " + blueprint,
+        "",
+        "Watch-out Checklist:",
+        "  - Protect OLTP primary CPU: isolate search onto a read replica or dedicated engine before P99 spikes.",
+        "  - Enforce tenant ACL filters inside the search query (never filter private docs after pagination!)."
+      ];
+      document.getElementById("advisorOut").textContent = out.join("\n");
+    }
+
+    ["advScale", "advQps", "advUx", "advOps"].forEach(id => {
+      document.getElementById(id).addEventListener("change", runAdvisor);
+    });
+    document.getElementById("runAdvisor").addEventListener("click", runAdvisor);
+    runAdvisor();
+  </script>
+</body>
+</html>

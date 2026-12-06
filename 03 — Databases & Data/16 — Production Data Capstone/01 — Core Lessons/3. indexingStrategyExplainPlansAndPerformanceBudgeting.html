@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — Indexing Strategy, EXPLAIN Plans &amp; Performance Budgeting</title>
+  <link rel="stylesheet" href="capstone-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 16 — Production Data Capstone</span>
+      <span class="topbar-badge">Lesson 03 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="2.%20physicalSchemaConstraintsDoubleEntryInvariantsAndIsolation.html">← Lesson 02</a>
+      <a href="../index.html">Hub</a>
+      <a href="4.%20concurrencyIdempotencyKeysOptimisticLockingAndOutbox.html">Lesson 04 →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-capstone-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Module 16 · Query Plans &amp; Latency Engineering</span>
+      <h1>Indexing Strategy, <code>EXPLAIN</code> Plans &amp; Performance Budgeting</h1>
+      <p>
+        Indexes are not free—every extra B-Tree slows down writes and burns buffer cache RAM. Engineer the exact
+        composite, covering, partial, and FTS5/GIN indexes required to hit Meridian's six critical read/write latency
+        budgets (p95 &lt; 15ms OLTP, p95 &lt; 40ms search).
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Index Selection and Query Latency Budgeting</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong> A full table scan (<code>SCAN</code> / <code>Seq Scan</code>) is like walking
+        every aisle of a 10-million-book warehouse checking every spine to find invoices for Tenant 42. A composite
+        B-Tree index ordered by <code>(tenant_id, account_id, entry_id DESC)</code> jumps directly to Tenant 42's
+        drawer, opens Account 7's folder, and reads the top 20 entries already sorted newest-first—zero sorting in RAM!
+        A <strong>partial index</strong> (<code>WHERE status = 'PENDING'</code>) only indexes books currently waiting
+        at the checkout desk (hundreds of rows) instead of all 10 million historical books already delivered.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Indexing the 6 Critical Read/Write Paths</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Critical Path</th>
+            <th>Exact Index Definition</th>
+            <th>Index Type</th>
+            <th>p95 Budget</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1</strong></td>
+            <td>Account balance lookup &amp; CAS update</td>
+            <td><code>PRIMARY KEY (tenant_id, account_id)</code></td>
+            <td>Composite B-Tree PK</td>
+            <td>&lt; 5ms</td>
+          </tr>
+          <tr>
+            <td><strong>2</strong></td>
+            <td>Idempotency replay / conflict guard</td>
+            <td><code>PRIMARY KEY (tenant_id, idempotency_key)</code></td>
+            <td>Composite B-Tree PK</td>
+            <td>&lt; 3ms</td>
+          </tr>
+          <tr>
+            <td><strong>3</strong></td>
+            <td>Account statement pagination (newest first)</td>
+            <td><code>idx_ledger_entries_account_history ON ledger_entries(tenant_id, account_id, entry_id DESC)</code></td>
+            <td>Composite + Sort-Aligned</td>
+            <td>&lt; 12ms</td>
+          </tr>
+          <tr>
+            <td><strong>4</strong></td>
+            <td>Outbox relay worker polling pending events</td>
+            <td><code>idx_outbox_pending ON outbox_events(created_at ASC, event_id ASC) WHERE status = 'PENDING'</code></td>
+            <td>Partial Covering Index</td>
+            <td>&lt; 5ms</td>
+          </tr>
+          <tr>
+            <td><strong>5</strong></td>
+            <td>Multi-tenant catalog BM25 full-text search</td>
+            <td><code>products_fts USING fts5(...)</code> (SQLite) / <code>GIN(search_tsv)</code> + <code>idx_products_tenant_active</code> (PG)</td>
+            <td>Inverted FTS5 / GIN</td>
+            <td>&lt; 40ms</td>
+          </tr>
+          <tr>
+            <td><strong>6</strong></td>
+            <td>Audit trail verification &amp; recent tenant audit feed</td>
+            <td><code>idx_audit_log_tenant_seq ON audit_log(tenant_id, seq DESC)</code></td>
+            <td>Composite B-Tree</td>
+            <td>&lt; 10ms</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Rule of Thumb: Equality → Sort → Range (ESR) &amp; Covering Columns</h3>
+      <p>
+        In every multi-tenant B-Tree index, <code>tenant_id</code> comes FIRST because virtually every OLTP query
+        filters by <code>tenant_id = ?</code>. Next come additional equality predicates (<code>account_id = ?</code>),
+        then ordering columns (<code>entry_id DESC</code>) so the planner avoids an expensive <code>USE TEMP B-TREE FOR ORDER BY</code>
+        or PostgreSQL external disk sort. In PostgreSQL, add <code>INCLUDE (amount_cents, direction)</code> to turn hot
+        statement queries into zero-heap <strong>Index-Only Scans</strong>:
+      </p>
+      <pre><code>-- PostgreSQL covering index for zero-heap-fetch account statement reads
+CREATE INDEX CONCURRENTLY idx_ledger_entries_stmt_covering
+  ON ledger_entries (tenant_id, account_id, entry_id DESC)
+  INCLUDE (tx_id, direction, amount_cents, created_at);
+
+-- SQLite partial index verified by Test #15 in 04 — Runnable Capstone
+CREATE INDEX idx_outbox_pending
+  ON outbox_events (created_at ASC, event_id ASC)
+  WHERE status = 'PENDING';</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Reading <code>EXPLAIN QUERY PLAN</code> &amp; <code>EXPLAIN (ANALYZE, BUFFERS)</code></h2>
+      <div class="grid-2">
+        <div>
+          <h3>SQLite <code>EXPLAIN QUERY PLAN</code></h3>
+          <pre><code>EXPLAIN QUERY PLAN
+SELECT entry_id, amount_cents
+FROM ledger_entries
+WHERE tenant_id = 't_alpha'
+  AND account_id = 'checking'
+ORDER BY entry_id DESC
+LIMIT 20;
+
+-- GOOD OUTPUT:
+-- SEARCH ledger_entries
+--   USING INDEX idx_ledger_entries_account_history
+--   (tenant_id=? AND account_id=?)
+
+-- RED FLAGS TO CATCH IN CI:
+-- 1) SCAN ledger_entries (full table scan!)
+-- 2) USE TEMP B-TREE FOR ORDER BY (missing sort key!)</code></pre>
+        </div>
+        <div>
+          <h3>PostgreSQL <code>EXPLAIN (ANALYZE, BUFFERS)</code></h3>
+          <pre><code>EXPLAIN (ANALYZE, BUFFERS)
+SELECT event_id, payload_json
+FROM outbox_events
+WHERE status = 'PENDING'
+ORDER BY created_at ASC
+LIMIT 50;
+
+-- GOOD OUTPUT:
+-- Limit (actual time=0.041..0.068 rows=12 loops=1)
+--   -&gt; Index Scan using idx_outbox_pending
+--      Buffers: shared hit=4
+
+-- RED FLAGS TO CATCH IN PROD:
+-- 1) Buffers: shared read=85000 (disk thrash!)
+-- 2) Rows Removed by Filter: 499990 (wrong index!)
+-- 3) Sort Method: external merge Disk (work_mem!)</code></pre>
+        </div>
+      </div>
+
+      <div class="warn-box">
+        <strong>Write Amplification Trap:</strong> Every secondary index on <code>ledger_entries</code> must be updated
+        on every insert. At 10M entries/month, keep <code>ledger_entries</code> down to 2–3 lean indexes (transaction
+        lookup + account history) and offload ad-hoc BI queries to replicas or analytical rollups instead of slapping
+        8 speculative indexes onto the hot OLTP ledger table.
+      </div>
+      <div class="success-box">
+        <strong>Automated Plan Regression Tests:</strong> Our runnable capstone (<code>engine.test.mjs</code> Test #15)
+        runs <code>EXPLAIN QUERY PLAN</code> right inside <code>node --test</code> and asserts that both outbox polling
+        and account history hit their exact intended indexes—catching accidental full table scans before code merges!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Interactive Lab: Capstone Query Plan &amp; Budget Analyzer</h2>
+      <div class="lab-panel">
+        <div class="lab-header">
+          <h3 class="lab-title">Inspect SQLite / PostgreSQL Plans &amp; Compare Index Choices</h3>
+          <span class="lab-tag">Plan Analyzer</span>
+        </div>
+        <div class="controls">
+          <label>
+            Query Workload
+            <select id="querySelect">
+              <option value="outbox">Outbox Polling (WHERE status='PENDING' ORDER BY created_at)</option>
+              <option value="history">Account Statement (WHERE tenant_id=? AND account_id=? ORDER BY entry_id DESC)</option>
+              <option value="search">Catalog Search (FTS5 MATCH + tenant_id + active=1)</option>
+              <option value="offset">Deep Pagination Anti-Pattern (OFFSET 50000 LIMIT 20)</option>
+            </select>
+          </label>
+          <label>
+            Index Configuration
+            <select id="idxMode">
+              <option value="optimized">Meridian Production Indexes (ON)</option>
+              <option value="unindexed">Missing / Naive Index (OFF)</option>
+            </select>
+          </label>
+          <button class="btn" id="analyzeBtn" type="button">Run Plan Analysis</button>
+        </div>
+        <div class="output-box" id="planOut"></div>
+      </div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="2.%20physicalSchemaConstraintsDoubleEntryInvariantsAndIsolation.html">← Lesson 02: Schema &amp; Invariants</a>
+      <a href="4.%20concurrencyIdempotencyKeysOptimisticLockingAndOutbox.html">Lesson 04: Concurrency, Idempotency &amp; Outbox →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const plans = {
+        outbox: {
+          optimized:
+            "PLAN: SEARCH outbox_events USING INDEX idx_outbox_pending\n" +
+            "POSTGRES: Index Scan using idx_outbox_pending (shared hit=3)\n" +
+            "ROWS EXAMINED: 25 pending rows (out of 10,000,000 total outbox rows)\n" +
+            "ESTIMATED p95: 1.4 ms  [BUDGET: < 5ms — PASS]\n" +
+            "WHY IT WINS: Partial predicate WHERE status='PENDING' keeps the B-Tree tiny (~64 KB in RAM) regardless of historical volume.",
+          unindexed:
+            "PLAN: SCAN outbox_events -> USE TEMP B-TREE FOR ORDER BY\n" +
+            "POSTGRES: Seq Scan on outbox_events (Rows Removed by Filter: 9,999,975, shared read=142,000)\n" +
+            "ESTIMATED p95: 1,850 ms  [BUDGET: < 5ms — SEVERE BREACH]\n" +
+            "FIX: Add partial index ON outbox_events(created_at ASC, event_id ASC) WHERE status = 'PENDING'."
+        },
+        history: {
+          optimized:
+            "PLAN: SEARCH ledger_entries USING INDEX idx_ledger_entries_account_history (tenant_id=? AND account_id=?)\n" +
+            "POSTGRES: Index Only Scan using idx_ledger_entries_stmt_covering (shared hit=5)\n" +
+            "ROWS EXAMINED: 20 rows (reverse index traversal, zero sort)\n" +
+            "ESTIMATED p95: 3.1 ms  [BUDGET: < 12ms — PASS]\n" +
+            "WHY IT WINS: Leading tenant_id + account_id narrows to one account; entry_id DESC satisfies ORDER BY + LIMIT 20 directly.",
+          unindexed:
+            "PLAN: SEARCH ledger_entries USING INDEX idx_tenant_only -> USE TEMP B-TREE FOR ORDER BY\n" +
+            "POSTGRES: Bitmap Heap Scan + external merge Disk sort (45,000 rows sorted per call)\n" +
+            "ESTIMATED p95: 165 ms  [BUDGET: < 12ms — BREACH]\n" +
+            "FIX: Align composite index to (tenant_id, account_id, entry_id DESC) and use keyset pagination (WHERE entry_id < :cursor)."
+        },
+        search: {
+          optimized:
+            "PLAN: SCAN products_fts VIRTUAL TABLE INDEX (MATCH) -> SEARCH products USING INTEGER PRIMARY KEY (rowid=?)\n" +
+            "POSTGRES: Bitmap Index Scan on idx_products_tsv_gin -> Recheck tenant_id & active=1\n" +
+            "ESTIMATED p95: 14.8 ms  [BUDGET: < 40ms — PASS]\n" +
+            "WHY IT WINS: Inverted postings list intersects stemmed tokens in microseconds; BM25 weights title/SKU above description.",
+          unindexed:
+            "PLAN: SCAN products (WHERE lower(name) LIKE '%ledger%' OR lower(description) LIKE '%ledger%')\n" +
+            "POSTGRES: Parallel Seq Scan on products (leading wildcard defeats B-Tree!)\n" +
+            "ESTIMATED p95: 620 ms  [BUDGET: < 40ms — BREACH]\n" +
+            "FIX: Use trigger-synced FTS5 (SQLite) or generated tsvector + GIN (PostgreSQL) instead of leading-wildcard LIKE."
+        },
+        offset: {
+          optimized:
+            "KEYSET REWRITE: WHERE tenant_id=? AND account_id=? AND entry_id < :last_seen_id ORDER BY entry_id DESC LIMIT 20\n" +
+            "ROWS EXAMINED: 20 rows (constant O(log N + K) on page 1 AND page 2,500!)\n" +
+            "ESTIMATED p95: 3.2 ms  [BUDGET: < 12ms — PASS]\n" +
+            "WHY IT WINS: Keyset cursor seeks directly past :last_seen_id without reading and discarding 50,000 earlier rows.",
+          unindexed:
+            "ANTI-PATTERN: SELECT ... ORDER BY entry_id DESC LIMIT 20 OFFSET 50000\n" +
+            "ROWS EXAMINED: 50,020 rows read from index/heap, 50,000 thrown away!\n" +
+            "ESTIMATED p95: 94 ms (and degrades linearly to seconds on deep pages) [BREACH]\n" +
+            "FIX: Replace OFFSET pagination with opaque base64 keyset cursors on (entry_id)."
+        }
+      };
+
+      const qEl = document.getElementById("querySelect");
+      const mEl = document.getElementById("idxMode");
+      const outEl = document.getElementById("planOut");
+
+      function render() {
+        outEl.textContent = plans[qEl.value][mEl.value];
+      }
+
+      document.getElementById("analyzeBtn").addEventListener("click", render);
+      qEl.addEventListener("change", render);
+      mEl.addEventListener("change", render);
+      render();
+    })();
+  </script>
+</body>
+</html>

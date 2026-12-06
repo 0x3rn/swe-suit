@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Partitioning, Full-Text Search, pg_trgm &amp; pgvector</title>
+  <link rel="stylesheet" href="postgres-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 03 — PostgreSQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 07 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="6.%20lockingDeadlocksSkipLockedAdvisoryLocksAndSsi.html">← Lesson 06</a>
+      <a href="../index.html">Hub</a>
+      <a href="8.%20rowLevelSecurityRolesFunctionsTriggersAndListenNotify.html">Next: RLS, Roles &amp; Triggers →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-postgres-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Scale-Out Tables &amp; Multi-Modal Search Inside PostgreSQL</span>
+      <h1>Declarative Partitioning, Full-Text Search, <code>pg_trgm</code> &amp; <code>pgvector</code></h1>
+      <p>
+        Before spinning up three extra distributed databases (Elasticsearch, a separate vector DB, and a time-series
+        store), know what PostgreSQL already handles natively at massive scale: <strong>Declarative Partitioning</strong>
+        with instant O(1) retention drops, native <strong>Full-Text Search</strong>, <strong><code>pg_trgm</code></strong>
+        fuzzy matching, and <strong><code>pgvector</code></strong> HNSW embeddings — all transactional in one ACID database!
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Table Partitioning and Specialized Text/Vector Search</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Putting 5 years of invoices into one 500 GB binder makes every lookup, backup, and cleanup painful — deleting
+        2021's invoices requires erasing 100 million lines and running <code>VACUUM</code> for hours. With
+        <strong>Declarative Partitioning</strong>, every month is its own slim binder. Queries for "May 2026" skip
+        59 other binders completely (<strong>Partition Pruning</strong>), and purging 2021 takes 5 milliseconds:
+        just slide the old binder out (<code>DETACH PARTITION CONCURRENTLY</code>) and drop it with zero vacuum bloat!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Declarative Partitioning: <code>RANGE</code>, <code>LIST</code> &amp; <code>HASH</code></h2>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4><code>RANGE</code> Partitioning</h4>
+          <p>Most common! Split events, logs, or invoices by <code>created_at</code> (monthly/daily) or numeric ranges. Ideal for time-window queries and instant retention drops.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>LIST</code> Partitioning</h4>
+          <p>Split by discrete values like <code>region IN ('us', 'eu', 'apac')</code> or top-tier tenant IDs for data residency and isolated vacuuming.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>HASH</code> Partitioning</h4>
+          <p>Evenly distributes rows across N buckets (<code>MODULUS 16, REMAINDER 0..15</code>) when no natural time/region key exists, keeping per-partition B-Trees smaller.</p>
+        </div>
+      </div>
+
+      <pre><code>-- Parent table partitioned by month (NOTE: Primary Key / UNIQUE MUST include partition key!)
+CREATE TABLE audit_events (
+  id         UUID NOT NULL DEFAULT uuidv7(),
+  tenant_id  BIGINT NOT NULL,
+  action     TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (id, created_at)
+) PARTITION BY RANGE (created_at);
+
+CREATE TABLE audit_events_2026_05 PARTITION OF audit_events
+  FOR VALUES FROM ('2026-05-01 00:00Z') TO ('2026-06-01 00:00Z');
+
+CREATE TABLE audit_events_2026_06 PARTITION OF audit_events
+  FOR VALUES FROM ('2026-06-01 00:00Z') TO ('2026-07-01 00:00Z');
+
+-- Index on parent automatically propagates to all current and future child partitions!
+CREATE INDEX idx_audit_tenant_created ON audit_events (tenant_id, created_at DESC);
+
+-- Instant, zero-bloat retention purge (NEVER run DELETE FROM audit_events WHERE created_at &lt; ...!):
+ALTER TABLE audit_events DETACH PARTITION audit_events_2025_05 CONCURRENTLY;
+DROP TABLE audit_events_2025_05;</code></pre>
+
+      <div class="warn-box">
+        <strong>Partitioning Guardrails:</strong>
+        (1) Every <code>PRIMARY KEY</code> and <code>UNIQUE</code> constraint on a partitioned table MUST include the
+        partition key column(s). (2) Always include the partition key in <code>WHERE</code> clauses so
+        <strong>partition pruning</strong> eliminates irrelevant partitions. (3) Keep active partition counts reasonable
+        (dozens to a few hundred, not 50,000 tiny partitions, which slows query planning!). Use <code>pg_partman</code>
+        to automate creating future partitions before month-end!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Full-Text Search (<code>tsvector</code>) &amp; Fuzzy Search (<code>pg_trgm</code>)</h2>
+      <p>
+        PostgreSQL ships a linguistic Full-Text Search engine (stemming, stop words, phrase search, ranking) AND the
+        <code>pg_trgm</code> trigram extension for typo-tolerant fuzzy search and accelerating <code>ILIKE '%needle%'</code>!
+      </p>
+      <pre><code>-- 1. Full-Text Search with weighted stored tsvector + GIN index
+CREATE TABLE docs (
+  id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  title      TEXT NOT NULL,
+  body       TEXT NOT NULL,
+  search_vec TSVECTOR GENERATED ALWAYS AS (
+    setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
+    setweight(to_tsvector('english', coalesce(body, '')),  'B')
+  ) STORED
+);
+CREATE INDEX CONCURRENTLY idx_docs_search_gin ON docs USING GIN (search_vec);
+
+-- Safe Google-style user search input via websearch_to_tsquery (never throws syntax errors!)
+SELECT id, title, ts_rank_cd(search_vec, q) AS rank
+FROM docs, websearch_to_tsquery('english', '"connection pool" -mysql OR pgbouncer') AS q
+WHERE search_vec @@ q
+ORDER BY rank DESC
+LIMIT 20;
+
+-- 2. Fuzzy / Typo-Tolerant &amp; Substring ILIKE Search with pg_trgm
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX CONCURRENTLY idx_products_name_trgm
+  ON products USING GIN (name gin_trgm_ops);
+
+-- Now even leading-wildcard ILIKE uses the GIN trigram index!
+SELECT id, name, similarity(name, 'postgrsql') AS sim
+FROM products
+WHERE name % 'postgrsql' OR name ILIKE '%postgr%'
+ORDER BY sim DESC
+LIMIT 10;</code></pre>
+      <div class="success-box">
+        <strong>Always Prefer <code>websearch_to_tsquery()</code> for Untrusted User Search Boxes:</strong>
+        Raw <code>to_tsquery()</code> throws syntax errors if a user types unbalanced quotes or stray symbols.
+        <code>websearch_to_tsquery()</code> safely parses quoted phrases, <code>OR</code>, and <code>-excluded</code>
+        terms just like a web search engine!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Semantic AI Search Inside Postgres with <code>pgvector</code></h2>
+      <p>
+        With the <strong><code>pgvector</code></strong> extension, you can store dense LLM embeddings right next to
+        your relational tenant IDs, ACLs, and metadata — enabling <strong>hybrid search</strong> (exact SQL filters +
+        full-text BM25/tsvector + semantic vector similarity) in a single ACID transaction with zero sync drift!
+      </p>
+      <table>
+        <thead>
+          <tr><th><code>pgvector</code> Index</th><th>How It Works</th><th>Build &amp; Memory</th><th>When to Choose</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>HNSW</strong><br>(Hierarchical Navigable Small World)</td>
+            <td>Multi-layer proximity graph; no training step needed; supports online inserts cleanly.</td>
+            <td>Slower build &amp; higher RAM; best query latency &amp; recall!</td>
+            <td><strong>Default choice for production!</strong> Use <code>vector_cosine_ops</code> (<code>&lt;=&gt;</code>) for normalized embeddings.</td>
+          </tr>
+          <tr>
+            <td><strong>IVFFlat</strong></td>
+            <td>Clusters vectors into <code>lists</code> Voronoi cells via k-means; probes top <code>probes</code> cells.</td>
+            <td>Much faster build &amp; lower RAM, but requires existing data before building!</td>
+            <td>Memory-constrained clusters or huge batch-loaded datasets where you can rebuild periodically.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <pre><code>CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE knowledge_chunks (
+  id        BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  tenant_id BIGINT NOT NULL,
+  content   TEXT NOT NULL,
+  embedding VECTOR(1536) NOT NULL
+);
+
+-- Cosine distance (&lt;=&gt;) HNSW index (m = connections per node, ef_construction = build search width)
+CREATE INDEX CONCURRENTLY idx_chunks_embedding_hnsw
+  ON knowledge_chunks USING hnsw (embedding vector_cosine_ops)
+  WITH (m = 16, ef_construction = 64);
+
+-- Tune search accuracy vs speed per transaction + pgvector 0.8 iterative scan for filtered queries!
+BEGIN;
+SET LOCAL hnsw.ef_search = 100;
+SET LOCAL hnsw.iterative_scan = relaxed_order;
+
+SELECT id, content, 1 - (embedding &lt;=&gt; $1::vector) AS cosine_similarity
+FROM knowledge_chunks
+WHERE tenant_id = $2
+ORDER BY embedding &lt;=&gt; $1::vector
+LIMIT 10;
+COMMIT;</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Partition &amp; Search Strategy Architect</h3>
+        <span class="lab-tag">Architecture Advisor</span>
+      </div>
+      <div class="controls">
+        <label>Scenario to Architect
+          <select id="archScenario">
+            <option value="part_time" selected>Time-Series Events (2B rows, 90-day retention, recent reads)</option>
+            <option value="part_region">Global Multi-Region SaaS (US / EU / APAC residency)</option>
+            <option value="fts_search">Blog / Knowledge Base Keyword &amp; Phrase Search</option>
+            <option value="trgm_fuzzy">Autocomplete + Typo-Tolerant Product Name / ILIKE '%foo%'</option>
+            <option value="vec_rag">AI RAG Semantic Search + Tenant Filtering (Hybrid SQL)</option>
+          </select>
+        </label>
+        <button class="btn" id="runArchLab" type="button">Generate Postgres Strategy</button>
+      </div>
+      <div class="output-box" id="archLabOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20lockingDeadlocksSkipLockedAdvisoryLocksAndSsi.html">← Lesson 06: Locking, Deadlocks &amp; SSI</a>
+      <a href="8.%20rowLevelSecurityRolesFunctionsTriggersAndListenNotify.html">Lesson 08: RLS, Roles, Triggers &amp; LISTEN/NOTIFY →</a>
+    </footer>
+  </main>
+
+  <script>
+    var archMap = {
+      part_time: {
+        title: "Declarative RANGE Partitioning (Monthly or Weekly) + DETACH CONCURRENTLY",
+        snippet: "CREATE TABLE events (id UUID DEFAULT uuidv7(), created_at TIMESTAMPTZ NOT NULL, payload JSONB, PRIMARY KEY (id, created_at))\n  PARTITION BY RANGE (created_at);\n-- Purge expired 90-day partitions in milliseconds with zero vacuum bloat:\nALTER TABLE events DETACH PARTITION events_2026_01 CONCURRENTLY;\nDROP TABLE events_2026_01;",
+        notes: "Always pass created_at bounds in WHERE queries to enable Partition Pruning. Automate partition creation via pg_partman and add a BRIN or B-Tree index on each partition."
+      },
+      part_region: {
+        title: "Declarative LIST Partitioning by Region (or Sub-Partitioned LIST + RANGE)",
+        snippet: "CREATE TABLE tenant_records (id BIGINT, region TEXT NOT NULL, data JSONB, PRIMARY KEY (id, region))\n  PARTITION BY LIST (region);\nCREATE TABLE tenant_records_eu PARTITION OF tenant_records FOR VALUES IN ('eu');\nCREATE TABLE tenant_records_us PARTITION OF tenant_records FOR VALUES IN ('us');",
+        notes: "Enables isolated tablespaces, cleaner regional compliance audits, and smaller per-region B-Tree indexes. Ensure every query includes region = $1 to prune non-matching regions."
+      },
+      fts_search: {
+        title: "Stored Generated TSVECTOR + GIN Index + websearch_to_tsquery()",
+        snippet: "ALTER TABLE articles ADD COLUMN fts TSVECTOR GENERATED ALWAYS AS (\n  setweight(to_tsvector('english', title), 'A') || setweight(to_tsvector('english', body), 'B')\n) STORED;\nCREATE INDEX CONCURRENTLY idx_articles_fts ON articles USING GIN (fts);\n-- Query safely: WHERE fts @@ websearch_to_tsquery('english', $1) ORDER BY ts_rank_cd(fts, q) DESC;",
+        notes: "Handles English stemming ('indexing' matches 'indexed'), stop words, weighted title boosts, and phrase matching natively without Elasticsearch sync lag!"
+      },
+      trgm_fuzzy: {
+        title: "pg_trgm Trigram GIN Index (gin_trgm_ops)",
+        snippet: "CREATE EXTENSION IF NOT EXISTS pg_trgm;\nCREATE INDEX CONCURRENTLY idx_catalog_name_trgm ON catalog USING GIN (name gin_trgm_ops);\nSELECT name, similarity(name, $1) AS score FROM catalog\nWHERE name % $1 OR name ILIKE '%' || $1 || '%'\nORDER BY score DESC LIMIT 15;",
+        notes: "Breaks strings into 3-character chunks so even leading-wildcard ILIKE '%term%' and typo-tolerant similarity (%) queries use the index! Pair with FTS when you want both stemming and typo tolerance."
+      },
+      vec_rag: {
+        title: "pgvector HNSW Index (vector_cosine_ops) + Hybrid Reciprocal Rank Fusion (RRF)",
+        snippet: "CREATE EXTENSION IF NOT EXISTS vector;\nCREATE INDEX CONCURRENTLY idx_docs_hnsw ON docs USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);\nSET LOCAL hnsw.ef_search = 100;\nSET LOCAL hnsw.iterative_scan = relaxed_order;\nSELECT id, content FROM docs WHERE tenant_id = $1 ORDER BY embedding <=> $2::vector LIMIT 10;",
+        notes: "Keeps embeddings strictly synchronized with relational permissions (and RLS!). Watch selective WHERE filters: pgvector 0.8 iterative_scan prevents under-returning rows when a tenant owns a small slice of the table!"
+      }
+    };
+
+    function renderArchLab() {
+      var item = archMap[document.getElementById("archScenario").value];
+      document.getElementById("archLabOut").textContent =
+        "Recommended Architecture:\n  " + item.title + "\n\n" +
+        "Production SQL Blueprint:\n" + item.snippet + "\n\n" +
+        "Operational Tips:\n  " + item.notes;
+    }
+
+    document.getElementById("runArchLab").addEventListener("click", renderArchLab);
+    document.getElementById("archScenario").addEventListener("change", renderArchLab);
+    renderArchLab();
+  </script>
+</body>
+</html>

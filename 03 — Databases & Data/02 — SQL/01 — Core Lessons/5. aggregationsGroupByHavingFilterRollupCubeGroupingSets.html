@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Aggregations, GROUP BY, HAVING, FILTER &amp; OLAP Cubes</title>
+  <link rel="stylesheet" href="sql-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 02 — SQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 05 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="4.%20joinsMasteryInnerLeftFullCrossSelfAntiSemiAndLateral.html">← Lesson 04</a>
+      <a href="6.%20subqueriesExistsVsInCtesAndRecursiveCtes.html">Next: Subqueries &amp; Recursive CTEs →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-sql-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Grouping, Conditional Pivoting &amp; Multi-Level Subtotals</span>
+      <h1>Aggregations, <code>GROUP BY</code>, <code>FILTER</code>, <code>ROLLUP</code>, <code>CUBE</code> &amp; <code>GROUPING SETS</code></h1>
+      <p>
+        Aggregation turns millions of transactional events into crisp dashboards and financial summaries.
+        Learn the exact difference between <code>COUNT(*)</code> and <code>COUNT(col)</code>, how <code>NULL</code>
+        affects <code>AVG</code>, conditional aggregation via <code>FILTER (WHERE ...)</code>, string/array
+        collectors, and single-pass OLAP subtotals using <code>ROLLUP</code>, <code>CUBE</code>, and
+        <code>GROUPING SETS</code>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Grouping and Conditional Aggregation</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Imagine placing labeled buckets on a desk — one per <code>(region, category)</code>.
+        <code>WHERE</code> throws unwanted receipts in the trash <em>before</em> they ever reach a bucket.
+        <code>GROUP BY</code> drops each surviving receipt into its matching bucket.
+        Aggregate functions (<code>COUNT</code>, <code>SUM</code>, <code>AVG</code>, <code>MIN</code>, <code>MAX</code>)
+        summarize each bucket into a single number. Finally, <code>HAVING</code> discards entire buckets whose
+        summary fails your threshold (e.g., <code>HAVING SUM(amount) &gt;= 1000</code>).
+      </div>
+      <table>
+        <thead>
+          <tr><th>Function</th><th><code>NULL</code> Handling</th><th>Subtle Production Gotcha</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>COUNT(*)</code></td><td>Counts <strong>every row</strong>, even all-NULL rows</td><td>On a <code>LEFT JOIN</code>, <code>COUNT(*)</code> returns <code>1</code> for an unmatched customer! Use <code>COUNT(o.id)</code> to get <code>0</code>.</td></tr>
+          <tr><td><code>COUNT(col)</code></td><td>Counts only rows where <code>col IS NOT NULL</code></td><td>Great for counting populated attributes or matched right-side rows in a <code>LEFT JOIN</code>.</td></tr>
+          <tr><td><code>COUNT(DISTINCT col)</code></td><td>Counts unique non-NULL values</td><td>Requires sorting/hashing distinct values; expensive on huge high-cardinality columns.</td></tr>
+          <tr><td><code>SUM(col)</code> / <code>MIN</code> / <code>MAX</code></td><td>Ignores <code>NULL</code>s; returns <code>NULL</code> if 0 non-NULL rows</td><td>Wrap in <code>COALESCE(SUM(amount), 0)</code> when dashboards expect <code>0</code> instead of <code>NULL</code>.</td></tr>
+          <tr><td><code>AVG(col)</code></td><td>Divides sum by <strong>count of non-NULL rows</strong></td><td><code>AVG([10, 20, NULL])</code> is <strong>15</strong>, NOT 10! Use <code>AVG(COALESCE(col, 0))</code> if NULL means zero.</td></tr>
+          <tr><td><code>STRING_AGG</code> / <code>ARRAY_AGG</code></td><td>Ignores <code>NULL</code> in <code>STRING_AGG</code> (keeps in <code>ARRAY_AGG</code> unless filtered)</td><td>Always specify an explicit <code>ORDER BY</code> inside the aggregate: <code>STRING_AGG(tag, ', ' ORDER BY tag)</code>!</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. <code>GROUP BY</code> Rules, <code>WHERE</code> vs <code>HAVING</code> &amp; Conditional Aggregation</h2>
+      <p>
+        Standard SQL enforces the <strong>Single-Value Rule</strong>: every non-aggregated expression in
+        <code>SELECT</code> must appear in <code>GROUP BY</code> (or be functionally dependent on a primary key in
+        <code>GROUP BY</code>). Never rely on MySQL's legacy non-strict mode picking an arbitrary random row value!
+      </p>
+<pre><code>-- Conditional Aggregation: compute multiple metrics in ONE table scan!
+-- SQL:2003 standard FILTER (supported in PostgreSQL, SQLite 3.30+, DuckDB)
+SELECT
+  region,
+  COUNT(*)                                            AS total_orders,
+  COUNT(*) FILTER (WHERE status = 'paid')             AS paid_orders,
+  COALESCE(SUM(amount) FILTER (WHERE status = 'paid'), 0)     AS paid_revenue,
+  COALESCE(SUM(amount) FILTER (WHERE status = 'refunded'), 0) AS refunded_amount,
+  -- Portable cross-dialect equivalent (works in MySQL, SQL Server, Oracle, Postgres):
+  SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END)       AS portable_paid_rev,
+  -- Deterministic string aggregation
+  STRING_AGG(DISTINCT channel, ', ' ORDER BY channel)         AS channels_used
+FROM orders
+WHERE created_at &gt;= TIMESTAMPTZ '2026-01-01 00:00:00+00'
+GROUP BY region
+HAVING COUNT(*) FILTER (WHERE status = 'paid') &gt;= 2
+ORDER BY paid_revenue DESC;</code></pre>
+
+      <div class="warn-box">
+        <strong>Always Push Row Filters Into <code>WHERE</code>, Not <code>HAVING</code>:</strong>
+        Writing <code>HAVING region = 'EU'</code> works, but forces the engine to group all regions first and discard
+        them later! Put row-level filters (<code>region = 'EU'</code>) in <code>WHERE</code> so indexes can prune rows
+        before aggregation; reserve <code>HAVING</code> strictly for aggregate predicates like <code>HAVING SUM(amount) &gt; 5000</code>.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Multi-Level Subtotals in One Pass: <code>ROLLUP</code>, <code>CUBE</code> &amp; <code>GROUPING SETS</code></h2>
+      <p>
+        Instead of chaining three separate <code>UNION ALL</code> queries (detail rows + region subtotals + grand
+        total), SQL:1999 gives you single-pass OLAP grouping operators. Use the <code>GROUPING(col)</code> function
+        (returns <code>1</code> for a synthetic subtotal row, <code>0</code> for a real data value) to tell a
+        subtotal <code>NULL</code> apart from a genuine database <code>NULL</code>!
+      </p>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4><code>ROLLUP(a, b)</code></h4>
+          <p>Hierarchical drill-down: produces <code>(a, b)</code>, <code>(a)</code>, and grand total <code>()</code>. Perfect for Year → Quarter → Month or Region → Country reports.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>CUBE(a, b)</code></h4>
+          <p>All <code>2^n</code> combinations: <code>(a, b)</code>, <code>(a)</code>, <code>(b)</code>, and <code>()</code>. Ideal for cross-tab pivot tables (beware exponential growth with many columns).</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>GROUPING SETS</code></h4>
+          <p>Exact cherry-picked subsets — e.g., <code>GROUPING SETS ((region), (channel), ())</code> — without computing unwanted combinations.</p>
+        </div>
+      </div>
+<pre><code>SELECT
+  CASE WHEN GROUPING(region) = 1 THEN 'ALL REGIONS' ELSE region END AS region_label,
+  CASE WHEN GROUPING(tier) = 1   THEN 'ALL TIERS'   ELSE tier   END AS tier_label,
+  COUNT(*)    AS orders_cnt,
+  SUM(amount) AS revenue
+FROM orders
+GROUP BY ROLLUP (region, tier)
+ORDER BY GROUPING(region), region, GROUPING(tier), tier;</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Aggregation &amp; OLAP Grouping Builder</h3>
+        <span class="lab-tag">Live Rollup / Cube Engine</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Explore how <code>GROUP BY</code>, <code>ROLLUP</code>, <code>CUBE</code>, <code>GROUPING SETS</code>,
+        <code>FILTER (WHERE status='paid')</code>, and <code>HAVING</code> transform a live 6-row sales table.
+      </p>
+      <div class="controls">
+        <label>Grouping Mode
+          <select id="aggMode">
+            <option value="plain">GROUP BY (region, tier)</option>
+            <option value="rollup" selected>GROUP BY ROLLUP (region, tier)</option>
+            <option value="cube">GROUP BY CUBE (region, tier)</option>
+            <option value="sets">GROUP BY GROUPING SETS ((region), (tier), ())</option>
+          </select>
+        </label>
+        <label>Filter Paid Only?
+          <select id="aggPaid">
+            <option value="all">Include all statuses + show paid FILTER</option>
+            <option value="paid">WHERE status = 'paid' before grouping</option>
+          </select>
+        </label>
+        <label>HAVING Min Total ($)
+          <input id="aggHaving" type="number" value="0" step="50" />
+        </label>
+        <button class="btn" id="runAgg" type="button">Run Aggregation</button>
+      </div>
+      <div class="output-box" id="aggOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20joinsMasteryInnerLeftFullCrossSelfAntiSemiAndLateral.html">← Lesson 04: Joins Mastery</a>
+      <a href="6.%20subqueriesExistsVsInCtesAndRecursiveCtes.html">Lesson 06: Subqueries &amp; Recursive CTEs →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var data = [
+        { region: "US", tier: "Pro", status: "paid", amount: 200 },
+        { region: "US", tier: "Pro", status: "refunded", amount: 80 },
+        { region: "US", tier: "Ent", status: "paid", amount: 500 },
+        { region: "EU", tier: "Pro", status: "paid", amount: 150 },
+        { region: "EU", tier: "Ent", status: "paid", amount: 400 },
+        { region: "EU", tier: "Ent", status: "paid", amount: 300 }
+      ];
+
+      function buildBuckets(rows, keyFn, labelFn) {
+        var map = {};
+        var order = [];
+        rows.forEach(function (r) {
+          var k = keyFn(r);
+          if (!map[k]) {
+            map[k] = { label: labelFn(r), cnt: 0, total: 0, paidTotal: 0 };
+            order.push(k);
+          }
+          map[k].cnt += 1;
+          map[k].total += r.amount;
+          if (r.status === "paid") map[k].paidTotal += r.amount;
+        });
+        return order.map(function (k) { return map[k]; });
+      }
+
+      function runAgg() {
+        var mode = document.getElementById("aggMode").value;
+        var paidOpt = document.getElementById("aggPaid").value;
+        var minHaving = Number(document.getElementById("aggHaving").value) || 0;
+
+        var filtered = paidOpt === "paid"
+          ? data.filter(function (r) { return r.status === "paid"; })
+          : data.slice();
+
+        var results = [];
+        var detail = buildBuckets(filtered,
+          function (r) { return r.region + "|" + r.tier; },
+          function (r) { return r.region.padEnd(11, " ") + " | " + r.tier.padEnd(10, " "); }
+        );
+        var byRegion = buildBuckets(filtered,
+          function (r) { return r.region; },
+          function (r) { return r.region.padEnd(11, " ") + " | ALL TIERS "; }
+        );
+        var byTier = buildBuckets(filtered,
+          function (r) { return r.tier; },
+          function (r) { return "ALL REGIONS | " + r.tier.padEnd(10, " "); }
+        );
+        var grand = buildBuckets(filtered,
+          function () { return "ALL"; },
+          function () { return "ALL REGIONS | ALL TIERS "; }
+        );
+
+        if (mode === "plain") results = detail;
+        else if (mode === "rollup") results = detail.concat(byRegion, grand);
+        else if (mode === "cube") results = detail.concat(byRegion, byTier, grand);
+        else results = byRegion.concat(byTier, grand);
+
+        var finalRows = results.filter(function (b) { return b.total >= minHaving; });
+
+        var header = "region      | tier       | cnt | SUM(amount) | SUM FILTER (paid)";
+        var sep    = "------------+------------+-----+-------------+------------------";
+        var lines = finalRows.map(function (b) {
+          return b.label + " | " + String(b.cnt).padStart(3, " ") +
+            " | " + ("$" + b.total).padStart(11, " ") +
+            " | " + ("$" + b.paidTotal).padStart(17, " ");
+        });
+
+        document.getElementById("aggOut").textContent =
+          "Mode: " + mode.toUpperCase() + " | Input rows after WHERE: " + filtered.length + " | HAVING SUM(amount) >= $" + minHaving + "\n\n" +
+          header + "\n" + sep + "\n" +
+          (lines.length ? lines.join("\n") : "(0 groups matched HAVING threshold)");
+      }
+
+      document.getElementById("runAgg").addEventListener("click", runAgg);
+      document.getElementById("aggMode").addEventListener("change", runAgg);
+      document.getElementById("aggPaid").addEventListener("change", runAgg);
+      runAgg();
+    })();
+  </script>
+</body>
+</html>

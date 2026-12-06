@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Dependency Injection (Depends), yield &amp; Scopes</title>
+  <link rel="stylesheet" href="fastapi-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html">06 — FastAPI Hub <span class="topbar-badge">Lesson 05 / 12</span></a>
+    <nav class="topbar-nav">
+      <a href="4.%20responseModelsStatusCodesAndErrorHandling.html">← Prev</a>
+      <a href="../index.html">Dashboard</a>
+      <a href="6.%20asyncDefVsDefConcurrencyAndEventLoop.html">Next: async def vs def →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · FastAPI's Superpower</span>
+      <h1>Dependency Injection (<code>Depends</code>), <code>yield</code> &amp; Scopes</h1>
+      <p>
+        FastAPI's dependency injection system is not an afterthought—it is the backbone for DB sessions,
+        authentication, rate limiting, feature flags, and effortless unit testing via <code>dependency_overrides</code>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. How <code>Depends()</code> Builds a Per-Request Graph</h2>
+      <p>
+        When a request arrives, FastAPI walks the dependency tree (a DAG—Directed Acyclic Graph).
+        Dependencies can depend on other dependencies, read headers/queries/cookies themselves, and even document
+        their parameters automatically in OpenAPI <code>/docs</code>!
+      </p>
+      <div class="analogy">
+        <strong>Dependency Lifecycle:</strong> FastAPI&rsquo;s <code>Depends()</code> graph resolves database sessions, verifies authentication tokens, and enforces permissions before executing route handlers, while generator dependencies (<code>yield</code>) guarantee resource teardown even on unhandled exceptions.
+      </div>
+      <pre><code>from typing import Annotated
+from fastapi import Depends, FastAPI, Header, HTTPException
+
+app = FastAPI()
+
+async def get_db():
+    session = open_db_session()
+    try:
+        yield session
+    finally:
+        await session.close()
+
+# Reusable Annotated type aliases keep endpoints ultra-clean!
+SessionDep = Annotated[AsyncSession, Depends(get_db)]
+
+async def get_current_user(
+    db: SessionDep,
+    authorization: Annotated[str | None, Header()] = None,
+) -&gt; User:
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Missing Authorization header")
+    return await lookup_user_from_token(db, authorization)
+
+CurrentUser = Annotated[User, Depends(get_current_user)]
+
+@app.get("/me/orders")
+async def my_orders(db: SessionDep, user: CurrentUser):
+    # Notice: get_db() ran ONLY ONCE even though both get_current_user and my_orders need it!
+    return await fetch_orders(db, user.id)</code></pre>
+
+      <h3>Per-Request Caching (<code>use_cache=True</code>)</h3>
+      <p>
+        By default, <code>Depends(get_db, use_cache=True)</code> calls <code>get_db()</code> <strong>once per request</strong>
+        and hands the exact same session instance to every sub-dependency and endpoint in that request.
+        Set <code>use_cache=False</code> only if you intentionally want a brand-new instance every time (e.g., generating fresh nonces or independent DB transactions).
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>2. <code>yield</code> Dependencies &amp; <code>scope="function"</code> vs <code>scope="request"</code></h2>
+      <p>
+        Modern FastAPI lets you control <em>exactly when</em> the cleanup code after <code>yield</code> runs using
+        <code>Depends(dep, scope=...)</code>:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Scope</th>
+            <th>When Exit Code (After <code>yield</code>) Runs</th>
+            <th>Best Used For</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>scope="request"</code> <em>(default)</em></td>
+            <td><strong>After the HTTP response has been sent</strong> to the client.</td>
+            <td>Streaming responses that still need the DB/client open while yielding chunks, or post-response metrics/logging.</td>
+          </tr>
+          <tr>
+            <td><code>scope="function"</code></td>
+            <td><strong>Right after the endpoint returns, BEFORE the response is sent</strong> to the client.</td>
+            <td>Committing/rolling back DB transactions or closing locks so any commit error can still return a proper HTTP error before bytes leave the server!</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <pre><code># Example: Commit DB transaction BEFORE sending HTTP 200 back to client
+async def get_tx_session():
+    async with async_session_maker() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise
+
+@app.post("/invoices")
+async def create_invoice(
+    session: Annotated[AsyncSession, Depends(get_tx_session, scope="function")],
+):
+    ...</code></pre>
+
+      <div class="warning-box">
+        <strong>Sub-dependency Scope Rule (Official Docs):</strong>
+        A <code>scope="function"</code> dependency may depend on sub-dependencies with either <code>"function"</code> or <code>"request"</code> scope.
+        However, a <code>scope="request"</code> dependency can ONLY depend on sub-dependencies with <code>scope="request"</code> (you cannot keep an outer resource open after an inner dependency it relies on has already closed!).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Router-Level, App-Level &amp; Callable Class Dependencies</h2>
+      <pre><code># 1. Dependency that doesn't return a value (e.g., API key gate or rate limiter)
+router = APIRouter(
+    prefix="/admin",
+    dependencies=[Depends(require_admin_role)],  # Runs on EVERY route in this router!
+)
+
+# 2. Parameterized dependency via a callable class
+class RoleChecker:
+    def __init__(self, allowed_roles: list[str]):
+        self.allowed_roles = set(allowed_roles)
+
+    def __call__(self, user: CurrentUser) -&gt; User:
+        if user.role not in self.allowed_roles:
+            raise HTTPException(status_code=403, detail="Insufficient role")
+        return user
+
+RequireBilling = Depends(RoleChecker(["admin", "billing"]))</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: DI Caching &amp; <code>yield</code> Scope Timeline</h3>
+        <span class="lab-tag">Interactive Exercise</span>
+      </div>
+      <div class="controls">
+        <label>use_cache
+          <select id="diCache">
+            <option value="true">True (default — 1 DB session per request)</option>
+            <option value="false">False (new DB session per caller)</option>
+          </select>
+        </label>
+        <label>yield scope
+          <select id="diScope">
+            <option value="request">scope="request" (default)</option>
+            <option value="function">scope="function" (pre-response cleanup)</option>
+          </select>
+        </label>
+        <button class="btn" onclick="simDI()">Run Request Lifecycle</button>
+      </div>
+      <div id="diOut" class="output-box"></div>
+    </section>
+
+    <nav class="lesson-footer">
+      <a href="4.%20responseModelsStatusCodesAndErrorHandling.html">← Lesson 04</a>
+      <a href="6.%20asyncDefVsDefConcurrencyAndEventLoop.html">Next: Lesson 06 — async def vs def Concurrency →</a>
+    </nav>
+  </main>
+
+  <script>
+    function simDI() {
+      const cache = document.getElementById("diCache").value === "true";
+      const scope = document.getElementById("diScope").value;
+      const lines = [];
+      lines.push("1. [START] Incoming GET /me/orders");
+      lines.push("2. [DI] Enter get_db() -> opened Session #1");
+      lines.push("3. [DI] Enter get_current_user() -> received Session #1");
+      if (cache) {
+        lines.push("4. [DI Cache HIT] my_orders() reuses Session #1 (no extra connection!)");
+      } else {
+        lines.push("4. [DI Cache MISS (use_cache=False)] Enter get_db() AGAIN -> opened Session #2!");
+      }
+      lines.push("5. [ENDPOINT] my_orders() executes query and returns Pydantic payload");
+      if (scope === "function") {
+        lines.push("6. [YIELD EXIT (scope='function')] get_db() commits & closes Session BEFORE HTTP bytes are sent!");
+        lines.push("   -> If commit fails (e.g. UniqueViolation), FastAPI can still return HTTP 409!");
+        lines.push("7. [HTTP SEND] Serialize response & send HTTP 200 OK to client");
+      } else {
+        lines.push("6. [HTTP SEND] Serialize response & send HTTP 200 OK (or finish streaming chunks) to client");
+        lines.push("7. [YIELD EXIT (scope='request')] get_db() runs finally/cleanup AFTER response is sent");
+        lines.push("   -> Note: Raising HTTPException here is TOO LATE to change HTTP status code!");
+      }
+      document.getElementById("diOut").textContent = lines.join("\n");
+    }
+    simDI();
+  </script>
+</body>
+</html>

@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 7 — Inter-Process Communication, Signals &amp; Daemons | OS Fundamentals</title>
+  <link rel="stylesheet" href="os-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Module 01 · Lesson 7/10</span>
+        <span>Computer &amp; OS Fundamentals</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a class="nav-pill" href="6.%20ioModelsBlockingNonBlockingAsyncAndZeroCopy.html">&larr; Prev: I/O Models</a>
+        <a class="nav-pill" href="../index.html">Dashboard</a>
+        <a class="nav-pill primary" href="8.%20bootProcessEnvironmentVariablesAndDynamicLinking.html">Next: Boot &amp; Linking &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Process Coordination &amp; Lifecycle</span>
+      <h1>Inter-Process Communication (IPC), Signals, Zombies &amp; Daemons</h1>
+      <p>Because the OS strictly isolates every process's memory, processes need sanctioned channels to exchange data (IPC), lightweight notifications to coordinate shutdowns (POSIX Signals), and a reliable supervisor (<code>systemd</code>) to keep production services alive.</p>
+      <div class="hero-meta">
+        <span class="hero-chip">Pipes &amp; FIFOs</span>
+        <span class="hero-chip">Unix Domain Sockets</span>
+        <span class="hero-chip">Shared Memory</span>
+        <span class="hero-chip">SIGTERM vs SIGKILL</span>
+        <span class="hero-chip">Zombies &amp; systemd</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>1. Inter-Process Communication (IPC) Mechanisms</h2>
+      <p>When Process A needs to send data to Process B on the same machine, engineers pick from four major IPC tools depending on speed, structure, and relationship:</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>IPC Mechanism</th>
+              <th>How It Works</th>
+              <th>Speed</th>
+              <th>Real-World Usage</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Anonymous Pipe (<code>|</code>)</strong></td>
+              <td>Unidirectional kernel byte buffer connecting a parent/child or shell pipeline (<code>cat access.log | grep 500</code>).</td>
+              <td>Fast (in-kernel buffer)</td>
+              <td>Shell pipelines, streaming stdout from child processes.</td>
+            </tr>
+            <tr>
+              <td><strong>Named Pipe (FIFO)</strong></td>
+              <td>A pipe with a filesystem path created via <code>mkfifo</code> so unrelated processes can open it like a file.</td>
+              <td>Fast</td>
+              <td>Simple local producer/consumer scripts.</td>
+            </tr>
+            <tr>
+              <td><strong>Unix Domain Socket (UDS)</strong></td>
+              <td>Bidirectional socket addressed by a file path (e.g., <code>/var/run/docker.sock</code>, <code>/var/run/postgresql/.s.PGSQL.5432</code>). Bypasses TCP/IP packet headers, routing, and checksums!</td>
+              <td>Very fast (~2&times; faster than <code>127.0.0.1</code> TCP)</td>
+              <td>Docker CLI &harr; daemon, Nginx &harr; PHP-FPM/Gunicorn, local Postgres connections.</td>
+            </tr>
+            <tr>
+              <td><strong>Shared Memory (<code>shm_open</code> + <code>mmap</code>)</strong></td>
+              <td>Kernel maps the <em>exact same physical RAM pages</em> into both Process A and Process B's virtual address spaces. Zero kernel copies during data transfer!</td>
+              <td>Fastest (raw RAM speed)</td>
+              <td>Chrome multi-process GPU rendering, PostgreSQL shared buffers, high-frequency trading. Requires mutex/semaphore synchronization!</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>2. POSIX Signals: How the OS Talks to Running Processes</h2>
+      <p>A <strong>Signal</strong> is a tiny asynchronous software interrupt sent to a process by the kernel, another process, or a user (e.g., pressing <code>Ctrl+C</code>). Most signals can be caught by a custom <strong>signal handler</strong> in your application code—except two famous unstoppable ones: <code>SIGKILL</code> (9) and <code>SIGSTOP</code> (19).</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Signal</th>
+              <th>Number</th>
+              <th>Catchable?</th>
+              <th>Clear Purpose &amp; Exit Code (128 + N)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>SIGHUP</code></td>
+              <td>1</td>
+              <td>Yes</td>
+              <td>Originally "Hangup" (terminal closed). Today widely used by daemons (Nginx, Prometheus) to <strong>reload config files without dropping connections</strong>.</td>
+            </tr>
+            <tr>
+              <td><code>SIGINT</code></td>
+              <td>2</td>
+              <td>Yes</td>
+              <td>Sent when you press <code>Ctrl+C</code> in a terminal. Requests polite interactive stop (exit <code>130</code> if unhandled).</td>
+            </tr>
+            <tr>
+              <td><code>SIGKILL</code></td>
+              <td>9</td>
+              <td><strong>NO!</strong></td>
+              <td>Immediate nuclear termination by the kernel. App cannot catch, ignore, or flush buffers. Also sent by Linux OOM Killer &rarr; exit code <strong><code>137</code></strong> (128 + 9).</td>
+            </tr>
+            <tr>
+              <td><code>SIGSEGV</code></td>
+              <td>11</td>
+              <td>(Rare)</td>
+              <td>Segmentation Fault—invalid memory access (exit <code>139</code>).</td>
+            </tr>
+            <tr>
+              <td><code>SIGPIPE</code></td>
+              <td>13</td>
+              <td>Yes</td>
+              <td>Writing to a closed pipe or closed client socket. Network servers routinely ignore <code>SIGPIPE</code> so one disconnected client never crashes the whole server!</td>
+            </tr>
+            <tr>
+              <td><code>SIGTERM</code></td>
+              <td>15</td>
+              <td>Yes</td>
+              <td>Polite shutdown request sent by <code>kill &lt;pid&gt;</code>, <code>docker stop</code>, and Kubernetes before pod eviction. Gives the app time to finish in-flight HTTP requests and close DB connections cleanly (exit <code>143</code> if unhandled).</td>
+            </tr>
+            <tr>
+              <td><code>SIGCHLD</code></td>
+              <td>17</td>
+              <td>Yes</td>
+              <td>Sent to a parent process when one of its child processes terminates so the parent can reap it via <code>waitpid()</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout danger">
+        <span class="callout-title">Production Rule: Never Default to <code>kill -9</code></span>
+        Running <code>kill -9</code> (<code>SIGKILL</code>) on a database or API server gives it zero chance to flush write buffers, commit transactions, release lock files, or finish active customer checkouts. Always send <code>SIGTERM</code> (<code>kill &lt;pid&gt;</code>) first, wait for graceful draining (typically 15–30 seconds), and use <code>SIGKILL</code> only as a last resort on a genuinely deadlocked process.
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>3. Zombie Processes vs Orphan Processes</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Zombie Process (<code>STAT = Z</code> or <code>&lt;defunct&gt;</code>)</h4>
+          <p>A child process that has <strong>already finished executing</strong> and freed all its RAM, yet its tiny PID &amp; exit-status entry still sits in the kernel Process Table because its parent never called <code>wait()</code> / <code>waitpid()</code> to collect its exit code. <strong>You cannot <code>kill -9</code> a zombie—it is already dead!</strong> You must fix or restart the <em>parent</em> process so PID 1 reaps them.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Orphan Process</h4>
+          <p>A <strong>still-running</strong> child process whose parent died first. Orphans are harmless: the OS automatically re-parents them to <strong>PID 1</strong> (<code>systemd</code> or container init like <code>tini</code>), which dutifully reaps them when they eventually exit.</p>
+        </div>
+      </div>
+
+      <div class="callout warn">
+        <span class="callout-title">Docker PID 1 Gotcha</span>
+        Inside a Linux container, whatever command you put in <code>ENTRYPOINT</code> runs as <strong>PID 1</strong>. If you run Node.js or Python directly as PID 1 without a tiny init reaper (like <code>docker run --init</code> or <code>tini</code>), two surprises happen: (1) Linux strips default <code>SIGTERM</code> termination behavior from PID 1, causing <code>docker stop</code> to hang for 10 seconds until <code>SIGKILL</code> hits; and (2) spawned child tools (like <code>ffmpeg</code> or <code>git</code>) can leak Zombie PIDs!
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>4. Daemons &amp; <code>systemd</code> Service Management</h2>
+      <p>A <strong>Daemon</strong> is a long-running background process detached from any interactive terminal (like <code>sshd</code>, <code>nginx</code>, <code>postgres</code>, or your production Node/Go API). On modern Linux servers, <strong><code>systemd</code></strong> (PID 1) starts, supervises, restarts, logs (<code>journald</code>), and gracefully stops daemons according to declarative unit files:</p>
+
+      <pre><code># /etc/systemd/system/checkout-api.service
+[Unit]
+Description=Checkout API Service
+After=network-online.target postgresql.service
+
+[Service]
+User=appuser
+ExecStart=/usr/local/bin/checkout-api
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=30
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target</code></pre>
+    </section>
+
+    <!-- INTERACTIVE LAB -->
+    <section class="lab-panel" aria-labelledby="sig-lab-title">
+      <div class="lab-header">
+        <h2 id="sig-lab-title">Interactive Lab: POSIX Signal &amp; Graceful Shutdown Simulator</h2>
+        <span class="lab-tag">Interactive Exercise</span>
+      </div>
+      <p>Send real POSIX signals to a live simulated API server (<code>PID 2048</code>) currently serving <strong>4 active checkout requests</strong> and managing a finished worker child process. Observe the difference between graceful draining, live config reload, and brutal <code>SIGKILL</code> termination.</p>
+
+      <div class="lab-controls">
+        <button type="button" class="btn btn-primary" data-sig="SIGHUP">Send SIGHUP (1) — Reload Config</button>
+        <button type="button" class="btn btn-primary" data-sig="SIGTERM">Send SIGTERM (15) — Graceful Stop</button>
+        <button type="button" class="btn btn-secondary" data-sig="SIGINT">Send SIGINT (2) — Ctrl+C</button>
+        <button type="button" class="btn btn-secondary" data-sig="SIGSTOP">Send SIGSTOP (19) — Freeze</button>
+        <button type="button" class="btn btn-secondary" data-sig="SIGCONT">Send SIGCONT (18) — Resume</button>
+        <button type="button" class="btn btn-danger" data-sig="SIGKILL">Send SIGKILL (9) — Force Kill</button>
+        <button type="button" class="btn btn-success" id="btnRestartSrv">Restart Server</button>
+      </div>
+
+      <div class="lab-grid">
+        <div class="metric-box">
+          <span class="metric-label">Server State (PID 2048)</span>
+          <span class="metric-val" id="srvState">RUNNING</span>
+          <span class="metric-sub" id="srvExit">Exit Code: —</span>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">In-Flight HTTP Requests</span>
+          <span class="metric-val" id="srvReqs">4 active</span>
+          <span class="metric-sub" id="srvDropped">Dropped/Corrupted: 0</span>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Config Version &amp; Child PID 2099</span>
+          <span class="metric-val" id="srvCfg">v1 · Reaped</span>
+          <span class="metric-sub" id="srvChildNote">waitpid() handler active</span>
+        </div>
+      </div>
+
+      <div class="lab-output" id="sigLog">[BOOT] checkout-api (PID 2048) listening on :8080 with 4 active payment requests.
+Registered handlers: SIGTERM (graceful drain), SIGINT (graceful drain), SIGHUP (hot reload), SIGCHLD (waitpid reap).</div>
+    </section>
+
+    <section class="section-card">
+      <h2>5. Practical Engineering Takeaways</h2>
+      <ul>
+        <li><strong>Always wire a <code>SIGTERM</code> handler in production apps:</strong> Stop accepting new connections, wait for active HTTP requests to complete, close database pools, and exit with status <code>0</code>.</li>
+        <li><strong>Use Unix Domain Sockets for same-host services:</strong> Faster, lower CPU overhead, and secured using standard POSIX file permissions.</li>
+        <li><strong>Know exit code math (`128 + signal`):</strong> Exit code <code>137</code> = killed by <code>SIGKILL</code> (usually OOM Killer or timeout); exit code <code>143</code> = terminated by <code>SIGTERM</code>; exit code <code>139</code> = <code>SIGSEGV</code>.</li>
+      </ul>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="footer-link" href="6.%20ioModelsBlockingNonBlockingAsyncAndZeroCopy.html">&larr; Lesson 6: I/O Models &amp; Zero-Copy</a>
+      <a class="footer-link next" href="8.%20bootProcessEnvironmentVariablesAndDynamicLinking.html">Lesson 8: Boot, Env &amp; Dynamic Linking &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var srv = { status: 'RUNNING', reqs: 4, dropped: 0, cfg: 1, exitCode: '—' };
+
+      function renderSrv(msg) {
+        document.getElementById('srvState').textContent = srv.status;
+        document.getElementById('srvExit').textContent = 'Exit Code: ' + srv.exitCode;
+        document.getElementById('srvReqs').textContent = srv.reqs + ' active';
+        document.getElementById('srvDropped').textContent = 'Dropped/Corrupted: ' + srv.dropped;
+        document.getElementById('srvCfg').textContent = 'v' + srv.cfg + ' · ' + (srv.status === 'STOPPED (FROZEN)' ? 'Zombie risk!' : 'Reaped');
+        document.getElementById('srvChildNote').textContent = srv.status === 'STOPPED (FROZEN)'
+          ? 'Frozen parent cannot call waitpid() -> finished child becomes Zombie (Z)!'
+          : 'waitpid() reaps finished children cleanly';
+        if (msg) document.getElementById('sigLog').textContent = msg;
+      }
+
+      function sendSignal(sig) {
+        if (srv.status === 'EXITED' || srv.status === 'KILLED') {
+          renderSrv('Process PID 2048 is no longer running (kill: ESRCH — No such process). Click "Restart Server" first.');
+          return;
+        }
+        if (srv.status === 'STOPPED (FROZEN)' && sig !== 'SIGCONT' && sig !== 'SIGKILL') {
+          renderSrv('[QUEUED] PID 2048 is frozen by SIGSTOP! Catchable signal ' + sig + ' is queued by the kernel until SIGCONT resumes the process (only SIGKILL can act immediately).');
+          return;
+        }
+
+        if (sig === 'SIGHUP') {
+          srv.cfg += 1;
+          renderSrv('[SIGHUP (1) CAUGHT]\n1. Signal handler reloads /etc/checkout-api.conf -> Config v' + srv.cfg + ' active!\n2. All ' + srv.reqs + ' in-flight HTTP requests continued uninterrupted. Zero downtime!');
+        } else if (sig === 'SIGTERM' || sig === 'SIGINT') {
+          srv.status = 'EXITED';
+          srv.reqs = 0;
+          srv.exitCode = '0 (Clean)';
+          renderSrv('[' + sig + ' CAUGHT — GRACEFUL SHUTDOWN]\n1. Server stopped accepting new TCP connections (closed listening socket).\n2. Drained all 4 in-flight payment requests cleanly -> HTTP 200 sent to every customer!\n3. Flushed logs, closed PostgreSQL pool cleanly, exited with code 0. Dropped requests: 0.');
+        } else if (sig === 'SIGSTOP') {
+          srv.status = 'STOPPED (FROZEN)';
+          renderSrv('[SIGSTOP (19) — UNBLOCKABLE FREEZE]\nKernel paused all threads of PID 2048 immediately (process state = T).\nIn-flight requests are now hanging/timing out, and any exiting child process stays a Zombie (Z) until parent resumes!');
+        } else if (sig === 'SIGCONT') {
+          if (srv.status !== 'STOPPED (FROZEN)') {
+            renderSrv('[SIGCONT (18)] Process is already RUNNING; signal ignored.');
+          } else {
+            srv.status = 'RUNNING';
+            renderSrv('[SIGCONT (18)] Kernel resumed PID 2048! Pending signals delivered and child PID 2099 reaped via waitpid().');
+          }
+        } else if (sig === 'SIGKILL') {
+          srv.dropped += srv.reqs;
+          srv.reqs = 0;
+          srv.status = 'KILLED';
+          srv.exitCode = '137 (128 + 9)';
+          renderSrv('[SIGKILL (9) — UNSTOPPABLE KERNEL TERMINATION!]\n1. App signal handlers were NEVER called!\n2. All 4 active checkout requests abruptly received TCP RST (502 Bad Gateway)!\n3. Database transactions left unclosed until DB timeout; buffered logs lost.\n4. Exit code reported to systemd/Kubernetes: 137.');
+        }
+      }
+
+      document.querySelectorAll('[data-sig]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          sendSignal(btn.getAttribute('data-sig'));
+        });
+      });
+
+      document.getElementById('btnRestartSrv').addEventListener('click', function () {
+        srv = { status: 'RUNNING', reqs: 4, dropped: 0, cfg: 1, exitCode: '—' };
+        renderSrv('[RESTART] checkout-api (PID 2048) started fresh by systemd with 4 active requests.');
+      });
+
+      renderSrv();
+    })();
+  </script>
+</body>
+</html>

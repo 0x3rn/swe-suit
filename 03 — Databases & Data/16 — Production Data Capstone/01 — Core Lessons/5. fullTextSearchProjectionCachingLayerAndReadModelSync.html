@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Full-Text Search Projection, Caching Layer &amp; Read Model Sync</title>
+  <link rel="stylesheet" href="capstone-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 16 — Production Data Capstone</span>
+      <span class="topbar-badge">Lesson 05 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="4.%20concurrencyIdempotencyKeysOptimisticLockingAndOutbox.html">← Lesson 04</a>
+      <a href="../index.html">Hub</a>
+      <a href="6.%20zeroDowntimeExpandAndContractMigrationWalkthrough.html">Lesson 06 →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-capstone-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Module 16 · Search Projections, Cache-Aside &amp; Rollups</span>
+      <h1>Full-Text Search Projection, Caching Layer &amp; Read-Model Synchronization</h1>
+      <p>
+        Serve tenant-isolated catalog searches in under 40ms with BM25 / weighted <code>tsvector</code> relevance,
+        protect hot read paths with cache-aside invalidation and TTL jitter, and compute revenue rollups without
+        stalling primary OLTP writes.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Synchronized Full-Text Search Projections and Cache Invalidation</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong> Your <code>products</code> table is the textbook body; <code>products_fts</code>
+        (or PostgreSQL's <code>tsvector</code> GIN index) is the alphabetical back-of-the-book index that maps every
+        stemmed word ("ledger", "financial", "node") straight to the matching page numbers. Because Meridian attaches
+        <code>AFTER INSERT / UPDATE / DELETE</code> triggers directly to <code>products</code>, editing a page
+        instantly updates the back-of-the-book index inside the exact same transaction—zero stale ghost SKUs!
+        Meanwhile, a Redis cache-aside layer acts like a sticky note on the desk for the hottest product lookups,
+        always torn up (invalidated) the instant a product changes and given randomized TTL jitter so 500 sticky notes
+        never expire at the exact same second.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Trigger-Synced FTS5 (SQLite) &amp; Generated <code>tsvector</code> (PostgreSQL)</h2>
+      <div class="grid-2">
+        <div>
+          <h3>SQLite External-Content FTS5 + Triggers</h3>
+          <pre><code>CREATE VIRTUAL TABLE products_fts USING fts5(
+  name, description, category, sku,
+  content='products',
+  content_rowid='product_id',
+  tokenize='porter unicode61'
+);
+
+CREATE TRIGGER products_ai AFTER INSERT ON products BEGIN
+  INSERT INTO products_fts(rowid, name, description, category, sku)
+  VALUES (new.product_id, new.name, new.description, new.category, new.sku);
+END;
+
+CREATE TRIGGER products_au AFTER UPDATE ON products BEGIN
+  INSERT INTO products_fts(products_fts, rowid, name, description, category, sku)
+  VALUES ('delete', old.product_id, old.name, old.description, old.category, old.sku);
+  INSERT INTO products_fts(rowid, name, description, category, sku)
+  VALUES (new.product_id, new.name, new.description, new.category, new.sku);
+END;</code></pre>
+        </div>
+        <div>
+          <h3>PostgreSQL Weighted <code>tsvector</code> + GIN</h3>
+          <pre><code>ALTER TABLE products ADD COLUMN search_tsv tsvector
+  GENERATED ALWAYS AS (
+    setweight(to_tsvector('english', coalesce(name, '')), 'A') ||
+    setweight(to_tsvector('english', coalesce(sku, '')), 'A') ||
+    setweight(to_tsvector('english', coalesce(category, '')), 'B') ||
+    setweight(to_tsvector('english', coalesce(description, '')), 'C')
+  ) STORED;
+
+CREATE INDEX CONCURRENTLY idx_products_tsv_gin
+  ON products USING GIN (search_tsv);
+
+SELECT product_id, sku, name,
+       ts_rank_cd(search_tsv, websearch_to_tsquery('english', $2)) AS rank
+FROM products
+WHERE tenant_id = $1 AND active = true
+  AND search_tsv @@ websearch_to_tsquery('english', $2)
+ORDER BY rank DESC, product_id ASC
+LIMIT 20;</code></pre>
+        </div>
+      </div>
+
+      <h3>BM25 Weighted Tenant-Filtered Query (SQLite)</h3>
+      <pre><code>SELECT p.product_id, p.sku, p.name, p.price_cents,
+       bm25(products_fts, 4.0, 1.5, 2.0, 3.0) AS rank_score
+FROM products_fts
+JOIN products p ON p.product_id = products_fts.rowid
+WHERE products_fts MATCH ?
+  AND p.tenant_id = ?
+  AND p.active = 1
+ORDER BY rank_score ASC, p.product_id ASC
+LIMIT 20;
+-- Note: SQLite bm25() returns MORE NEGATIVE values for MORE RELEVANT matches, so ORDER BY ASC!</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Cache-Aside Invalidation, TTL Jitter &amp; Materialized Rollups</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Pattern</th>
+            <th>Key / Query Design</th>
+            <th>Failure Mode Prevented</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Tenant-Namespaced Cache Keys</strong></td>
+            <td><code>prod:v1:{tenant_id}:sku:{sku_normalized}</code></td>
+            <td>Cross-tenant cache poisoning when two tenants share SKU <code>PRO-01</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Write-Through Delete + Versioned Keys</strong></td>
+            <td>Commit SQL update first, then <code>DEL</code> key (or publish invalidation via outbox).</td>
+            <td>Never delete before SQL commit—otherwise a concurrent read repopulates stale data!</td>
+          </tr>
+          <tr>
+            <td><strong>TTL Jitter &amp; Singleflight</strong></td>
+            <td><code>ttl = 300 + randomInt(0, 60)</code> seconds + in-process promise coalescing.</td>
+            <td>Thundering herd / cache stampede crashing the database at minute boundaries.</td>
+          </tr>
+          <tr>
+            <td><strong>Materialized Revenue Rollup</strong></td>
+            <td><code>WITH acct_activity AS (...) SELECT ..., DENSE_RANK() OVER (...)</code> or incremental daily summary table.</td>
+            <td>Repeated full-ledger scans slowing down OLTP transfers during dashboard traffic spikes.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="danger-box">
+        <strong>Security &amp; Correctness Trap — Raw FTS5 Query Injection:</strong> Never pass raw user input directly
+        into <code>products_fts MATCH ?</code>! Characters like <code>"</code>, <code>*</code>, <code>NEAR/</code>, or
+        unbalanced parentheses throw SQLite FTS5 syntax errors or trigger expensive prefix scans. Always tokenize and
+        quote terms safely (as <code>sanitizeFtsQuery()</code> does in <code>engine.mjs</code>).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Interactive Lab: Search Projection &amp; Cache-Aside Sync Simulator</h2>
+      <div class="lab-panel">
+        <div class="lab-header">
+          <h3 class="lab-title">Test Tenant-Scoped BM25 Ranking, Live Product Updates &amp; Cache Invalidation</h3>
+          <span class="lab-tag">Search &amp; Cache Sim</span>
+        </div>
+        <div class="controls">
+          <label>
+            Tenant
+            <select id="scTenant">
+              <option value="acme">acme</option>
+              <option value="beta">beta</option>
+            </select>
+          </label>
+          <label>
+            Search Query
+            <input id="scQuery" type="text" value="ledger" />
+          </label>
+          <button class="btn" id="scSearchBtn" type="button">Search Catalog</button>
+          <button class="btn btn-gold" id="scUpdateBtn" type="button">Update Price + Invalidate Cache</button>
+          <button class="btn btn-secondary" id="scResetBtn" type="button">Reset</button>
+        </div>
+        <div class="output-box" id="scOut"></div>
+      </div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20concurrencyIdempotencyKeysOptimisticLockingAndOutbox.html">← Lesson 04: Concurrency &amp; Outbox</a>
+      <a href="6.%20zeroDowntimeExpandAndContractMigrationWalkthrough.html">Lesson 06: Zero-Downtime Migrations →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      let catalog = [];
+      let cache = new Map();
+      let logs = [];
+      const tEl = document.getElementById("scTenant");
+      const qEl = document.getElementById("scQuery");
+      const out = document.getElementById("scOut");
+
+      function reset() {
+        catalog = [
+          { tenant: "acme", sku: "MER-LEDGER-PRO", name: "Meridian Enterprise Ledger Node", desc: "Double-entry financial ledger cluster", price: 14900, active: true },
+          { tenant: "acme", sku: "MER-SEARCH-01", name: "Meridian FTS5 Search Appliance", desc: "BM25 retrieval for ledger and catalog tables", price: 9900, active: true },
+          { tenant: "beta", sku: "BETA-LEDGER-X", name: "Beta Private Ledger Vault", desc: "Confidential tenant beta ledger", price: 45000, active: true }
+        ];
+        cache = new Map();
+        logs = ["[INIT] Seeded 3 products across acme & beta; FTS5 index synced; Redis cache cold."];
+        render();
+      }
+
+      function render() {
+        out.textContent = "CACHE KEYS: " + (cache.size === 0 ? "(empty)" : Array.from(cache.keys()).join(", ")) + "\n" +
+          "---------------------------------------------------------------------\n" +
+          logs.slice(-9).join("\n");
+      }
+
+      document.getElementById("scSearchBtn").addEventListener("click", () => {
+        const tenant = tEl.value;
+        const raw = qEl.value.trim().toLowerCase();
+        const tokens = raw.replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(Boolean);
+        if (tokens.length === 0) {
+          logs.push("[SEARCH] Empty sanitized query -> returned [] safely.");
+          return render();
+        }
+        const cacheKey = "search:v1:" + tenant + ":" + tokens.join("+");
+        if (cache.has(cacheKey)) {
+          const hit = cache.get(cacheKey);
+          logs.push("[CACHE HIT] " + cacheKey + " (TTL=" + hit.ttl + "s) -> " + hit.summary + " [1.1ms]");
+          return render();
+        }
+        const scored = catalog
+          .filter((p) => p.tenant === tenant && p.active)
+          .map((p) => {
+            let score = 0;
+            for (const tk of tokens) {
+              if (p.name.toLowerCase().includes(tk)) score -= 4.0;
+              if (p.sku.toLowerCase().includes(tk)) score -= 3.0;
+              if (p.desc.toLowerCase().includes(tk)) score -= 1.5;
+            }
+            return { ...p, score };
+          })
+          .filter((p) => p.score < 0)
+          .sort((a, b) => a.score - b.score);
+
+        const summary = scored.length === 0
+          ? "0 matches (cross-tenant rows isolated)"
+          : scored.map((h) => h.sku + " ($" + (h.price / 100).toFixed(2) + ", bm25=" + h.score.toFixed(1) + ")").join(" | ");
+        const jitterTtl = 300 + Math.floor(Math.random() * 60);
+        cache.set(cacheKey, { summary, ttl: jitterTtl });
+        logs.push("[CACHE MISS -> FTS5] " + cacheKey + " -> " + summary + " [11.4ms, cached TTL=" + jitterTtl + "s]");
+        render();
+      });
+
+      document.getElementById("scUpdateBtn").addEventListener("click", () => {
+        const tenant = tEl.value;
+        const item = catalog.find((p) => p.tenant === tenant);
+        if (!item) return;
+        item.price += 1000;
+        let evicted = 0;
+        for (const k of Array.from(cache.keys())) {
+          if (k.startsWith("search:v1:" + tenant + ":")) {
+            cache.delete(k);
+            evicted += 1;
+          }
+        }
+        logs.push("[SQL UPDATE + FTS5 TRIGGER] Updated " + item.sku + " to $" + (item.price / 100).toFixed(2) + " -> invalidated " + evicted + " tenant cache key(s).");
+        render();
+      });
+
+      document.getElementById("scResetBtn").addEventListener("click", reset);
+      reset();
+    })();
+  </script>
+</body>
+</html>

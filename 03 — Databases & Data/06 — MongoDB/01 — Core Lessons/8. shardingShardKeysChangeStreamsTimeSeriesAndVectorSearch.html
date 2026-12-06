@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Sharding, Shard Keys, Change Streams, Time-Series &amp; Atlas Vector Search</title>
+  <link rel="stylesheet" href="mongodb-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 06 — MongoDB Mastery Hub</span>
+      <span class="topbar-badge">Lesson 08 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="7.%20replicaSetsOplogElectionsWriteReadConcernsAndTransactions.html">← Prev: Replica Sets &amp; ACID</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-mongodb-challenges.html">Next: Practice Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Horizontal Scale, Real-Time CDC &amp; Modern AI Workloads</span>
+      <h1>Sharding, Shard Keys, Change Streams, Time-Series &amp; Atlas Vector Search</h1>
+      <p>
+        When a single replica set runs out of RAM, disk IOPS, or write throughput, MongoDB scales horizontally via
+        <strong>Sharding</strong>. Learn the three pillars of a great <strong>Shard Key</strong>, how to eliminate
+        scatter-gather queries and jumbo chunks, stream real-time events with <strong>Change Streams</strong>, store
+        billions of metrics in native <strong>Time-Series Collections</strong>, and power AI semantic retrieval with
+        <strong>Atlas Search &amp; Vector Search</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Horizontal Sharding Architecture &amp; The Three Pillars of a Shard Key</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Instead of cramming 100 million parcels into one giant warehouse, you partition them across 8 regional
+        warehouses (<strong>Shards</strong> — each its own Replica Set!). Stateless sorting desks
+        (<strong><code>mongos</code> routers</strong>) consult the master ZIP-code directory
+        (<strong>Config Server Replica Set / CSRS</strong>) to route every query directly to the exact warehouse
+        holding that parcel's chunk (default 128 MiB range). If a query omits the ZIP code (Shard Key), the router must
+        radio <em>every single warehouse</em> (a slow <strong>scatter-gather</strong> query!).
+      </div>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4><code>mongos</code> Routers</h4>
+          <p>Stateless query routers caching chunk metadata from Config Servers. Clients connect to <code>mongos</code> — never directly to individual shards.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Config Servers (CSRS)</h4>
+          <p>Dedicated 3-node Replica Set storing the authoritative cluster metadata, chunk range mappings, and Zone Sharding rules.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Shard Replica Sets</h4>
+          <p>Each shard holds a subset of data chunks and MUST be a full 3-node Replica Set for high availability and automatic failover.</p>
+        </div>
+      </div>
+
+      <h3>Choosing a Production Shard Key: Cardinality, Frequency &amp; Non-Monotonicity</h3>
+      <table>
+        <thead>
+          <tr><th>Shard Key Strategy</th><th>Example</th><th>Strengths</th><th>Fatal Traps to Watch</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Ranged (Monotonic) — AVOID!</strong></td>
+            <td><code>{ _id: 1 }</code> or <code>{ createdAt: 1 }</code></td>
+            <td>Good for date-range scans.</td>
+            <td><strong>Write Hotspot!</strong> Every new insert hits the single max-key chunk on ONE shard — zero horizontal write scaling!</td>
+          </tr>
+          <tr>
+            <td><strong>Hashed Shard Key</strong></td>
+            <td><code>{ _id: "hashed" }</code> or <code>{ userId: "hashed" }</code></td>
+            <td>MD5 hash spreads monotonic inserts evenly across all shards; great targeted point lookups.</td>
+            <td>Range queries (<code>userId: { $gt: ... }</code>) become <strong>scatter-gather</strong> across all shards!</td>
+          </tr>
+          <tr>
+            <td><strong>Compound Shard Key (Best!)</strong></td>
+            <td><code>{ tenantId: 1, orderId: 1 }</code> or <code>{ region: 1, userId: "hashed" }</code></td>
+            <td>High cardinality + low frequency + targeted queries per tenant + Zone Sharding (EU data stays in EU shards!).</td>
+            <td>Always include the shard key prefix (<code>tenantId</code>) in your frequent queries to avoid scatter-gather!</td>
+          </tr>
+          <tr>
+            <td><strong>Low-Cardinality Key — AVOID!</strong></td>
+            <td><code>{ status: 1 }</code> (only 3 values)</td>
+            <td>None for sharding!</td>
+            <td>Creates indivisible <strong>Jumbo Chunks</strong> (all <code>"active"</code> docs share one key value and can NEVER split!).</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="success-box">
+        <strong>Online Resharding (MongoDB 5.0+ &amp; Enhanced in 8.0):</strong> Historically, shard keys were immutable
+        forever. Modern MongoDB supports online <code>sh.reshardCollection()</code> to change a collection's shard key
+        with minimal downtime — and MongoDB 8.0 even supports resharding to the <em>same</em> key to redistribute data
+        across newly added shards rapidly!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Real-Time Change Streams (<code>watch()</code>) &amp; Native Time-Series Collections</h2>
+      <h3>A. Change Streams — Built-In Event-Driven CDC</h3>
+      <p>
+        <strong>Change Streams</strong> tail the Replica Set / Sharded Cluster Oplog with majority read concern so your
+        microservices react to inserts, updates, and deletes in milliseconds — zero polling, zero trigger overhead, and
+        crash-resumable via the opaque <strong><code>resumeToken</code></strong> (<code>change._id</code>)!
+      </p>
+      <pre><code>// Node.js Driver: Resumable Change Stream watching high-value order creations
+const pipeline = [
+  { $match: { operationType: { $in: ["insert", "update"] }, "fullDocument.totalUsd": { $gte: 500 } } }
+];
+
+const changeStream = db.collection("orders").watch(pipeline, {
+  fullDocument: "updateLookup", // Fetches latest full doc on updates (or use pre/post-images in 6.0+!)
+  resumeAfter: lastSavedResumeToken // Pick up cleanly after service restart with ZERO missed events
+});
+
+for await (const event of changeStream) {
+  await publishToKafka(event.fullDocument);
+  await saveCheckpointToken(event._id); // Persist resumeToken durably!
+}</code></pre>
+
+      <h3>B. Native Time-Series Collections</h3>
+      <p>
+        Instead of manually coding the Bucket Pattern for IoT sensors, stock ticks, or APM metrics, declare a native
+        <strong>Time-Series Collection</strong>. MongoDB automatically packs measurements into compressed columnar
+        internal buckets (<code>system.buckets.*</code>) — cutting storage up to 90% and accelerating analytical range
+        queries dramatically (even faster in MongoDB 8.0's block processing engine!).
+      </p>
+      <pre><code>db.createCollection("sensorTelemetry", {
+  timeseries: {
+    timeField: "recordedAt",     // Required BSON Date field
+    metaField: "sensorMeta",     // Rarely-changing metadata (deviceId, region) used to group buckets
+    granularity: "seconds"       // "seconds" | "minutes" | "hours" (sets optimal bucket span)
+  },
+  expireAfterSeconds: 2592000    // Built-in 30-day automatic TTL purge!
+});</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Atlas Search (Lucene) &amp; Atlas Vector Search (AI / RAG)</h2>
+      <p>
+        Traditional B-Tree indexes cannot do fuzzy typo tolerance, stemming, BM25 relevance scoring, or semantic AI
+        similarity. <strong>MongoDB Atlas Search</strong> runs a dedicated Apache Lucene engine right beside your
+        operational data (synced automatically via Change Streams), while <strong>Atlas Vector Search</strong> indexes
+        high-dimensional LLM embeddings with <strong>HNSW (Hierarchical Navigable Small World)</strong> graphs for
+        millisecond semantic &amp; hybrid RAG retrieval!
+      </p>
+      <pre><code>// Atlas Vector Search ($vectorSearch) with Pre-Filtering for AI RAG Pipelines
+db.knowledgeDocs.aggregate([
+  {
+    $vectorSearch: {
+      index: "vec_idx_embeddings",
+      path: "embedding",                 // e.g., 1536-dim float32 array from an embedding model
+      queryVector: userQuestionVector,
+      numCandidates: 150,                // Approximate Nearest Neighbor search width (~10x-20x limit)
+      limit: 5,
+      filter: { tenantId: { $eq: "acme" }, active: { $eq: true } } // Pre-filter BEFORE ANN scoring!
+    }
+  },
+  {
+    $project: {
+      _id: 0, title: 1, snippet: 1,
+      score: { $meta: "vectorSearchScore" }
+    }
+  }
+]);</code></pre>
+
+      <div class="warn-box">
+        <strong>Vector Search Best Practice — Always Pre-Filter Tenant Isolation:</strong> Never run unfiltered vector
+        search and filter by <code>tenantId</code> in a subsequent <code>$match</code> stage — that can return 0 results
+        if the top 5 global nearest neighbors belonged to other tenants! Declare <code>tenantId</code> as a
+        <code>filter</code> field in your Vector Search index definition and pass it inside
+        <code>$vectorSearch.filter</code>.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Shard Key Quality Evaluator</h3>
+        <span class="lab-tag">Sharding Architect</span>
+      </div>
+      <p>Pick a candidate shard key and your primary query filter to evaluate Cardinality, Frequency, Monotonicity, Write Distribution, Read Targeting, and Jumbo Chunk Risk.</p>
+      <div class="controls">
+        <label>Candidate Shard Key
+          <select id="skSel">
+            <option value="oid_ranged">{ _id: 1 } (Ranged ObjectId)</option>
+            <option value="oid_hashed">{ _id: "hashed" } (Hashed ObjectId)</option>
+            <option value="status_ranged">{ status: 1 } (3 values: pending/paid/void)</option>
+            <option value="tenant_order" selected>{ tenantId: 1, orderId: 1 } (Compound Tenant + Order)</option>
+            <option value="region_user_hash">{ region: 1, userId: "hashed" } (Compound Zone + Hashed)</option>
+            <option value="created_ranged">{ createdAt: 1 } (Ranged Timestamp)</option>
+          </select>
+        </label>
+        <label>Dominant Application Query Pattern
+          <select id="qPatSel">
+            <option value="by_tenant" selected>Queries always include tenantId / region</option>
+            <option value="by_id">Point lookups strictly by _id</option>
+            <option value="date_range">Range scan across all tenants by createdAt</option>
+          </select>
+        </label>
+        <button class="btn" id="evalSkBtn" type="button">Evaluate Shard Key</button>
+      </div>
+      <div class="output-box" id="skOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20replicaSetsOplogElectionsWriteReadConcernsAndTransactions.html">← Lesson 07: Replica Sets &amp; ACID</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-mongodb-challenges.html">Open Interactive MongoDB Arcade →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const profiles = {
+        oid_ranged: {
+          card: "HIGH (Unique per doc)",
+          freq: "LOW (No duplicate values)",
+          mono: "MONOTONICALLY INCREASING (BAD!)",
+          writes: "HOT SHARD BOTTLENECK — 100% of new inserts hammer the single max-key chunk!",
+          jumbo: "Low",
+          baseGrade: "D",
+          fix: "Switch to { _id: 'hashed' } or a compound key like { tenantId: 1, _id: 1 }."
+        },
+        oid_hashed: {
+          card: "HIGH (Unique per doc)",
+          freq: "LOW (Even MD5 hash spread)",
+          mono: "NON-MONOTONIC (Excellent!)",
+          writes: "EVEN DISTRIBUTION across every shard in the cluster.",
+          jumbo: "None",
+          baseGrade: "A-",
+          fix: "Great for write scaling + _id lookups, but range queries on _id become scatter-gather."
+        },
+        status_ranged: {
+          card: "TERRIBLE (Only 3 distinct values!)",
+          freq: "EXTREME (Millions of docs share 'paid')",
+          mono: "N/A",
+          writes: "SEVERE HOT SHARD — Can scale to at most 3 indivisible chunks!",
+          jumbo: "CRITICAL — Guaranteed Jumbo Chunks that the balancer CANNOT split!",
+          baseGrade: "F",
+          fix: "NEVER shard on a low-cardinality enum/boolean! Combine with a high-cardinality field or drop status from the shard key."
+        },
+        tenant_order: {
+          card: "HIGH (Many tenants x many orders)",
+          freq: "LOW (Well-spread unless 1 mega-tenant dominates)",
+          mono: "NON-MONOTONIC across tenants (Good!)",
+          writes: "WELL-DISTRIBUTED across tenants (if a single mega-tenant takes >50% traffic, hash the second field!).",
+          jumbo: "Very Low (Compound key splits cleanly even inside large tenants)",
+          baseGrade: "A",
+          fix: "Ideal SaaS multi-tenant shard key! Always include tenantId in queries for targeted single-shard routing."
+        },
+        region_user_hash: {
+          card: "HIGH (Regions x hashed userIds)",
+          freq: "LOW (Hashed suffix prevents hotspots inside each region)",
+          mono: "NON-MONOTONIC (Excellent!)",
+          writes: "EVENLY SPREAD inside each geo zone — plus supports GDPR/data-residency Zone Sharding!",
+          jumbo: "None",
+          baseGrade: "A+",
+          fix: "Gold standard for global multi-region apps needing both write scale and geo data residency."
+        },
+        created_ranged: {
+          card: "HIGH (Many timestamps)",
+          freq: "LOW-MEDIUM",
+          mono: "STRICTLY MONOTONIC (BAD!)",
+          writes: "100% HOT SHARD — Every insert at 'now()' lands on the single rightmost shard!",
+          jumbo: "Low",
+          baseGrade: "D-",
+          fix: "Prepend a coarse high-spread key (e.g., { tenantId: 1, createdAt: 1 }) or use a Time-Series collection with metaField."
+        }
+      };
+
+      function evaluateKey() {
+        const sk = document.getElementById("skSel").value;
+        const qp = document.getElementById("qPatSel").value;
+        const p = profiles[sk];
+
+        let routing = "";
+        let grade = p.baseGrade;
+
+        if (qp === "by_tenant") {
+          if (sk === "tenant_order" || sk === "region_user_hash") {
+            routing = "TARGETED (1 Shard) — Query includes the shard key prefix; mongos routes directly without waking other shards!";
+          } else {
+            routing = "SCATTER-GATHER (All Shards!) — Query filters by tenantId/region which is NOT the shard key prefix.";
+            if (grade === "A-") grade = "C+";
+          }
+        } else if (qp === "by_id") {
+          if (sk === "oid_hashed" || sk === "oid_ranged") {
+            routing = "TARGETED (1 Shard) — Point lookup by _id hits exactly one shard.";
+          } else {
+            routing = "SCATTER-GATHER — Query by _id alone must broadcast unless you also include the shard key prefix.";
+            if (grade === "A" || grade === "A+") grade = "B";
+          }
+        } else {
+          if (sk === "created_ranged") {
+            routing = "TARGETED RANGE (Subset of shards) — Good range locality, BUT monotonic writes still bottleneck inserts!";
+          } else {
+            routing = "SCATTER-GATHER across shards — Expected for cross-tenant analytics; offload heavy BI to Analytics Nodes or $merge rollups.";
+          }
+        }
+
+        document.getElementById("skOut").textContent = [
+          "=== MongoDB Shard Key Evaluation ===",
+          "Overall Grade      : " + grade,
+          "Cardinality        : " + p.card,
+          "Frequency          : " + p.freq,
+          "Monotonicity       : " + p.mono,
+          "Write Distribution : " + p.writes,
+          "Read Routing       : " + routing,
+          "Jumbo Chunk Risk   : " + p.jumbo,
+          "",
+          "Architect Advice   : " + p.fix
+        ].join("\n");
+      }
+
+      document.getElementById("skSel").addEventListener("change", evaluateKey);
+      document.getElementById("qPatSel").addEventListener("change", evaluateKey);
+      document.getElementById("evalSkBtn").addEventListener("click", evaluateKey);
+      evaluateKey();
+    })();
+  </script>
+</body>
+</html>

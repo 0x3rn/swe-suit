@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Zero-Downtime Migrations: Expand-and-Contract, Locks &amp; Backfills</title>
+  <link rel="stylesheet" href="orms-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 08 — ORMs, Query Builders &amp; Migrations</span>
+      <span class="topbar-badge">Lesson 07 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="6.%20databaseMigrationEngineeringImperativeVsDeclarativeTools.html">← Lesson 06</a>
+      <a href="8.%20connectionPoolingPreparedStatementsRawSqlAndTesting.html">Next: Pooling, Raw SQL &amp; Testing →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-orms-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · High-Availability Schema Evolution</span>
+      <h1>Zero-Downtime Migrations: Expand-and-Contract, Locks &amp; Backfills</h1>
+      <p>
+        During a rolling deploy, old application pods (v1) and new application pods (v2) talk to the exact same
+        production database at the same time. Learn why a naive <code>ALTER TABLE ... RENAME COLUMN</code> or
+        <code>ADD COLUMN NOT NULL</code> causes instant outages, and master the 4-phase <strong>Expand-and-Contract</strong>
+        pattern, PostgreSQL lock queues with <code>lock_timeout</code> + <code>statement_timeout</code>,
+        <code>CREATE INDEX CONCURRENTLY</code>, chunked throttled backfills, and <code>NOT VALID</code> constraints.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Zero-Downtime Schema Evolution (Expand and Contract)</h2>
+      <div class="analogy">
+        <strong>Expand-and-Contract Pattern:</strong> Breaking schema changes during rolling deploys are avoided by decomposing updates into four safe phases: Expand with additive nullable structures, Dual-Write and chunk-backfill existing rows, Switch application reads, and Contract old columns once zero code references remain.
+      </div>
+
+      <h3>Why Naive DDL Causes Production Outages (Two Distinct Failure Modes)</h3>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Failure Mode A: Breaking Rolling-Deploy Compatibility</h4>
+          <p>Running <code>ALTER TABLE users RENAME COLUMN zip TO postal_code;</code> breaks every running v1 pod immediately — v1's ORM keeps querying <code>SELECT zip FROM users</code> and throws <code>column "zip" does not exist</code> across 100% of live traffic!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Failure Mode B: The Lock Queue Pile-Up</h4>
+          <p><code>ALTER TABLE</code> requests an <code>ACCESS EXCLUSIVE</code> lock. Even if the alter itself takes 2 ms, if a 30-second analytics <code>SELECT</code> is currently running on <code>users</code>, the <code>ALTER</code> waits in the lock queue — and <strong>every new <code>SELECT</code>, <code>INSERT</code>, and <code>UPDATE</code> queues up behind the waiting <code>ALTER</code></strong>, causing a total site outage!</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. The 4-Phase Expand-and-Contract Workflow</h2>
+      <p>
+        Suppose we need to rename or transform <code>users.phone</code> into normalized <code>users.phone_e164</code> (<code>NOT NULL</code>) with zero downtime across a 50-million-row table:
+      </p>
+
+      <table>
+        <thead>
+          <tr><th>Phase</th><th>Deploy Step</th><th>Database State</th><th>App Compatibility</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Phase 1: Expand</strong></td>
+            <td>Migration #1 + App v1.1</td>
+            <td>Add nullable <code>phone_e164 TEXT</code> (instant metadata-only change!).</td>
+            <td>v1 ignores new column; v1.1 writes to BOTH <code>phone</code> and <code>phone_e164</code> (dual-write), still reads <code>phone</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Phase 2: Backfill &amp; Validate</strong></td>
+            <td>Chunked worker + Migration #2</td>
+            <td>Backfill old rows in throttled chunks of 5,000 IDs; add <code>CHECK (phone_e164 IS NOT NULL) NOT VALID</code>, then <code>VALIDATE CONSTRAINT</code>.</td>
+            <td>Zero table locks during backfill; autovacuum keeps up cleanly between batches.</td>
+          </tr>
+          <tr>
+            <td><strong>Phase 3: Switch Reads</strong></td>
+            <td>App v1.2</td>
+            <td>Both columns populated &amp; verified consistent.</td>
+            <td>v1.2 reads exclusively from <code>phone_e164</code> (still dual-writing or writing new column only once v1.1 is gone).</td>
+          </tr>
+          <tr>
+            <td><strong>Phase 4: Contract</strong></td>
+            <td>App v1.3 + Migration #3</td>
+            <td>Verify zero queries touch <code>phone</code> (e.g., via <code>pg_stat_statements</code>), stop writing <code>phone</code> in v1.3, then <code>DROP COLUMN phone</code>.</td>
+            <td>Clean final schema! Old pods are completely retired before column removal.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. PostgreSQL Zero-Downtime SQL Patterns (Copy-Paste Ready)</h2>
+
+      <h3>A. Guard Every DDL Migration With <code>lock_timeout</code> &amp; <code>statement_timeout</code></h3>
+      <pre><code>-- ALWAYS set a short lock_timeout so waiting DDL aborts cleanly instead of blocking all app traffic!
+SET lock_timeout = '3s';
+SET statement_timeout = '30s';
+
+-- PostgreSQL 11+: Adding a column with a non-volatile constant DEFAULT is instant (metadata-only)!
+ALTER TABLE orders ADD COLUMN currency TEXT NOT NULL DEFAULT 'USD';
+-- NOTE: Adding a column with a VOLATILE default like random() or uuid_generate_v4() STILL rewrites the table!</code></pre>
+
+      <h3>B. Non-Blocking Indexes: <code>CREATE INDEX CONCURRENTLY</code></h3>
+      <p>
+        Standard <code>CREATE INDEX</code> takes a <code>SHARE</code> lock that <strong>blocks all <code>INSERT</code>, <code>UPDATE</code>, and <code>DELETE</code> statements</strong> for the entire duration of the build (minutes or hours on large tables!). Always build indexes concurrently (outside a transaction block):
+      </p>
+      <pre><code>-- MUST run outside BEGIN/COMMIT (disable tx wrapper in Flyway/Knex/Drizzle/Prisma for this file)
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_org_created
+  ON orders (org_id, created_at DESC);
+
+-- Remember: if CONCURRENTLY fails partway (e.g., duplicate key on UNIQUE), it leaves an INVALID index!
+-- Inspect with: SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;
+-- Drop cleanly with: DROP INDEX CONCURRENTLY idx_orders_org_created;</code></pre>
+
+      <h3>C. Non-Blocking <code>NOT NULL</code> &amp; Foreign Key Constraints via <code>NOT VALID</code></h3>
+      <pre><code>-- Step 1: Instant metadata-only check for NEW/UPDATED rows (brief lock &lt; 5 ms!)
+SET lock_timeout = '3s';
+ALTER TABLE users
+  ADD CONSTRAINT users_phone_e164_not_null
+  CHECK (phone_e164 IS NOT NULL) NOT VALID;
+
+-- Step 2: Scans existing rows with SHARE UPDATE EXCLUSIVE lock (does NOT block reads OR writes!)
+ALTER TABLE users VALIDATE CONSTRAINT users_phone_e164_not_null;
+
+-- Step 3 (PostgreSQL 12+): Postgres can now promote SET NOT NULL without a full table scan
+-- because it proves validity from the existing validated CHECK constraint!
+ALTER TABLE users ALTER COLUMN phone_e164 SET NOT NULL;
+ALTER TABLE users DROP CONSTRAINT users_phone_e164_not_null;</code></pre>
+
+      <h3>D. Chunked, Throttled Backfills (Keyset Pagination, Never 1 Giant <code>UPDATE</code>)</h3>
+      <pre><code>-- BAD: Single UPDATE touches 50M rows -&gt; massive WAL spike, replication lag, 2x table bloat!
+-- UPDATE users SET phone_e164 = normalize_phone(phone) WHERE phone_e164 IS NULL;
+
+-- GOOD: Keyset-paginated batch of 5,000 rows per short transaction + 100ms sleep between chunks
+WITH batch AS (
+  SELECT id FROM users
+  WHERE id &gt; $1 AND phone_e164 IS NULL
+  ORDER BY id ASC
+  LIMIT 5000
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE users u
+SET phone_e164 = normalize_phone(u.phone)
+FROM batch
+WHERE u.id = batch.id
+RETURNING u.id;</code></pre>
+
+      <div class="warn-box">
+        <strong>ORM Caution — Hidden <code>SELECT *</code> Breaks Phase 4 Contract</strong> Even if your app code no longer uses <code>user.legacy_col</code>, if your ORM still lists <code>legacy_col</code> in its schema model and emits <code>SELECT id, email, legacy_col FROM users</code>, dropping <code>legacy_col</code> will crash the app! You MUST remove the column from the ORM model and deploy that code <em>before</em> executing <code>DROP COLUMN</code> (e.g., Rails <code>self.ignored_columns += ["legacy_col"]</code>).
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Expand-and-Contract Zero-Downtime Phase Planner</h3>
+        <span class="lab-tag">Migration Planner</span>
+      </div>
+      <p>Choose a risky production schema change to generate the exact zero-downtime multi-phase SQL and application rollout plan.</p>
+      <div class="controls">
+        <label>Schema Operation
+          <select id="zdOp">
+            <option value="rename_col">1. Rename Column (users.zip -&gt; users.postal_code)</option>
+            <option value="not_null">2. Add NOT NULL Constraint on Existing 40M-Row Column</option>
+            <option value="change_type">3. Change Column Type (INT -&gt; BIGINT primary/foreign key)</option>
+            <option value="add_index">4. Add Composite UNIQUE Index on Hot Orders Table</option>
+            <option value="drop_col">5. Drop Deprecated Column Safely</option>
+          </select>
+        </label>
+        <label>Table Size
+          <select id="zdSize">
+            <option value="small">Small (&lt; 100k rows)</option>
+            <option value="large" selected>Large (50M+ rows, 24/7 high write QPS)</option>
+          </select>
+        </label>
+        <button class="btn" id="runZdBtn" type="button">Generate Zero-Downtime Plan</button>
+      </div>
+      <div class="output-box" id="zdOutput"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20databaseMigrationEngineeringImperativeVsDeclarativeTools.html">← Lesson 06: Migration Engineering</a>
+      <a href="8.%20connectionPoolingPreparedStatementsRawSqlAndTesting.html">Lesson 08: Pooling, Prepared Statements, Raw SQL &amp; Testing →</a>
+    </footer>
+  </main>
+
+  <script>
+    function buildZdPlan() {
+      var op = document.getElementById("zdOp").value;
+      var size = document.getElementById("zdSize").value;
+      var lines = [];
+
+      if (op === "rename_col") {
+        lines.push("OPERATION : Rename users.zip -> users.postal_code (Zero Downtime)");
+        lines.push("WHY NAIVE FAILS: ALTER TABLE RENAME breaks all running v1 pods querying 'zip'!");
+        lines.push("========================================================================");
+        lines.push("PHASE 1 (EXPAND)   : SET lock_timeout='3s'; ALTER TABLE users ADD COLUMN postal_code TEXT;");
+        lines.push("                     Deploy App v2: dual-write BOTH zip & postal_code; keep reading zip.");
+        lines.push("PHASE 2 (BACKFILL) : Run chunked keyset backfill (5,000 rows/tx, sleep 100ms) for postal_code IS NULL.");
+        lines.push("                     Monitor replication lag & autovacuum between batches.");
+        lines.push("PHASE 3 (SWITCH)   : Deploy App v3: read from postal_code (fallback zip only if needed), stop reading zip.");
+        lines.push("PHASE 4 (CONTRACT) : Deploy App v4: remove 'zip' from ORM model & writes (no SELECT zip!).");
+        lines.push("                     Verify 0 references in pg_stat_statements, then:");
+        lines.push("                     SET lock_timeout='3s'; ALTER TABLE users DROP COLUMN zip;");
+      } else if (op === "not_null") {
+        lines.push("OPERATION : Enforce NOT NULL on existing 40M-row column");
+        lines.push("WHY NAIVE FAILS: ALTER COLUMN SET NOT NULL holds ACCESS EXCLUSIVE lock while scanning all 40M rows!");
+        lines.push("========================================================================");
+        lines.push("PHASE 1 (EXPAND)   : Ensure app validates non-null on all writes; backfill existing NULLs in chunks.");
+        lines.push("PHASE 2 (NOT VALID): SET lock_timeout='3s';");
+        lines.push("                     ALTER TABLE t ADD CONSTRAINT chk_col_nn CHECK (col IS NOT NULL) NOT VALID;");
+        lines.push("                     (Instant! Protects all new writes immediately.)");
+        lines.push("PHASE 3 (VALIDATE) : ALTER TABLE t VALIDATE CONSTRAINT chk_col_nn;");
+        lines.push("                     (Uses SHARE UPDATE EXCLUSIVE -> reads & writes continue unhindered!)");
+        lines.push("PHASE 4 (PROMOTE)  : SET lock_timeout='3s';");
+        lines.push("                     ALTER TABLE t ALTER COLUMN col SET NOT NULL; -- Instant in PG 12+!");
+        lines.push("                     ALTER TABLE t DROP CONSTRAINT chk_col_nn;");
+      } else if (op === "change_type") {
+        lines.push("OPERATION : Narrow/Incompatible Type Change (INT -> BIGINT)");
+        lines.push("WHY NAIVE FAILS: ALTER COLUMN TYPE BIGINT triggers a FULL TABLE REWRITE under ACCESS EXCLUSIVE lock!");
+        lines.push("========================================================================");
+        lines.push("PHASE 1 (EXPAND)   : Add shadow column id_v2 BIGINT; create trigger or app dual-write to populate id_v2.");
+        lines.push("PHASE 2 (BACKFILL) : Chunk-backfill id_v2 = id in batches of 5,000 rows; build UNIQUE INDEX CONCURRENTLY on id_v2.");
+        lines.push("PHASE 3 (SWITCH)   : Add NOT VALID + VALIDATE constraints; swap foreign keys / app reads to id_v2 (or atomic brief cutover).");
+        lines.push("PHASE 4 (CONTRACT) : Retire old INT column once zero queries reference it.");
+      } else if (op === "add_index") {
+        lines.push("OPERATION : Add Composite UNIQUE Index on Hot Orders Table");
+        lines.push("WHY NAIVE FAILS: Plain CREATE UNIQUE INDEX holds SHARE lock, blocking ALL INSERT/UPDATE/DELETE!");
+        lines.push("========================================================================");
+        lines.push("PHASE 1 (PRE-CHECK): Run SELECT org_id, external_id, COUNT(*) ... HAVING COUNT(*) > 1 to clean duplicates first.");
+        lines.push("PHASE 2 (BUILD)    : Disable migration transaction wrapper! Run:");
+        lines.push("                     SET statement_timeout = '0'; -- allow long background scan");
+        lines.push("                     CREATE UNIQUE INDEX CONCURRENTLY idx_orders_org_ext ON orders (org_id, external_id);");
+        lines.push("PHASE 3 (VERIFY)   : Check pg_index.indisvalid = true; if build failed, DROP INDEX CONCURRENTLY & retry.");
+      } else {
+        lines.push("OPERATION : Drop Deprecated Column Safely");
+        lines.push("WHY NAIVE FAILS: ORMs with SELECT * crash immediately when a mapped column disappears!");
+        lines.push("========================================================================");
+        lines.push("PHASE 1 (IGNORE)   : Remove column from ORM schema / add ignored_columns; stop all reads & writes; deploy App vN.");
+        lines.push("PHASE 2 (WAIT)     : Wait until ALL old v(N-1) pods are drained and pg_stat_statements shows 0 references.");
+        lines.push("PHASE 3 (DROP)     : SET lock_timeout = '3s'; ALTER TABLE t DROP COLUMN old_col;");
+        lines.push("                     (Metadata-only in Postgres! Space is reclaimed gradually by autovacuum.)");
+      }
+
+      if (size === "large") {
+        lines.push("");
+        lines.push("LARGE-TABLE GUARDRAILS (50M+ ROWS):");
+        lines.push("  - Always retry lock_timeout failures with jittered backoff instead of raising lock_timeout to 60s.");
+        lines.push("  - Throttle backfill workers whenever replica lag > 1s or disk IOPS > 70%.");
+      }
+      document.getElementById("zdOutput").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runZdBtn").addEventListener("click", buildZdPlan);
+    document.getElementById("zdOp").addEventListener("change", buildZdPlan);
+    document.getElementById("zdSize").addEventListener("change", buildZdPlan);
+    buildZdPlan();
+  </script>
+</body>
+</html>

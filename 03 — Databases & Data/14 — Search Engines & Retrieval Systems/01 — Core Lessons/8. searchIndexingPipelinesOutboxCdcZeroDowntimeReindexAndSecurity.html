@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Search Indexing Pipelines, Outbox/CDC, Zero-Downtime Reindexing &amp; ACL Security</title>
+  <link rel="stylesheet" href="search-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 14 — Search &amp; Retrieval Hub</span>
+      <span class="topbar-badge">Lesson 08 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="7.%20hybridSearchReciprocalRankFusionRerankingAndSearchEval.html">← Lesson 07</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-search-challenges.html">Next: Practice Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Production Search Operations &amp; Security</span>
+      <h1>Search Indexing Pipelines: Outbox/CDC, Zero-Downtime Reindex &amp; Document Security</h1>
+      <p>
+        Building a search index on Day 1 is easy. Keeping it in sync without ghost records, changing mappings with
+        <strong>zero downtime</strong> via Index Aliases, and guaranteeing that private multi-tenant documents
+        <strong>never leak</strong> in Search or RAG is what defines Principal-level retrieval engineering.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Why Naive Dual-Writes Always Corrupt Search</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        If your HTTP route writes <code>UPDATE products SET price = 49</code> to PostgreSQL and then immediately calls
+        <code>await es.index(...)</code>, what happens when the network blips, the pod restarts, or two concurrent updates arrive
+        out of order? Postgres says <strong>$49</strong> while Search forever shows <strong>$99</strong> — or worse, a deleted
+        confidential document remains a searchable <strong>"ghost"</strong> forever! You cannot wrap Postgres and Elasticsearch in one ACID transaction.
+      </div>
+
+      <div class="danger-box">
+        <strong>NEVER Dual-Write from Request Handlers</strong>
+        Direct dual-writes suffer from: (1) partial failure after DB commit, (2) race conditions where an older write overwrites a newer one in Search, (3) user-facing latency spikes when Search is slow, and (4) silently missing bulk SQL migrations or cascading deletes!
+      </div>
+
+      <h3>The Two Production Sync Patterns: Transactional Outbox &amp; Debezium CDC</h3>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Pattern A: Transactional Outbox + Bulk Worker</h4>
+          <p>Inside the <strong>exact same PostgreSQL transaction</strong> as your domain mutation, insert a lightweight event into <code>search_outbox(entity_id, op, version, payload)</code>. A background worker polls batches with <code>FOR UPDATE SKIP LOCKED</code>, sends <strong>Bulk API</strong> upserts/deletes (1,000 docs / 5–10 MB per batch) with retries + DLQ, and uses <strong>optimistic external versioning</strong> (<code>version_type=external</code>) so out-of-order replays never overwrite newer state!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Pattern B: Log-Based CDC (Debezium + Kafka)</h4>
+          <p><strong>Debezium</strong> tails PostgreSQL's Write-Ahead Log (WAL logical replication) or MySQL's binlog directly — capturing every insert, update, delete, and bulk migration with zero app-code coupling. Downstream consumer groups enrich documents (joining related tables), compute vector embeddings in batches, and bulk-index into Search with backpressure control.</p>
+        </div>
+      </div>
+
+      <pre><code>-- Transactional Outbox Pattern: 100% Atomic Event Capture in PostgreSQL
+BEGIN;
+  UPDATE products
+  SET price_cents = 4900, version = version + 1, updated_at = now()
+  WHERE id = 1042
+  RETURNING version;
+
+  INSERT INTO search_outbox (entity_type, entity_id, op, entity_version)
+  VALUES ('product', '1042', 'UPSERT', 18);
+COMMIT;
+
+-- Worker batch claim (concurrent-safe across multiple indexer pods):
+WITH claimed AS (
+  SELECT id, entity_id, op, entity_version
+  FROM search_outbox
+  WHERE processed_at IS NULL
+  ORDER BY id ASC
+  LIMIT 500
+  FOR UPDATE SKIP LOCKED
+)
+SELECT * FROM claimed;
+-- Send to Elasticsearch _bulk with ?version=18&amp;version_type=external (rejects stale older versions!)</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Zero-Downtime Reindexing with Index Aliases</h2>
+      <p>
+        You cannot change a field's analyzer, switch <code>text</code> to <code>keyword</code>, change primary shard count,
+        or swap embedding models on a live index in place. Production search systems NEVER point application code at a
+        physical index name like <code>products</code> — they always point at an <strong>Index Alias</strong>!
+      </p>
+
+      <table>
+        <thead>
+          <tr><th>Phase</th><th>Physical Indexes &amp; Aliases</th><th>Engineering Action</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Step 1: Steady State</strong></td>
+            <td><code>products_read -&gt; products_v1</code><br><code>products_write -&gt; products_v1</code></td>
+            <td>Application reads from <code>products_read</code> and CDC worker writes to <code>products_write</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Step 2: Provision v2</strong></td>
+            <td>Create <code>products_v2</code> (unaliased)</td>
+            <td>Apply new mapping/analyzer/embedding dims. Set <code>refresh_interval: "-1"</code> and <code>number_of_replicas: 0</code> for 5x faster bulk backfill!</td>
+          </tr>
+          <tr>
+            <td><strong>Step 3: Dual-Sync &amp; Backfill</strong></td>
+            <td>Worker writes live CDC events to <code>v1</code> AND <code>v2</code></td>
+            <td>Start live dual-delivery to <code>v2</code> FIRST (with external version guard), then stream full historical backfill from Postgres/source into <code>v2</code> so zero updates are missed!</td>
+          </tr>
+          <tr>
+            <td><strong>Step 4: Warm &amp; Validate</strong></td>
+            <td>Restore <code>replicas: 1</code>, <code>refresh_interval: "5s"</code></td>
+            <td>Verify doc counts, run golden evaluation queries against <code>products_v2</code> directly, warm OS page cache.</td>
+          </tr>
+          <tr>
+            <td><strong>Step 5: Atomic Alias Swap</strong></td>
+            <td><code>products_read -&gt; products_v2</code><br><code>products_write -&gt; products_v2</code></td>
+            <td>Execute single atomic <code>POST /_aliases</code> removing <code>v1</code> and adding <code>v2</code>. Zero dropped queries! Keep <code>v1</code> intact for 24h for instant rollback.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <pre><code>// Atomic Zero-Downtime Alias Cutover (executes in one cluster-state transaction!)
+POST /_aliases
+{
+  "actions": [
+    { "remove": { "index": "products_v1", "alias": "products_read" } },
+    { "add":    { "index": "products_v2", "alias": "products_read" } },
+    { "remove": { "index": "products_v1", "alias": "products_write" } },
+    { "add":    { "index": "products_v2", "alias": "products_write" } }
+  ]
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Document-Level Security &amp; ACL Filtering (Preventing Search &amp; RAG Leaks)</h2>
+      <p>
+        In multi-tenant SaaS, enterprise wikis, and AI RAG chatbots, a single missing filter turns your search engine into a
+        catastrophic cross-tenant data breach — leaking private HR docs, invoices, or customer PII directly into another user's search results or LLM prompt!
+      </p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Rule 1: Mandatory Query-Time Filter Context</h4>
+          <p>Store <code>tenant_id</code> and <code>acl_principals</code> (e.g., <code>["role:eng", "team:payments", "user:42"]</code>) as <code>keyword</code> arrays on every document/chunk. Inject the authenticated caller's server-derived <code>tenant_id</code> and principal set into <code>bool.filter</code> on EVERY query (never trust client-supplied ACL fields!).</p>
+        </div>
+        <div class="mini-card">
+          <h4>Rule 2: Never Post-Filter After Pagination (and Guard Against ACL Drift!)</h4>
+          <p>Post-filtering after <code>LIMIT 20</code> leaks existence via total hit counts/facets and produces empty pages! For ultra-sensitive permission revocations (e.g., an employee fired 5 seconds ago before CDC finishes), add a <strong>late-binding authorization check</strong> (SpiceDB / OpenFGA / live DB check) on the top-K candidate doc IDs before returning snippets or passing chunks to an LLM!</p>
+        </div>
+      </div>
+
+      <pre><code>// Defense-in-Depth Secure RAG / Search Query Filter (Server-Constructed Only!)
+{
+  "query": {
+    "bool": {
+      "must": [
+        { "match": { "content": "Q4 executive compensation plan" } }
+      ],
+      "filter": [
+        { "term":  { "tenant_id": "tenant_acme" } },
+        { "terms": { "acl_principals": ["public", "user:u_42", "group:eng", "role:member"] } },
+        { "term":  { "is_deleted": false } }
+      ]
+    }
+  }
+}</code></pre>
+
+      <div class="success-box">
+        <strong>Periodic Drift Reconciliation:</strong>
+        Even with Outbox/CDC, schedule a nightly lightweight checksum/count reconciliation job comparing primary DB IDs + versions against the search index. It catches silent schema bugs, DLQ drops, and zombie docs before customers ever report them.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Zero-Downtime Alias Reindex &amp; ACL Security Simulator</h3>
+        <span class="lab-tag">Ops + Security Simulator</span>
+      </div>
+      <div class="controls">
+        <button class="btn" id="stepNext" type="button">Advance Reindex Phase →</button>
+        <button class="btn btn-secondary" id="stepRollback" type="button">Simulate Instant Rollback</button>
+        <button class="btn btn-secondary" id="stepReset" type="button">Reset to Phase 1</button>
+      </div>
+      <div class="controls">
+        <label>Simulated Caller Identity (ACL Test)
+          <select id="aclCaller">
+            <option value="acme_eng" selected>Alice — tenant:acme | roles:[public, user:alice, group:eng]</option>
+            <option value="acme_hr">Bob — tenant:acme | roles:[public, user:bob, group:hr]</option>
+            <option value="globex_admin">Eve — tenant:globex | roles:[public, user:eve, group:hr, group:eng]</option>
+          </select>
+        </label>
+        <label>Security Mode
+          <select id="aclMode">
+            <option value="secure" selected>Secure: Mandatory tenant_id + acl_principals Filter</option>
+            <option value="broken">Vulnerable: Missing tenant/ACL filter (RAG Leak!)</option>
+          </select>
+        </label>
+      </div>
+      <div class="output-box" id="opsOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20hybridSearchReciprocalRankFusionRerankingAndSearchEval.html">← Lesson 07: Hybrid Search, RRF &amp; Evaluation</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-search-challenges.html">Practice Arcade: Search &amp; Retrieval Challenges →</a>
+    </footer>
+  </main>
+
+  <script>
+    const PHASES = [
+      {
+        name: "Phase 1 / 5: Steady State (products_v1 live)",
+        readAlias: "products_v1",
+        writeAlias: "products_v1",
+        v2Status: "Not created yet",
+        downtime: "0 ms",
+        detail: "All app queries hit alias products_read -> products_v1. Outbox/CDC worker indexes into products_write -> products_v1."
+      },
+      {
+        name: "Phase 2 / 5: Provision products_v2 (Bulk-Tuned)",
+        readAlias: "products_v1",
+        writeAlias: "products_v1",
+        v2Status: "Created with new analyzer + halfvec mapping | refresh_interval=-1 | replicas=0",
+        downtime: "0 ms",
+        detail: "Disabling refresh and replicas during backfill speeds bulk indexing by 3x-5x without touching live v1 traffic."
+      },
+      {
+        name: "Phase 3 / 5: Dual-Delivery CDC + Historical Backfill",
+        readAlias: "products_v1",
+        writeAlias: "products_v1 + products_v2 (dual)",
+        v2Status: "Backfilling 12M rows from Postgres + receiving live CDC events (version_type=external)",
+        downtime: "0 ms",
+        detail: "Starting live CDC delivery BEFORE backfill + external version guards ensures newer live updates are never overwritten by older backfill rows!"
+      },
+      {
+        name: "Phase 4 / 5: Warm Replicas & Run Golden Eval Verification",
+        readAlias: "products_v1",
+        writeAlias: "products_v1 + products_v2 (dual)",
+        v2Status: "replicas=1 restored | refresh_interval=5s | 12,000,418 docs match Postgres | NDCG@5 +6.2%",
+        downtime: "0 ms",
+        detail: "Shadow queries and golden eval suite run directly against products_v2 to validate latency, recall, and mappings before cutover."
+      },
+      {
+        name: "Phase 5 / 5: Atomic Alias Cutover Complete!",
+        readAlias: "products_v2",
+        writeAlias: "products_v2",
+        v2Status: "LIVE PRIMARY! products_v1 retained warm for 24h instant rollback.",
+        downtime: "0 ms (Atomic cluster-state swap!)",
+        detail: "POST /_aliases swapped products_read and products_write atomically in <10ms. Zero failed requests, zero stale reads!"
+      }
+    ];
+
+    const DOC_CORPUS = [
+      { id: "doc_101", tenant: "acme", title: "Public API Rate Limits", acl: ["public"] },
+      { id: "doc_102", tenant: "acme", title: "HNSW Tuning Runbook", acl: ["group:eng"] },
+      { id: "doc_103", tenant: "acme", title: "2026 Executive Payroll & Bonus Sheet [CONFIDENTIAL]", acl: ["group:hr"] },
+      { id: "doc_201", tenant: "globex", title: "Globex M&A Acquisition Targets [SECRET]", acl: ["group:hr", "group:eng"] }
+    ];
+
+    const CALLERS = {
+      acme_eng: { name: "Alice", tenant: "acme", principals: ["public", "user:alice", "group:eng"] },
+      acme_hr: { name: "Bob", tenant: "acme", principals: ["public", "user:bob", "group:hr"] },
+      globex_admin: { name: "Eve", tenant: "globex", principals: ["public", "user:eve", "group:hr", "group:eng"] }
+    };
+
+    let currentPhase = 0;
+
+    function renderOps() {
+      const p = PHASES[currentPhase];
+      const caller = CALLERS[document.getElementById("aclCaller").value];
+      const mode = document.getElementById("aclMode").value;
+
+      const visibleDocs = DOC_CORPUS.filter(doc => {
+        if (mode === "broken") return true;
+        const tenantOk = doc.tenant === caller.tenant;
+        const aclOk = doc.acl.some(pr => caller.principals.includes(pr));
+        return tenantOk && aclOk;
+      });
+
+      const leaked = visibleDocs.filter(doc =>
+        doc.tenant !== caller.tenant || !doc.acl.some(pr => caller.principals.includes(pr))
+      );
+
+      const lines = [
+        "=== ZERO-DOWNTIME ALIAS REINDEX STATE MACHINE ===",
+        "Current Stage:   " + p.name,
+        "products_read -> " + p.readAlias,
+        "products_write-> " + p.writeAlias,
+        "v2 Index State:  " + p.v2Status,
+        "User Downtime:   " + p.downtime,
+        "Notes:           " + p.detail,
+        "",
+        "=== DOCUMENT-LEVEL ACL / MULTI-TENANT SECURITY CHECK ===",
+        "Caller: " + caller.name + " (tenant=" + caller.tenant + ", principals=[" + caller.principals.join(", ") + "])",
+        "Mode:   " + (mode === "secure" ? "SECURE (mandatory bool.filter on tenant_id + acl_principals)" : "VULNERABLE (unfiltered vector/text retrieval!)"),
+        "Returned Documents (" + visibleDocs.length + " / " + DOC_CORPUS.length + "):"
+      ];
+
+      visibleDocs.forEach(d => {
+        const isLeak = d.tenant !== caller.tenant || !d.acl.some(pr => caller.principals.includes(pr));
+        lines.push("  - [" + d.id + "] tenant=" + d.tenant + " | " + d.title + (isLeak ? "  <-- DATA BREACH LEAK!" : "  [AUTHORIZED]"));
+      });
+
+      if (leaked.length > 0) {
+        lines.push("\nALERT: " + leaked.length + " unauthorized document(s) leaked into search/RAG context! Always enforce tenant_id + acl_principals in bool.filter.");
+      } else {
+        lines.push("\nPASS: Zero unauthorized documents leaked. Tenant isolation and RBAC enforced at query time!");
+      }
+
+      document.getElementById("opsOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("stepNext").addEventListener("click", () => {
+      if (currentPhase < PHASES.length - 1) currentPhase++;
+      renderOps();
+    });
+    document.getElementById("stepRollback").addEventListener("click", () => {
+      currentPhase = 0;
+      renderOps();
+      document.getElementById("opsOut").textContent =
+        "[ROLLBACK EXECUTED IN <10ms] Atomic POST /_aliases pointed products_read & products_write back to warm products_v1!\n\n" +
+        document.getElementById("opsOut").textContent;
+    });
+    document.getElementById("stepReset").addEventListener("click", () => {
+      currentPhase = 0;
+      renderOps();
+    });
+    document.getElementById("aclCaller").addEventListener("change", renderOps);
+    document.getElementById("aclMode").addEventListener("change", renderOps);
+    renderOps();
+  </script>
+</body>
+</html>

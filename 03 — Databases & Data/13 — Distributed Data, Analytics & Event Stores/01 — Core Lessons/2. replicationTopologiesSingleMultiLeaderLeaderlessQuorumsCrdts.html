@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 02 — Replication Topologies, Quorums, Anti-Entropy &amp; CRDTs</title>
+  <link rel="stylesheet" href="distributed-data-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 13 — Distributed Data &amp; Analytics</span>
+      <span class="topbar-badge">Lesson 02 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="1.%20distributedConsensusCapPacelcConsistencyModelsAndRaft.html">← Lesson 01</a>
+      <a href="3.%20partitioningShardingConsistentHashingHotSpotsAndDistributedTx.html">Next: Sharding &amp; Sagas →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-distributed-data-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 02 · Keeping Copies in Sync Across Machines &amp; Regions</span>
+      <h1>Replication Topologies: Single-Leader, Multi-Leader, Leaderless Quorums &amp; CRDTs</h1>
+      <p>
+        We replicate data for three reasons: <strong>high availability</strong> (surviving machine/AZ failure),
+        <strong>read scalability</strong> (fanning reads across replicas), and <strong>geo-locality</strong> (placing
+        data close to users). How writes flow between replicas determines every failure mode you will ever page on at 3 AM.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Single-Leader Replication (Primary → Followers)</h2>
+      <div class="analogy">
+        <strong>Single-Leader Topology:</strong> All writes serialize through a designated leader node, which streams ordered replication changes (WAL/binlog) to follower replicas. Followers serve read scaling and standby promotion while preserving a linear write log.
+      </div>
+      <table>
+        <thead>
+          <tr><th>Mode</th><th>How Commit Works</th><th>Durability on Primary Crash</th><th>Write Latency Impact</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Asynchronous</strong></td><td>Leader commits locally and responds immediately; followers catch up in background.</td><td><strong>Data loss risk (RPO &gt; 0):</strong> recent acknowledged writes not yet shipped can vanish on failover.</td><td>Zero extra network RTT.</td></tr>
+          <tr><td><strong>Semi-Synchronous</strong></td><td>1 follower is synchronous (must confirm WAL flush); remaining followers are async. If sync follower dies, another is promoted.</td><td><strong>Zero data loss (RPO = 0)</strong> for single-node failure!</td><td>1 intra-region RTT (~0.5–2 ms). Production sweet spot!</td></tr>
+          <tr><td><strong>Fully Synchronous</strong></td><td>ALL followers must acknowledge before commit succeeds.</td><td>Highest durability, but fragile availability.</td><td>Worst: a single dead or slow follower halts ALL writes!</td></tr>
+        </tbody>
+      </table>
+      <h3>PostgreSQL Semi-Synchronous Replication Config</h3>
+      <pre><code># postgresql.conf on Primary (Zero-Data-Loss Semi-Sync Quorum)
+wal_level = replica
+max_wal_senders = 10
+# Wait for ANY 1 of the listed standby replicas to flush WAL to disk:
+synchronous_standby_names = 'ANY 1 (standby_az_b, standby_az_c)'
+synchronous_commit = on</code></pre>
+      <div class="danger-box">
+        <strong>Failover Pitfall — Stale Primary Split-Brain:</strong>
+        Suppose Primary A experiences a 20-second GC pause. Orchestrator promotes Standby B to Primary. Primary A wakes up
+        still believing it is Primary and accepts conflicting writes! Production failover tools (Patroni + etcd) use
+        <strong>TTL leader leases + STONITH / fencing</strong> so an isolated old leader immediately demotes itself to read-only.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Replication Lag &amp; Session Guarantees</h2>
+      <p>
+        When you route reads to asynchronous followers, replication lag (even 50 ms) triggers baffling user-facing bugs.
+        Systems enforce explicit <strong>session guarantees</strong> to hide lag:
+      </p>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Read-Your-Writes</h4>
+          <p>After a user updates their own record, route their reads to the leader for a short window (e.g., 5 s) OR track the write's WAL LSN and force replicas to wait until <code>replay_lsn &gt;= write_lsn</code>.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Monotonic Reads</h4>
+          <p>Prevents "moving backward in time" (refresh #1 hits fast Replica A showing a comment; refresh #2 hits lagging Replica B where the comment disappears). Fix: pin each user session to the same replica via consistent hashing.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Consistent Prefix Reads</h4>
+          <p>Ensures a causal sequence of writes (e.g., Sharded Q&amp;A messages) is never observed out of order. Fix: co-locate causally linked writes on the same partition or pass causal vector timestamps.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Multi-Leader Replication &amp; Conflict Resolution (LWW vs CRDTs)</h2>
+      <p>
+        Multi-leader topologies place a writable leader in multiple regions (e.g., US-East + EU-West) or on offline devices
+        (mobile apps, collaborative docs like Figma/Notion). Writes feel instant locally, but two users can concurrently
+        edit the same record before regions synchronize — creating <strong>Write-Write Conflicts</strong>.
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Last-Write-Wins (LWW) — Dangerous Default</h4>
+          <p>Attach a wall-clock timestamp to each write and silently discard the smaller timestamp. Because NTP clocks drift by 10–250 ms across servers, LWW <strong>silently drops committed user updates</strong>! Acceptable only for idempotent caches or append-only immutable keys.</p>
+        </div>
+        <div class="mini-card">
+          <h4>CRDTs (Conflict-Free Replicated Data Types)</h4>
+          <p>Mathematically designed data structures whose merge operation is <strong>Commutative, Associative, and Idempotent</strong> — meaning replicas converge deterministically regardless of message order or duplicates! Examples: <code>G-Counter</code>, <code>PN-Counter</code>, <code>OR-Set</code> (Observed-Remove Set), and <code>RGA / Yjs</code> for collaborative text.</p>
+        </div>
+      </div>
+      <pre><code>// Example: PN-Counter CRDT (Positive-Negative Counter — Zero Lost Increments)
+// State per replica: { P: { nodeA: 5, nodeB: 3 }, N: { nodeA: 1, nodeB: 0 } }
+// Value = sum(P) - sum(N) = (5 + 3) - (1 + 0) = 7
+function mergePNCounter(a, b) {
+  const merged = { P: { ...a.P }, N: { ...a.N } };
+  for (const [node, count] of Object.entries(b.P)) {
+    merged.P[node] = Math.max(merged.P[node] || 0, count);
+  }
+  for (const [node, count] of Object.entries(b.N)) {
+    merged.N[node] = Math.max(merged.N[node] || 0, count);
+  }
+  return merged; // Commutative, Associative, Idempotent!
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Leaderless (Dynamo-Style) Replication: Quorums, Repair &amp; Merkle Trees</h2>
+      <p>
+        Inspired by Amazon's 2007 Dynamo paper (implemented in <strong>Apache Cassandra</strong>, <strong>ScyllaDB</strong>,
+        <strong>Riak</strong>, and <strong>Amazon DynamoDB</strong> internals), leaderless systems have NO single leader.
+        A coordinator sends every write to <strong><code>N</code></strong> replicas in parallel and considers it successful once
+        <strong><code>W</code></strong> replicas acknowledge. Reads query <strong><code>R</code></strong> replicas and pick the newest version.
+      </p>
+      <div class="success-box">
+        <strong>The Strict Quorum Invariant: <code>W + R &gt; N</code></strong><br />
+        When <code>W + R &gt; N</code> (for example, <code>N = 3, W = 2, R = 2</code>), the set of nodes written to and the set of nodes read from are guaranteed to share at least one overlapping node holding the latest write!
+      </div>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Read Repair</h4>
+          <p>When a client reads from <code>R</code> replicas and detects one replica returned an older version (e.g., v6 vs v7), the coordinator writes v7 back to the stale replica synchronously or asynchronously.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Anti-Entropy + Merkle Trees</h4>
+          <p>For cold keys nobody reads, background anti-entropy compares <strong>Merkle Trees</strong> (hash trees over key ranges) between replicas — pinpointing exact divergent keys in <code>O(log K)</code> network bandwidth without shipping terabytes of data!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Sloppy Quorums &amp; Hinted Handoff</h4>
+          <p>If home nodes are unreachable, Cassandra/Dynamo can temporarily accept writes on healthy non-home nodes (a <strong>Sloppy Quorum</strong>) with a "hint" header. When the home node recovers, the temporary node replays the hints (<strong>Hinted Handoff</strong>). Warning: breaks strict <code>W + R &gt; N</code> read freshness during outage!</p>
+        </div>
+      </div>
+      <div class="warn-box">
+        <strong>Subtle Interview Trap: Does <code>W + R &gt; N</code> guarantee Linearizability?</strong>
+        <strong>NO!</strong> Even with strict <code>W + R &gt; N</code> (no sloppy quorums), edge cases break linearizability:
+        (1) Concurrent writes using LWW clocks can drop updates,
+        (2) A write failing after reaching 1 of 2 nodes is NOT rolled back — subsequent reads can see the "failed" write inconsistently, and
+        (3) Without read-repair before returning to the caller, two sequential reads can observe new → old! True linearizability in Cassandra requires Lightweight Transactions (Paxos / Accord).
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Dynamo Quorum <code>N / W / R</code> Overlap Calculator</h3>
+        <span class="lab-tag">Leaderless Quorum Analyzer</span>
+      </div>
+      <div class="controls">
+        <label>Replicas (N)
+          <input id="qN" type="number" min="1" max="9" value="3" />
+        </label>
+        <label>Write Quorum (W)
+          <input id="qW" type="number" min="1" max="9" value="2" />
+        </label>
+        <label>Read Quorum (R)
+          <input id="qR" type="number" min="1" max="9" value="2" />
+        </label>
+        <label>Sloppy Quorum Mode
+          <select id="qSloppy">
+            <option value="strict" selected>Strict Quorum (Home Replicas Only)</option>
+            <option value="sloppy">Sloppy Quorum + Hinted Handoff Enabled</option>
+          </select>
+        </label>
+        <button class="btn" id="runQuorum" type="button">Calculate Overlap &amp; Fault Tolerance</button>
+      </div>
+      <div class="output-box" id="quorumOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="1.%20distributedConsensusCapPacelcConsistencyModelsAndRaft.html">← Lesson 01: CAP, PACELC &amp; Raft</a>
+      <a href="3.%20partitioningShardingConsistentHashingHotSpotsAndDistributedTx.html">Lesson 03: Sharding, Consistent Hashing &amp; Sagas →</a>
+    </footer>
+  </main>
+
+  <script>
+    function calcQuorum() {
+      const n = Math.max(1, Math.min(9, Number(document.getElementById("qN").value) || 3));
+      const w = Math.max(1, Math.min(n, Number(document.getElementById("qW").value) || 1));
+      const r = Math.max(1, Math.min(n, Number(document.getElementById("qR").value) || 1));
+      const sloppy = document.getElementById("qSloppy").value === "sloppy";
+
+      document.getElementById("qN").value = n;
+      document.getElementById("qW").value = w;
+      document.getElementById("qR").value = r;
+
+      const sum = w + r;
+      const overlap = sum - n;
+      const writeFaults = n - w;
+      const readFaults = n - r;
+
+      const lines = [];
+      lines.push("=== DYNAMO QUORUM ANALYSIS (N=" + n + ", W=" + w + ", R=" + r + ") ===");
+      lines.push("Formula Check: W + R = " + sum + " vs N = " + n + "  =>  Guaranteed Overlap: " + (overlap > 0 ? overlap + " replica(s)" : "0 (NO OVERLAP!)"));
+      lines.push("Write Fault Tolerance: tolerates up to " + writeFaults + " unavailable replica(s)");
+      lines.push("Read Fault Tolerance:  tolerates up to " + readFaults + " unavailable replica(s)");
+
+      let profile = "Balanced Read/Write Quorum";
+      if (w === n && r === 1) profile = "Fast Reads (R=1), Slow/Fragile Writes (W=N — 1 dead node blocks all writes!)";
+      else if (w === 1 && r === n) profile = "Fast Writes (W=1), Slow/Fragile Reads (R=N — 1 dead node blocks all reads!)";
+      else if (overlap <= 0) profile = "Eventual Consistency Only (Stale reads expected until Read Repair / Anti-Entropy)";
+
+      lines.push("Latency Profile: " + profile);
+      lines.push("");
+
+      if (sloppy) {
+        lines.push("[!] SLOPPY QUORUM ACTIVE: Writes succeed on fallback nodes during outages via Hinted Handoff.");
+        lines.push("    Warning: Even though W + R = " + sum + " > " + n + ", reads querying home replicas may NOT see writes stored on hint nodes until recovery!");
+      } else if (overlap > 0) {
+        lines.push("[OK] STRICT QUORUM OVERLAP MET: Every read intersects at least " + overlap + " replica(s) from the latest successful write.");
+        lines.push("     Note: Still NOT strictly linearizable without read-repair-before-return + consensus (Paxos/LWT) for concurrent writes.");
+      } else {
+        lines.push("[X] STALE READ RISK: W + R <= N means reads can completely miss the latest acknowledged write!");
+      }
+
+      document.getElementById("quorumOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runQuorum").addEventListener("click", calcQuorum);
+    calcQuorum();
+  </script>
+</body>
+</html>

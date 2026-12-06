@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Disk Storage, Slotted Pages, Buffer Pool &amp; Index Internals</title>
+  <link rel="stylesheet" href="modeling-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 01 — Database Fundamentals &amp; Data Modeling</span>
+      <span class="topbar-badge">Lesson 06 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="5.%20concurrencyControlMvccLockingAndIsolationLevels.html">← Prev: MVCC &amp; Isolation</a>
+      <a href="../index.html">Hub</a>
+      <a href="7.%20temporalAuditSoftDeleteMultiTenantAndLedgerPatterns.html">Next: Temporal, Multi-Tenant &amp; Ledgers →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · Storage Engine Internals &amp; Index Physics</span>
+      <h1>Disk Storage, Slotted Pages, Buffer Pool, Heap Files &amp; Index Internals</h1>
+      <p>
+        SQL queries feel abstract until your table hits 50 million rows and latency jumps from 2ms to 9 seconds.
+        Understanding <strong>8KB/16KB slotted pages</strong>, <strong>Buffer Pool eviction</strong>, <strong>Heap vs. Clustered tables</strong>,
+        <strong>B+Tree fanout math</strong>, <strong>Hash vs. LSM-Tree indexes</strong>, and <strong>selectivity &amp; bloat</strong>
+        turns query tuning from guesswork into math.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Pages, Slotted Pages &amp; the Buffer Pool</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        A database NEVER reads a single 80-byte row from disk — it always fetches an entire fixed-size <strong>Page</strong>
+        (<strong>8 KB</strong> in PostgreSQL, <strong>16 KB</strong> in MySQL InnoDB), like pulling a whole book off the shelf.
+        Your RAM <strong>Buffer Pool</strong> (PostgreSQL <code>shared_buffers</code> / InnoDB <code>innodb_buffer_pool_size</code>)
+        is the reading desk: hot pages stay on the desk (~100 ns RAM access), while cold pages require walking back to the
+        shelves (NVMe SSD random read: ~50–150 us — roughly <strong>500x–1,500x slower</strong> than RAM!).
+      </div>
+
+      <h3>Inside a Slotted Page (How Variable-Length Rows Fit Without Breaking Pointers)</h3>
+      <div class="diagram-box">+-------------------------------------------------------------------------+
+| Page Header (24B: PageLSN, Checksum, Free Space Offsets pd_lower/upper) |
++-------------------------------------------------------------------------+
+| Line Pointer Array (Slot 1 -> off 7920) (Slot 2 -> off 7810)  ---&gt;      |
+|                                                                         |
+|                       [  FREE SPACE GAP  ]                              |
+|                                                                         |
+|      &lt;--- [Tuple 2: 110B] [Tuple 1: 120B (xmin, xmax, cols...)]         |
++-------------------------------------------------------------------------+
+Key Insight: Indexes point to (PageID, SlotID) = CTID! The page can compact
+or move Tuple 2 inside the page without updating a single external index!</div>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Buffer Pool Eviction</h4>
+          <p>Naive LRU gets wiped out by a single full table scan ("sequential flooding")! PostgreSQL uses a <strong>Clock-Sweep</strong> algorithm (usage counts + ring buffers for bulk scans); InnoDB uses a <strong>midpoint-insertion LRU</strong> separating "young" hot pages from "old" scan pages.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Sequential vs. Random I/O</h4>
+          <p>Even on modern NVMe SSDs, sequential scans benefit from OS/controller read-ahead prefetching and zero tree traversal overhead. That is why the planner often chooses a <strong>Sequential Scan</strong> over an index when a query matches &gt;15–25% of rows!</p>
+        </div>
+        <div class="mini-card">
+          <h4>TOAST / Overflow Pages</h4>
+          <p>What if a JSONB or TEXT value is 50 KB — bigger than an 8 KB page? PostgreSQL compresses and moves oversized attributes into a side <strong>TOAST</strong> table, keeping the main heap pages dense and fast to scan!</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Heap Tables vs. Clustered Tables (PostgreSQL vs. MySQL InnoDB)</h2>
+      <table>
+        <thead>
+          <tr><th>Architecture</th><th>Where Row Data Lives</th><th>Secondary Index Pointer</th><th>Strengths &amp; Trade-Offs</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Heap Table</strong><br><small>(PostgreSQL, Oracle default)</small></td>
+            <td>Unordered heap pages; Primary Key is a separate B+Tree index pointing to physical <code>(page, slot)</code> (<code>ctid</code>).</td>
+            <td>Points directly to heap <code>ctid</code> (6 bytes).</td>
+            <td>Fast inserts (no PK clustering cost); secondary indexes stay tiny regardless of PK width; <strong>HOT (Heap-Only Tuple)</strong> updates skip index writes when indexed columns don't change! Downside: PK range scans may jump across scattered heap pages.</td>
+          </tr>
+          <tr>
+            <td><strong>Clustered Table (IOT)</strong><br><small>(MySQL InnoDB, SQL Server default)</small></td>
+            <td>Row data lives <strong>directly inside the leaf nodes</strong> of the Primary Key B+Tree!</td>
+            <td>Stores the <strong>Primary Key value</strong> (NOT a physical page pointer), requiring a second B+Tree lookup ("double lookup") unless covering!</td>
+            <td>Blazingly fast Primary Key lookups &amp; PK range scans (zero extra heap fetch!). Downside: random PKs (UUIDv4) split actual data pages, and wide PKs bloat EVERY secondary index!</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. Index Internals: B+Tree Math, Hash Indexes &amp; LSM-Trees</h2>
+      <p>
+        Why can a B+Tree locate 1 row out of <strong>100,000,000 rows</strong> in just <strong>4 page reads</strong>?
+        Because B+Tree nodes are wide (high <strong>fanout</strong>): an 8 KB internal page storing 8-byte keys + 8-byte child pointers
+        holds ~350–500 keys per node! And because B+Trees store all data pointers in doubly-linked leaf pages, range queries
+        (<code>BETWEEN</code>, <code>ORDER BY</code>, prefix <code>LIKE 'abc%'</code>) glide across leaf pages sequentially.
+      </p>
+      <div class="diagram-box">B+Tree Height Math (Fanout F = 400 keys per 8KB internal page):
+  Level 1 (Root)     : 1 page           (always pinned in RAM!)
+  Level 2 (Internal) : 400 pages        (~3.2 MB — usually cached in RAM!)
+  Level 3 (Internal) : 160,000 pages
+  Level 4 (Leaves)   : 64,000,000 leaf entries (~100M+ rows in just 4 levels!)</div>
+
+      <table>
+        <thead>
+          <tr><th>Index Structure</th><th>Best Query Types</th><th>Write Behavior</th><th>Where Used</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>B+Tree</strong></td>
+            <td>Equality (<code>=</code>), Ranges (<code>&lt;, &gt;, BETWEEN</code>), <code>ORDER BY</code>, prefix match, covering <code>INCLUDE</code> scans.</td>
+            <td>Update-in-place random page writes (great with sequential keys; splits under random keys).</td>
+            <td>Default general-purpose index in PostgreSQL, MySQL, SQL Server, Oracle, SQLite.</td>
+          </tr>
+          <tr>
+            <td><strong>Hash Index</strong></td>
+            <td>Exact equality (<code>=</code>) ONLY — O(1) bucket lookup. Cannot do range scans, sorting, or composite prefix lookups.</td>
+            <td>Fixed hash bucket lookup; smaller than B-Tree for long exact strings/URLs.</td>
+            <td>PostgreSQL <code>USING HASH</code> (WAL-logged &amp; crash-safe since PG 10), in-memory indexes.</td>
+          </tr>
+          <tr>
+            <td><strong>LSM-Tree</strong><br><small>(Log-Structured Merge)</small></td>
+            <td>Extreme write-heavy ingestion &amp; time-series workloads; point reads accelerated by <strong>Bloom Filters</strong>.</td>
+            <td>Append-only into RAM MemTable -&gt; immutable sorted SSTables on disk -&gt; background compaction. Turns random writes into sequential writes!</td>
+            <td>RocksDB, Cassandra, ScyllaDB, CockroachDB (Pebble), ClickHouse MergeTree, MyRocks.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Selectivity, Composite Column Order &amp; Index Bloat</h3>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Selectivity &amp; Leftmost Prefix Rule</h4>
+          <p><strong>Selectivity</strong> = distinct values / total rows. Indexing a 2-value <code>BOOLEAN</code> column rarely beats a sequential scan (unless heavily skewed — where a <strong>Partial Index</strong> like <code>WHERE status = 'pending'</code> shrinks index size by 99%!). For composite B-Tree indexes <code>(a, b, c)</code>, put <strong>equality columns first</strong> and <strong>range/sort columns last</strong>.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Index Bloat &amp; Fillfactor</h4>
+          <p>Heavy updates/deletes leave empty dead space inside B-Tree pages (bloat) — pages can drop to 20–40% full, wasting Buffer Pool RAM and slowing scans. Monitor bloat, keep <code>AUTOVACUUM</code> tuned, use <code>REINDEX CONCURRENTLY</code> (PG) when needed, and set <code>fillfactor = 80</code> on update-heavy tables to enable HOT updates.</p>
+        </div>
+      </div>
+
+      <pre><code>-- Production Index Patterns: Composite + Partial + Covering (Index-Only Scan)
+-- 1. Equality column (tenant_id) first, range/sort column (created_at DESC) second,
+--    INCLUDE non-key payload to enable blazing-fast Index-Only Scans!
+CREATE INDEX idx_orders_tenant_created_cov
+  ON orders (tenant_id, created_at DESC)
+  INCLUDE (status, total_cents);
+
+-- 2. Partial Index: only index the 0.5% of rows that workers actually poll!
+CREATE INDEX idx_jobs_pending
+  ON jobs (scheduled_at ASC)
+  WHERE status = 'pending';</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: B+Tree Height, Fanout &amp; Disk I/O Estimator</h3>
+        <span class="lab-tag">Storage Math Engine</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Adjust row count, key width, page size, and fill factor to calculate exact B+Tree fanout, tree height, leaf index size, and point-lookup vs. full-scan page I/O!
+      </p>
+      <div class="controls">
+        <label>Table Row Count
+          <select id="btRows">
+            <option value="100000">100,000 rows</option>
+            <option value="10000000" selected>10,000,000 rows (10M)</option>
+            <option value="100000000">100,000,000 rows (100M)</option>
+            <option value="1000000000">1,000,000,000 rows (1B)</option>
+          </select>
+        </label>
+        <label>Page Size
+          <select id="btPage">
+            <option value="8192" selected>8 KB (PostgreSQL)</option>
+            <option value="16384">16 KB (MySQL InnoDB)</option>
+          </select>
+        </label>
+        <label>Key Type (Size)
+          <select id="btKey">
+            <option value="8" selected>BIGINT (8 bytes)</option>
+            <option value="16">UUIDv7 / Binary UUID (16 bytes)</option>
+            <option value="36">VARCHAR(36) Text UUID (36 bytes)</option>
+            <option value="64">Composite Email/Slug Key (64 bytes)</option>
+          </select>
+        </label>
+        <label>Average Page Fill Factor
+          <select id="btFill">
+            <option value="0.90" selected>90% (Sequential inserts / BIGINT / UUIDv7)</option>
+            <option value="0.65">65% (Random inserts / UUIDv4 splits)</option>
+            <option value="0.40">40% (Heavily bloated index)</option>
+          </select>
+        </label>
+        <button class="btn" id="calcBtBtn" type="button">Calculate B+Tree Physics</button>
+      </div>
+      <div class="output-box" id="btOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20concurrencyControlMvccLockingAndIsolationLevels.html">← Lesson 05: MVCC, Locking &amp; Isolation Levels</a>
+      <a href="7.%20temporalAuditSoftDeleteMultiTenantAndLedgerPatterns.html">Lesson 07: Temporal, Soft Delete, Multi-Tenant &amp; Ledgers →</a>
+    </footer>
+  </main>
+
+  <script>
+    function calcBTree() {
+      var rows = Number(document.getElementById("btRows").value);
+      var pageBytes = Number(document.getElementById("btPage").value);
+      var keyBytes = Number(document.getElementById("btKey").value);
+      var fill = Number(document.getElementById("btFill").value);
+
+      var usableBytes = Math.floor((pageBytes - 64) * fill); // reserve page header + special space
+      var entryBytes = keyBytes + 12; // key + tuple header + 6-8B pointer/slot overhead
+      var fanout = Math.max(4, Math.floor(usableBytes / entryBytes));
+
+      // Leaf pages needed to hold all rows
+      var leafPages = Math.ceil(rows / fanout);
+      // Compute tree height: level 1 = leaves, climb until <= 1 root page
+      var levels = 1;
+      var nodesAtLevel = leafPages;
+      var totalInternalPages = 0;
+      while (nodesAtLevel > 1) {
+        nodesAtLevel = Math.ceil(nodesAtLevel / fanout);
+        totalInternalPages += nodesAtLevel;
+        levels += 1;
+      }
+
+      var totalIndexPages = leafPages + totalInternalPages;
+      var indexBytes = totalIndexPages * pageBytes;
+      var fmtSize = function(b) {
+        if (b >= 1024 * 1024 * 1024) return (b / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+        return (b / (1024 * 1024)).toFixed(1) + " MB";
+      };
+
+      // Assume ~200B average heap row to compare against full table scan
+      var rowsPerHeapPage = Math.max(1, Math.floor((pageBytes - 64) / 200));
+      var heapPages = Math.ceil(rows / rowsPerHeapPage);
+      var coldIoPages = levels + 1; // tree levels + 1 heap fetch (worst case if completely uncached)
+      var warmIoPages = 2; // root + upper internals pinned in RAM -> 1 leaf + 1 heap page
+
+      var lines = [
+        "=== B+TREE STORAGE & I/O PHYSICS ===",
+        "Rows / Page Size    : " + rows.toLocaleString() + " rows | " + (pageBytes / 1024) + " KB page | Fill: " + Math.round(fill * 100) + "%",
+        "Entry Size / Fanout : ~" + entryBytes + " bytes/entry -> ~" + fanout + " keys per page",
+        "B+Tree Height       : " + levels + " levels (Root -> " + Math.max(0, levels - 2) + " internal -> Leaf)",
+        "Leaf Pages          : " + leafPages.toLocaleString() + " pages",
+        "Total Index Size    : ~" + fmtSize(indexBytes) + " (" + totalIndexPages.toLocaleString() + " pages)",
+        "",
+        "--- Point Lookup Cost vs. Full Sequential Scan ---",
+        "B+Tree Lookup (Cold): " + coldIoPages + " page reads (" + levels + " index + 1 heap fetch)",
+        "B+Tree Lookup (Warm): ~" + warmIoPages + " disk reads (upper levels pinned in RAM Buffer Pool!)",
+        "Full Table Seq Scan : ~" + heapPages.toLocaleString() + " heap pages (" + fmtSize(heapPages * pageBytes) + " read!)",
+        "Speedup Factor      : ~" + Math.round(heapPages / coldIoPages).toLocaleString() + "x fewer pages touched than Seq Scan!",
+        "",
+        fill < 0.7
+          ? "WARNING: Low fill factor (" + Math.round(fill * 100) + "%) inflates index RAM footprint by " + Math.round((0.9 / fill - 1) * 100) + "%! Switch to sequential keys (BIGINT/UUIDv7) or run REINDEX CONCURRENTLY."
+          : "HEALTHY: High page density maximizes Buffer Pool cache hit ratio and minimizes tree height."
+      ];
+      document.getElementById("btOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("calcBtBtn").addEventListener("click", calcBTree);
+    ["btRows", "btPage", "btKey", "btFill"].forEach(function(id) {
+      document.getElementById(id).addEventListener("change", calcBTree);
+    });
+    calcBTree();
+  </script>
+</body>
+</html>

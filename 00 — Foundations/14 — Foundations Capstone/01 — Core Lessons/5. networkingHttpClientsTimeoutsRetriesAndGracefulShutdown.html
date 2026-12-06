@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 5 — HTTP Probing, Timeouts, Retries, Circuit Breakers &amp; Graceful Shutdown | EdgePulse</title>
+  <link rel="stylesheet" href="capstone-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Milestone 14</span>
+        <span>EdgePulse Capstone — Lesson 5 of 10</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a href="4.%20coreAlgorithmsLruCacheRateLimiterAndSchedulerHeap.html">&larr; Prev: Lesson 4</a>
+        <a href="../index.html">Capstone Hub</a>
+        <a href="6.%20threatModelStrideSsrfDefenseAndSignedWebhooks.html">Next: Lesson 6 &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-inner">
+      <div class="lesson-eyebrow">Capstone Blueprint 05 &bull; Modules 01, 05 &amp; 08</div>
+      <h1>HTTP Prober Design: Timeouts, Instrumentation, Backoff + Jitter &amp; Graceful Shutdown</h1>
+      <p>
+        The public internet is hostile: DNS resolvers stall, TCP packets vanish into black holes, TLS handshakes
+        hang, and slow servers drip 1 byte every 5 seconds. Here is how EdgePulse bounds every network call,
+        prevents retry storms, and drains cleanly on <code>SIGTERM</code>.
+      </p>
+      <div class="hero-meta">
+        <span class="meta-pill">Connect / Read / Total Timeouts</span>
+        <span class="meta-pill">DNS/TCP/TLS Timing</span>
+        <span class="meta-pill">Exp. Backoff + Full Jitter</span>
+        <span class="meta-pill">SIGTERM Graceful Drain</span>
+      </div>
+    </div>
+  </section>
+
+  <main class="container">
+    <article class="section-card">
+      <h2>1. Never Make a Network Call Without All Three Timeouts</h2>
+      <p>
+        Many HTTP clients default to <strong>no timeout at all</strong> (waiting forever!). Even setting only a
+        connection timeout is dangerous if a broken server accepts TCP and then sends one byte every 10 seconds
+        ("slowloris" / stalled stream). EdgePulse enforces three nested budgets:
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Timeout Layer</th>
+              <th>EdgePulse Default</th>
+              <th>What It Protects Against</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Connect Timeout</strong> (DNS + TCP + TLS)</td>
+              <td><code>3,000 ms</code></td>
+              <td>Black-holed IPs, dropped SYN packets, dead firewalls.</td>
+            </tr>
+            <tr>
+              <td><strong>Header / Read Idle Timeout</strong></td>
+              <td><code>5,000 ms</code></td>
+              <td>Overloaded backend that accepts TCP but stalls mid-response.</td>
+            </tr>
+            <tr>
+              <td><strong>Total Request Deadline</strong> (<code>AbortSignal.timeout</code>)</td>
+              <td><code>10,000 ms</code></td>
+              <td>Hard upper ceiling so one probe can never monopolize a worker socket.</td>
+            </tr>
+            <tr>
+              <td><strong>Max Response Body Cap</strong></td>
+              <td><code>64 KiB</code></td>
+              <td>Customer URL accidentally pointing at a 4 GB video file (OOM defense).</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Instrumenting Every Network Phase</h3>
+<pre><code>  t0            t1             t2              t3               t4               t5
+  |---- DNS ----|---- TCP -----|---- TLS ------|---- TTFB ------|--- Body Read ---|
+       18 ms          24 ms          42 ms           85 ms            11 ms
+                                                             Total = 180 ms (Monotonic!)</code></pre>
+      <p>
+        Breaking a single <code>180 ms</code> probe into <code>dnsMs</code>, <code>tcpMs</code>, <code>tlsMs</code>,
+        <code>ttfbMs</code>, and <code>bodyMs</code> tells operators immediately <em>where</em> a customer outage lives:
+        high <code>dnsMs</code> points to DNS resolver trouble, high <code>tlsMs</code> points to certificate or cipher
+        issues, and high <code>ttfbMs</code> points to a slow application database!
+      </p>
+    </article>
+
+    <article class="section-card">
+      <h2>2. Retries, Full Jitter &amp; Circuit Breakers (Stopping Retry Storms)</h2>
+      <p>
+        Suppose a customer's webhook endpoint goes down for 20 seconds and 1,000 alerts fail at the exact same second.
+        If all 1,000 workers retry after exactly <code>1s</code>, <code>2s</code>, <code>4s</code>, they hit the
+        recovering server like synchronized waves (a <strong>thundering herd</strong>) and knock it right back down.
+      </p>
+      <div class="callout analogy">
+        <strong>Concept Overview</strong>
+        Exponential backoff tells everyone to wait longer each time they bump into a closed door. <strong>Full
+        Jitter</strong> picks a random delay in <code>[0, min(cap, base &times; 2^(attempt-1))]</code> so traffic
+        spreads smoothly across time instead of slamming the door in synchronized spikes.
+      </div>
+      <ul>
+        <li><strong>Retry ONLY retryable errors:</strong> Network resets, timeouts, HTTP <code>408</code>, <code>429</code> (respecting <code>Retry-After</code>), and <code>5xx</code>.</li>
+        <li><strong>NEVER retry permanent 4xx errors:</strong> HTTP <code>400</code>, <code>401</code>, <code>403</code>, <code>404</code>, <code>422</code> go straight to <code>DEAD_LETTER</code>.</li>
+        <li><strong>Circuit Breaker per Webhook Destination:</strong> If a webhook host fails 10 times in a row, open the circuit for 60 seconds (fast-fail without wasting sockets), then allow 1 <em>half-open</em> probe to test recovery.</li>
+      </ul>
+    </article>
+
+    <article class="section-card">
+      <h2>3. Connection Pool Budgets &amp; <code>SIGTERM</code> Graceful Draining</h2>
+      <p>
+        Every open TCP socket consumes a Linux <strong>file descriptor (FD)</strong>. If the OS limit
+        (<code>ulimit -n</code>) is <code>1024</code> and your prober opens 1,500 sockets during an outage, the kernel
+        throws <code>EMFILE: too many open files</code> — breaking DNS, logging, and health checks simultaneously!
+        Always cap <code>maxSockets</code> explicitly (e.g., <code>800</code> per worker with OS <code>nofile = 65536</code>)
+        and reuse keep-alive sockets carefully.
+      </p>
+
+      <h3>Zero-Downtime Shutdown Sequence (<code>SIGTERM</code>)</h3>
+<pre><code>  1. Orchestrator sends SIGTERM (NOT SIGKILL!)
+  2. EdgePulse flips /health/ready -&gt; HTTP 503 (load balancer stops sending new API traffic)
+  3. Scheduler stops popping new monitor jobs from the Min-Heap
+  4. Wait up to 15s grace period for in-flight HTTP probes &amp; webhooks to finish cleanly
+  5. Close connection pools, flush structured JSON logs, exit(0)</code></pre>
+
+      <div class="callout warn">
+        <strong>Common Trap: Redirect Loops &amp; Unbounded Keep-Alive</strong>
+        Cap HTTP redirects at <strong>5 hops max</strong> and re-run SSRF IP checks on every single redirect target.
+        A malicious endpoint returning <code>302 Location: http://169.254.169.254/latest/meta-data/</code> bypasses
+        initial URL validation if your HTTP client auto-follows redirects blindly!
+      </div>
+    </article>
+
+    <section class="lab-box" aria-labelledby="lab5-title">
+      <div class="lab-header">
+        <h2 id="lab5-title">Interactive Lab: Probe Timing Breakdown &amp; Backoff + Full Jitter Simulator</h2>
+        <span class="lab-tag">Network Simulator</span>
+      </div>
+      <p>
+        Adjust probe phase durations and retry backoff parameters below to inspect whether a probe breaches its
+        timeout budget and compare synchronized exponential backoff against full-jittered retry schedules.
+      </p>
+
+      <div class="lab-controls">
+        <div class="field">
+          <label for="dnsMs">DNS Lookup (ms)</label>
+          <input id="dnsMs" type="number" value="25" min="0" max="5000">
+        </div>
+        <div class="field">
+          <label for="tcpMs">TCP Handshake (ms)</label>
+          <input id="tcpMs" type="number" value="40" min="0" max="5000">
+        </div>
+        <div class="field">
+          <label for="tlsMs">TLS 1.3 Handshake (ms)</label>
+          <input id="tlsMs" type="number" value="55" min="0" max="5000">
+        </div>
+        <div class="field">
+          <label for="ttfbMs">Server TTFB (ms)</label>
+          <input id="ttfbMs" type="number" value="140" min="0" max="15000">
+        </div>
+        <div class="field">
+          <label for="baseMs">Backoff Base (ms)</label>
+          <input id="baseMs" type="number" value="500" min="100" max="5000">
+        </div>
+        <div class="field">
+          <label for="capMs">Backoff Cap (ms)</label>
+          <input id="capMs" type="number" value="15000" min="1000" max="60000">
+        </div>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn gold" id="runProbeBtn" type="button">Run Probe &amp; Simulate 6 Retry Attempts</button>
+        <button class="btn secondary" id="slowTtfbBtn" type="button">Simulate Stalled Server (TTFB = 6500ms)</button>
+        <button class="btn secondary" id="deadSynBtn" type="button">Simulate Black-Holed TCP (TCP = 3500ms)</button>
+      </div>
+
+      <div class="metric-grid" id="probeMetrics"></div>
+      <div class="lab-output" id="probeOutput"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="secondary-link" href="4.%20coreAlgorithmsLruCacheRateLimiterAndSchedulerHeap.html">&larr; Lesson 4: Core Algorithms</a>
+      <a href="6.%20threatModelStrideSsrfDefenseAndSignedWebhooks.html">Lesson 6: Threat Model, SSRF &amp; HMAC &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var CONNECT_LIMIT = 3000;
+      var READ_LIMIT = 5000;
+      var TOTAL_LIMIT = 10000;
+
+      function simulate() {
+        var dns = Math.max(0, Number(document.getElementById('dnsMs').value) || 0);
+        var tcp = Math.max(0, Number(document.getElementById('tcpMs').value) || 0);
+        var tls = Math.max(0, Number(document.getElementById('tlsMs').value) || 0);
+        var ttfb = Math.max(0, Number(document.getElementById('ttfbMs').value) || 0);
+        var base = Math.max(100, Number(document.getElementById('baseMs').value) || 500);
+        var cap = Math.max(base, Number(document.getElementById('capMs').value) || 15000);
+
+        var connectMs = dns + tcp + tls;
+        var totalMs = connectMs + ttfb;
+        var verdict = 'UP (HTTP 200)';
+        var reason = 'All timeout budgets satisfied.';
+
+        if (connectMs > CONNECT_LIMIT) {
+          verdict = 'DOWN (CONNECT_TIMEOUT)';
+          reason = 'Connect phase (' + connectMs + 'ms) exceeded ' + CONNECT_LIMIT + 'ms connect budget -> aborted early!';
+        } else if (ttfb > READ_LIMIT) {
+          verdict = 'DOWN (READ_TIMEOUT)';
+          reason = 'Server TTFB (' + ttfb + 'ms) exceeded ' + READ_LIMIT + 'ms read-idle budget -> aborted!';
+        } else if (totalMs > TOTAL_LIMIT) {
+          verdict = 'DOWN (TOTAL_DEADLINE)';
+          reason = 'Total duration (' + totalMs + 'ms) exceeded ' + TOTAL_LIMIT + 'ms hard deadline -> AbortSignal fired!';
+        }
+
+        document.getElementById('probeMetrics').innerHTML =
+          '<div class="metric-box"><div class="metric-val">' + connectMs + ' ms</div><div class="metric-lbl">Connect (Limit ' + CONNECT_LIMIT + 'ms)</div></div>' +
+          '<div class="metric-box"><div class="metric-val">' + ttfb + ' ms</div><div class="metric-lbl">Read TTFB (Limit ' + READ_LIMIT + 'ms)</div></div>' +
+          '<div class="metric-box"><div class="metric-val">' + totalMs + ' ms</div><div class="metric-lbl">Total Probe (Limit ' + TOTAL_LIMIT + 'ms)</div></div>' +
+          '<div class="metric-box"><div class="metric-val" style="font-size:0.95rem">' + verdict + '</div><div class="metric-lbl">Probe Result</div></div>';
+
+        var lines = [
+          '=== PROBE PHASE BREAKDOWN (MONOTONIC CLOCK) ===',
+          '  DNS: ' + dns + 'ms | TCP: ' + tcp + 'ms | TLS: ' + tls + 'ms | TTFB: ' + ttfb + 'ms | TOTAL: ' + totalMs + 'ms',
+          '  Verdict: ' + verdict + ' — ' + reason,
+          '',
+          '=== WEBHOOK RETRY SCHEDULE (NO JITTER vs FULL JITTER) ==='
+        ];
+
+        var cumulativeJitter = 0;
+        for (var attempt = 1; attempt <= 6; attempt++) {
+          var rawExp = Math.min(cap, base * Math.pow(2, attempt - 1));
+          var jittered = Math.floor(Math.random() * rawExp);
+          cumulativeJitter += jittered;
+          lines.push(
+            '  Attempt #' + attempt +
+            ': raw ceiling = ' + String(rawExp).padStart(5, ' ') + 'ms' +
+            ' | full-jitter sample = ' + String(jittered).padStart(5, ' ') + 'ms' +
+            ' | cumulative wait = ' + cumulativeJitter + 'ms'
+          );
+        }
+        lines.push('  After attempt #6 fails -> transition FSM to DEAD_LETTER & alert operator.');
+
+        document.getElementById('probeOutput').textContent = lines.join('\n');
+      }
+
+      document.getElementById('runProbeBtn').addEventListener('click', simulate);
+      document.getElementById('slowTtfbBtn').addEventListener('click', function () {
+        document.getElementById('dnsMs').value = 20;
+        document.getElementById('tcpMs').value = 35;
+        document.getElementById('tlsMs').value = 50;
+        document.getElementById('ttfbMs').value = 6500;
+        simulate();
+      });
+      document.getElementById('deadSynBtn').addEventListener('click', function () {
+        document.getElementById('dnsMs').value = 15;
+        document.getElementById('tcpMs').value = 3500;
+        document.getElementById('tlsMs').value = 0;
+        document.getElementById('ttfbMs').value = 0;
+        simulate();
+      });
+
+      simulate();
+    })();
+  </script>
+</body>
+</html>

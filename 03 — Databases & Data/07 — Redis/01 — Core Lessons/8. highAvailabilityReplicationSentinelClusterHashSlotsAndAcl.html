@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — High Availability: Replication, Sentinel, Cluster Hash Slots &amp; ACL Security</title>
+  <link rel="stylesheet" href="redis-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 07 — Redis &amp; Valkey Hub</span>
+      <span class="topbar-badge">Lesson 08 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="7.%20persistenceRdbAofHybridMemoryOptimizationAndBigKeyForensics.html">← Lesson 07</a>
+      <a href="../index.html">Hub</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-redis-challenges.html">Next: Interactive Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Scaling, Failover &amp; Hardening</span>
+      <h1>High Availability: Replication, Sentinel, Cluster Hash Slots &amp; ACL Security</h1>
+      <p>
+        Scale Redis from a single box to a resilient, multi-terabyte fleet. Master asynchronous <strong><code>PSYNC</code> Replication</strong>,
+        automated failover with <strong>Redis Sentinel</strong>, horizontal sharding across <strong>16,384 CRC16 Hash Slots</strong> in
+        <strong>Redis Cluster</strong>, <strong>Hash Tags</strong> (<code>{user:42}</code>) to eliminate <code>CROSSSLOT</code> errors,
+        TLS encryption, and least-privilege <strong><code>ACL SETUSER</code></strong> hardening.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Replication vs Sentinel vs Cluster</h2>
+      <div class="analogy">
+        <strong>Availability Progression:</strong> Primary-replica streaming provides read redundancy, Redis Sentinel automates quorum-based failover for single-primary deployments, and Redis Cluster partitions keyspaces horizontally across 16,384 CRC16 hash slots with per-shard replicas.
+      </div>
+      <table>
+        <thead>
+          <tr><th>Topology</th><th>Write Scaling</th><th>Read Scaling</th><th>Auto Failover</th><th>Multi-Key Ops</th><th>Best Fit</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Primary + Replicas</strong></td>
+            <td>1 Primary</td>
+            <td>Yes (async replicas)</td>
+            <td>No (manual)</td>
+            <td>All keys</td>
+            <td>Dev/staging or read-heavy caches behind managed failover.</td>
+          </tr>
+          <tr>
+            <td><strong>Redis Sentinel</strong><br>(3 or 5 sentinels)</td>
+            <td>1 Primary</td>
+            <td>Yes</td>
+            <td><strong>Yes</strong> (quorum election)</td>
+            <td>All keys</td>
+            <td>Datasets &lt; 32–64 GB needing full multi-key Lua/transactions + HA.</td>
+          </tr>
+          <tr>
+            <td><strong>Redis Cluster</strong><br>(min 3 primaries + 3 replicas)</td>
+            <td><strong>Horizontal</strong> (N shards)</td>
+            <td><strong>Horizontal</strong></td>
+            <td><strong>Yes</strong> (built-in gossip)</td>
+            <td>Same hash slot ONLY (use <code>{hash-tags}</code>)</td>
+            <td>Large RAM (&gt; 64 GB), ultra-high write throughput, multi-AZ scale.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Replication (<code>PSYNC</code>), Split-Brain Guards &amp; Sentinel</h2>
+      <p>
+        Redis replication is <strong>asynchronous by default</strong> for speed: the primary acknowledges a write to the client immediately and streams the command to replicas via a circular <strong>replication backlog buffer</strong>. If a replica briefly disconnects, <strong><code>PSYNC</code></strong> performs a fast <strong>partial resync</strong> from its offset instead of a heavy full RDB resync (size <code>repl-backlog-size</code> generously — e.g., 128 MB+ — so brief network blips never trigger full resync storms!).
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Sentinel Quorum: <code>SDOWN</code> vs <code>ODOWN</code></h4>
+          <p>Always deploy an <strong>odd number</strong> of Sentinels (3 or 5 across availability zones). One Sentinel marking a primary unreachable is <code>SDOWN</code> (Subjectively Down). Once <code>quorum</code> Sentinels agree, it becomes <code>ODOWN</code> (Objectively Down), and a majority elects a leader to promote the replica with the highest replication offset.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Preventing Split-Brain Data Loss</h4>
+          <p>If an isolated old primary keeps accepting writes during a network partition while Sentinel promotes a replica, those writes are silently wiped when the old primary rejoins! Mitigate with <code>min-replicas-to-write 1</code> and <code>min-replicas-max-lag 10</code> so an isolated primary stops accepting writes.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Redis Cluster: 16,384 Hash Slots, Hash Tags &amp; <code>CROSSSLOT</code></h2>
+      <p>
+        Redis Cluster hashes every key to an integer in <code>0..16383</code> using:
+        <code>HASH_SLOT = CRC16(key) mod 16384</code>.
+        Why 16,384 instead of 65,536? Because cluster nodes exchange heartbeat gossip packets containing a bitmap of all slots they own: 16,384 bits = just <strong>2 KB</strong> per heartbeat packet (vs 8 KB for 65,536), keeping cluster gossip bandwidth lean!
+      </p>
+      <div class="danger-box">
+        <strong>The #1 Cluster Migration Surprise — <code>CROSSSLOT Keys in request don't hash to the same slot</code></strong>
+        In Redis Cluster, multi-key commands (<code>MGET</code>, <code>MSET</code>, <code>SINTER</code>, <code>MULTI/EXEC</code>, and Lua scripts) REQUIRE every referenced key to live on the <strong>exact same hash slot</strong>!
+        Fix it with <strong>Hash Tags</strong>: if a key contains a non-empty substring inside curly braces <code>{...}</code>, Redis hashes ONLY the text inside the first <code>{...}</code>!
+      </div>
+      <pre><code># BROKEN on Redis Cluster (hashes to 2 different slots =&gt; CROSSSLOT error!):
+MGET user:42:profile user:42:cart
+
+# FIXED with Hash Tags (both hash ONLY "user:42" =&gt; guaranteed identical slot!):
+MGET {user:42}:profile {user:42}:cart
+
+# Redirects handled transparently by cluster-aware clients (ioredis / go-redis / redis-py):
+# -MOVED 8192 10.0.1.14:6379   =&gt; Slot permanently moved; client updates its local slot table
+# -ASK 8192 10.0.1.15:6379     =&gt; Slot currently migrating; client sends ASKING + command once</code></pre>
+      <div class="warn-box">
+        <strong>Hash-Tag Anti-Pattern (Hot Shard Skew):</strong>
+        Never wrap a constant prefix like <code>{user}:42</code> and <code>{user}:99</code> — that forces EVERY user in your entire company onto ONE single hash slot and ONE shard! Always put the high-cardinality entity ID inside the braces: <code>{user:42}:profile</code>.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Production Security: TLS + <code>ACL SETUSER</code> Least Privilege</h2>
+      <p>
+        Historically, Redis had only one global password (<code>requirepass</code>) and full admin power for every client. Modern Redis 6–8 and Valkey 8 support fine-grained <strong>Access Control Lists (ACLs)</strong> per service user, command category restrictions, key-pattern scoping, and native TLS 1.3!
+      </p>
+      <pre><code># redis.conf — Network &amp; TLS Hardening
+bind 10.0.1.12                   # NEVER expose 0.0.0.0 to the public internet!
+protected-mode yes
+port 0                           # Disable plaintext port completely
+tls-port 6379
+tls-cert-file /etc/redis/tls/redis.crt
+tls-key-file  /etc/redis/tls/redis.key
+tls-ca-cert-file /etc/redis/tls/ca.crt
+
+# Lock down the default user and create least-privilege service accounts via ACL SETUSER
+ACL SETUSER default off
+
+# Checkout service: ONLY allowed keys starting with "cart:" or "idem:" and safe commands (NO dangerous admin cmds!)
+ACL SETUSER checkout_api on &gt;StrongRandomPass_9xK2 \
+  ~cart:* ~idem:* \
+  +@read +@write -@dangerous -keys -flushall -flushdb -config -debug
+
+# Read-only analytics worker: read commands only on metrics:* keys
+ACL SETUSER analytics_ro on &gt;AnotherStrongPass_4mP8 \
+  ~metrics:* +@read -@write -@admin -@dangerous
+
+# Persist ACL changes to disk
+ACL SAVE
+ACL LIST</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Real CRC16 Hash Slot &amp; Cluster Calculator</h3>
+        <span class="lab-tag">16,384-Slot CRC16 Engine</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Enter two Redis keys and a cluster shard count below. This widget runs the <strong>actual Redis Cluster CRC16-CCITT (XMODEM) algorithm</strong> with <code>{hash-tag}</code> extraction to show exact slots, owning shards, and whether multi-key commands (<code>MGET</code>/Lua) will succeed or throw <code>CROSSSLOT</code>!
+      </p>
+      <div class="controls">
+        <label>Key 1
+          <input id="slotKey1" type="text" value="{user:42}:profile" style="min-width:210px;" />
+        </label>
+        <label>Key 2
+          <input id="slotKey2" type="text" value="{user:42}:cart" style="min-width:210px;" />
+        </label>
+        <label>Cluster Primary Shards
+          <select id="shardCount">
+            <option value="3" selected>3 Primary Shards</option>
+            <option value="6">6 Primary Shards</option>
+            <option value="9">9 Primary Shards</option>
+          </select>
+        </label>
+        <button class="btn" id="calcSlotBtn" type="button">Compute Hash Slots</button>
+        <button class="btn btn-secondary" id="demoCrossBtn" type="button">Test CROSSSLOT Failure</button>
+      </div>
+      <div class="output-box" id="slotOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20persistenceRdbAofHybridMemoryOptimizationAndBigKeyForensics.html">← Lesson 07: Persistence &amp; Big-Key Forensics</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-redis-challenges.html">Practice Arcade: Quiz, Bug Hunt &amp; Builder →</a>
+    </footer>
+  </main>
+
+  <script>
+    // Authentic Redis Cluster CRC16-CCITT (poly 0x1021, init 0x0000)
+    function redisCrc16(str) {
+      var crc = 0;
+      for (var i = 0; i < str.length; i++) {
+        var byteVal = str.charCodeAt(i) & 0xff;
+        crc ^= (byteVal << 8);
+        for (var b = 0; b < 8; b++) {
+          if ((crc & 0x8000) !== 0) {
+            crc = ((crc << 1) ^ 0x1021) & 0xffff;
+          } else {
+            crc = (crc << 1) & 0xffff;
+          }
+        }
+      }
+      return crc;
+    }
+
+    function extractHashInput(key) {
+      var s = key.indexOf("{");
+      if (s !== -1) {
+        var e = key.indexOf("}", s + 1);
+        if (e !== -1 && e > s + 1) {
+          return { input: key.slice(s + 1, e), tagged: true };
+        }
+      }
+      return { input: key, tagged: false };
+    }
+
+    function getShardIndex(slot, numShards) {
+      var size = Math.ceil(16384 / numShards);
+      var idx = Math.floor(slot / size);
+      return Math.min(numShards - 1, idx);
+    }
+
+    function computeSlots() {
+      var k1 = document.getElementById("slotKey1").value.trim() || "user:42:profile";
+      var k2 = document.getElementById("slotKey2").value.trim() || "user:42:cart";
+      var shards = parseInt(document.getElementById("shardCount").value, 10) || 3;
+
+      var h1 = extractHashInput(k1);
+      var h2 = extractHashInput(k2);
+      var slot1 = redisCrc16(h1.input) % 16384;
+      var slot2 = redisCrc16(h2.input) % 16384;
+      var shard1 = getShardIndex(slot1, shards) + 1;
+      var shard2 = getShardIndex(slot2, shards) + 1;
+
+      var sameSlot = slot1 === slot2;
+      var verdict = sameSlot
+        ? "PASS — Identical Hash Slot (" + slot1 + ") on Primary Shard #" + shard1 + "! Multi-key MGET, MULTI/EXEC, and Lua scripts succeed!"
+        : "ERROR: CROSSSLOT Keys in request don't hash to the same slot (" + slot1 + " != " + slot2 + ")! Wrap shared entity ID in {braces} like {user:42}:profile.";
+
+      var lines = [
+        "=== Redis Cluster CRC16 Hash Slot Telemetry (0..16383) ===",
+        "Key 1 : " + k1,
+        "  Hashed Substring : \"" + h1.input + "\"" + (h1.tagged ? " (from {hash-tag})" : " (full key)"),
+        "  CRC16 % 16384    : Slot " + slot1 + "  ->  Primary Shard #" + shard1 + " / " + shards,
+        "",
+        "Key 2 : " + k2,
+        "  Hashed Substring : \"" + h2.input + "\"" + (h2.tagged ? " (from {hash-tag})" : " (full key)"),
+        "  CRC16 % 16384    : Slot " + slot2 + "  ->  Primary Shard #" + shard2 + " / " + shards,
+        "",
+        "Multi-Key Verdict : " + verdict
+      ];
+      document.getElementById("slotOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("calcSlotBtn").addEventListener("click", computeSlots);
+    document.getElementById("shardCount").addEventListener("change", computeSlots);
+    document.getElementById("demoCrossBtn").addEventListener("click", function () {
+      document.getElementById("slotKey1").value = "user:42:profile";
+      document.getElementById("slotKey2").value = "user:42:cart";
+      computeSlots();
+    });
+    computeSlots();
+  </script>
+</body>
+</html>

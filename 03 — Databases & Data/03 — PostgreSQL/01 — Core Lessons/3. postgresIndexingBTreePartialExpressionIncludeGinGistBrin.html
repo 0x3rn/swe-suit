@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — PostgreSQL Indexing: B-Tree, Partial, Expression, INCLUDE, GIN, GiST &amp; BRIN</title>
+  <link rel="stylesheet" href="postgres-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 03 — PostgreSQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 03 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="2.%20richPostgresTypesJsonbArraysRangesUuidV7AndDomains.html">← Lesson 02</a>
+      <a href="../index.html">Hub</a>
+      <a href="4.%20mvccInternalsXminXmaxHotUpdatesBloatVacuumAndWraparound.html">Next: MVCC &amp; Vacuum →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-postgres-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 03 · Access Methods &amp; Zero-Downtime Index Engineering</span>
+      <h1>PostgreSQL Indexing: B-Tree, Partial, Expression, <code>INCLUDE</code>, GIN, GiST, BRIN &amp; Hash</h1>
+      <p>
+        PostgreSQL does not stop at basic B-Trees. It gives you six distinct index access methods plus surgical
+        modifiers — Partial Indexes, Expression Indexes, Covering <code>INCLUDE</code> Indexes, and non-blocking
+        <code>CREATE INDEX CONCURRENTLY</code> — so you can keep hot indexes tiny, cache-resident, and lightning fast.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Matching Access Patterns to PostgreSQL Index Types</h2>
+      <div class="analogy">
+        <strong>Index Selection Summary:</strong> PostgreSQL provides specialized index structures beyond standard B-Trees: Partial indexes shrink index footprint via predicates, GIN indexes invert arrays/JSONB/full-text tokens, GiST indexes bounded ranges and spatial geometry, and BRIN indexes store min/max block summaries for append-only time-series data.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. B-Tree Mastery: Composite Column Order, Partial, Expression &amp; <code>INCLUDE</code></h2>
+      <p>
+        For composite B-Tree indexes, follow the <strong>Equality-First, Range/Sort-Second</strong> rule (often called
+        the ESR rule): put columns tested with <code>=</code> on the left, followed by your <code>ORDER BY</code> or
+        range column (<code>&gt;</code>, <code>&lt;</code>, <code>BETWEEN</code>). PostgreSQL 18 even adds B-Tree
+        <strong>Skip Scan</strong> when a low-cardinality leading column is omitted, though explicit optimal ordering
+        still wins on selectivity!
+      </p>
+      <pre><code>-- 1. Composite B-Tree (Equality first: tenant_id, status; Range/Sort second: created_at DESC)
+CREATE INDEX CONCURRENTLY idx_orders_tenant_status_created
+  ON orders (tenant_id, status, created_at DESC);
+
+-- 2. Partial Index: Only index the 2% of active/unprocessed rows!
+-- Dramatically smaller RAM footprint + zero index churn on soft-deleted rows!
+CREATE INDEX CONCURRENTLY idx_jobs_pending_run_at
+  ON jobs (run_at)
+  WHERE status = 'pending' AND deleted_at IS NULL;
+
+-- 3. Expression Index: Match the EXACT expression used in WHERE
+CREATE UNIQUE INDEX CONCURRENTLY idx_users_lower_email
+  ON users (LOWER(email));
+-- Query MUST write WHERE LOWER(email) = LOWER($1) to hit this index!
+
+-- 4. Covering Index with INCLUDE: Enables Index-Only Scans without bloating the B-Tree search key!
+CREATE INDEX CONCURRENTLY idx_orders_tenant_created_inc
+  ON orders (tenant_id, created_at DESC)
+  INCLUDE (status, total_cents);
+-- SELECT status, total_cents FROM orders WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 20;
+-- Can be answered straight from the index + visibility map (0 heap fetches)!</code></pre>
+
+      <div class="warn-box">
+        <strong>Partial Index Matching Rule:</strong>
+        The planner will ONLY choose a partial index if your query's <code>WHERE</code> clause mathematically implies
+        the index's <code>WHERE</code> predicate! If the index has <code>WHERE deleted_at IS NULL</code>, your query
+        MUST include <code>AND deleted_at IS NULL</code>.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. The Six PostgreSQL Index Access Methods Compared</h2>
+      <table>
+        <thead>
+          <tr><th>Index Type</th><th>Best Workloads &amp; Data Types</th><th>Operators Supported</th><th>Trade-offs &amp; Gotchas</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>B-Tree</strong> (Default)</td>
+            <td>Scalar columns, PKs, FKs, sorting, pagination, prefix <code>LIKE 'abc%'</code> (with <code>text_pattern_ops</code>).</td>
+            <td><code>=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>BETWEEN</code>, <code>IN</code>, <code>IS NULL</code></td>
+            <td>High write amplification if keys are random (UUIDv4) or if too many secondary B-Trees disable HOT updates.</td>
+          </tr>
+          <tr>
+            <td><strong>GIN</strong><br>(Generalized Inverted)</td>
+            <td>Composite values with many keys/elements: <code>JSONB</code>, arrays (<code>TEXT[]</code>), Full-Text <code>tsvector</code>, <code>pg_trgm</code>.</td>
+            <td><code>@&gt;</code>, <code>&amp;&amp;</code>, <code>?</code>, <code>?|</code>, <code>?&amp;</code>, <code>@@</code>, <code>@?</code></td>
+            <td>Faster lookups than GiST, but slower updates (uses <code>fastupdate</code> pending list; watch for occasional merge latency spikes!).</td>
+          </tr>
+          <tr>
+            <td><strong>GiST</strong><br>(Generalized Search Tree)</td>
+            <td>Geometric/PostGIS shapes, range types (<code>tstzrange</code>, Exclusion Constraints), nearest-neighbor (<code>&lt;-&gt;</code>), <code>pg_trgm</code>.</td>
+            <td><code>&amp;&amp;</code>, <code>@&gt;</code>, <code>&lt;@</code>, <code>-|-</code>, <code>&lt;-&gt;</code> (KNN)</td>
+            <td>Lossy bounding-box tree (always rechecks heap); faster writes and smaller size than GIN for some FTS/trigram workloads.</td>
+          </tr>
+          <tr>
+            <td><strong>BRIN</strong><br>(Block Range Index)</td>
+            <td>Massive (100 GB–10 TB+) <strong>append-only</strong> tables where values correlate strongly with physical disk order (e.g., <code>created_at</code>, monotonic <code>id</code>).</td>
+            <td><code>=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>BETWEEN</code></td>
+            <td>Tiny (often &lt;1 MB for a 1 TB table!). Useless if rows are randomly updated/reordered so physical correlation drops.</td>
+          </tr>
+          <tr>
+            <td><strong>Hash</strong></td>
+            <td>Pure equality (<code>=</code>) lookups on long strings/URLs/UUIDs (WAL-logged and crash-safe since PG 10).</td>
+            <td><code>=</code> ONLY</td>
+            <td>Cannot enforce <code>UNIQUE</code>, cannot sort, no range scans, no Index-Only Scans. Rarely beats B-Tree unless keys are very wide.</td>
+          </tr>
+          <tr>
+            <td><strong>SP-GiST</strong></td>
+            <td>Space-partitioned unbalanced data: IP subnets (<code>inet</code>), phone prefixes, quadtrees, non-overlapping points.</td>
+            <td><code>&lt;&lt;</code>, <code>&gt;&gt;</code>, <code>&amp;&amp;</code>, prefix</td>
+            <td>Specialized niche; outperforms GiST when data space partitions cleanly without overlapping boxes.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>4. GIN Deep Dive: <code>jsonb_ops</code> vs <code>jsonb_path_ops</code> &amp; BRIN Tuning</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4><code>jsonb_ops</code> (Default GIN)</h4>
+          <p>Indexes every key AND value separately. Supports <code>@&gt;</code>, <code>?</code>, <code>?|</code>, <code>?&amp;</code>, <code>@?</code>, <code>@@</code>. Larger on disk and slower to update.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>jsonb_path_ops</code> (Compact GIN)</h4>
+          <p>Hashes full key-to-value paths into compact 4-byte hashes. <strong>2x–3x smaller and faster</strong> for <code>@&gt;</code>, <code>@?</code>, and <code>@@</code> — but does NOT support key-existence operators (<code>?</code>, <code>?|</code>, <code>?&amp;</code>)!</p>
+        </div>
+      </div>
+
+      <pre><code>-- Compact JSONB containment index (2-3x smaller than default GIN!)
+CREATE INDEX CONCURRENTLY idx_events_meta_pathops
+  ON events USING GIN (meta jsonb_path_ops);
+
+-- BRIN index for a 500M-row append-only telemetry table (pages_per_range default = 128 = 1 MB)
+CREATE INDEX CONCURRENTLY idx_telemetry_ts_brin
+  ON telemetry USING BRIN (recorded_at) WITH (pages_per_range = 32);
+
+-- Check if a column physically correlates with heap order before choosing BRIN (want |correlation| &gt; 0.95)
+SELECT attname, correlation
+FROM pg_stats
+WHERE tablename = 'telemetry' AND attname = 'recorded_at';</code></pre>
+
+      <div class="danger-box">
+        <strong>NEVER Run Bare <code>CREATE INDEX</code> on a Live Production Table</strong>
+        Standard <code>CREATE INDEX</code> acquires a <code>SHARE</code> lock that <strong>blocks all <code>INSERT</code>,
+        <code>UPDATE</code>, and <code>DELETE</code> writes</strong> for the entire build (potentially minutes or hours!).
+        Always use <strong><code>CREATE INDEX CONCURRENTLY</code></strong> (outside a transaction block). If a concurrent
+        build fails partway (e.g., unique violation), Postgres leaves an <code>INVALID</code> index behind — inspect
+        <code>pg_index.indisvalid</code> and clean it up with <code>DROP INDEX CONCURRENTLY</code> before retrying!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: PostgreSQL Index Recommender</h3>
+        <span class="lab-tag">Access Method Advisor</span>
+      </div>
+      <div class="controls">
+        <label>Query Pattern
+          <select id="idxPattern">
+            <option value="composite" selected>WHERE tenant_id = $1 AND status = 'open' ORDER BY created_at DESC</option>
+            <option value="soft_del">Active-only rows (2% of table WHERE archived_at IS NULL)</option>
+            <option value="case_email">Case-insensitive lookup: WHERE LOWER(email) = LOWER($1)</option>
+            <option value="covering">Hot dashboard query reading only 2 extra columns (want 0 heap hits)</option>
+            <option value="jsonb_cont">JSONB containment: WHERE payload @&gt; '{"plan":"pro"}'</option>
+            <option value="jsonb_key">JSONB key existence: WHERE payload ? 'beta_flag'</option>
+            <option value="range_excl">Prevent overlapping room bookings on tstzrange</option>
+            <option value="timeseries">Append-only 800M-row IoT logs filtered by created_at range</option>
+          </select>
+        </label>
+        <button class="btn" id="runIdxAdvisor" type="button">Generate Optimal DDL</button>
+      </div>
+      <div class="output-box" id="idxOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="2.%20richPostgresTypesJsonbArraysRangesUuidV7AndDomains.html">← Lesson 02: Rich Types &amp; JSONB</a>
+      <a href="4.%20mvccInternalsXminXmaxHotUpdatesBloatVacuumAndWraparound.html">Lesson 04: MVCC, HOT Updates &amp; Vacuum →</a>
+    </footer>
+  </main>
+
+  <script>
+    var idxRecommendations = {
+      composite: {
+        method: "Composite B-Tree (Equality columns first, Range/ORDER BY column last)",
+        ddl: "CREATE INDEX CONCURRENTLY idx_tickets_tenant_status_created\n  ON tickets (tenant_id, status, created_at DESC);",
+        why: "Matches equality predicates (=) on tenant_id and status to narrow to one contiguous slice, then reads created_at DESC already in order — avoiding an in-memory Sort node!"
+      },
+      soft_del: {
+        method: "Partial B-Tree Index (WHERE predicate)",
+        ddl: "CREATE INDEX CONCURRENTLY idx_orders_active_user\n  ON orders (user_id, created_at DESC)\n  WHERE archived_at IS NULL;",
+        why: "Indexes only the 2% of live rows (50x smaller in RAM!), speeds up writes on archived rows, and keeps hot pages pinned in shared_buffers. Remember to include AND archived_at IS NULL in queries!"
+      },
+      case_email: {
+        method: "Unique Expression B-Tree Index",
+        ddl: "CREATE UNIQUE INDEX CONCURRENTLY idx_users_lower_email\n  ON users (LOWER(email));",
+        why: "Enforces case-insensitive uniqueness and accelerates WHERE LOWER(email) = LOWER($1) without needing a separate column. Make sure queries use the exact LOWER(email) expression."
+      },
+      covering: {
+        method: "Covering B-Tree Index with INCLUDE",
+        ddl: "CREATE INDEX CONCURRENTLY idx_orders_tenant_created_inc\n  ON orders (tenant_id, created_at DESC)\n  INCLUDE (status, total_cents);",
+        why: "Stores status and total_cents ONLY in leaf pages (not upper branch nodes), enabling ultra-fast Index-Only Scans with 0 heap fetches whenever the visibility map marks pages all-visible."
+      },
+      jsonb_cont: {
+        method: "GIN Index with jsonb_path_ops",
+        ddl: "CREATE INDEX CONCURRENTLY idx_accounts_payload_pathops\n  ON accounts USING GIN (payload jsonb_path_ops);",
+        why: "2x-3x smaller and faster than default jsonb_ops for @>, @?, and @@ queries because it hashes full paths instead of indexing every key separately."
+      },
+      jsonb_key: {
+        method: "GIN Index with default jsonb_ops",
+        ddl: "CREATE INDEX CONCURRENTLY idx_accounts_payload_gin\n  ON accounts USING GIN (payload);",
+        why: "Key-existence operators (?, ?|, ?&) require default jsonb_ops (jsonb_path_ops does not support ?). Watch GIN pending list maintenance on write-heavy tables."
+      },
+      range_excl: {
+        method: "GiST Index via EXCLUDE USING GIST (+ btree_gist extension)",
+        ddl: "CREATE EXTENSION IF NOT EXISTS btree_gist;\nALTER TABLE bookings ADD CONSTRAINT no_overlap\n  EXCLUDE USING GIST (room_id WITH =, stay WITH &&);",
+        why: "GiST supports overlap (&&) on ranges and enforces non-overlapping bookings atomically inside the database engine, eliminating application-level race conditions."
+      },
+      timeseries: {
+        method: "BRIN (Block Range Index)",
+        ddl: "CREATE INDEX CONCURRENTLY idx_iot_logs_created_brin\n  ON iot_logs USING BRIN (created_at) WITH (pages_per_range = 32);",
+        why: "Stores only min/max timestamps per 32-page (256 KB) block range! Shrinks a 20 GB B-Tree down to ~2 MB while skipping 99% of disk blocks on time-window queries — assuming append-only physical order (correlation ~1.0)."
+      }
+    };
+
+    function updateIdxAdvisor() {
+      var k = document.getElementById("idxPattern").value;
+      var rec = idxRecommendations[k];
+      document.getElementById("idxOut").textContent =
+        "Recommended Strategy: " + rec.method + "\n\n" +
+        "Zero-Downtime DDL:\n" + rec.ddl + "\n\n" +
+        "Engineering Rationale:\n" + rec.why;
+    }
+
+    document.getElementById("runIdxAdvisor").addEventListener("click", updateIdxAdvisor);
+    document.getElementById("idxPattern").addEventListener("change", updateIdxAdvisor);
+    updateIdxAdvisor();
+  </script>
+</body>
+</html>

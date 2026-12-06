@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Supabase Storage: Buckets, RLS Policies, Signed URLs &amp; TUS Uploads</title>
+  <link rel="stylesheet" href="supabase-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 10 — Supabase Hub</span>
+      <span class="topbar-badge">Lesson 06 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="5.%20supabaseRealtimePostgresChangesBroadcastPresenceAndScale.html">← Lesson 05</a>
+      <a href="../index.html">Hub</a>
+      <a href="7.%20edgeFunctionsDatabaseWebhooksPgCronPgmqAndPgvector.html">Next: Edge Functions &amp; pgvector →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-supabase-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · Object Storage Backed by PostgreSQL RLS</span>
+      <h1>Supabase Storage: Buckets, <code>storage.objects</code> RLS, Signed URLs, Transforms &amp; TUS</h1>
+      <p>
+        Supabase Storage pairs globally cached S3-compatible object storage with <strong>PostgreSQL metadata tables</strong>
+        (<code>storage.buckets</code> and <code>storage.objects</code>). That means the exact same SQL Row Level Security
+        policies that protect your database rows also protect user avatars, private PDFs, and multi-gigabyte TUS video uploads!
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Object Storage Guarded by Row-Level Policies</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        <ul>
+          <li>A <strong>Public Bucket</strong> is a public art gallery: anyone with the direct CDN URL can <em>view</em> (download) files with ultra-fast Smart CDN caching and zero auth header checks. <strong>HOWEVER</strong>, uploading, overwriting, or deleting files STILL requires Postgres RLS policies on <code>storage.objects</code>!</li>
+          <li>A <strong>Private Bucket</strong> is a bank safe deposit vault: direct public URLs do not work. Every read requires either a valid user JWT passing <code>storage.objects</code> <code>SELECT</code> RLS, OR a short-lived cryptographic <strong>Signed URL</strong>!</li>
+        </ul>
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>Bucket Type</th><th>Read Access</th><th>Write / Delete Access</th><th>CDN Caching &amp; Use Cases</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Public Bucket</strong><br><small><code>public = true</code></small></td>
+            <td>Unauthenticated direct URL via <code>getPublicUrl()</code> (bypasses SELECT RLS).</td>
+            <td><strong>RLS required</strong> on <code>storage.objects</code> for <code>INSERT</code> / <code>UPDATE</code> / <code>DELETE</code>.</td>
+            <td>Max Smart CDN cache hit rate. Best for public avatars, marketing images, blog assets.</td>
+          </tr>
+          <tr>
+            <td><strong>Private Bucket</strong><br><small><code>public = false</code></small></td>
+            <td>Authenticated <code>download()</code> (checked via SELECT RLS) or <code>createSignedUrl()</code>.</td>
+            <td><strong>RLS required</strong> on <code>storage.objects</code> or server-issued <code>createSignedUploadUrl()</code>.</td>
+            <td>Best for invoices, medical/legal PDFs, user exports, private workspace files.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Writing Production RLS Policies on <code>storage.objects</code></h2>
+      <p>
+        Supabase ships helper functions like <code>storage.foldername(name)</code> (returns a 1-indexed Postgres text array of folder
+        segments) and <code>storage.extension(name)</code>. Always scope policies by <strong>both</strong> <code>bucket_id</code>
+        and the folder owner using the cached <code>(select auth.uid())::text</code> initPlan!
+      </p>
+      <pre><code>-- 1. Create a private bucket with server-enforced size (10 MB) and MIME allowlist
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+  'user-docs',
+  'user-docs',
+  false,
+  10485760,
+  ARRAY['application/pdf', 'image/png', 'image/jpeg', 'image/webp']
+)
+ON CONFLICT (id) DO NOTHING;
+
+-- 2. Per-user folder convention: "&lt;user_uuid&gt;/&lt;file_uuid&gt;.pdf"
+-- (storage.foldername(name))[1] extracts the first folder segment!
+CREATE POLICY "user_docs_upload_own_folder"
+  ON storage.objects
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    bucket_id = 'user-docs'
+    AND (storage.foldername(name))[1] = (select auth.uid())::text
+  );
+
+CREATE POLICY "user_docs_read_own_folder"
+  ON storage.objects
+  FOR SELECT
+  TO authenticated
+  USING (
+    bucket_id = 'user-docs'
+    AND (storage.foldername(name))[1] = (select auth.uid())::text
+  );
+
+CREATE POLICY "user_docs_delete_own_folder"
+  ON storage.objects
+  FOR DELETE
+  TO authenticated
+  USING (
+    bucket_id = 'user-docs'
+    AND (storage.foldername(name))[1] = (select auth.uid())::text
+  );</code></pre>
+
+      <div class="danger-box">
+        <strong>Two Storage Security Pitfalls:</strong>
+        1) <strong>Never omit <code>bucket_id = '...'</code> in a policy!</strong> Because ALL buckets share the single <code>storage.objects</code> table, a permissive policy without a <code>bucket_id</code> check accidentally grants access across EVERY bucket in your project!<br />
+        2) <strong>Avoid <code>upsert: true</code> on CDN-cached public files!</strong> Overwriting the same path serves stale cached bytes until CDN invalidation propagates, AND requires BOTH <code>INSERT</code> + <code>SELECT</code> + <code>UPDATE</code> policies. Instead, upload immutable versioned filenames (e.g., <code>userId/avatar-1710000123.webp</code>) and update the URL column in your profile row!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Signed Download/Upload URLs, Image Transforms &amp; TUS Resumable Uploads</h2>
+      <div class="grid-2">
+        <div>
+          <h3>Short-Lived Signed URLs &amp; Signed Uploads</h3>
+          <pre><code>// 1. Short-lived signed download URL (60 seconds)
+const { data: signed } = await supabase.storage
+  .from("user-docs")
+  .createSignedUrl(userId + "/invoice-42.pdf", 60, {
+    download: "invoice-42.pdf" // forces Content-Disposition
+  });
+
+// 2. Server generates a 1-time Signed Upload URL
+// (great when server validates quota/billing first!)
+const { data: uploadGrant } = await supabaseAdmin.storage
+  .from("user-docs")
+  .createSignedUploadUrl(userId + "/" + crypto.randomUUID() + ".pdf");
+
+// 3. Browser uploads directly to Storage without service_role!
+await supabase.storage
+  .from("user-docs")
+  .uploadToSignedUrl(uploadGrant.path, uploadGrant.token, file);</code></pre>
+        </div>
+        <div>
+          <h3>On-the-Fly Image Transforms (Pro+)</h3>
+          <pre><code>// Serve resized, compressed WebP automatically!
+const { data } = supabase.storage
+  .from("avatars")
+  .getPublicUrl(userId + "/v3.jpg", {
+    transform: {
+      width: 240,
+      height: 240,
+      resize: "cover", // "cover" | "contain" | "fill"
+      quality: 80
+    }
+  });</code></pre>
+          <div class="success-box">
+            <strong>TUS Resumable Uploads (Files &gt; 6 MB up to 50 GB):</strong>
+            Standard multipart uploads fail completely on flaky mobile networks. For videos, archives, or files larger than <strong>6 MB</strong>, stream directly to <code>https://&lt;ref&gt;.storage.supabase.co/storage/v1/upload/resumable</code> using <code>tus-js-client</code> with <strong>6 MB chunk size</strong>, <code>Authorization: Bearer &lt;jwt&gt;</code>, and <code>x-upsert: false</code> — pausing and resuming seamlessly on network drops!
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Storage Bucket &amp; <code>storage.objects</code> RLS Policy Builder</h3>
+        <span class="lab-tag">Storage Policy Generator</span>
+      </div>
+      <p>Configure your bucket's privacy, ownership path model, and upload size to generate hardened SQL policies plus the matching client upload strategy.</p>
+      <div class="controls">
+        <label>Bucket Name
+          <input id="stBucket" type="text" value="workspace-files" />
+        </label>
+        <label>Access Pattern
+          <select id="stPattern">
+            <option value="private_user" selected>Private Bucket — Per-User Folder (&lt;uid&gt;/file)</option>
+            <option value="private_org">Private Bucket — Multi-Tenant Org Folder (&lt;org_id&gt;/file)</option>
+            <option value="public_avatar">Public Bucket — Anyone Reads, Only Owner Writes (&lt;uid&gt;/avatar)</option>
+          </select>
+        </label>
+        <label>Max File Size
+          <select id="stSize">
+            <option value="small" selected>5 MB (Standard SDK .upload())</option>
+            <option value="large">500 MB (TUS Resumable Upload!)</option>
+          </select>
+        </label>
+        <button class="btn" id="runStBuild" type="button">Generate Storage SQL &amp; SDK</button>
+      </div>
+      <div class="output-box" id="stOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20supabaseRealtimePostgresChangesBroadcastPresenceAndScale.html">← Lesson 05: Supabase Realtime</a>
+      <a href="7.%20edgeFunctionsDatabaseWebhooksPgCronPgmqAndPgvector.html">Lesson 07: Edge Functions, Webhooks, pg_cron, pgmq &amp; pgvector →</a>
+    </footer>
+  </main>
+
+  <script>
+    function buildStoragePolicy() {
+      var rawBucket = document.getElementById("stBucket").value.trim() || "files";
+      var bucket = rawBucket.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+      var pat = document.getElementById("stPattern").value;
+      var sz = document.getElementById("stSize").value;
+
+      var isPublic = (pat === "public_avatar");
+      var limitBytes = (sz === "large") ? 524288000 : 5242880;
+      var mimes = isPublic
+        ? "ARRAY['image/png','image/jpeg','image/webp']"
+        : "ARRAY['application/pdf','image/png','image/webp','video/mp4']";
+
+      var predicate = "";
+      if (pat === "private_user" || pat === "public_avatar") {
+        predicate = "bucket_id = '" + bucket + "'\n    AND (storage.foldername(name))[1] = (select auth.uid())::text";
+      } else {
+        predicate = "bucket_id = '" + bucket + "'\n    AND (storage.foldername(name))[1]::uuid IN (SELECT private.user_org_ids())";
+      }
+
+      var sql =
+        "-- 1. Bucket configuration\n" +
+        "INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)\n" +
+        "VALUES ('" + bucket + "', '" + bucket + "', " + isPublic + ", " + limitBytes + ", " + mimes + ")\n" +
+        "ON CONFLICT (id) DO NOTHING;\n\n" +
+        "-- 2. Upload policy (INSERT)\n" +
+        "CREATE POLICY \"" + bucket + "_insert\"\n" +
+        "  ON storage.objects FOR INSERT TO authenticated\n" +
+        "  WITH CHECK (\n    " + predicate + "\n  );\n\n";
+
+      if (!isPublic) {
+        sql +=
+          "-- 3. Private read policy (SELECT — needed for download() and createSignedUrl())\n" +
+          "CREATE POLICY \"" + bucket + "_select\"\n" +
+          "  ON storage.objects FOR SELECT TO authenticated\n" +
+          "  USING (\n    " + predicate + "\n  );\n";
+      } else {
+        sql += "-- 3. Public bucket serves direct CDN reads via getPublicUrl(); no SELECT policy needed for public viewing.\n";
+      }
+
+      var uploadHint = (sz === "large")
+        ? "UPLOAD STRATEGY: File > 6 MB -> Use TUS Resumable Upload (tus-js-client) targeting\n  https://<project_ref>.storage.supabase.co/storage/v1/upload/resumable with 6 MB chunks!"
+        : "UPLOAD STRATEGY: File <= 6 MB -> Use supabase.storage.from('" + bucket + "').upload(folder + '/' + crypto.randomUUID() + '.ext', file, { upsert: false })";
+
+      document.getElementById("stOut").textContent = sql + "\n" + uploadHint;
+    }
+
+    document.getElementById("runStBuild").addEventListener("click", buildStoragePolicy);
+    document.getElementById("stBucket").addEventListener("input", buildStoragePolicy);
+    document.getElementById("stPattern").addEventListener("change", buildStoragePolicy);
+    document.getElementById("stSize").addEventListener("change", buildStoragePolicy);
+    buildStoragePolicy();
+  </script>
+</body>
+</html>

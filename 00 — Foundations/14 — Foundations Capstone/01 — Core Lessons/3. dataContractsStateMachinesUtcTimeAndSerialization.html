@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 3 — Data Contracts, State Machines, UTC Time &amp; Serialization | EdgePulse</title>
+  <link rel="stylesheet" href="capstone-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Milestone 14</span>
+        <span>EdgePulse Capstone — Lesson 3 of 10</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a href="2.%20reproducibleWorkspaceGitWorkflowAndCiPipeline.html">&larr; Prev: Lesson 2</a>
+        <a href="../index.html">Capstone Hub</a>
+        <a href="4.%20coreAlgorithmsLruCacheRateLimiterAndSchedulerHeap.html">Next: Lesson 4 &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-inner">
+      <div class="lesson-eyebrow">Capstone Blueprint 03 &bull; Modules 02 &amp; 09</div>
+      <h1>Data Contracts, Explicit State Machines, UTC Time &amp; Serialization</h1>
+      <p>
+        Bugs hide in fuzzy data. In this blueprint, we model EdgePulse's three core records — <code>Monitor</code>,
+        <code>CheckResult</code>, and <code>WebhookDelivery</code> — using explicit Finite State Machines, UTC ISO 8601
+        timestamps, monotonic duration clocks, UUIDv7 identifiers, and strict runtime schema validation.
+      </p>
+      <div class="hero-meta">
+        <span class="meta-pill">Explicit Delivery FSM</span>
+        <span class="meta-pill">UTC + Monotonic Time</span>
+        <span class="meta-pill">UUIDv7 Identifiers</span>
+        <span class="meta-pill">Interactive FSM Simulator</span>
+      </div>
+    </div>
+  </section>
+
+  <main class="container">
+    <article class="section-card">
+      <h2>1. The Three Core Data Contracts in EdgePulse</h2>
+      <p>
+        Every API boundary and queue message in EdgePulse is governed by a strict schema. Never accept untrusted
+        JSON with loose defaults or hidden type coercion.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Entity</th>
+              <th>Primary ID</th>
+              <th>Key Fields &amp; Strict Constraints</th>
+              <th>Why This Shape Matters</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>Monitor</code></td>
+              <td><code>mon_&lt;uuidv7&gt;</code></td>
+              <td><code>url</code> (HTTPS/HTTP RFC 3986), <code>intervalSec</code> (10..3600), <code>timeoutMs</code> (500..15000), <code>expectedStatus</code> (100..599), <code>dependsOn</code> (optional monitor ID).</td>
+              <td>Bounds prevent abusive 1-second polling or 5-minute hung sockets.</td>
+            </tr>
+            <tr>
+              <td><code>CheckResult</code></td>
+              <td><code>chk_&lt;uuidv7&gt;</code></td>
+              <td><code>monitorId</code>, <code>startedAtUtc</code> (ISO 8601 <code>Z</code>), <code>dnsMs</code>, <code>tcpMs</code>, <code>tlsMs</code>, <code>ttfbMs</code>, <code>totalMs</code> (non-negative integers), <code>outcome</code> (<code>UP | DOWN</code>).</td>
+              <td>UUIDv7 sorts chronologically in B-tree indexes; integer ms avoids IEEE 754 float noise.</td>
+            </tr>
+            <tr>
+              <td><code>WebhookDelivery</code></td>
+              <td><code>del_&lt;uuidv7&gt;</code></td>
+              <td><code>eventId</code> (idempotency key), <code>state</code> (FSM enum), <code>attempt</code> (0..6), <code>nextAttemptAtUtc</code>, <code>lastHttpStatus</code>, <code>payloadUtf8Bytes</code>.</td>
+              <td>Enables safe at-least-once retries and exact raw-byte HMAC signing.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+
+    <article class="section-card">
+      <h2>2. Wall Clock (UTC ISO 8601) vs. Monotonic Clock</h2>
+      <p>
+        One of the most subtle production bugs in monitoring tools is measuring elapsed probe latency with
+        <code>Date.now()</code>. Why? Because system wall clocks can jump <em>backward</em> when NTP (Network Time
+        Protocol) adjusts clock skew, producing impossible durations like <code>totalMs: -142</code>!
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Wall Clock (<code>Date.now()</code> / UTC ISO 8601)</h4>
+          <p><strong>Use ONLY for:</strong> human timestamps (<code>2026-12-06T01:30:00.000Z</code>), webhook replay windows, and log ordering across servers. Always store in UTC, never local timezones.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Monotonic Clock (<code>process.hrtime.bigint()</code> / <code>performance.now()</code>)</h4>
+          <p><strong>Use ONLY for:</strong> measuring elapsed durations (<code>dnsMs</code>, <code>tlsMs</code>, <code>totalMs</code>) and enforcing timeout budgets. It only ever ticks forward.</p>
+        </div>
+      </div>
+
+      <h3>Why UUIDv7 Beats UUIDv4 for EdgePulse Result IDs</h3>
+      <p>
+        Random UUIDv4 values scatter inserts randomly across database index pages, hurting write throughput at
+        2,500 checks/sec. <strong>UUIDv7 (RFC 9562)</strong> packs a 48-bit Unix millisecond timestamp into the leading
+        bits followed by cryptographic randomness — giving you globally unique IDs that still sort cleanly in time order.
+      </p>
+    </article>
+
+    <article class="section-card">
+      <h2>3. The Webhook Delivery Finite State Machine (FSM)</h2>
+      <p>
+        Instead of juggling fragile booleans (<code>isSending</code>, <code>hasFailed</code>, <code>isDead</code>),
+        EdgePulse models every webhook delivery as an explicit <strong>Finite State Machine</strong> where illegal
+        transitions throw an immediate error and are impossible to persist.
+      </p>
+<pre><code>                      +-------------+
+                      |   PENDING   |
+                      +------+------+
+                             |  worker claims job
+                             v
+                   +-------------------+
+          +------&gt; |    DELIVERING     | &lt;------+
+          |        +---+-----+-----+---+        |
+          |            |     |     |            | retry timer fires
+          |     2xx OK |     |     | 4xx fatal  | (attempt &lt; max)
+          |            v     |     v            |
+          |   +-----------+  |  +-------------+ |
+          |   | SUCCEEDED |  |  | DEAD_LETTER | |
+          |   +-----------+  |  +-------------+ |
+          |     (terminal)   |     ^ (terminal) |
+          |                  |     | max        |
+          |        5xx/timeout     | retries    |
+          |                  v     | exhausted  |
+          |            +-----------+--+         |
+          +------------|   RETRYING   |---------+
+                       +--------------+</code></pre>
+
+      <div class="callout analogy">
+        <strong>Concept Overview</strong>
+        If a traffic light used three separate booleans (<code>greenOn</code>, <code>yellowOn</code>, <code>redOn</code>),
+        a bug could turn green and red on at the same time. A Finite State Machine enforces one valid state at a
+        time and an explicit transition table — matching Test #4 in our Runnable Capstone Lab!
+      </div>
+
+      <div class="callout danger">
+        <strong>Serialization Trap: Re-serializing JSON Before Verifying HMAC</strong>
+        Always store or compute signatures against the <strong>exact UTF-8 byte buffer</strong> sent over the wire.
+        If you parse JSON and call <code>JSON.stringify()</code> again, whitespace or key ordering may change, breaking
+        cryptographic verification. Also validate UTF-8 byte length (not JS UTF-16 <code>.length</code>) when capping
+        webhook body sizes at 64 KiB!
+      </div>
+    </article>
+
+    <section class="lab-box" aria-labelledby="lab3-title">
+      <div class="lab-header">
+        <h2 id="lab3-title">Interactive Lab: Webhook Delivery FSM &amp; Contract Validator</h2>
+        <span class="lab-tag">Live State Machine</span>
+      </div>
+      <p>
+        Drive a real EdgePulse <code>WebhookDelivery</code> through its lifecycle. Try clicking valid transitions
+        <em>and</em> illegal transitions (such as jumping straight from <code>PENDING</code> to <code>SUCCEEDED</code>,
+        or retrying after <code>DEAD_LETTER</code>) to see how the contract rejects corrupted states.
+      </p>
+
+      <div class="metric-grid" id="fsmMetrics"></div>
+
+      <div class="btn-row">
+        <button class="btn" data-next="DELIVERING" type="button">Transition &rarr; DELIVERING</button>
+        <button class="btn gold" data-next="SUCCEEDED" type="button">Transition &rarr; SUCCEEDED (2xx)</button>
+        <button class="btn" data-next="RETRYING" type="button">Transition &rarr; RETRYING (5xx/Timeout)</button>
+        <button class="btn danger" data-next="DEAD_LETTER" type="button">Transition &rarr; DEAD_LETTER</button>
+        <button class="btn secondary" id="fsmResetBtn" type="button">Reset New Delivery</button>
+      </div>
+
+      <div class="lab-output" id="fsmLog"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="secondary-link" href="2.%20reproducibleWorkspaceGitWorkflowAndCiPipeline.html">&larr; Lesson 2: Workspace, Git &amp; CI</a>
+      <a href="4.%20coreAlgorithmsLruCacheRateLimiterAndSchedulerHeap.html">Lesson 4: Core Algorithms &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var TRANSITIONS = {
+        PENDING: ['DELIVERING'],
+        DELIVERING: ['SUCCEEDED', 'RETRYING', 'DEAD_LETTER'],
+        RETRYING: ['DELIVERING', 'DEAD_LETTER'],
+        SUCCEEDED: [],
+        DEAD_LETTER: []
+      };
+
+      var state = 'PENDING';
+      var attempt = 0;
+      var history = ['PENDING'];
+      var logs = [];
+      var deliveryCounter = 1;
+
+      function nowUtc() {
+        return new Date().toISOString();
+      }
+
+      function render() {
+        var allowed = TRANSITIONS[state];
+        var terminal = allowed.length === 0 ? 'YES (Terminal)' : 'NO (' + allowed.join(', ') + ')';
+        document.getElementById('fsmMetrics').innerHTML =
+          '<div class="metric-box"><div class="metric-val">' + state + '</div><div class="metric-lbl">Current FSM State</div></div>' +
+          '<div class="metric-box"><div class="metric-val">' + attempt + '</div><div class="metric-lbl">Delivery Attempts</div></div>' +
+          '<div class="metric-box"><div class="metric-val">' + history.length + '</div><div class="metric-lbl">State Transitions</div></div>' +
+          '<div class="metric-box"><div class="metric-val" style="font-size:0.95rem">' + terminal + '</div><div class="metric-lbl">Terminal / Allowed Next</div></div>';
+
+        document.getElementById('fsmLog').textContent =
+          'DELIVERY ID: del_01J9X00' + deliveryCounter + '\n' +
+          'HISTORY:     ' + history.join(' -> ') + '\n\n' +
+          'EVENT LOG (UTC ISO 8601):\n' + logs.join('\n');
+      }
+
+      function applyTransition(nextState) {
+        var allowed = TRANSITIONS[state];
+        if (allowed.indexOf(nextState) === -1) {
+          logs.push('[' + nowUtc() + '] [BLOCKED] Illegal transition ' + state + ' -> ' + nextState + ' (Allowed: ' + (allowed.length ? allowed.join(', ') : 'NONE') + ')');
+          render();
+          return;
+        }
+        var prev = state;
+        state = nextState;
+        if (nextState === 'DELIVERING') {
+          attempt += 1;
+        }
+        history.push(nextState);
+        logs.push('[' + nowUtc() + '] [OK]      ' + prev + ' -> ' + nextState + ' (attempt=' + attempt + ')');
+        render();
+      }
+
+      var buttons = document.querySelectorAll('[data-next]');
+      for (var i = 0; i < buttons.length; i++) {
+        buttons[i].addEventListener('click', function (ev) {
+          applyTransition(ev.currentTarget.getAttribute('data-next'));
+        });
+      }
+
+      document.getElementById('fsmResetBtn').addEventListener('click', function () {
+        deliveryCounter += 1;
+        state = 'PENDING';
+        attempt = 0;
+        history = ['PENDING'];
+        logs = ['[' + nowUtc() + '] [INIT]    Created new WebhookDelivery in PENDING state.'];
+        render();
+      });
+
+      logs.push('[' + nowUtc() + '] [INIT]    Created new WebhookDelivery in PENDING state.');
+      render();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Query Profiling, explain("executionStats"), Covered Queries &amp; Limits</title>
+  <link rel="stylesheet" href="mongodb-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 06 — MongoDB Mastery Hub</span>
+      <span class="topbar-badge">Lesson 06 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="5.%20indexingStrategyEsrRuleCompoundMultikeyPartialTtlGeospatial.html">← Prev: Indexing &amp; ESR Rule</a>
+      <a href="7.%20replicaSetsOplogElectionsWriteReadConcernsAndTransactions.html">Next: Replica Sets &amp; ACID →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-mongodb-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · Performance Forensics &amp; Query Diagnostics</span>
+      <h1>Query Profiling, <code>explain("executionStats")</code>, Covered Queries &amp; Limits</h1>
+      <p>
+        Never guess why a MongoDB query is slow — prove it in two seconds with <code>explain("executionStats")</code>.
+        Learn to read every winning-plan stage (<code>COLLSCAN</code>, <code>IXSCAN</code>, <code>FETCH</code>,
+        <code>SORT</code>, <code>PROJECTION_COVERED</code>), diagnose key/doc examination ratios, unlock zero-fetch
+        <strong>Covered Queries</strong>, beat the 100 MiB sort limit, and catch slow queries in production via the
+        Database Profiler (<code>system.profile</code>).
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Reading <code>explain("executionStats")</code></h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Running a query in dev with 500 sample rows always looks "fast" (2 ms), hiding a ticking time bomb that will
+        collapse production at 50 million rows. <code>explain("executionStats")</code> is the X-ray that reveals
+        <em>how many index keys and documents</em> MongoDB actually touched to return your rows — exposing hidden
+        <code>COLLSCAN</code>s and blocking <code>SORT</code>s before deployment!
+      </div>
+
+      <h3>The Three Explain Verbosity Modes</h3>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4><code>"queryPlanner"</code> (Default)</h4>
+          <p>Runs the optimizer only (does NOT execute the query). Shows the chosen <code>winningPlan</code> and rejected plans.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>"executionStats"</code> (Daily Driver)</h4>
+          <p>Actually executes the winning plan and returns <code>nReturned</code>, <code>totalKeysExamined</code>, <code>totalDocsExamined</code>, and <code>executionTimeMillis</code>.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>"allPlansExecution"</code></h4>
+          <p>Shows trial-run metrics for every candidate index MongoDB raced before selecting the winner — ideal for debugging plan cache surprises.</p>
+        </div>
+      </div>
+
+      <h3>Decoding Winning Plan Stages &amp; The Golden Ratios</h3>
+      <table>
+        <thead>
+          <tr><th>Stage / Metric</th><th>What It Means</th><th>Health Verdict</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>COLLSCAN</code></td>
+            <td>Full collection scan — reads every single document in the collection from disk/cache!</td>
+            <td><strong>CRITICAL RED FLAG</strong> on any OLTP query over non-trivial collections.</td>
+          </tr>
+          <tr>
+            <td><code>IXSCAN</code></td>
+            <td>Scans a B-Tree index using explicit <code>indexBounds</code>.</td>
+            <td><strong>HEALTHY</strong> when <code>totalKeysExamined</code> is close to <code>nReturned</code>.</td>
+          </tr>
+          <tr>
+            <td><code>FETCH</code></td>
+            <td>Uses RecordIds from <code>IXSCAN</code> to fetch full documents from the WiredTiger collection store.</td>
+            <td><strong>NORMAL</strong> for most queries; eliminated completely in a Covered Query!</td>
+          </tr>
+          <tr>
+            <td><code>PROJECTION_COVERED</code></td>
+            <td>All requested fields came straight out of the index keys (<code>totalDocsExamined: 0</code>).</td>
+            <td><strong>GOLD STANDARD</strong> — zero collection disk reads!</td>
+          </tr>
+          <tr>
+            <td><code>SORT</code> (in-memory)</td>
+            <td>Blocking RAM sort because the index could not supply documents in the requested sort order.</td>
+            <td><strong>WARNING</strong> — aborts at <strong>100 MiB</strong> RAM unless <code>allowDiskUse()</code> or fixed via ESR index!</td>
+          </tr>
+          <tr>
+            <td><code>totalKeysExamined : nReturned</code></td>
+            <td>Ratio of index keys scanned to documents returned (ideal is <code>1 : 1</code>).</td>
+            <td>High ratio (e.g. 50,000 : 10) indicates a weak index or range-before-equality mismatch.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Covered Queries (<code>totalDocsExamined: 0</code>) &amp; The 100 MiB Sort Limit</h2>
+      <p>
+        A <strong>Covered Query</strong> is satisfied 100% inside the B-Tree index without ever touching the underlying
+        collection documents — achieving ultra-low latency and minimal WiredTiger cache eviction.
+      </p>
+      <pre><code>// Index on users:
+db.users.createIndex({ tenantId: 1, email: 1, role: 1 });
+
+// COVERED QUERY: Every filtered AND projected field is in the index AND _id is explicitly excluded!
+db.users.find(
+  { tenantId: "acme", email: "maya@acme.io" },
+  { _id: 0, email: 1, role: 1 }
+).explain("executionStats");
+
+/* Key executionStats fields:
+  winningPlan.stage       : "PROJECTION_COVERED" -> inputStage: "IXSCAN" (NO FETCH!)
+  nReturned               : 1
+  totalKeysExamined       : 1
+  totalDocsExamined       : 0   &lt;-- ZERO collection document reads!
+*/</code></pre>
+
+      <div class="warn-box">
+        <strong>Why Your "Covered" Query Still Shows <code>FETCH</code>:</strong>
+        (1) You forgot <code>_id: 0</code> in the projection (<code>_id</code> is always returned unless excluded, forcing a <code>FETCH</code> if <code>_id</code> isn't in the index!).
+        (2) One of the indexed fields is an <strong>array</strong> (multikey indexes generally cannot cover queries on the array field).
+        (3) You projected a nested sub-document inside an array or queried with <code>$elemMatch</code>.
+      </div>
+
+      <h3>The 100 MiB In-Memory Sort Limit</h3>
+      <p>
+        Whenever an unindexed <code>.sort()</code> runs in RAM, MongoDB caps blocking sort memory at
+        <strong>100 MiB</strong> per execution stage and throws an error (<code>Sort exceeded memory limit of 104857600 bytes</code>)
+        rather than OOM-crashing the server. While you can pass <code>.allowDiskUse()</code> for offline batch jobs,
+        the right fix for API queries is an <strong>ESR compound index</strong> so the <code>SORT</code> stage vanishes entirely!
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. Production Observability: Database Profiler, <code>currentOp()</code> &amp; MongoDB 8.0 Query Settings</h2>
+      <pre><code>// 1. Enable Database Profiler ONLY for slow queries (&gt; 100ms) — Level 1 (safe in production!)
+// Level 0 = off | Level 1 = slow queries only | Level 2 = ALL operations (dev/short debug ONLY!)
+db.setProfilingLevel(1, { slowms: 100, sampleRate: 0.5 });
+
+// 2. Find the top 5 slowest COLLSCAN queries in system.profile
+db.system.profile.find({ planSummary: "COLLSCAN" })
+  .sort({ millis: -1 })
+  .limit(5)
+  .project({ ts: 1, ns: 1, millis: 1, keysExamined: 1, docsExamined: 1, nreturned: 1, command: 1 });
+
+// 3. Inspect live long-running operations (&gt; 5 seconds) and kill a runaway query
+db.adminCommand({ currentOp: true, active: true, secs_running: { $gt: 5 } });
+// db.killOp(opid);
+
+// 4. MongoDB 8.0 Persistent Query Settings: enforce an index hint across restarts without code deploys!
+db.adminCommand({
+  setQuerySettings: {
+    find: "orders",
+    filter: { tenantId: "acme", status: "paid" },
+    sort: { createdAt: -1 }
+  },
+  settings: { indexHints: { ns: { db: "shop", coll: "orders" }, allowedIndexes: [{ tenantId: 1, status: 1, createdAt: -1 }] } }
+});</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: <code>explain("executionStats")</code> Diagnoser</h3>
+        <span class="lab-tag">Performance Forensics</span>
+      </div>
+      <p>Load a realistic production scenario or tweak the <code>executionStats</code> numbers to diagnose the exact bottleneck and remediation.</p>
+      <div class="controls">
+        <label>Scenario Preset
+          <select id="expPreset">
+            <option value="collscan">1. Missing Index (COLLSCAN)</option>
+            <option value="bad_sort">2. Unindexed Blocking SORT (92 MiB RAM)</option>
+            <option value="low_sel">3. Low-Selectivity Index (High Fetch Ratio)</option>
+            <option value="covered">4. Perfect Covered Query (Zero FETCH)</option>
+          </select>
+        </label>
+        <label>nReturned
+          <input id="mRet" type="number" value="20" min="0" style="width:105px;" />
+        </label>
+        <label>totalKeysExamined
+          <input id="mKeys" type="number" value="0" min="0" style="width:130px;" />
+        </label>
+        <label>totalDocsExamined
+          <input id="mDocs" type="number" value="850000" min="0" style="width:130px;" />
+        </label>
+        <label>Top Stage
+          <select id="mStage">
+            <option value="COLLSCAN">COLLSCAN</option>
+            <option value="SORT">SORT (in-memory)</option>
+            <option value="FETCH">FETCH + IXSCAN</option>
+            <option value="PROJECTION_COVERED">PROJECTION_COVERED + IXSCAN</option>
+          </select>
+        </label>
+        <button class="btn" id="diagBtn" type="button">Diagnose Explain Stats</button>
+      </div>
+      <div class="output-box" id="diagOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20indexingStrategyEsrRuleCompoundMultikeyPartialTtlGeospatial.html">← Lesson 05: Indexing &amp; ESR Rule</a>
+      <a href="7.%20replicaSetsOplogElectionsWriteReadConcernsAndTransactions.html">Lesson 07: Replica Sets &amp; ACID →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const presets = {
+        collscan: { ret: 20, keys: 0, docs: 850000, stage: "COLLSCAN" },
+        bad_sort: { ret: 20, keys: 120000, docs: 120000, stage: "SORT" },
+        low_sel:  { ret: 15, keys: 48000, docs: 48000, stage: "FETCH" },
+        covered:  { ret: 25, keys: 25, docs: 0, stage: "PROJECTION_COVERED" }
+      };
+
+      function applyPreset() {
+        const p = presets[document.getElementById("expPreset").value];
+        document.getElementById("mRet").value = p.ret;
+        document.getElementById("mKeys").value = p.keys;
+        document.getElementById("mDocs").value = p.docs;
+        document.getElementById("mStage").value = p.stage;
+        diagnose();
+      }
+
+      function diagnose() {
+        const ret = Math.max(0, Number(document.getElementById("mRet").value) || 0);
+        const keys = Math.max(0, Number(document.getElementById("mKeys").value) || 0);
+        const docs = Math.max(0, Number(document.getElementById("mDocs").value) || 0);
+        const stage = document.getElementById("mStage").value;
+
+        const denom = Math.max(1, ret);
+        const keyRatio = (keys / denom).toFixed(1);
+        const docRatio = (docs / denom).toFixed(1);
+
+        let severity = "";
+        let finding = "";
+        let fix = "";
+
+        if (stage === "COLLSCAN") {
+          severity = "CRITICAL (P1 Outage Risk)";
+          finding = "Full collection scan reading " + docs.toLocaleString() + " documents to return " + ret + " (" + docRatio + "x waste). Zero index keys examined.";
+          fix = "Create a targeted compound index matching your Equality -> Sort -> Range predicates immediately.";
+        } else if (stage === "SORT") {
+          severity = "HIGH (Blocking In-Memory Sort)";
+          finding = "MongoDB fetched " + docs.toLocaleString() + " docs and sorted them in RAM! Approaching the hard 100 MiB blocking sort limit.";
+          fix = "Reorder your compound index using the ESR rule (put Sort field right after Equality fields, BEFORE Range fields) so the SORT stage disappears.";
+        } else if (stage === "PROJECTION_COVERED" && docs === 0 && keys <= Math.max(ret * 1.5, 1)) {
+          severity = "OPTIMAL (Covered Query — Gold Standard)";
+          finding = "Zero collection fetches (totalDocsExamined: 0)! All " + ret + " results came directly from " + keys + " B-Tree index entries.";
+          fix = "No changes required — keep _id: 0 in the projection and monitor index RAM footprint.";
+        } else if (docs > ret * 10 || keys > ret * 10) {
+          severity = "MEDIUM-HIGH (Low Selectivity / Over-Scanning)";
+          finding = "Examined " + keys.toLocaleString() + " index keys and " + docs.toLocaleString() + " docs for only " + ret + " returned rows (" + docRatio + " docs/result).";
+          fix = "The chosen index is too broad (e.g., low-cardinality boolean or missing second filter column). Extend the compound index with additional Equality/Range fields or use a Partial Index.";
+        } else {
+          severity = "HEALTHY (Targeted Index Scan)";
+          finding = "Tight IXSCAN + FETCH with key ratio " + keyRatio + ":1 and doc ratio " + docRatio + ":1.";
+          fix = "Optional micro-optimization: if you only need 2–3 scalar fields, include them in the index + project {_id: 0} for a zero-fetch Covered Query.";
+        }
+
+        document.getElementById("diagOut").textContent = [
+          "=== explain(\"executionStats\") Diagnostic Report ===",
+          "Winning Stage       : " + stage,
+          "nReturned           : " + ret.toLocaleString(),
+          "totalKeysExamined   : " + keys.toLocaleString() + "  (Keys/Result Ratio: " + keyRatio + "x)",
+          "totalDocsExamined   : " + docs.toLocaleString() + "  (Docs/Result Ratio: " + docRatio + "x)",
+          "",
+          "Severity            : " + severity,
+          "Root Cause          : " + finding,
+          "Recommended Action  : " + fix
+        ].join("\n");
+      }
+
+      document.getElementById("expPreset").addEventListener("change", applyPreset);
+      document.getElementById("diagBtn").addEventListener("click", diagnose);
+      ["mRet", "mKeys", "mDocs", "mStage"].forEach(function (id) {
+        document.getElementById(id).addEventListener("change", diagnose);
+      });
+
+      applyPreset();
+    })();
+  </script>
+</body>
+</html>

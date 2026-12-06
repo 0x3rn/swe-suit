@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Pub/Sub vs Redis Streams, Consumer Groups &amp; Dead-Letter Recovery</title>
+  <link rel="stylesheet" href="redis-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 07 — Redis &amp; Valkey Hub</span>
+      <span class="topbar-badge">Lesson 05 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="4.%20rateLimitingIdempotencyKeysAndSessionStores.html">← Lesson 04</a>
+      <a href="../index.html">Hub</a>
+      <a href="6.%20pipeliningTransactionsLuaScriptingAndDistributedLocks.html">Next: Pipelining, Lua &amp; Locks →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-redis-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Messaging &amp; Event Streaming</span>
+      <h1>Pub/Sub vs Redis Streams: Consumer Groups, PEL &amp; Dead-Letter Recovery</h1>
+      <p>
+        Countless teams accidentally build order processing or webhooks on Redis <code>PUBLISH</code>/<code>SUBSCRIBE</code> and lose customer orders the first time a pod restarts!
+        Learn why classic Pub/Sub is <strong>fire-and-forget</strong> and how <strong>Redis Streams</strong> deliver Kafka-inspired durable append-only logs, <strong>Consumer Groups</strong>, <strong>Pending Entries Lists (PEL)</strong>, <code>XACK</code>, and <code>XAUTOCLAIM</code> dead-letter recovery.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Ephemeral Pub/Sub vs. Durable Stream Consumer Groups</h2>
+      <div class="analogy">
+        <strong>Delivery Semantics:</strong> Redis Pub/Sub is fire-and-forget broadcast with zero persistence for disconnected subscribers. Redis Streams stores events in an append-only Radix Tree log supporting consumer groups, unacknowledged tracking via the Pending Entries List (<code>XPENDING</code>), explicit <code>XACK</code>, and recovery via <code>XAUTOCLAIM</code>.
+      </div>
+      <table>
+        <thead>
+          <tr><th>Capability</th><th>Redis Pub/Sub (<code>PUBLISH</code>/<code>SUBSCRIBE</code>)</th><th>Redis Streams (<code>XADD</code>/<code>XREADGROUP</code>)</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Delivery Guarantee</strong></td><td><strong>At-most-once</strong> (fire-and-forget; offline subscribers lose 100% of missed messages).</td><td><strong>At-least-once</strong> (durable log + PEL + <code>XACK</code> + retry/claim).</td></tr>
+          <tr><td><strong>Persistence (RDB/AOF)</strong></td><td>None — messages never touch memory history or disk.</td><td>Full RDB/AOF persistence + replication to replicas.</td></tr>
+          <tr><td><strong>Fan-out vs Load Balancing</strong></td><td>Fan-out ONLY (every subscriber receives every message — cannot load-balance across 10 workers!).</td><td><strong>Both!</strong> Multiple Consumer Groups fan-out; workers inside one group compete/load-balance.</td></tr>
+          <tr><td><strong>Message Replay / History</strong></td><td>Impossible.</td><td>Full time-range replay via <code>XRANGE</code> / <code>XREAD</code> from any ID (e.g., <code>0-0</code>).</td></tr>
+          <tr><td><strong>Cluster Scaling</strong></td><td>Classic <code>PUBLISH</code> broadcasts across ALL cluster nodes (use Redis 7+ Sharded Pub/Sub <code>SPUBLISH</code>/<code>SSUBSCRIBE</code>!).</td><td>Stored in a single key/hash slot like any Redis data structure (no cluster-wide broadcast storm).</td></tr>
+          <tr><td><strong>Best Production Use Cases</strong></td><td>Live chat typing indicators, WebSocket fan-out across Socket.io nodes, ephemeral cache-invalidation pings.</td><td>Order events, webhook delivery pipelines, audit logs, reliable background task workers.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Complete Redis Streams Production Lifecycle</h2>
+      <p>
+        Every Streams entry has an auto-generated monotonically increasing ID formatted as <code>&lt;millisecondsTime&gt;-&lt;sequenceNumber&gt;</code> (e.g., <code>1765000123456-0</code>), stored in an ultra-memory-efficient Radix Tree of listpacks.
+      </p>
+      <pre><code># 1) Producer appends an event with APPROXIMATE trimming (~) to cap RAM safely!
+#    Using MAXLEN ~ 100000 avoids expensive exact node splits on every XADD.
+XADD stream:orders MAXLEN ~ 100000 * order_id "ord_901" total_cents "4900" currency "USD"
+# =&gt; "1765000123456-0"
+
+# 2) Create a Consumer Group once (MKSTREAM creates the stream if missing; $ = new events only, 0 = from beginning)
+XGROUP CREATE stream:orders billing-workers 0 MKSTREAM
+
+# 3) Worker-A blocks up to 5000ms reading up to 10 NEW (&gt;) messages assigned exclusively to it
+XREADGROUP GROUP billing-workers worker-A COUNT 10 BLOCK 5000 STREAMS stream:orders &gt;
+
+# 4) Once Worker-A finishes charging the card, acknowledge to remove from the Pending Entries List (PEL)
+XACK stream:orders billing-workers 1765000123456-0
+
+# 5) Inspect stuck/unacknowledged messages (e.g., Worker-A crashed mid-job!)
+XPENDING stream:orders billing-workers - + 10
+
+# 6) Worker-B rescues messages idle &gt;= 60,000 ms (60s) from dead workers automatically!
+XAUTOCLAIM stream:orders billing-workers worker-B 60000 0-0 COUNT 10</code></pre>
+
+      <h3>Dead-Letter Queue (DLQ) Pattern for Poison-Pill Messages</h3>
+      <p>
+        What if a malformed event causes EVERY worker to crash repeatedly? <code>XAUTOCLAIM</code> alone would loop forever! Check the delivery count returned by <code>XPENDING</code> — if <code>deliveryCount &gt;= 5</code>, move the poison message to a dedicated <code>stream:orders:dlq</code> stream and <code>XACK</code> the original ID so healthy traffic keeps flowing!
+      </p>
+      <pre><code>// Node.js pseudocode — Poison-Pill Safe Consumer with XAUTOCLAIM + DLQ
+async function recoverStuckMessages(redis) {
+  // Claim messages idle &gt; 60 seconds
+  const [, claimed] = await redis.xautoclaim(
+    "stream:orders", "billing-workers", "worker-B", 60000, "0-0", "COUNT", 20
+  );
+
+  for (const [entryId, fields] of claimed) {
+    // Check how many times this entry was delivered via XPENDING detail range
+    const pendingInfo = await redis.xpending(
+      "stream:orders", "billing-workers", entryId, entryId, 1
+    );
+    const deliveries = pendingInfo[0] ? pendingInfo[0][3] : 1;
+
+    if (deliveries &gt; 5) {
+      // Move poison message to Dead-Letter Stream &amp; ACK original so it stops looping!
+      await redis.xadd("stream:orders:dlq", "MAXLEN", "~", 50000, "*", "orig_id", entryId, ...fields);
+      await redis.xack("stream:orders", "billing-workers", entryId);
+      continue;
+    }
+    await processOrderIdempotently(entryId, fields);
+    await redis.xack("stream:orders", "billing-workers", entryId);
+  }
+}</code></pre>
+
+      <div class="danger-box">
+        <strong>Two Critical Streams Gotchas:</strong>
+        (1) <strong>Unbounded Stream Memory Leak:</strong> Calling <code>XACK</code> removes an entry from the PEL, NOT from the Stream itself! If you forget <code>MAXLEN ~ N</code> or <code>MINID ~ timestamp</code> trimming on <code>XADD</code>, your stream grows until Redis hits OOM.
+        (2) <strong>Slow Pub/Sub Client Output Buffer Killer:</strong> In classic Pub/Sub, if a slow subscriber stops draining its TCP socket, Redis buffers messages in RAM until <code>client-output-buffer-limit pubsub</code> disconnects the client (and drops all buffered events).
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Pub/Sub vs Redis Streams Decision &amp; PEL Lab</h3>
+        <span class="lab-tag">Messaging Architecture Lab</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Answer four quick workload parameters to get the exact Redis messaging architecture, commands, and failure-recovery blueprint.
+      </p>
+      <div class="controls">
+        <label>Can you tolerate losing messages during a deploy/restart?
+          <select id="msgLoss">
+            <option value="no" selected>No — Every event MUST be processed (at-least-once)</option>
+            <option value="yes">Yes — Ephemeral real-time signal only</option>
+          </select>
+        </label>
+        <label>Consumption Pattern
+          <select id="msgPattern">
+            <option value="compete" selected>Competing Workers (load balance across 10 pods)</option>
+            <option value="fanout">Broadcast Fan-out (all WebSocket servers get every ping)</option>
+            <option value="both">Both Fan-out across services AND load-balancing per service</option>
+          </select>
+        </label>
+        <label>Running on Redis Cluster?
+          <select id="msgCluster">
+            <option value="no">Single / Sentinel</option>
+            <option value="yes" selected>Yes — Multi-shard Redis Cluster</option>
+          </select>
+        </label>
+        <button class="btn" id="runMsgLab" type="button">Evaluate Architecture</button>
+      </div>
+      <div class="output-box" id="msgLabOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20rateLimitingIdempotencyKeysAndSessionStores.html">← Lesson 04: Rate Limiting &amp; Sessions</a>
+      <a href="6.%20pipeliningTransactionsLuaScriptingAndDistributedLocks.html">Lesson 06: Pipelining, Lua &amp; Distributed Locks →</a>
+    </footer>
+  </main>
+
+  <script>
+    function evaluateMessaging() {
+      var loss = document.getElementById("msgLoss").value;
+      var pat = document.getElementById("msgPattern").value;
+      var cluster = document.getElementById("msgCluster").value;
+
+      var rec = "";
+      var cmds = "";
+      var notes = "";
+
+      if (loss === "no" || pat === "compete" || pat === "both") {
+        rec = "REDIS STREAMS + CONSUMER GROUPS + XAUTOCLAIM DLQ";
+        cmds = [
+          "Producer : XADD stream:events MAXLEN ~ 100000 * type order_paid id 42",
+          "Setup    : XGROUP CREATE stream:events svc-billing 0 MKSTREAM",
+          "Worker   : XREADGROUP GROUP svc-billing pod-1 COUNT 10 BLOCK 5000 STREAMS stream:events >",
+          "Ack      : XACK stream:events svc-billing <entry-id>",
+          "Recovery : XAUTOCLAIM stream:events svc-billing pod-2 60000 0-0 COUNT 10"
+        ].join("\n");
+        if (pat === "both") {
+          notes = "Create ONE Consumer Group per independent microservice (e.g., svc-billing, svc-analytics) so every service gets its own copy, while pods INSIDE each service load-balance cleanly!";
+        } else if (pat === "compete") {
+          notes = "Classic Pub/Sub CANNOT load-balance across competing workers (every subscriber gets duplicates!). Streams Consumer Groups solve this natively and track in-flight tasks in the PEL.";
+        } else {
+          notes = "Even for fan-out, because message loss is unacceptable, use Streams with a distinct Consumer Group per subscriber service and replay from last ACKed ID on reconnect.";
+        }
+        if (cluster === "yes") {
+          notes += " On Redis Cluster, each Stream key maps to 1 hash slot (no cluster-wide broadcast storms). Partition ultra-high throughput across multiple stream keys if needed.";
+        }
+      } else {
+        if (cluster === "yes") {
+          rec = "SHARDED PUB/SUB (Redis 7+ SPUBLISH / SSUBSCRIBE)";
+          cmds = [
+            "Subscribe: SSUBSCRIBE chat:room:{42}",
+            "Publish  : SPUBLISH chat:room:{42} '{\"typing\":\"ada\"}'"
+          ].join("\n");
+          notes = "Classic PUBLISH broadcasts every message to EVERY shard in a Redis Cluster (killing scalability). Sharded Pub/Sub routes messages only to the single shard owning the channel's hash slot!";
+        } else {
+          rec = "CLASSIC REDIS PUB/SUB (PUBLISH / SUBSCRIBE)";
+          cmds = [
+            "Subscribe: SUBSCRIBE ws:broadcast:prices",
+            "Publish  : PUBLISH ws:broadcast:prices '{\"btc\":98500}'"
+          ].join("\n");
+          notes = "Zero memory retention overhead and sub-millisecond broadcast fan-out. Ideal for ephemeral UI notifications, typing indicators, or live ticker updates where missed ticks do not matter.";
+        }
+      }
+
+      var lines = [
+        "=== Redis Messaging Architecture Blueprint ===",
+        "Recommended Engine : " + rec,
+        "",
+        "Exact Commands:",
+        cmds,
+        "",
+        "Architectural Rationale:",
+        notes
+      ];
+      document.getElementById("msgLabOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runMsgLab").addEventListener("click", evaluateMessaging);
+    document.getElementById("msgLoss").addEventListener("change", evaluateMessaging);
+    document.getElementById("msgPattern").addEventListener("change", evaluateMessaging);
+    document.getElementById("msgCluster").addEventListener("change", evaluateMessaging);
+    evaluateMessaging();
+  </script>
+</body>
+</html>

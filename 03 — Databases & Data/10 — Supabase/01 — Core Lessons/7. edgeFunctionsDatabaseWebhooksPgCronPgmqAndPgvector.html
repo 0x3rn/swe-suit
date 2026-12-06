@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Edge Functions, Database Webhooks (pg_net), pg_cron, pgmq &amp; pgvector</title>
+  <link rel="stylesheet" href="supabase-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 10 — Supabase Hub</span>
+      <span class="topbar-badge">Lesson 07 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="6.%20supabaseStorageBucketsRlsPoliciesSignedUrlsAndTusUploads.html">← Lesson 06</a>
+      <a href="../index.html">Hub</a>
+      <a href="8.%20localCliMigrationsBranchingSupavisorAndProductionHardening.html">Next: CLI, Supavisor &amp; Hardening →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-supabase-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Serverless Compute, Queues, Schedules &amp; AI Embeddings</span>
+      <h1>Edge Functions, Database Webhooks (<code>pg_net</code>), <code>pg_cron</code>, <code>pgmq</code> &amp; <code>pgvector</code></h1>
+      <p>
+        Supabase turns PostgreSQL into a full application backend: run globally distributed <strong>Deno Edge Functions</strong>
+        for Stripe webhooks and secret API calls, fire non-blocking <strong>Database Webhooks (<code>pg_net</code>)</strong>,
+        schedule SQL jobs with <strong><code>pg_cron</code></strong>, process durable retries with <strong><code>pgmq</code></strong>
+        queues, and ship sub-10ms AI semantic search with <strong><code>pgvector</code> HNSW</strong> indexes.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Picking the Right Server-Side Primitive</h2>
+      <div class="analogy">
+        <strong>Backend Primitives:</strong> Use Deno Edge Functions for external APIs and webhook secrets, <code>pg_net</code> webhooks for async post-commit callbacks, <code>pg_cron</code> for scheduled SQL maintenance, <code>pgmq</code> for transactional Postgres queues, and <code>pgvector</code> for semantic similarity search alongside relational filters.
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>Primitive</th><th>Runs Where</th><th>Transactional?</th><th>Primary Production Use Case</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Edge Functions</strong></td>
+            <td>Deno V8 Isolates (Edge)</td>
+            <td>No (HTTP runtime)</td>
+            <td>Stripe/GitHub webhooks, LLM API calls, sending emails, custom OAuth/billing logic.</td>
+          </tr>
+          <tr>
+            <td><strong>Database Webhooks (<code>pg_net</code>)</strong></td>
+            <td>Async Postgres worker</td>
+            <td>Enqueued in TX, HTTP runs after commit</td>
+            <td>Notify Slack/Edge Function asynchronously when a row is inserted/updated without blocking DB commits.</td>
+          </tr>
+          <tr>
+            <td><strong><code>pg_cron</code></strong></td>
+            <td>Postgres background worker</td>
+            <td>Yes (SQL statements)</td>
+            <td>Nightly partition pruning, expired token cleanup, refreshing materialized views, triggering Edge Functions.</td>
+          </tr>
+          <tr>
+            <td><strong><code>pgmq</code> (Supabase Queues)</strong></td>
+            <td>Postgres tables + SQL API</td>
+            <td><strong>Yes! (ACID outbox!)</strong></td>
+            <td>Durable retryable background jobs (PDF generation, webhook delivery, email bursts) with visibility timeouts.</td>
+          </tr>
+          <tr>
+            <td><strong><code>pgvector</code> (HNSW)</strong></td>
+            <td>Postgres index + RPC</td>
+            <td>Yes (MVCC + RLS aware!)</td>
+            <td>RAG semantic search, recommendations, hybrid Full-Text + Vector search inside one Postgres query.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Deno Edge Functions: JWT Verification vs Third-Party Webhooks</h2>
+      <p>
+        By default, Supabase Edge Functions verify a valid Supabase JWT before your code runs. For <strong>browser-initiated calls</strong>,
+        pass the caller's <code>Authorization</code> header into the Supabase client so RLS is enforced! For <strong>third-party webhooks</strong>
+        (like Stripe, which cannot carry a Supabase JWT), deploy with <code>--no-verify-jwt</code> (or <code>verify_jwt = false</code> in <code>config.toml</code>)
+        and ALWAYS verify the provider's cryptographic HMAC signature first!
+      </p>
+      <pre><code>// supabase/functions/stripe-webhook/index.ts (deployed with verify_jwt = false)
+import Stripe from "npm:stripe@17";
+import { createClient } from "npm:@supabase/supabase-js@2";
+
+const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY")!);
+const webhookSecret = Deno.env.get("STRIPE_WEBHOOK_SECRET")!;
+const supabaseAdmin = createClient(
+  Deno.env.get("SUPABASE_URL")!,
+  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
+);
+
+Deno.serve(async (req) =&gt; {
+  const sig = req.headers.get("stripe-signature");
+  if (!sig) return new Response("Missing signature", { status: 400 });
+
+  const rawBody = await req.text();
+  let event: Stripe.Event;
+  try {
+    event = await stripe.webhooks.constructEventAsync(rawBody, sig, webhookSecret);
+  } catch {
+    return new Response("Invalid signature", { status: 400 });
+  }
+
+  // Idempotent event handling: store processed stripe_event_id with UNIQUE constraint!
+  if (event.type === "checkout.session.completed") {
+    const session = event.data.object as Stripe.Checkout.Session;
+    await supabaseAdmin.rpc("fulfill_checkout_idempotent", {
+      p_event_id: event.id,
+      p_order_id: session.metadata?.order_id
+    });
+  }
+  return new Response(JSON.stringify({ received: true }), {
+    headers: { "Content-Type": "application/json" }
+  });
+});</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. <code>pg_cron</code>, <code>pg_net</code> &amp; <code>pgmq</code> Durable Postgres Queues</h2>
+      <div class="grid-2">
+        <div>
+          <h3><code>pg_cron</code> + Vault + <code>pg_net</code></h3>
+          <pre><code>-- Schedule nightly cleanup of expired sessions at 03:00 UTC
+SELECT cron.schedule(
+  'cleanup-expired-invites',
+  '0 3 * * *',
+  $$DELETE FROM public.org_invites WHERE expires_at &lt; now() - interval '7 days';$$
+);
+
+-- Invoke an Edge Function every 5 mins reading secret from Supabase Vault!
+SELECT cron.schedule(
+  'process-email-queue',
+  '*/5 * * * *',
+  $$
+  SELECT net.http_post(
+    url := (SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name = 'edge_worker_url'),
+    headers := jsonb_build_object(
+      'Content-Type', 'application/json',
+      'Authorization', 'Bearer ' || (SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name = 'worker_secret')
+    ),
+    body := '{"batchSize": 25}'::jsonb
+  );
+  $$
+);</code></pre>
+        </div>
+        <div>
+          <h3><code>pgmq</code> Transactional Message Queue</h3>
+          <pre><code>-- Create a durable queue inside Postgres
+SELECT pgmq.create('invoice_emails');
+
+-- Atomic outbox! Enqueue INSIDE the same transaction as order insert:
+-- If order rolls back, the queued message rolls back too!
+SELECT pgmq.send(
+  queue_name =&gt; 'invoice_emails',
+  msg        =&gt; jsonb_build_object('order_id', 'ord_991', 'attempt', 1),
+  delay      =&gt; 0
+);
+
+-- Worker reads up to 10 messages with 60s visibility timeout (vt)
+-- If worker crashes, message automatically reappears after 60s!
+SELECT * FROM pgmq.read('invoice_emails', 60, 10);
+
+-- After successful send, archive for audit trail (or pgmq.delete)
+SELECT pgmq.archive('invoice_emails', 42);</code></pre>
+        </div>
+      </div>
+
+      <div class="warn-box">
+        <strong>Why <code>pgmq</code> Beats Raw Database Webhooks for Mission-Critical Delivery:</strong>
+        <code>pg_net</code> Database Webhooks are fire-and-forget async HTTP calls — if the target server is down for 10 minutes, the webhook is not automatically retried with backoff! For critical workflows (billing emails, ERP syncs), enqueue into <code>pgmq</code> inside the transaction and process with a scheduled Edge Function / worker that archives on HTTP 200 and moves poisoned messages (<code>read_ct &gt;= 5</code>) to a dead-letter queue.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. <code>pgvector</code> HNSW Semantic Search RPC (<code>match_documents</code>)</h2>
+      <p>
+        Supabase ships <code>pgvector</code> out of the box so your AI embeddings live right next to your relational metadata and
+        Row Level Security policies — eliminating dual-database sync bugs! Prefer <strong>HNSW</strong> indexes over older IVFFlat
+        indexes because HNSW requires zero training step on empty tables and maintains high recall as rows grow:
+      </p>
+      <pre><code>CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions;
+
+CREATE TABLE public.doc_chunks (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  org_id uuid NOT NULL,
+  content text NOT NULL,
+  embedding extensions.vector(1536) NOT NULL -- e.g., text-embedding-3-small
+);
+
+ALTER TABLE public.doc_chunks ENABLE ROW LEVEL SECURITY;
+
+-- HNSW index for fast cosine distance (&lt;=&gt;) nearest-neighbor search
+CREATE INDEX idx_doc_chunks_embedding_hnsw
+  ON public.doc_chunks
+  USING hnsw (embedding extensions.vector_cosine_ops)
+  WITH (m = 16, ef_construction = 64);
+
+-- SECURITY INVOKER ensures caller's RLS policies filter doc_chunks automatically!
+CREATE OR REPLACE FUNCTION public.match_documents(
+  query_embedding extensions.vector(1536),
+  match_threshold float DEFAULT 0.72,
+  match_count int DEFAULT 8
+)
+RETURNS TABLE (id bigint, content text, similarity float)
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = public, extensions
+AS $$
+  SELECT
+    dc.id,
+    dc.content,
+    1 - (dc.embedding &lt;=&gt; query_embedding) AS similarity
+  FROM public.doc_chunks dc
+  WHERE 1 - (dc.embedding &lt;=&gt; query_embedding) &gt; match_threshold
+  ORDER BY dc.embedding &lt;=&gt; query_embedding ASC
+  LIMIT match_count;
+$$;</code></pre>
+
+      <div class="success-box">
+        <strong>Production Tip — Ordering Operator Must Match Index Operator:</strong>
+        Always sort by <code>ORDER BY dc.embedding &lt;=&gt; query_embedding ASC</code> (distance ascending) rather than <code>ORDER BY similarity DESC</code> so PostgreSQL's planner uses the HNSW <code>vector_cosine_ops</code> index! And for multi-tenant RAG where one org has a small slice of rows, consider <code>pgvector</code> 0.8+ <code>hnsw.iterative_scan = relaxed_order</code> so selective RLS filters never under-return results!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Supabase Backend Extension &amp; Compute Selector</h3>
+        <span class="lab-tag">Backend Architecture Advisor</span>
+      </div>
+      <p>Choose your backend requirement to get the ideal Supabase primitive, failure-handling rule, and starter snippet.</p>
+      <div class="controls">
+        <label>Backend Requirement
+          <select id="extNeed">
+            <option value="stripe" selected>Process Stripe payment webhooks with secret key</option>
+            <option value="cron">Purge expired sessions &amp; refresh stats nightly at 02:00 UTC</option>
+            <option value="queue">Send 5,000 transactional emails with crash-safe retries</option>
+            <option value="webhook">Best-effort Slack ping whenever a high-value lead signs up</option>
+            <option value="rag">AI semantic search over private org knowledge base</option>
+          </select>
+        </label>
+        <button class="btn" id="runExtSel" type="button">Recommend Architecture</button>
+      </div>
+      <div class="output-box" id="extOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20supabaseStorageBucketsRlsPoliciesSignedUrlsAndTusUploads.html">← Lesson 06: Supabase Storage</a>
+      <a href="8.%20localCliMigrationsBranchingSupavisorAndProductionHardening.html">Lesson 08: CLI, Migrations, Supavisor &amp; Hardening →</a>
+    </footer>
+  </main>
+
+  <script>
+    function renderExtSel() {
+      var need = document.getElementById("extNeed").value;
+      var data = {
+        stripe: {
+          pick: "Supabase Edge Function (Deno) with verify_jwt = false + Stripe HMAC Verification",
+          why: "Third-party Stripe servers do not possess a Supabase user JWT. Verify Stripe-Signature with constructEventAsync(), then update Postgres idempotently via RPC.",
+          guardrail: "Store processed stripe event IDs in a UNIQUE table so duplicate Stripe retries never double-credit a customer!",
+          code: "supabase secrets set STRIPE_SECRET_KEY=sk_live_... STRIPE_WEBHOOK_SECRET=whsec_...\nsupabase functions deploy stripe-webhook --no-verify-jwt"
+        },
+        cron: {
+          pick: "pg_cron Scheduled SQL Job",
+          why: "Runs natively inside Postgres with zero external cron infra, zero cold starts, and full SQL transactional safety.",
+          guardrail: "Always delete in bounded batches (e.g., LIMIT 5000) on huge tables to avoid long table locks and WAL spikes.",
+          code: "SELECT cron.schedule('nightly-purge', '0 2 * * *', $$DELETE FROM public.sessions WHERE expires_at < now();$$);"
+        },
+        queue: {
+          pick: "pgmq (Supabase Queues) + pg_cron / Edge Function Worker",
+          why: "Enqueues atomically inside your business SQL transaction (transactional outbox!) and uses visibility timeouts so crashed workers automatically retry.",
+          guardrail: "Check read_ct >= 5 and route repeatedly failing messages to a Dead Letter Queue (DLQ) instead of infinite loops.",
+          code: "SELECT pgmq.send('email_jobs', jsonb_build_object('user_id', u.id, 'template', 'welcome'));\n-- Worker: SELECT * FROM pgmq.read('email_jobs', 60, 20);"
+        },
+        webhook: {
+          pick: "Database Webhook (pg_net async HTTP trigger)",
+          why: "Non-blocking background HTTP POST fired after commit — keeps user signup latency fast without waiting on Slack's API.",
+          guardrail: "Never rely on pg_net alone for money/billing workflows because transient target outages are not auto-retried; upgrade to pgmq if guaranteed delivery is required.",
+          code: "-- Trigger calls net.http_post(url := ..., body := to_jsonb(NEW)) asynchronously after commit."
+        },
+        rag: {
+          pick: "pgvector + HNSW Index + SECURITY INVOKER match_documents() RPC",
+          why: "Keeps embeddings, tenant org_id, and RLS in ONE database — zero sync drift between Postgres and an external vector store!",
+          guardrail: "Order by (embedding <=> query_embedding) ASC so Postgres uses the HNSW index, and consider iterative_scan for narrow tenant RLS filters.",
+          code: "CREATE INDEX ON public.doc_chunks USING hnsw (embedding extensions.vector_cosine_ops);\nconst { data } = await supabase.rpc('match_documents', { query_embedding: vec, match_count: 8 });"
+        }
+      }[need];
+
+      document.getElementById("extOut").textContent =
+        "Recommended Primitive : " + data.pick + "\n" +
+        "Why It Fits           : " + data.why + "\n" +
+        "Production Guardrail  : " + data.guardrail + "\n\n" +
+        "Starter Pattern:\n" + data.code;
+    }
+
+    document.getElementById("runExtSel").addEventListener("click", renderExtSel);
+    document.getElementById("extNeed").addEventListener("change", renderExtSel);
+    renderExtSel();
+  </script>
+</body>
+</html>

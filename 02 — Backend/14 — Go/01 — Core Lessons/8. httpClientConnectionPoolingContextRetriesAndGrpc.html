@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Resilient http.Client, Body-Drain Rule, SSRF DialContext, Routers &amp; Go gRPC</title>
+  <link rel="stylesheet" href="go-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 14 — Modern Go Hub</span>
+      <span class="topbar-badge">Lesson 08 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="7.%20netHttpServeMuxMiddlewareTimeoutsJsonV2AndGracefulShutdown.html">← Lesson 07</a>
+      <a href="../index.html">Hub</a>
+      <a href="9.%20databasesDatabaseSqlPgxSqlcTransactionsAndPoolTuning.html">Next: pgxpool, sqlc &amp; Transactions →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Outbound HTTP Safety, Router Trade-Offs &amp; Go gRPC</span>
+      <h1><code>http.Client</code> Pooling, Body-Drain Rule, SSRF Guards &amp; Go gRPC</h1>
+      <p>
+        <code>http.Get(url)</code> in Go tutorials is a notorious production landmine: it uses
+        <code>http.DefaultClient</code> which has <strong>ZERO timeout</strong>! Learn how to build a pooled,
+        timeout-bounded, SSRF-proof <code>http.Client</code>, why you must drain+close <code>resp.Body</code>, and
+        when to reach for <code>chi</code> or Go gRPC.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. The 4 Production Rules of Go's <code>http.Client</code></h2>
+      <ol>
+        <li><strong>NEVER Use <code>http.DefaultClient</code> or <code>http.Get()</code>:</strong> Default timeout is infinite (0)! Always create a shared, reusable <code>*http.Client</code> with explicit <code>Timeout</code> and pass per-call <code>http.NewRequestWithContext(ctx, ...)</code>.</li>
+        <li><strong>Reuse ONE <code>http.Client</code> + Custom <code>http.Transport</code>:</strong> <code>http.Client</code> is 100% goroutine-safe and pools HTTP/1.1 keep-alive &amp; HTTP/2 connections. Tune <code>MaxIdleConnsPerHost</code> (default is a tiny <strong>2</strong> — raise to 32–100 for busy microservices!).</li>
+        <li><strong>ALWAYS Close AND Drain <code>resp.Body</code>:</strong> If you call <code>resp.Body.Close()</code> without reading remaining bytes, Go CANNOT reuse the underlying TCP/TLS connection and opens a fresh socket on the next call!
+          <pre><code>defer func() {
+    _, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64&lt;&lt;10))
+    _ = resp.Body.Close()
+}()</code></pre>
+        </li>
+        <li><strong>SSRF Defense for User-Supplied Webhook URLs:</strong> Set <code>CheckRedirect</code> to block unvalidated redirects AND hook <code>net.Dialer.Control</code> (checking the resolved <code>netip.Addr</code> right before connecting!) to reject loopback (<code>127.0.0.1</code>, <code>::1</code>), RFC 1918 private IPs, and cloud metadata (<code>169.254.169.254</code>) — defeating DNS rebinding!</li>
+      </ol>
+    </section>
+
+    <section class="card">
+      <h2>2. Standard <code>net/http</code> vs <code>chi</code> / <code>echo</code> / <code>gin</code> vs Go gRPC</h2>
+      <table>
+        <thead>
+          <tr><th>Choice</th><th>Strengths</th><th>When to Pick</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Stdlib <code>net/http</code> (Go 1.22+)</strong></td><td>Zero dependencies, method + <code>{id}</code> routing, idiomatic <code>http.Handler</code> middleware, guaranteed Go 1 compatibility.</td><td><strong>Default for most Go REST APIs!</strong></td></tr>
+          <tr><td><strong><code>go-chi/chi</code></strong></td><td>Tiny, 100% stdlib <code>http.Handler</code> compatible, clean route groups &amp; middleware stacks.</td><td>Larger REST APIs wanting ergonomic route groups while staying pure <code>net/http</code>.</td></tr>
+          <tr><td><strong><code>google.golang.org/grpc</code> / <code>ConnectRPC</code></strong></td><td>Binary Protobuf over HTTP/2, streaming, deadlines via <code>context</code>, codegen clients (ConnectRPC also speaks browser JSON!).</td><td>High-QPS internal polyglot microservices (Go ↔ Java/C#/Python).</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Go <code>http.Client</code> Connection Pool &amp; SSRF Auditor</h3>
+        <span class="lab-tag">Outbound Safety</span>
+      </div>
+      <div class="controls">
+        <label>Client Implementation
+          <select id="hcCase">
+            <option value="default_get">resp, err := http.Get(userWebhookURL)</option>
+            <option value="no_drain">Shared client + defer resp.Body.Close() (skips reading error body) + MaxIdleConnsPerHost=2</option>
+            <option value="hardened" selected>Shared client + MaxIdleConnsPerHost=64 + NewRequestWithContext + drain+close + Dialer.Control SSRF guard</option>
+          </select>
+        </label>
+        <button class="btn" id="runHcLab" type="button">Audit Outbound Client</button>
+      </div>
+      <div class="output-box" id="hcOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20netHttpServeMuxMiddlewareTimeoutsJsonV2AndGracefulShutdown.html">← Lesson 07: net/http &amp; json/v2</a>
+      <a href="9.%20databasesDatabaseSqlPgxSqlcTransactionsAndPoolTuning.html">Lesson 09: database/sql, pgxpool, sqlc &amp; Transactions →</a>
+    </footer>
+  </main>
+
+  <script>
+    const hcMap = {
+      default_get: "3 CRITICAL BUGS:\n1) Zero timeout (hangs forever on slow upstream!)\n2) Follows arbitrary redirects + allows private/169.254.169.254 IPs (full SSRF!)\n3) Ignores caller ctx cancellation.",
+      no_drain: "2 PERFORMANCE BUGS:\n1) Default MaxIdleConnsPerHost is only 2 -> high concurrency churns fresh TLS handshakes continuously!\n2) Closing unread resp.Body forces Go to tear down the TCP connection instead of returning it to the keep-alive pool.",
+      hardened: "GOLD STANDARD! Bounded timeouts + context propagation + high keep-alive pool reuse + body drain/close + kernel-level Dialer.Control IP check stopping DNS-rebinding SSRF!"
+    };
+    function renderHc() {
+      document.getElementById("hcOut").textContent = hcMap[document.getElementById("hcCase").value];
+    }
+    document.getElementById("runHcLab").addEventListener("click", renderHc);
+    document.getElementById("hcCase").addEventListener("change", renderHc);
+    renderHc();
+  </script>
+</body>
+</html>

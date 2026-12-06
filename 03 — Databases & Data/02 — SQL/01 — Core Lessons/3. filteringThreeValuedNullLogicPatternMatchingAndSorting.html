@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — 3-Valued NULL Logic, Pattern Matching &amp; Keyset Pagination</title>
+  <link rel="stylesheet" href="sql-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 02 — SQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 03 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="2.%20ddlConstraintsGeneratedColumnsAndDataTypes.html">← Lesson 02</a>
+      <a href="4.%20joinsMasteryInnerLeftFullCrossSelfAntiSemiAndLateral.html">Next: Joins Mastery →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-sql-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 03 · Filtering, Null Safety &amp; Scalable Pagination</span>
+      <h1>Three-Valued <code>NULL</code> Logic, Pattern Matching &amp; Deterministic Sorting</h1>
+      <p>
+        More silent production SQL bugs come from <code>NULL</code> than from almost any other feature. In SQL,
+        <code>NULL</code> is not zero and not an empty string — it means <strong>unknown or missing</strong>.
+        Master three-valued logic (<code>TRUE</code>, <code>FALSE</code>, <code>UNKNOWN</code>), safe operators
+        (<code>IS NULL</code>, <code>IS DISTINCT FROM</code>, <code>COALESCE</code>, <code>NULLIF</code>),
+        <code>LIKE</code>/<code>ILIKE</code>, deterministic tie-breakers, and fast Keyset (Cursor) pagination.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Three-Valued Logic and NULL Propagation</h2>
+      <div class="analogy">
+        <strong>Three-Valued Logic:</strong> In SQL, <code>NULL</code> represents an unknown or missing value rather than an empty value. Comparisons involving <code>NULL</code> evaluate to <code>UNKNOWN</code>, and <code>WHERE</code> clauses retain rows only when the predicate evaluates strictly to <code>TRUE</code>.
+      </div>
+      <table>
+        <thead>
+          <tr><th>Expression</th><th>SQL Result</th><th>Why</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>NULL = NULL</code></td><td><code>UNKNOWN</code></td><td>Two unknown values cannot be proven equal. Use <code>IS NULL</code>.</td></tr>
+          <tr><td><code>NULL &lt;&gt; 5</code></td><td><code>UNKNOWN</code></td><td>Still unknown! A <code>WHERE col &lt;&gt; 5</code> silently drops every <code>NULL</code> row.</td></tr>
+          <tr><td><code>NULL IS NOT DISTINCT FROM NULL</code></td><td><code>TRUE</code></td><td>NULL-safe equality (SQL standard; MySQL also has <code>&lt;=&gt;</code>).</td></tr>
+          <tr><td><code>TRUE OR UNKNOWN</code></td><td><code>TRUE</code></td><td>Already true regardless of what is inside the sealed envelope.</td></tr>
+          <tr><td><code>FALSE AND UNKNOWN</code></td><td><code>FALSE</code></td><td>Already false regardless of what is inside the sealed envelope.</td></tr>
+          <tr><td><code>TRUE AND UNKNOWN</code> / <code>NOT UNKNOWN</code></td><td><code>UNKNOWN</code></td><td>Unknown propagates until short-circuited!</td></tr>
+        </tbody>
+      </table>
+
+      <div class="danger-box">
+        <strong>The Infamous <code>NOT IN (subquery with NULL)</code> Silent Failure</strong>
+        <code>x NOT IN (1, 2, NULL)</code> expands mathematically to:
+        <code>x &lt;&gt; 1 AND x &lt;&gt; 2 AND x &lt;&gt; NULL</code>.
+        Because <code>x &lt;&gt; NULL</code> is <code>UNKNOWN</code>, the entire <code>AND</code> chain becomes
+        <code>UNKNOWN</code> (or <code>FALSE</code>) for <strong>every single row</strong> — returning
+        <strong>ZERO ROWS</strong> without raising an error! Always use <code>NOT EXISTS</code> (or filter
+        <code>WHERE col IS NOT NULL</code> inside the subquery).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Null-Safe Functions, <code>CASE</code> &amp; Pattern Matching</h2>
+<pre><code>-- COALESCE returns the first non-NULL value (standard SQL)
+SELECT
+  id,
+  COALESCE(nickname, first_name, 'Guest') AS display_name,
+  -- NULLIF turns 0 into NULL to prevent "division by zero" crashes!
+  ROUND(revenue / NULLIF(orders_count, 0), 2) AS avg_order_value,
+  -- Searched CASE (evaluated top-to-bottom; first match wins)
+  CASE
+    WHEN churn_score &gt;= 0.80 THEN 'high_risk'
+    WHEN churn_score &gt;= 0.40 THEN 'watch'
+    WHEN churn_score IS NULL THEN 'unscored'
+    ELSE 'healthy'
+  END AS risk_band
+FROM accounts
+WHERE deleted_at IS NULL
+  -- NULL-safe inequality: keeps rows where country is NULL OR != 'US'
+  AND country IS DISTINCT FROM 'US';
+
+-- Pattern matching: % = 0+ chars, _ = exactly 1 char
+-- PostgreSQL ILIKE is case-insensitive; escape literal % or _ with ESCAPE '\'
+SELECT sku, title
+FROM products
+WHERE title ILIKE 'sql%'                -- Prefix match (can use index with pattern ops)
+  AND sku LIKE 'PRO\_%' ESCAPE '\';     -- Matches literal underscore: PRO_100, not PROX100</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Deterministic Sorting (<code>NULLS FIRST/LAST</code>) &amp; Keyset vs <code>OFFSET</code> Pagination</h2>
+      <p>
+        Without an <code>ORDER BY</code> clause, a relational table has <strong>no guaranteed row order</strong>
+        (even if rows appear ordered in development). Worse, if you sort by a non-unique column like
+        <code>created_at</code>, tied rows can jump between pages! Always append a unique tie-breaker such as
+        <code>id</code>.
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4><code>OFFSET</code> Pagination (O(offset + limit))</h4>
+          <p><code>OFFSET 100000 LIMIT 20</code> forces the database to read and discard 100,000 rows every request. Also suffers from skipped/duplicated rows when new rows are inserted mid-scroll.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Keyset / Cursor Pagination (O(limit))</h4>
+          <p>Seeks straight to the last seen <code>(created_at, id)</code> via a composite B-Tree index! Stays under 2 ms even on page 50,000 and never duplicates items during live inserts.</p>
+        </div>
+      </div>
+<pre><code>-- Explicit NULL placement (Postgres puts NULLs LAST on ASC by default; MySQL puts NULLs FIRST!)
+SELECT id, name, priority
+FROM tasks
+ORDER BY priority ASC NULLS LAST, id ASC;
+
+-- SLOW at deep pages: OFFSET must scan &amp; throw away 50,000 rows
+SELECT id, created_at, title
+FROM events
+ORDER BY created_at DESC, id DESC
+LIMIT 20 OFFSET 50000;
+
+-- FAST Keyset (Cursor) Pagination using tuple comparison + index on (created_at DESC, id DESC)
+SELECT id, created_at, title
+FROM events
+WHERE (created_at, id) &lt; (:last_created_at, :last_id)
+ORDER BY created_at DESC, id DESC
+FETCH FIRST 20 ROWS ONLY;</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: 3-Valued NULL Truth Table &amp; Predicate Explorer</h3>
+        <span class="lab-tag">3VL Simulator</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Choose values for <code>A</code> and <code>B</code> (including <code>NULL</code>) and test equality,
+        <code>IS DISTINCT FROM</code>, logical combinators, and the <code>NOT IN</code> trap.
+      </p>
+      <div class="controls">
+        <label>Left Value (A)
+          <select id="valA">
+            <option value="10">10</option>
+            <option value="20">20</option>
+            <option value="NULL" selected>NULL</option>
+          </select>
+        </label>
+        <label>Operator / Test
+          <select id="op3vl">
+            <option value="eq">A = B</option>
+            <option value="neq">A &lt;&gt; B</option>
+            <option value="is_distinct">A IS DISTINCT FROM B</option>
+            <option value="is_not_distinct">A IS NOT DISTINCT FROM B</option>
+            <option value="not_in_null">A NOT IN (20, NULL)</option>
+            <option value="coalesce">COALESCE(A, B, 0)</option>
+            <option value="nullif">100 / NULLIF(B, 0)</option>
+          </select>
+        </label>
+        <label>Right Value (B)
+          <select id="valB">
+            <option value="10">10</option>
+            <option value="20">20</option>
+            <option value="0">0</option>
+            <option value="NULL" selected>NULL</option>
+          </select>
+        </label>
+        <button class="btn" id="run3vl" type="button">Evaluate SQL Expression</button>
+      </div>
+      <div class="output-box" id="out3vl"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="2.%20ddlConstraintsGeneratedColumnsAndDataTypes.html">← Lesson 02: DDL, Constraints &amp; Data Types</a>
+      <a href="4.%20joinsMasteryInnerLeftFullCrossSelfAntiSemiAndLateral.html">Lesson 04: Joins Mastery →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      function parseVal(s) {
+        return s === "NULL" ? null : Number(s);
+      }
+
+      function evaluate3vl() {
+        var rawA = document.getElementById("valA").value;
+        var rawB = document.getElementById("valB").value;
+        var op = document.getElementById("op3vl").value;
+        var a = parseVal(rawA);
+        var b = parseVal(rawB);
+        var expr = "";
+        var result = "";
+        var whereKept = "N/A (scalar value)";
+        var explain = "";
+
+        if (op === "eq") {
+          expr = rawA + " = " + rawB;
+          if (a === null || b === null) {
+            result = "UNKNOWN (NULL)";
+            whereKept = "DROPPED by WHERE (only TRUE passes)";
+            explain = "Any standard = comparison with NULL yields UNKNOWN, even NULL = NULL.";
+          } else {
+            result = a === b ? "TRUE" : "FALSE";
+            whereKept = a === b ? "KEPT by WHERE" : "DROPPED by WHERE";
+            explain = "Both operands are non-NULL, so standard 2-valued comparison applies.";
+          }
+        } else if (op === "neq") {
+          expr = rawA + " <> " + rawB;
+          if (a === null || b === null) {
+            result = "UNKNOWN (NULL)";
+            whereKept = "DROPPED by WHERE! (Classic bug when filtering status <> 'archived' on nullable columns)";
+            explain = "NULL <> value is UNKNOWN. Rows with NULL silently disappear unless you add OR col IS NULL or use IS DISTINCT FROM.";
+          } else {
+            result = a !== b ? "TRUE" : "FALSE";
+            whereKept = a !== b ? "KEPT by WHERE" : "DROPPED by WHERE";
+            explain = "Both operands are non-NULL.";
+          }
+        } else if (op === "is_distinct") {
+          expr = rawA + " IS DISTINCT FROM " + rawB;
+          var diff = a !== b;
+          result = diff ? "TRUE" : "FALSE";
+          whereKept = diff ? "KEPT by WHERE" : "DROPPED by WHERE";
+          explain = "IS DISTINCT FROM NEVER returns UNKNOWN! NULL and NULL are NOT distinct (FALSE); NULL and 10 ARE distinct (TRUE).";
+        } else if (op === "is_not_distinct") {
+          expr = rawA + " IS NOT DISTINCT FROM " + rawB;
+          var same = a === b;
+          result = same ? "TRUE" : "FALSE";
+          whereKept = same ? "KEPT by WHERE" : "DROPPED by WHERE";
+          explain = "NULL-safe equality: treats NULL as equal to NULL and always returns TRUE or FALSE.";
+        } else if (op === "not_in_null") {
+          expr = rawA + " NOT IN (20, NULL)  ==>  " + rawA + " <> 20 AND " + rawA + " <> NULL";
+          if (a === 20) {
+            result = "FALSE (FALSE AND UNKNOWN = FALSE)";
+            whereKept = "DROPPED by WHERE";
+          } else {
+            result = "UNKNOWN (TRUE/UNKNOWN AND UNKNOWN = UNKNOWN)";
+            whereKept = "DROPPED by WHERE — 0 ROWS RETURNED FOR ENTIRE TABLE!";
+          }
+          explain = "Whenever the right-hand list/subquery contains even ONE NULL, NOT IN can NEVER evaluate to TRUE. Use NOT EXISTS instead!";
+        } else if (op === "coalesce") {
+          expr = "COALESCE(" + rawA + ", " + rawB + ", 0)";
+          var c = a !== null ? a : (b !== null ? b : 0);
+          result = String(c);
+          explain = "Returns the first non-NULL argument from left to right, falling back to 0.";
+        } else if (op === "nullif") {
+          expr = "100 / NULLIF(" + rawB + ", 0)";
+          if (b === null || b === 0) {
+            result = "NULL (safe! Division by zero prevented)";
+            explain = "NULLIF(0, 0) returns NULL, and 100 / NULL evaluates cleanly to NULL instead of crashing with ERROR: division by zero.";
+          } else {
+            result = (100 / b).toFixed(2);
+            explain = "Since B is neither 0 nor NULL, NULLIF returns B and division succeeds normally.";
+          }
+        }
+
+        document.getElementById("out3vl").textContent =
+          "SQL Expression : " + expr + "\n" +
+          "Result         : " + result + "\n" +
+          "WHERE Behavior : " + whereKept + "\n" +
+          "Explanation    : " + explain + "\n\n" +
+          "3VL Quick Reference:\n" +
+          "  TRUE  AND UNKNOWN = UNKNOWN  |  FALSE AND UNKNOWN = FALSE\n" +
+          "  TRUE  OR  UNKNOWN = TRUE     |  FALSE OR  UNKNOWN = UNKNOWN\n" +
+          "  NOT UNKNOWN       = UNKNOWN  |  WHERE keeps ONLY TRUE";
+      }
+
+      document.getElementById("run3vl").addEventListener("click", evaluate3vl);
+      document.getElementById("valA").addEventListener("change", evaluate3vl);
+      document.getElementById("valB").addEventListener("change", evaluate3vl);
+      document.getElementById("op3vl").addEventListener("change", evaluate3vl);
+      evaluate3vl();
+    })();
+  </script>
+</body>
+</html>

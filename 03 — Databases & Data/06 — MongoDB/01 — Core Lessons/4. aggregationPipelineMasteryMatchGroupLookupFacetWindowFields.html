@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — Aggregation Pipeline Mastery: $match, $group, $lookup, $facet &amp; $setWindowFields</title>
+  <link rel="stylesheet" href="mongodb-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 06 — MongoDB Mastery Hub</span>
+      <span class="topbar-badge">Lesson 04 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="3.%20crudAtomicOperatorsArrayFiltersAndJsonSchemaValidation.html">← Prev: Atomic CRUD &amp; Validation</a>
+      <a href="5.%20indexingStrategyEsrRuleCompoundMultikeyPartialTtlGeospatial.html">Next: Indexing &amp; ESR Rule →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-mongodb-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · Server-Side Data Transformation &amp; Analytics</span>
+      <h1>Aggregation Pipeline Mastery: <code>$match</code>, <code>$group</code>, <code>$lookup</code>, <code>$facet</code> &amp; <code>$setWindowFields</code></h1>
+      <p>
+        MongoDB's Aggregation Framework transforms, joins, ranks, and summarizes millions of documents directly inside
+        the C++ storage/query engine — avoiding shipping raw collections over the network to your Node.js or Python
+        server. Master stage-order optimization, correlated <code>$lookup</code> joins, multi-faceted search with
+        <code>$facet</code>, SQL-style window analytics via <code>$setWindowFields</code>, and materialized rollups
+        with <code>$merge</code>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Stage Order Optimization</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        An aggregation pipeline works just like Unix pipes (<code>cat | grep | sort | uniq -c</code>): documents enter
+        stage 1, get filtered or reshaped, and flow into stage 2. Putting <code>$match</code> at the <strong>very
+        beginning</strong> is like throwing away 98% of rejected parts at the loading dock using an index — whereas
+        putting <code>$match</code> <em>after</em> <code>$unwind</code> or <code>$group</code> forces the factory to
+        haul every single part through the entire building first!
+      </div>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>1. Filter Early (<code>$match</code>)</h4>
+          <p>Only <code>$match</code> and <code>$sort</code> placed at the <strong>front</strong> of a pipeline can use B-Tree collection indexes.</p>
+        </div>
+        <div class="mini-card">
+          <h4>2. Shrink Early (<code>$project</code>)</h4>
+          <p>Drop massive unused arrays or text blobs before <code>$group</code>, <code>$sort</code>, or <code>$lookup</code> to cut RAM usage.</p>
+        </div>
+        <div class="mini-card">
+          <h4>3. Coalesce <code>$sort</code> + <code>$limit</code></h4>
+          <p>MongoDB's optimizer automatically fuses adjacent <code>$sort</code> + <code>$limit: 10</code> into a tiny top-10 in-memory heap!</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Core Analytical Stages: <code>$unwind</code>, <code>$group</code>, Correlated <code>$lookup</code> &amp; <code>$facet</code></h2>
+      <h3>A. Revenue Breakdown with <code>$match</code> → <code>$unwind</code> → <code>$group</code></h3>
+      <pre><code>db.orders.aggregate([
+  // Stage 1: Uses compound index { status: 1, placedAt: 1 }!
+  { $match: { status: "paid", placedAt: { $gte: ISODate("2026-01-01T00:00:00Z") } } },
+  // Stage 2: Explode embedded line items (preserveNullAndEmptyArrays keeps orders with 0 items if needed)
+  { $unwind: { path: "$items", preserveNullAndEmptyArrays: false } },
+  // Stage 3: Aggregate per SKU
+  {
+    $group: {
+      _id: "$items.sku",
+      unitsSold: { $sum: "$items.qty" },
+      grossRevenue: { $sum: { $multiply: ["$items.qty", "$items.unitPrice"] } },
+      avgUnitPrice: { $avg: "$items.unitPrice" }
+    }
+  },
+  { $sort: { grossRevenue: -1 } },
+  { $limit: 10 }
+]);</code></pre>
+
+      <h3>B. Correlated Pipeline <code>$lookup</code> (Filtered, Indexed Left Outer Join)</h3>
+      <p>
+        Never join an entire foreign collection when you only need a subset! Pipeline <code>$lookup</code> lets you
+        filter, sort, and project the joined documents <em>inside</em> the sub-pipeline — and remember to ALWAYS index
+        the foreign join field!
+      </p>
+      <pre><code>db.customers.aggregate([
+  { $match: { tier: "enterprise" } },
+  {
+    $lookup: {
+      from: "orders",
+      let: { custId: "$_id" },
+      pipeline: [
+        // Requires index on orders: { customerId: 1, placedAt: -1 }!
+        { $match: { $expr: { $eq: ["$customerId", "$$custId"] }, status: "paid" } },
+        { $sort: { placedAt: -1 } },
+        { $limit: 3 },
+        { $project: { _id: 0, orderNo: 1, totalUsd: 1, placedAt: 1 } }
+      ],
+      as: "latestPaidOrders"
+    }
+  }
+]);</code></pre>
+
+      <h3>C. Multi-Faceted Search &amp; Pagination in One Pass with <code>$facet</code></h3>
+      <pre><code>db.products.aggregate([
+  { $match: { inStock: true, category: "laptops" } },
+  {
+    $facet: {
+      // Branch 1: Paginated page of results
+      pageItems: [{ $sort: { rating: -1 } }, { $skip: 0 }, { $limit: 12 }],
+      // Branch 2: Total matching count for UI pagination
+      totalCount: [{ $count: "count" }],
+      // Branch 3: Sidebar price histogram buckets
+      priceBuckets: [
+        { $bucket: { groupBy: "$price", boundaries: [0, 500, 1000, 2000, 10000], default: "10k+" } }
+      ]
+    }
+  }
+]);</code></pre>
+
+      <div class="warn-box">
+        <strong><code>$facet</code> 16 MiB Output Trap:</strong> Because <code>$facet</code> merges all sub-pipeline
+        results into a <em>single output document</em>, keep each branch compact (always paginate with <code>$limit</code>)
+        and remember that stages <em>inside</em> <code>$facet</code> cannot use collection indexes — put your indexed
+        <code>$match</code> <strong>before</strong> <code>$facet</code>!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Window Analytics (<code>$setWindowFields</code>), Materialized Views (<code>$merge</code> vs <code>$out</code>) &amp; <code>allowDiskUse</code></h2>
+      <p>
+        <code>$setWindowFields</code> brings full SQL window-function power (<code>RANK()</code>,
+        <code>DENSE_RANK()</code>, running totals, 7-day moving averages) to MongoDB without collapsing rows like
+        <code>$group</code> does:
+      </p>
+      <pre><code>// Compute per-region sales rank AND 3-day moving average revenue in one stage
+db.dailySales.aggregate([
+  {
+    $setWindowFields: {
+      partitionBy: "$region",
+      sortBy: { day: 1 },
+      output: {
+        regionRunningTotal: {
+          $sum: "$revenue",
+          window: { documents: ["unbounded", "current"] }
+        },
+        movingAvg3Day: {
+          $avg: "$revenue",
+          window: { documents: [-2, 0] }
+        },
+        revenueRank: { $denseRank: {} }
+      }
+    }
+  }
+]);</code></pre>
+
+      <table>
+        <thead>
+          <tr><th>Stage / Option</th><th>Behavior &amp; Guarantees</th><th>When to Use</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>$merge</code></td>
+            <td>Incrementally inserts, updates (<code>whenMatched: "merge"</code>), or keeps existing documents in a target collection (even sharded!).</td>
+            <td><strong>Default choice</strong> for scheduled incremental materialized views &amp; daily analytical rollups.</td>
+          </tr>
+          <tr>
+            <td><code>$out</code></td>
+            <td>Atomically replaces the <strong>entire</strong> target collection at the end of the pipeline (cannot target a sharded collection).</td>
+            <td>Full rebuilds of small unsharded lookup/reporting tables where stale rows must disappear completely.</td>
+          </tr>
+          <tr>
+            <td><code>allowDiskUse: true</code></td>
+            <td>Allows blocking stages (<code>$group</code>, <code>$sort</code>, <code>$setWindowFields</code>) that exceed the <strong>100 MiB per-stage RAM limit</strong> to spill temp files to disk (enabled by default for many pipelines in MongoDB 6.0+).</td>
+            <td>Large offline batch aggregations — never use as a crutch for a missing index on hot OLTP APIs!</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Aggregation Pipeline Builder &amp; Explainer</h3>
+        <span class="lab-tag">Live Pipeline Runner</span>
+      </div>
+      <p>Choose an analytical goal and toggle stage placement to execute a live pipeline against our sample <code>orders</code> dataset and inspect index usage + output.</p>
+      <div class="controls">
+        <label>Pipeline Goal
+          <select id="pipeGoal">
+            <option value="rev_by_region">Revenue &amp; Order Count by Region ($match → $group → $sort)</option>
+            <option value="top_skus">Top Selling SKUs ($match → $unwind → $group → $sort)</option>
+            <option value="window">Running Total &amp; 2-Order Moving Avg ($setWindowFields)</option>
+            <option value="facet">Multi-Faceted Summary + Top Orders ($facet)</option>
+          </select>
+        </label>
+        <label>Status Filter Placement
+          <select id="matchOrder">
+            <option value="early" selected>Early ($match as Stage 1 — Index Friendly!)</option>
+            <option value="late">Late ($match AFTER $unwind/$group — Anti-Pattern!)</option>
+          </select>
+        </label>
+        <button class="btn" id="runPipeBtn" type="button">Run &amp; Explain Pipeline</button>
+      </div>
+      <div class="output-box" id="pipeOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="3.%20crudAtomicOperatorsArrayFiltersAndJsonSchemaValidation.html">← Lesson 03: Atomic CRUD &amp; Validation</a>
+      <a href="5.%20indexingStrategyEsrRuleCompoundMultikeyPartialTtlGeospatial.html">Lesson 05: Indexing &amp; ESR Rule →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const sampleOrders = [
+        { orderNo: "O-101", region: "US", status: "paid", total: 120, items: [{ sku: "SSD-1T", qty: 1, price: 120 }] },
+        { orderNo: "O-102", region: "EU", status: "paid", total: 240, items: [{ sku: "RAM-32", qty: 2, price: 120 }] },
+        { orderNo: "O-103", region: "US", status: "cancelled", total: 900, items: [{ sku: "GPU-X", qty: 1, price: 900 }] },
+        { orderNo: "O-104", region: "US", status: "paid", total: 360, items: [{ sku: "SSD-1T", qty: 2, price: 120 }, { sku: "RAM-32", qty: 1, price: 120 }] },
+        { orderNo: "O-105", region: "EU", status: "paid", total: 180, items: [{ sku: "SSD-1T", qty: 1, price: 120 }, { sku: "HUB-C", qty: 1, price: 60 }] },
+        { orderNo: "O-106", region: "US", status: "paid", total: 200, items: [{ sku: "HUB-C", qty: 2, price: 60 }, { sku: "CABLE", qty: 4, price: 20 }] }
+      ];
+
+      function runPipeline() {
+        const goal = document.getElementById("pipeGoal").value;
+        const order = document.getElementById("matchOrder").value;
+        const paid = sampleOrders.filter(function (o) { return o.status === "paid"; });
+
+        const perfAdvice = order === "early"
+          ? "OPTIMAL: Stage 1 $match uses index { status: 1, region: 1 } — scanned 5 paid docs instead of all 6 (and skips cancelled orders before expensive stages)."
+          : "ANTI-PATTERN WARNING: Late $match forces a full COLLSCAN of every document (including cancelled rows) and wastes RAM unwinding/grouping rows that get thrown away!";
+
+        let pipelineText = "";
+        let resultObj = null;
+
+        if (goal === "rev_by_region") {
+          const map = {};
+          paid.forEach(function (o) {
+            if (!map[o.region]) map[o.region] = { _id: o.region, orderCount: 0, revenue: 0 };
+            map[o.region].orderCount += 1;
+            map[o.region].revenue += o.total;
+          });
+          resultObj = Object.values(map).sort(function (a, b) { return b.revenue - a.revenue; });
+          pipelineText = order === "early"
+            ? '[\n  { $match: { status: "paid" } },\n  { $group: { _id: "$region", orderCount: { $sum: 1 }, revenue: { $sum: "$total" } } },\n  { $sort: { revenue: -1 } }\n]'
+            : '[\n  { $group: { _id: { region: "$region", status: "$status" }, orderCount: { $sum: 1 }, revenue: { $sum: "$total" } } },\n  { $match: { "_id.status": "paid" } },\n  { $sort: { revenue: -1 } }\n]';
+        } else if (goal === "top_skus") {
+          const skuMap = {};
+          paid.forEach(function (o) {
+            o.items.forEach(function (it) {
+              if (!skuMap[it.sku]) skuMap[it.sku] = { _id: it.sku, units: 0, revenue: 0 };
+              skuMap[it.sku].units += it.qty;
+              skuMap[it.sku].revenue += it.qty * it.price;
+            });
+          });
+          resultObj = Object.values(skuMap).sort(function (a, b) { return b.revenue - a.revenue; });
+          pipelineText = order === "early"
+            ? '[\n  { $match: { status: "paid" } },\n  { $unwind: "$items" },\n  { $group: { _id: "$items.sku", units: { $sum: "$items.qty" }, revenue: { $sum: { $multiply: ["$items.qty", "$items.price"] } } } },\n  { $sort: { revenue: -1 } }\n]'
+            : '[\n  { $unwind: "$items" },\n  { $match: { status: "paid" } }, // Late! Unwound cancelled orders needlessly!\n  { $group: { _id: "$items.sku", units: { $sum: "$items.qty" }, revenue: { $sum: { $multiply: ["$items.qty", "$items.price"] } } } },\n  { $sort: { revenue: -1 } }\n]';
+        } else if (goal === "window") {
+          const usOrders = paid.filter(function (o) { return o.region === "US"; });
+          let runTotal = 0;
+          resultObj = usOrders.map(function (o, idx) {
+            runTotal += o.total;
+            const prev = idx > 0 ? usOrders[idx - 1].total : o.total;
+            const avg2 = idx > 0 ? (prev + o.total) / 2 : o.total;
+            return { orderNo: o.orderNo, region: o.region, total: o.total, runningTotal: runTotal, movingAvg2: avg2 };
+          });
+          pipelineText = '[\n  { $match: { status: "paid", region: "US" } },\n  { $setWindowFields: {\n      partitionBy: "$region",\n      sortBy: { orderNo: 1 },\n      output: {\n        runningTotal: { $sum: "$total", window: { documents: ["unbounded", "current"] } },\n        movingAvg2: { $avg: "$total", window: { documents: [-1, 0] } }\n      }\n  } }\n]';
+        } else {
+          const sorted = paid.slice().sort(function (a, b) { return b.total - a.total; });
+          resultObj = [{
+            totalPaidOrders: [{ count: paid.length }],
+            top2Orders: sorted.slice(0, 2).map(function (o) { return { orderNo: o.orderNo, region: o.region, total: o.total }; })
+          }];
+          pipelineText = '[\n  { $match: { status: "paid" } },\n  { $facet: {\n      totalPaidOrders: [{ $count: "count" }],\n      top2Orders: [{ $sort: { total: -1 } }, { $limit: 2 }, { $project: { _id: 0, orderNo: 1, region: 1, total: 1 } }]\n  } }\n]';
+        }
+
+        document.getElementById("pipeOut").textContent = [
+          "=== Optimizer Diagnosis ===",
+          perfAdvice,
+          "",
+          "=== Generated MongoDB Pipeline ===",
+          "db.orders.aggregate(" + pipelineText + ")",
+          "",
+          "=== Live Output (" + resultObj.length + " doc(s)) ===",
+          JSON.stringify(resultObj, null, 2)
+        ].join("\n");
+      }
+
+      document.getElementById("pipeGoal").addEventListener("change", runPipeline);
+      document.getElementById("matchOrder").addEventListener("change", runPipeline);
+      document.getElementById("runPipeBtn").addEventListener("click", runPipeline);
+      runPipeline();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 7 — Process Models, Connection Pools &amp; Concurrency Limits</title>
+  <link rel="stylesheet" href="net-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Lesson 7 / 10</span>
+        <span>Process Models, Connection Pools &amp; Concurrency Limits</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a href="6.%20timeoutsRetriesBackoffJitterAndCircuitBreakers.html">&larr; Lesson 6</a>
+        <a href="../index.html">Hub Dashboard</a>
+        <a href="8.%20resourceBudgetsCpuMemoryDiskIopsAndFileDescriptors.html">Next: Lesson 8 &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-shell">
+    <section class="hero">
+      <span class="hero-kicker">Module 08 • Lesson 07</span>
+      <h1>Process Models, Connection Pools &amp; Concurrency Limits</h1>
+      <p>
+        Why can a single Node.js or Go server hold 50,000 open sockets while a naive 500-connection PostgreSQL pool grinds to a halt? Master the four server concurrency models, connection pool sizing math, and Little's Law (<code>L = &lambda; &times; W</code>) so you can reason about capacity before you deploy.
+      </p>
+      <div class="hero-meta">
+        <span class="hero-pill">4 Concurrency Models</span>
+        <span class="hero-pill">DB &amp; HTTP Connection Pools</span>
+        <span class="hero-pill">Unbounded Concurrency Collapse</span>
+        <span class="hero-pill">Little's Law (L = &lambda; &times; W)</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>1. The Four Server Concurrency Models</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th>Examples</th>
+              <th>How It Handles 10,000 Clients</th>
+              <th>Strengths &amp; Achilles' Heel</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Process-per-Request / Pre-fork</strong></td>
+              <td>Gunicorn (sync), PHP-FPM, Apache prefork, PostgreSQL backends</td>
+              <td>Each active request occupies an entire OS process (~10–50 MB RAM each).</td>
+              <td>Rock-solid crash isolation; terrible at 10k idle/slow sockets (must sit behind Nginx!).</td>
+            </tr>
+            <tr>
+              <td><strong>OS Thread Pool</strong></td>
+              <td>Tomcat / Spring (classic), Puma (Ruby), C++ threadpools</td>
+              <td>Fixed pool of OS threads (e.g., 200 threads, ~1–2 MB stack each).</td>
+              <td>Great multi-core CPU utilization; thousands of blocking I/O threads waste RAM &amp; cause OS context-switch thrashing.</td>
+            </tr>
+            <tr>
+              <td><strong>Single-Threaded Event Loop (Non-Blocking I/O)</strong></td>
+              <td>Node.js, Nginx, Redis, Python <code>asyncio</code></td>
+              <td>1 OS thread uses Linux <code>epoll</code> / macOS <code>kqueue</code> to watch 100k sockets cheaply.</td>
+              <td>Tiny memory per socket, zero lock races; <strong>one CPU-heavy loop freezes all 10,000 users!</strong></td>
+            </tr>
+            <tr>
+              <td><strong>M:N User-Space Tasks (Goroutines / Virtual Threads)</strong></td>
+              <td>Go goroutines, Java 21+ Virtual Threads, Erlang/Elixir BEAM, Rust Tokio</td>
+              <td>Runtime multiplexes 100,000 tiny stacks (~2–8 KB) onto N OS threads (= CPU cores).</td>
+              <td>Readable blocking-style code + huge I/O scalability + true multi-core CPU parallelism.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>2. Database &amp; HTTP Connection Pooling Math</h2>
+      <p>
+        Opening a brand-new TCP + TLS + PostgreSQL auth connection takes 20–80 ms and allocates ~5–10 MB of server RAM per backend process. A <strong>connection pool</strong> keeps a small set of warm, authenticated connections open and lends them to requests for the exact milliseconds a query runs.
+      </p>
+      <div class="callout danger">
+        <strong class="callout-title">Counter-Intuitive Truth: Bigger Database Pools Are Often SLOWER!</strong>
+        An 8-core PostgreSQL server can only execute ~8 queries simultaneously on CPU. If you run 50 microservice pods and each pod opens a pool of 20 DB connections, that is <strong>1,000 simultaneous DB connections</strong> fighting over 8 CPU cores — causing massive context switching, lock contention, and OOM crashes!
+        <br><br>
+        <strong>Practical Rule of Thumb (HikariCP formula):</strong> Total active DB connections across your <em>entire fleet</em> should typically stay near <code>(CPU cores &times; 2) + effective_spindle_count</code> (often 20–50 total connections), or place a transaction-mode pooler like <strong>PgBouncer</strong> in front of Postgres so 2,000 app sockets share 30 real DB connections.
+      </div>
+      <p>
+        <strong>Never hold a DB connection open while calling an external HTTP API!</strong> Fetch your rows, release the connection back to the pool, call Stripe/OpenAI, then borrow a connection again to save the result.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>3. Little's Law (<code>L = &lambda; &times; W</code>) &amp; Why Unbounded Concurrency Collapses Systems</h2>
+      <p>
+        <strong>Little's Law</strong> is the most useful back-of-the-envelope equation in systems engineering. For any stable system:
+      </p>
+      <div class="diagram-box">   L  =  &lambda;  &times;  W
+
+   L      = Average number of concurrent in-flight requests (concurrency / pool slots needed)
+   &lambda; (lambda) = Arrival rate (requests per second, RPS)
+   W      = Average time each request stays in the system (latency, in seconds)
+
+   Example: 1,000 RPS &times; 0.050s (50ms) = 50 concurrent in-flight requests.
+   If DB slows from 50ms to 500ms (10&times; slower): 1,000 RPS &times; 0.500s = 500 concurrent requests!</div>
+      <div class="callout warn">
+        <strong class="callout-title">Why Unbounded Queues &amp; Concurrency Cause Total Collapse</strong>
+        When traffic exceeds capacity and you accept unlimited concurrent requests without a cap, every extra request steals CPU cache, RAM, and DB locks, making <code>W</code> (latency) shoot up. Higher <code>W</code> makes <code>L</code> explode even faster (Little's Law!), filling queues with requests whose users already timed out and gave up — so the server burns 100% CPU serving "zombie" requests while goodput drops to zero.
+        <br><strong>Fix:</strong> Enforce explicit <strong>concurrency limits</strong>, <strong>bounded queues</strong>, and <strong>load shedding</strong> (return fast <code>503</code> or <code>429</code> with <code>Retry-After</code> when saturated so the 90% of admitted users stay fast!).
+      </div>
+    </section>
+
+    <section class="lab-panel" aria-label="Interactive Connection Pool and Little's Law Calculator">
+      <div class="lab-header">
+        <h2>Interactive Lab: Connection Pool &amp; Little's Law Calculator</h2>
+        <span class="lab-tag">Capacity Calculator</span>
+      </div>
+      <p>Plug in your expected traffic (RPS), average query/request latency, app pod count, and pool size per pod to compute exact concurrency (<code>L</code>), total DB connections, and whether your system is healthy, queueing, or collapsing.</p>
+
+      <div class="lab-controls">
+        <div class="field-group">
+          <label for="rpsInput">Traffic Rate &lambda; (Requests / sec)</label>
+          <input type="number" id="rpsInput" value="400" min="1" max="100000" step="25">
+        </div>
+        <div class="field-group">
+          <label for="latInput">Avg DB Time per Req W (ms)</label>
+          <input type="number" id="latInput" value="25" min="1" max="5000" step="5">
+        </div>
+        <div class="field-group">
+          <label for="podsInput">App Server Pods</label>
+          <input type="number" id="podsInput" value="6" min="1" max="500">
+        </div>
+        <div class="field-group">
+          <label for="poolPerPod">DB Pool Size per Pod</label>
+          <input type="number" id="poolPerPod" value="10" min="1" max="200">
+        </div>
+        <div class="field-group">
+          <label for="dbCores">Database CPU Cores</label>
+          <input type="number" id="dbCores" value="8" min="1" max="128">
+        </div>
+      </div>
+
+      <div class="btn-group">
+        <button class="btn btn-primary" id="calcPoolBtn" type="button">Calculate Capacity</button>
+        <button class="btn btn-secondary btn-sm" id="presetSlowDb" type="button">Scenario: DB Slows 10&times; (250ms)</button>
+        <button class="btn btn-secondary btn-sm" id="presetOverPool" type="button">Scenario: 50 Pods &times; 20 Conns</button>
+        <button class="btn btn-secondary btn-sm" id="presetBalanced" type="button">Scenario: Well-Tuned Fleet</button>
+      </div>
+
+      <div class="metric-grid" id="poolMetrics"></div>
+      <div class="lab-result-card" id="poolVerdict"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="footer-link" href="6.%20timeoutsRetriesBackoffJitterAndCircuitBreakers.html">&larr; Lesson 6: Timeouts &amp; Circuit Breakers</a>
+      <a class="footer-link primary" href="8.%20resourceBudgetsCpuMemoryDiskIopsAndFileDescriptors.html">Lesson 8: Resource Budgets (CPU, RAM, IOPS, FDs) &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const rpsEl = document.getElementById('rpsInput');
+      const latEl = document.getElementById('latInput');
+      const podsEl = document.getElementById('podsInput');
+      const poolEl = document.getElementById('poolPerPod');
+      const coresEl = document.getElementById('dbCores');
+      const metricsEl = document.getElementById('poolMetrics');
+      const verdictEl = document.getElementById('poolVerdict');
+
+      function compute() {
+        const rps = Math.max(1, parseFloat(rpsEl.value) || 1);
+        const latMs = Math.max(1, parseFloat(latEl.value) || 1);
+        const pods = Math.max(1, parseInt(podsEl.value, 10) || 1);
+        const poolPerPod = Math.max(1, parseInt(poolEl.value, 10) || 1);
+        const dbCores = Math.max(1, parseInt(coresEl.value, 10) || 4);
+
+        const L = rps * (latMs / 1000);
+        const totalPool = pods * poolPerPod;
+        const maxRps = totalPool / (latMs / 1000);
+        const utilPct = (L / totalPool) * 100;
+        const recommendedDbMax = dbCores * 4;
+        const dbRamEstMb = totalPool * 8;
+
+        metricsEl.innerHTML =
+          '<div class="metric-tile"><span class="m-label">Concurrency L (&lambda;&times;W)</span><span class="m-val">' + L.toFixed(1) + ' active</span></div>' +
+          '<div class="metric-tile"><span class="m-label">Total Fleet Pool Slots</span><span class="m-val">' + totalPool + ' conns</span></div>' +
+          '<div class="metric-tile"><span class="m-label">Pool Utilization</span><span class="m-val">' + utilPct.toFixed(1) + '%</span></div>' +
+          '<div class="metric-tile"><span class="m-label">Max Sustainable RPS</span><span class="m-val">' + Math.floor(maxRps).toLocaleString() + ' /s</span></div>';
+
+        const warnings = [];
+        let badge = '<span class="badge badge-green">HEALTHY</span>';
+        let summary = 'Pool capacity comfortably absorbs current concurrency with headroom for bursts.';
+
+        if (L > totalPool) {
+          badge = '<span class="badge badge-red">POOL EXHAUSTED (QUEUEING COLLAPSE)</span>';
+          summary = 'Required concurrency (' + L.toFixed(1) + ') exceeds total fleet pool slots (' + totalPool + '). Requests will wait for free connections, latency will spike, and callers will time out!';
+          warnings.push('Either reduce query latency W (add missing index/cache), shed load, or scale DB + pool capacity.');
+        } else if (utilPct > 75) {
+          badge = '<span class="badge badge-amber">HIGH SATURATION (&gt;75%)</span>';
+          summary = 'Little headroom left: a small 2&times; traffic burst or brief GC pause will trigger pool queueing.';
+        }
+
+        if (totalPool > recommendedDbMax * 2) {
+          warnings.push('DB Over-Connection Warning: ' + totalPool + ' total connections on a ' + dbCores + '-core DB (~' + dbRamEstMb + ' MB just for Postgres backend processes!) risks heavy context switching. Place PgBouncer in transaction mode or lower per-pod pool size to ~' + Math.max(2, Math.floor(recommendedDbMax / pods)) + '.');
+          if (badge.indexOf('HEALTHY') !== -1) {
+            badge = '<span class="badge badge-amber">OVER-POOLED DATABASE</span>';
+          }
+        }
+
+        verdictEl.innerHTML =
+          '<div>' + badge + ' <strong style="margin-left:0.4rem;color:#134e4a;">Engineering Assessment</strong></div>' +
+          '<p style="margin:0.55rem 0;font-size:0.92rem;color:#334155;">' + summary + '</p>' +
+          '<p style="margin:0;font-size:0.86rem;color:#475569;font-family:var(--font-mono);">Little\'s Law: L = ' + rps + ' req/s &times; ' + (latMs / 1000).toFixed(3) + ' s = ' + L.toFixed(2) + ' concurrent DB slots needed | Est. Postgres Conn RAM: ~' + dbRamEstMb + ' MB</p>' +
+          (warnings.length ? '<ul style="margin:0.6rem 0 0;color:#b45309;font-size:0.88rem;"><li>' + warnings.join('</li><li>') + '</li></ul>' : '');
+      }
+
+      document.getElementById('calcPoolBtn').addEventListener('click', compute);
+      [rpsEl, latEl, podsEl, poolEl, coresEl].forEach(function (el) { el.addEventListener('change', compute); });
+      document.getElementById('presetSlowDb').addEventListener('click', function () {
+        rpsEl.value = 400; latEl.value = 250; podsEl.value = 6; poolEl.value = 10; coresEl.value = 8; compute();
+      });
+      document.getElementById('presetOverPool').addEventListener('click', function () {
+        rpsEl.value = 500; latEl.value = 20; podsEl.value = 50; poolEl.value = 20; coresEl.value = 8; compute();
+      });
+      document.getElementById('presetBalanced').addEventListener('click', function () {
+        rpsEl.value = 400; latEl.value = 15; podsEl.value = 6; poolEl.value = 5; coresEl.value = 8; compute();
+      });
+      compute();
+    })();
+  </script>
+</body>
+</html>

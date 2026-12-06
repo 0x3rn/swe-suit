@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Lambdas, Streams, Optional &amp; Stream Gatherers (JEP 485)</title>
+  <link rel="stylesheet" href="java-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 10 — Modern Java Hub</span>
+      <span class="topbar-badge">Lesson 05 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="4.%20collectionsSequencedCollectionsGenericsAndImmutability.html">← Lesson 04</a>
+      <a href="../index.html">Hub</a>
+      <a href="6.%20exceptionsTryWithResourcesNullSafetyAndDesignContracts.html">Next: Exceptions &amp; Contracts →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Functional Pipelines &amp; Java 24–25 Stream Gatherers</span>
+      <h1>Lambdas, Lazy Streams, Optional Discipline &amp; Stream Gatherers (JEP 485)</h1>
+      <p>
+        Streams let you express complex data pipelines declaratively without mutable temporary lists. And with
+        <strong>Stream Gatherers (JEP 485, finalized in Java 24 &amp; included in Java 25 LTS)</strong>, you can
+        finally write fixed/sliding windows, stateful scans, and custom intermediate operations cleanly inside any pipeline.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Lambdas, Functional Interfaces &amp; Lazy Stream Execution</h2>
+      <div class="analogy">
+        <strong>Evaluation Model:</strong> Java Streams are lazy computation pipelines rather than data structures. Intermediate operations (<code>filter</code>, <code>map</code>, <code>gather</code>) execute item-by-item only when a terminal operation (<code>toList()</code>, <code>findFirst()</code>) triggers evaluation, enabling short-circuiting without materializing intermediate lists.
+      </div>
+      <table>
+        <thead>
+          <tr><th>Functional Interface</th><th>Signature</th><th>Common Role</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>Predicate&lt;T&gt;</code></td><td><code>T -&gt; boolean</code></td><td><code>filter(u -&gt; u.active())</code></td></tr>
+          <tr><td><code>Function&lt;T, R&gt;</code></td><td><code>T -&gt; R</code></td><td><code>map(User::email)</code></td></tr>
+          <tr><td><code>Consumer&lt;T&gt;</code></td><td><code>T -&gt; void</code></td><td><code>forEach(IO::println)</code></td></tr>
+          <tr><td><code>Supplier&lt;T&gt;</code></td><td><code>() -&gt; T</code></td><td>Lazy fallback in <code>orElseGet(() -&gt; fetchDefault())</code></td></tr>
+        </tbody>
+      </table>
+      <pre><code>// Modern Java 16+ .toList() returns an unmodifiable List concisely:
+List&lt;String&gt; activeEmails = users.stream()
+    .filter(User::active)
+    .map(u -&gt; u.email().toLowerCase())
+    .distinct()
+    .sorted()
+    .toList();
+
+// Grouping + summing cleanly with Collectors:
+Map&lt;String, Long&gt; revenueByRegion = orders.stream()
+    .collect(Collectors.groupingBy(
+        Order::region,
+        Collectors.summingLong(Order::amountCents)
+    ));</code></pre>
+      <div class="danger-box">
+        <strong>Never Use <code>.parallelStream()</code> for Blocking I/O</strong> Parallel streams share the single JVM-wide <code>ForkJoinPool.commonPool()</code> sized to CPU cores. Putting database calls or HTTP requests inside <code>parallelStream()</code> starves the entire JVM! Use Virtual Threads (Lesson 08) for concurrent I/O instead.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. <code>Optional&lt;T&gt;</code> — Done Right vs Anti-Patterns</h2>
+      <p>
+        <code>Optional</code> was designed for one primary purpose: making a <strong>method return type</strong> explicitly admit "this lookup might return nothing" so the caller must handle absence.
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Good <code>Optional</code> Patterns</h4>
+          <p>Return <code>Optional&lt;User&gt;</code> from repositories. Chain <code>.map(...)</code>, <code>.flatMap(...)</code>, <code>.orElseThrow(...)</code>, and <code>.orElseGet(supplier)</code> (lazy!).</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>Optional</code> Anti-Patterns</h4>
+          <p>Never use <code>Optional</code> for class fields, DTOs, method parameters, or <code>List&lt;Optional&lt;T&gt;&gt;</code>. Never call <code>.get()</code> blindly, and beware eager <code>.orElse(expensiveCall())</code>!</p>
+        </div>
+      </div>
+      <pre><code>// BUG: orElse() ALWAYS evaluates createFallbackUser(), even when user IS present!
+User u1 = repo.findById(id).orElse(createFallbackUser());
+
+// CORRECT: orElseGet() is LAZY — only runs the Supplier if Optional is empty!
+User u2 = repo.findById(id).orElseGet(this::createFallbackUser);
+
+// Clean 404 handling:
+User u3 = repo.findById(id)
+    .orElseThrow(() -&gt; new NotFoundException("User " + id + " not found"));</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Stream Gatherers (Finalized in Java 24 &amp; Java 25 LTS — JEP 485)</h2>
+      <p>
+        <code>Collectors</code> let you build custom <em>terminal</em> operations, but for 10 years Java had no way to build custom <em>intermediate</em> stream operations (like batching a stream into chunks of 3 or computing a running total). <strong>JEP 485</strong> added <code>Stream.gather(Gatherer)</code> and built-in <code>java.util.stream.Gatherers</code>:
+      </p>
+      <pre><code>import java.util.stream.Gatherers;
+import java.util.List;
+
+List&lt;Integer&gt; nums = List.of(10, 20, 30, 40, 50);
+
+// 1. Fixed-size batching (e.g. bulk DB inserts of size 2):
+List&lt;List&lt;Integer&gt;&gt; batches = nums.stream()
+    .gather(Gatherers.windowFixed(2))
+    .toList(); // [[10, 20], [30, 40], [50]]
+
+// 2. Sliding window (e.g. moving averages / anomaly detection):
+List&lt;List&lt;Integer&gt;&gt; sliding = nums.stream()
+    .gather(Gatherers.windowSliding(3))
+    .toList(); // [[10, 20, 30], [20, 30, 40], [30, 40, 50]]
+
+// 3. Running scan (prefix sum / balance ledger):
+List&lt;Integer&gt; runningTotals = nums.stream()
+    .gather(Gatherers.scan(() -&gt; 0, Integer::sum))
+    .toList(); // [10, 30, 60, 100, 150]
+
+// 4. Bounded concurrency I/O inside a stream (uses Virtual Threads!):
+// .gather(Gatherers.mapConcurrent(16, id -&gt; fetchProfile(id)))</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Java 25 Stream Gatherers Pipeline Simulator</h3>
+        <span class="lab-tag">JEP 485 Sandbox</span>
+      </div>
+      <p>Enter comma-separated numbers and test built-in <code>Gatherers</code> intermediate operations live.</p>
+      <div class="controls">
+        <label>Input Stream Elements
+          <input id="streamInput" type="text" value="10, 25, 40, 15, 60, 30" />
+        </label>
+        <label>Gatherer Operation
+          <select id="gathererOp">
+            <option value="windowFixed">Gatherers.windowFixed(size)</option>
+            <option value="windowSliding">Gatherers.windowSliding(size)</option>
+            <option value="scan">Gatherers.scan(() -> 0, Integer::sum)</option>
+            <option value="fold">Gatherers.fold(() -> 0, Integer::sum)</option>
+          </select>
+        </label>
+        <label>Window Size
+          <input id="winSize" type="number" min="1" max="6" value="2" />
+        </label>
+        <button class="btn" id="runGatherer" type="button">Execute Pipeline</button>
+      </div>
+      <div class="output-box" id="gathererOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20collectionsSequencedCollectionsGenericsAndImmutability.html">← Lesson 04: Collections &amp; Generics</a>
+      <a href="6.%20exceptionsTryWithResourcesNullSafetyAndDesignContracts.html">Lesson 06: Exceptions, Try-With-Resources &amp; Contracts →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runGatherer() {
+      const raw = document.getElementById("streamInput").value
+        .split(",")
+        .map(s => Number(s.trim()))
+        .filter(n => !Number.isNaN(n));
+      const op = document.getElementById("gathererOp").value;
+      const size = Math.max(1, parseInt(document.getElementById("winSize").value, 10) || 2);
+      let result;
+      let code;
+
+      if (op === "windowFixed") {
+        result = [];
+        for (let i = 0; i < raw.length; i += size) result.push(raw.slice(i, i + size));
+        code = "stream.gather(Gatherers.windowFixed(" + size + ")).toList()";
+      } else if (op === "windowSliding") {
+        result = [];
+        if (raw.length <= size) {
+          if (raw.length > 0) result.push(raw.slice());
+        } else {
+          for (let i = 0; i <= raw.length - size; i++) result.push(raw.slice(i, i + size));
+        }
+        code = "stream.gather(Gatherers.windowSliding(" + size + ")).toList()";
+      } else if (op === "scan") {
+        let acc = 0;
+        result = raw.map(v => (acc += v));
+        code = "stream.gather(Gatherers.scan(() -> 0, Integer::sum)).toList()";
+      } else {
+        const sum = raw.reduce((a, b) => a + b, 0);
+        result = [sum];
+        code = "stream.gather(Gatherers.fold(() -> 0, Integer::sum)).toList()";
+      }
+
+      document.getElementById("gathererOut").textContent =
+        "Input Elements : " + JSON.stringify(raw) + "\n" +
+        "Java 25 Code   : " + code + "\n" +
+        "Pipeline Output: " + JSON.stringify(result);
+    }
+
+    document.getElementById("runGatherer").addEventListener("click", runGatherer);
+    document.getElementById("gathererOp").addEventListener("change", runGatherer);
+    runGatherer();
+  </script>
+</body>
+</html>

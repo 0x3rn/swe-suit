@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 01 — Document Model, BSON, WiredTiger &amp; MongoDB 8.0 Architecture</title>
+  <link rel="stylesheet" href="mongodb-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 06 — MongoDB Mastery Hub</span>
+      <span class="topbar-badge">Lesson 01 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="2.%20schemaDesignPatternsEmbeddingReferencingSubsetBucketOutlier.html">Next: Schema Design Patterns →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-mongodb-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 01 · BSON Binary Internals, WiredTiger &amp; MongoDB 8.0</span>
+      <h1>Document Model, BSON, WiredTiger &amp; MongoDB 8.0 Architecture</h1>
+      <p>
+        MongoDB does <strong>not</strong> store JSON text strings on disk. Under the hood, every record is a strongly
+        typed, length-prefixed <strong>BSON</strong> binary document managed by the <strong>WiredTiger</strong>
+        MVCC storage engine with document-level concurrency, Snappy/Zstd compression, and MongoDB 8.0's
+        breakthrough throughput and <strong>Queryable Encryption</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Why Documents Beat Scattered Tables for Rich Aggregates</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        In a traditional normalized relational database, a single e-commerce order is shredded across five filing cabinets
+        (<code>orders</code>, <code>order_items</code>, <code>shipping_addresses</code>, <code>payments</code>,
+        <code>order_events</code>), forcing the engine to assemble them with joins on every read. In MongoDB, a
+        <strong>Document</strong> is a self-contained manila folder holding the order, its line items, and its
+        shipping snapshot together in one contiguous BSON payload — read in a <strong>single disk seek</strong> and
+        updated atomically without multi-table locks.
+      </div>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Database</h4>
+          <p>Logical namespace containing collections, users, and storage isolation — analogous to a schema/database in SQL.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Collection</h4>
+          <p>Group of related BSON documents (analogous to a table). Flexible by default, or strictly enforced with <code>$jsonSchema</code>.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Document (Max 16 MiB)</h4>
+          <p>Ordered key-value BSON map with a mandatory immutable <code>_id</code> primary key (indexed automatically).</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. BSON Binary Types &amp; The 12-Byte <code>ObjectId</code> Anatomy</h2>
+      <p>
+        JSON only has strings, numbers (IEEE-754 doubles), booleans, arrays, objects, and <code>null</code>.
+        <strong>BSON (Binary JSON)</strong> extends JSON with native binary types, explicit numeric precision, and
+        <strong>length prefixes</strong> on documents and strings so MongoDB can jump past unwanted fields in O(1)
+        bytes instead of parsing every character.
+      </p>
+      <table>
+        <thead>
+          <tr><th>BSON Type</th><th>Type Code / Alias</th><th>Production Use Case</th><th>Critical Caveat</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>ObjectId</code></td>
+            <td><code>7</code> (<code>"objectId"</code>)</td>
+            <td>Default 12-byte unique <code>_id</code> generated client-side without central coordination.</td>
+            <td>Monotonically increasing first 4 bytes — never use as a ranged shard key!</td>
+          </tr>
+          <tr>
+            <td><code>Decimal128</code></td>
+            <td><code>19</code> (<code>"decimal"</code>)</td>
+            <td>Exact IEEE-754 decimal128 for currency, tax rates, and financial ledgers (34 decimal digits).</td>
+            <td>Never store money in JS <code>Number</code> (double) where <code>0.1 + 0.2 !== 0.3</code>.</td>
+          </tr>
+          <tr>
+            <td><code>Date</code> (<code>ISODate</code>)</td>
+            <td><code>9</code> (<code>"date"</code>)</td>
+            <td>64-bit signed integer storing milliseconds since Unix epoch (UTC). Required for TTL &amp; Time-Series.</td>
+            <td>Never store timestamps as ISO strings; strings break TTL indexes and date arithmetic.</td>
+          </tr>
+          <tr>
+            <td><code>Int32</code> / <code>Int64</code></td>
+            <td><code>16</code> / <code>18</code></td>
+            <td>Exact 32-bit counters or 64-bit <code>NumberLong</code> IDs/metrics without float rounding.</td>
+            <td><code>mongosh</code> literals default to <code>Double</code> unless wrapped in <code>Int32()</code> / <code>Long()</code>.</td>
+          </tr>
+          <tr>
+            <td><code>BinData</code></td>
+            <td><code>5</code> (<code>"binData"</code>)</td>
+            <td>Raw bytes, cryptographic hashes, <strong>UUID (subtype 4)</strong>, and encrypted Queryable Encryption blobs (subtype 6).</td>
+            <td>UUID as 16-byte <code>BinData</code> is half the size of a 36-char string UUID and indexes faster.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Exact 12-Byte <code>ObjectId</code> Binary Layout (24 Hex Characters)</h3>
+      <pre><code>|  4 bytes (8 hex)  |      5 bytes (10 hex)       |  3 bytes (6 hex)  |
+|   Unix Timestamp  |  Random Value (per process) |   Inc. Counter    |
+|    6752a1f0       |          8b4e91c2a3         |      0003f7       |
++-------------------+-----------------------------+-------------------+
+  Seconds since       Generated once per client     Starts at random
+  1970-01-01 UTC      process/machine (non-MAC)     seed; wraps at 2^24</code></pre>
+
+      <pre><code>// Modern mongosh &amp; Node.js Driver: exact BSON types for an order document
+db.orders.insertOne({
+  _id: new ObjectId(),                       // 12-byte BSON ObjectId
+  orderUuid: UUID("550e8400-e29b-41d4-a716-446655440000"), // BinData subtype 4
+  totalUsd: Decimal128("149.95"),            // Exact financial precision
+  itemCount: Int32(3),                       // 32-bit integer
+  placedAt: new Date("2026-06-15T14:22:00Z"),// BSON Date (UTC ms)
+  tags: ["express", "verified"]
+});
+
+// Extract creation timestamp directly from any ObjectId without storing a separate field
+const id = ObjectId("6752a1f08b4e91c2a30003f7");
+id.getTimestamp(); // ISODate("2024-12-06T07:01:04.000Z")</code></pre>
+
+      <div class="warn-box">
+        <strong>The 16 MiB Document Size Limit:</strong> Every single BSON document has a hard maximum size of
+        <strong>16 MiB</strong> (16,777,216 bytes) and max nesting depth of <strong>100 levels</strong>. This limit
+        protects RAM, network bandwidth, and WiredTiger cache from runaway blobs. If you genuinely need to store large
+        binary files (&gt;16 MiB) inside MongoDB, use <strong>GridFS</strong> (which splits files into 255 KiB
+        <code>fs.chunks</code> plus <code>fs.files</code> metadata) — though for web apps, storing files in S3/R2
+        and keeping only the URL + metadata in MongoDB is almost always faster and cheaper.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. WiredTiger Storage Engine Internals</h2>
+      <p>
+        <strong>WiredTiger</strong> is MongoDB's default storage engine. It combines B-Tree storage structures,
+        <strong>Multi-Version Concurrency Control (MVCC)</strong>, block compression, and crash-safe write-ahead
+        journaling.
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Document-Level Concurrency</h4>
+          <p>WiredTiger uses optimistic concurrency control at the <strong>document level</strong>. Multiple clients can modify different documents in the exact same collection simultaneously without blocking each other. Only conflicting writes to the same document trigger a brief internal retry.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Snappy &amp; Zstd Compression</h4>
+          <p>Collections default to <strong>Snappy</strong> (low CPU, ~2x–3x reduction) and support <strong>Zstd</strong> (higher compression ratio, ideal for write-once/archival workloads). Indexes use <strong>prefix compression</strong> in both disk and RAM, dramatically shrinking B-Tree memory footprints.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Checkpoints &amp; Write-Ahead Journal</h4>
+          <p>WiredTiger writes consistent point-in-time snapshots (<strong>checkpoints</strong>) to data files every <strong>60 seconds</strong>. Between checkpoints, the <strong>Write-Ahead Log (Journal)</strong> flushes compressed redo records to disk (every 100 ms or immediately with <code>j: true</code>) so crashes lose zero acknowledged writes.</p>
+        </div>
+        <div class="mini-card">
+          <h4>WiredTiger Cache Sizing</h4>
+          <p>By default, WiredTiger reserves <code>max(50% of (RAM - 1 GB), 256 MB)</code> for its uncompressed in-memory cache; the remaining OS RAM serves the filesystem page cache (which caches compressed on-disk blocks!). Keep your <strong>working set</strong> (active indexes + hot docs) inside the WT cache.</p>
+        </div>
+      </div>
+
+      <div class="danger-box">
+        <strong>Never Disable Journaling or Shrink WiredTiger Cache Blindly:</strong> Disabling the journal on a
+        standalone node risks total data corruption after power loss. Conversely, raising WiredTiger's cache above ~60%
+        of total host RAM starves the OS filesystem cache and MongoDB's aggregation/sort buffers, triggering Linux OOM
+        killer crashes.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. MongoDB 8.0 Performance Breakthroughs &amp; Queryable Encryption</h2>
+      <p>
+        Released as the latest major LTS generation, <strong>MongoDB 8.0</strong> brings sweeping low-level engine and
+        security upgrades without breaking existing application drivers:
+      </p>
+      <table>
+        <thead>
+          <tr><th>MongoDB 8.0 Feature</th><th>How It Works</th><th>Production Impact</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Up to 32% Higher Throughput</strong></td>
+            <td>Upgraded <strong>TCMalloc</strong> memory allocator (per-CPU caches), reduced lock contention, faster read/write paths, and up to 56% faster bulk writes.</td>
+            <td>Lower p99 latency and less memory fragmentation under heavy multi-core concurrency.</td>
+          </tr>
+          <tr>
+            <td><strong>Queryable Encryption (Equality &amp; Range)</strong></td>
+            <td>Client-side driver encrypts sensitive fields (SSN, salary, birthDate) <em>before</em> they leave the app server. Server executes <strong>equality AND range queries</strong> (<code>$gt</code>, <code>$lt</code>, <code>$gte</code>, <code>$lte</code>) directly on ciphertext using structured cryptographic metadata collections (<code>esc</code>/<code>ecoc</code>).</td>
+            <td>Database admins, cloud hosts, memory dumps, and disk backups NEVER see plaintext PII — even while querying numeric/date ranges!</td>
+          </tr>
+          <tr>
+            <td><strong>Express Execution Path &amp; Block Processing</strong></td>
+            <td>Simple indexed point lookups skip full query-executor stage overhead; Time-Series aggregations process columnar batches in CPU cache-friendly blocks.</td>
+            <td>Dramatically faster OLTP key lookups and 2x+ faster Time-Series analytical rollups.</td>
+          </tr>
+          <tr>
+            <td><strong>Persistent Query Settings &amp; Timeout Guardrails</strong></td>
+            <td><code>setQuerySettings</code> pins index plans across restarts; <code>defaultMaxTimeMS</code> enforces cluster-wide query timeouts and rejects runaway scans.</td>
+            <td>Emergency query stabilization without redeploying application code.</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="success-box">
+        <strong>Queryable Encryption vs CSFLE:</strong> Legacy Client-Side Field Level Encryption (CSFLE) supported
+        deterministic equality only (which leaks frequency distribution). MongoDB 8.0's <strong>Queryable Encryption</strong>
+        uses randomized encryption so identical plaintexts produce different ciphertexts while still supporting both
+        equality and range queries!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: ObjectId &amp; BSON Inspector</h3>
+        <span class="lab-tag">Live Binary Decoder</span>
+      </div>
+      <p>Paste any 24-character hex <code>ObjectId</code> (or generate a fresh one) to decode its exact 12-byte BSON structure, and compare BSON vs JSON wire size for common document types.</p>
+      <div class="controls">
+        <label>24-Hex ObjectId
+          <input id="oidInput" type="text" value="6752a1f08b4e91c2a30003f7" maxlength="24" style="min-width:250px;font-family:var(--font-mono);" />
+        </label>
+        <label>BSON Field Preset
+          <select id="bsonPreset">
+            <option value="money">Financial Ledger (Decimal128 vs Float)</option>
+            <option value="uuid">User Session (BinData UUID vs String UUID)</option>
+            <option value="date">Event Log (BSON Date vs ISO String)</option>
+          </select>
+        </label>
+        <button class="btn" id="decodeOidBtn" type="button">Decode ObjectId &amp; Inspect BSON</button>
+        <button class="btn btn-secondary" id="genOidBtn" type="button">Generate Fresh ObjectId</button>
+      </div>
+      <div class="output-box" id="oidOutput"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="../index.html">← Back to MongoDB Hub</a>
+      <a href="2.%20schemaDesignPatternsEmbeddingReferencingSubsetBucketOutlier.html">Lesson 02: Schema Design Patterns →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      let localCounter = 0x0003f8;
+
+      function generateObjectIdHex() {
+        const ts = Math.floor(Date.now() / 1000).toString(16).padStart(8, "0");
+        let rand = "";
+        for (let i = 0; i < 10; i++) {
+          rand += Math.floor(Math.random() * 16).toString(16);
+        }
+        localCounter = (localCounter + 1) & 0xffffff;
+        const cnt = localCounter.toString(16).padStart(6, "0");
+        return ts + rand + cnt;
+      }
+
+      function inspectBsonPreset(preset) {
+        if (preset === "money") {
+          return [
+            "BSON Type Comparison — Monetary Field (totalUsd = 149.95):",
+            "  • BSON Decimal128 (0x13): 16 bytes fixed, exact base-10 arithmetic (0.10 + 0.20 === 0.30).",
+            "  • BSON Double     (0x01):  8 bytes, IEEE-754 binary float -> 0.1 + 0.2 = 0.30000000000000004 (BUG!).",
+            "  • String          (0x02): 11 bytes, breaks numeric $gt/$lt sorting and $sum aggregation."
+          ].join("\n");
+        }
+        if (preset === "uuid") {
+          return [
+            "BSON Type Comparison — UUID Field (550e8400-e29b-41d4-a716-446655440000):",
+            "  • BSON BinData Subtype 4 (0x05): 16 raw bytes + 5 bytes header = 21 bytes total.",
+            "  • UTF-8 String           (0x02): 36 chars + 4-byte length + NUL = 41 bytes total.",
+            "  • Win: BinData UUID saves ~49% storage & cuts B-Tree index working-set RAM nearly in half!"
+          ].join("\n");
+        }
+        return [
+          "BSON Type Comparison — Timestamp Field (2026-06-15T14:22:00.000Z):",
+          "  • BSON Date / ISODate (0x09): 8 bytes (int64 UTC ms). Works with TTL indexes, $dateTrunc & Time-Series.",
+          "  • ISO-8601 String     (0x02): 24 chars + 5 bytes overhead = 29 bytes. TTL indexes IGNORE string dates!",
+          "  • Win: 72% smaller on disk + native date math & automatic expiration."
+        ].join("\n");
+      }
+
+      function renderInspector() {
+        const raw = document.getElementById("oidInput").value.trim().toLowerCase();
+        const preset = document.getElementById("bsonPreset").value;
+        const out = document.getElementById("oidOutput");
+
+        if (!/^[0-9a-f]{24}$/.test(raw)) {
+          out.textContent = "Invalid ObjectId: must be exactly 24 hexadecimal characters (0-9, a-f).";
+          return;
+        }
+
+        const tsHex = raw.slice(0, 8);
+        const randHex = raw.slice(8, 18);
+        const cntHex = raw.slice(18, 24);
+        const tsSeconds = parseInt(tsHex, 16);
+        const cntDecimal = parseInt(cntHex, 16);
+        const isoDate = new Date(tsSeconds * 1000).toISOString();
+
+        out.textContent = [
+          "=== 12-Byte BSON ObjectId Breakdown ===",
+          "Hex String      : " + raw + " (24 hex chars = 12 raw BSON bytes)",
+          "Bytes  0..3 (4B): 0x" + tsHex + " -> Unix Epoch = " + tsSeconds + "s -> " + isoDate,
+          "Bytes  4..8 (5B): 0x" + randHex + " -> Per-process random value (unique per machine+PID)",
+          "Bytes 9..11 (3B): 0x" + cntHex + " -> Incrementing counter = " + cntDecimal.toLocaleString() + " (max 16,777,215/sec)",
+          "",
+          "Production Tip  : Sort by _id approximates creation order, but NEVER rely on sub-second ordering across app servers!",
+          "",
+          "=== BSON Binary Efficiency Inspector ===",
+          inspectBsonPreset(preset)
+        ].join("\n");
+      }
+
+      document.getElementById("decodeOidBtn").addEventListener("click", renderInspector);
+      document.getElementById("bsonPreset").addEventListener("change", renderInspector);
+      document.getElementById("genOidBtn").addEventListener("click", function () {
+        document.getElementById("oidInput").value = generateObjectIdHex();
+        renderInspector();
+      });
+
+      renderInspector();
+    })();
+  </script>
+</body>
+</html>

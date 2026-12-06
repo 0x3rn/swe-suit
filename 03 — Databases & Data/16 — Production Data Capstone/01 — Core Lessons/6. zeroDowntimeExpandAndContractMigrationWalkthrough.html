@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Zero-Downtime Expand &amp; Contract Migration Walkthrough</title>
+  <link rel="stylesheet" href="capstone-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 16 — Production Data Capstone</span>
+      <span class="topbar-badge">Lesson 06 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="5.%20fullTextSearchProjectionCachingLayerAndReadModelSync.html">← Lesson 05</a>
+      <a href="../index.html">Hub</a>
+      <a href="7.%20backupRestoreVerificationReconciliationAndChaosTesting.html">Lesson 07 →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-capstone-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Module 16 · Live Schema Evolution Without Downtime</span>
+      <h1>Zero-Downtime Expand &amp; Contract Migration Walkthrough (v1 → v2)</h1>
+      <p>
+        Evolve a live production ledger serving thousands of requests per second—splitting <code>full_name</code> into
+        <code>first_name</code> / <code>last_name</code> and adding <code>currency_code</code> + <code>risk_tier</code>
+        + <code>sku_normalized</code>—without table locks, failed rollouts, or dropped writes.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Zero-Downtime Expand-and-Contract Migration Walkthrough</h2>
+      <div class="analogy">
+        <strong>Zero-Downtime Cutover:</strong> Live schema upgrades follow strict Expand-and-Contract ordering: introduce additive columns and indexes non-blockingly, deploy dual-writing application code, chunk-backfill existing rows, validate constraints with <code>NOT VALID</code> / <code>VALIDATE CONSTRAINT</code>, switch reads, and drop legacy columns last.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. The Five-Phase Expand &amp; Contract Playbook</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Phase</th>
+            <th>Database Change</th>
+            <th>App Version Running</th>
+            <th>Rollback Safety</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Phase 1: Expand</strong></td>
+            <td>Add nullable columns (<code>first_name</code>, <code>last_name</code>, <code>sku_normalized</code>) or fast metadata-only defaults (<code>currency_code DEFAULT 'USD'</code>, <code>risk_tier DEFAULT 'STANDARD'</code>).</td>
+            <td>v1 (unaware of new columns)</td>
+            <td>Instant — v1 ignores new columns.</td>
+          </tr>
+          <tr>
+            <td><strong>Phase 2: Dual-Write</strong></td>
+            <td>Deploy v1.5 app writing BOTH old (<code>full_name</code>) and new (<code>first_name</code>, <code>last_name</code>, <code>sku_normalized</code>); keep reading old columns.</td>
+            <td>Rolling v1 + v1.5 simultaneously</td>
+            <td>Safe — both old and new columns remain populated.</td>
+          </tr>
+          <tr>
+            <td><strong>Phase 3: Chunked Backfill</strong></td>
+            <td>Background worker updates 1,000–5,000 rows per batch by primary key with 50–100ms sleep between chunks to protect WAL/autovacuum.</td>
+            <td>v1.5</td>
+            <td>Idempotent &amp; resumable — zero long locks.</td>
+          </tr>
+          <tr>
+            <td><strong>Phase 4: Validate &amp; Flip Reads</strong></td>
+            <td>Add <code>CHECK (...) NOT VALID</code> (instant metadata lock) → run <code>VALIDATE CONSTRAINT</code> (ShareUpdateExclusiveLock, no read/write block!) → create index <code>CONCURRENTLY</code> → deploy v2 reading new columns.</td>
+            <td>v1.5 → v2</td>
+            <td>Flip feature flag back to old column reads instantly.</td>
+          </tr>
+          <tr>
+            <td><strong>Phase 5: Contract</strong></td>
+            <td>After 1–2 release cycles with zero v1 pods alive, stop writing old column and run <code>ALTER TABLE ... DROP COLUMN full_name</code> with <code>lock_timeout = '2s'</code>.</td>
+            <td>v2.1 (v1 completely retired)</td>
+            <td>Backup snapshot taken prior to drop.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Production PostgreSQL Safe DDL Snippets (Meridian v1 → v2)</h3>
+      <pre><code>-- ALWAYS set a short lock_timeout in every migration so a queued DDL lock
+-- never piles up behind a long-running query and takes down the whole API!
+SET lock_timeout = '2s';
+SET statement_timeout = '30s';
+
+-- Phase 1 (Expand): Instant in PostgreSQL 11+ (metadata-only DEFAULT) &amp; SQLite
+ALTER TABLE tenants  ADD COLUMN risk_tier TEXT NOT NULL DEFAULT 'STANDARD';
+ALTER TABLE accounts ADD COLUMN currency_code CHAR(3) NOT NULL DEFAULT 'USD';
+ALTER TABLE products ADD COLUMN sku_normalized TEXT;
+
+-- Phase 3 (Chunked Backfill — repeat in batches of 2,000 rows outside long tx)
+WITH batch AS (
+  SELECT product_id FROM products
+  WHERE sku_normalized IS NULL
+  ORDER BY product_id
+  LIMIT 2000
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE products p
+SET sku_normalized = upper(trim(p.sku))
+FROM batch
+WHERE p.product_id = batch.product_id;
+
+-- Phase 4 (Non-blocking constraint + index validation in PostgreSQL)
+ALTER TABLE products
+  ADD CONSTRAINT chk_sku_norm_not_null CHECK (sku_normalized IS NOT NULL) NOT VALID;
+ALTER TABLE products VALIDATE CONSTRAINT chk_sku_norm_not_null;
+
+CREATE INDEX CONCURRENTLY idx_products_tenant_sku_norm
+  ON products (tenant_id, sku_normalized);</code></pre>
+
+      <div class="danger-box">
+        <strong>Production Outage Classic — Lock Queue Amplification:</strong> Running <code>ALTER TABLE accounts ADD CONSTRAINT ...</code>
+        without <code>NOT VALID</code> and without <code>SET lock_timeout = '2s'</code> requests an
+        <code>ACCESS EXCLUSIVE</code> lock. If an analytics report is reading <code>accounts</code> for 45 seconds,
+        the <code>ALTER TABLE</code> waits—and EVERY subsequent <code>SELECT</code> and <code>UPDATE</code> from your
+        API queues behind the <code>ALTER TABLE</code>, causing a 100% site outage in seconds!
+      </div>
+      <div class="success-box">
+        <strong>Runnable Engine Proof:</strong> Inspect <code>04 — Runnable Capstone/migrations/002_expand_currency_and_metadata.sql</code>
+        and Test #1 in <code>engine.test.mjs</code> to see Meridian's checksummed, idempotent <code>schema_migrations</code>
+        runner apply Migration 002 cleanly on top of Migration 001.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Interactive Lab: Zero-Downtime Migration Cutover Stepper</h2>
+      <div class="lab-panel">
+        <div class="lab-header">
+          <h3 class="lab-title">Step Through Meridian v1 → v2 Live Cutover &amp; Simulate Lock Safety</h3>
+          <span class="lab-tag">Cutover Stepper</span>
+        </div>
+        <div class="controls">
+          <button class="btn btn-secondary" id="prevPhaseBtn" type="button">← Previous Phase</button>
+          <button class="btn" id="nextPhaseBtn" type="button">Next Phase →</button>
+          <button class="btn btn-gold" id="badMigBtn" type="button">Compare Dangerous 1-Step Migration</button>
+        </div>
+        <div class="output-box" id="migOut"></div>
+      </div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20fullTextSearchProjectionCachingLayerAndReadModelSync.html">← Lesson 05: Search &amp; Caching</a>
+      <a href="7.%20backupRestoreVerificationReconciliationAndChaosTesting.html">Lesson 07: Backups, Reconciliation &amp; Chaos →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const phases = [
+        {
+          name: "PHASE 1 / 5 — EXPAND (Additive Schema Only)",
+          ddl: "SET lock_timeout='2s';\nALTER TABLE tenants ADD COLUMN risk_tier TEXT NOT NULL DEFAULT 'STANDARD';\nALTER TABLE accounts ADD COLUMN currency_code CHAR(3) NOT NULL DEFAULT 'USD';\nALTER TABLE products ADD COLUMN sku_normalized TEXT;",
+          traffic: "100% v1 pods | Read: old columns | Write: old columns",
+          lock: "ACCESS EXCLUSIVE for < 5ms (metadata-only in PG 11+ & SQLite). Zero table rewrite!",
+          verify: "Verify schema_migrations checksum recorded and zero errors on v1 health checks."
+        },
+        {
+          name: "PHASE 2 / 5 — DUAL-WRITE (Deploy v1.5)",
+          ddl: "-- No DDL needed; rolling deploy of app v1.5\nINSERT INTO products (..., sku, sku_normalized) VALUES (..., $sku, upper(trim($sku)));",
+          traffic: "Rolling v1 -> v1.5 pods | Read: old columns | Write: BOTH old + new columns",
+          lock: "No DDL locks.",
+          verify: "Confirm 100% of newly inserted/updated rows populate sku_normalized & currency_code."
+        },
+        {
+          name: "PHASE 3 / 5 — CHUNKED BACKFILL (Background Worker)",
+          ddl: "WITH batch AS (SELECT product_id FROM products WHERE sku_normalized IS NULL LIMIT 2000 FOR UPDATE SKIP LOCKED)\nUPDATE products p SET sku_normalized = upper(trim(p.sku)) FROM batch WHERE p.product_id = batch.product_id;",
+          traffic: "100% v1.5 pods | Backfill runs throttled at 2,000 rows / 100ms",
+          lock: "Row-level locks on 2,000 rows only (SKIP LOCKED avoids blocking live checkouts).",
+          verify: "Run SELECT COUNT(*) FROM products WHERE sku_normalized IS NULL; -> must reach 0."
+        },
+        {
+          name: "PHASE 4 / 5 — VALIDATE CONSTRAINTS, INDEX CONCURRENTLY & FLIP READS (v2)",
+          ddl: "ALTER TABLE products ADD CONSTRAINT chk_sku_norm CHECK (sku_normalized IS NOT NULL) NOT VALID;\nALTER TABLE products VALIDATE CONSTRAINT chk_sku_norm;\nCREATE INDEX CONCURRENTLY idx_products_tenant_sku_norm ON products(tenant_id, sku_normalized);",
+          traffic: "Rolling v1.5 -> v2 pods | Read: NEW columns | Write: BOTH columns",
+          lock: "ShareUpdateExclusiveLock only — concurrent SELECT/INSERT/UPDATE continue unimpeded!",
+          verify: "EXPLAIN ANALYZE confirms idx_products_tenant_sku_norm is used; monitor p95 < 15ms."
+        },
+        {
+          name: "PHASE 5 / 5 — CONTRACT (Cleanup After Soak Window)",
+          ddl: "SET lock_timeout='2s';\n-- Once 0 v1/v1.5 pods remain for 48h+, stop writing legacy column & drop:\nALTER TABLE customers DROP COLUMN full_name;",
+          traffic: "100% v2.1 pods | Read: new columns | Write: new columns only",
+          lock: "Brief metadata-only column drop (< 10ms); physical space reclaimed by subsequent VACUUM.",
+          verify: "Confirm backup taken prior to drop, zero application references, and all tests pass."
+        }
+      ];
+
+      let idx = 0;
+      const out = document.getElementById("migOut");
+
+      function render() {
+        const p = phases[idx];
+        out.textContent =
+          p.name + "\n" +
+          "=====================================================================\n" +
+          "SQL / ACTION:\n" + p.ddl + "\n\n" +
+          "LIVE TRAFFIC : " + p.traffic + "\n" +
+          "LOCK PROFILE : " + p.lock + "\n" +
+          "GATE CHECK   : " + p.verify;
+      }
+
+      document.getElementById("prevPhaseBtn").addEventListener("click", () => {
+        idx = (idx - 1 + phases.length) % phases.length;
+        render();
+      });
+      document.getElementById("nextPhaseBtn").addEventListener("click", () => {
+        idx = (idx + 1) % phases.length;
+        render();
+      });
+      document.getElementById("badMigBtn").addEventListener("click", () => {
+        out.textContent =
+          "ANTI-PATTERN — NAIVE 1-STEP MIGRATION (OUTAGE GUARANTEED!)\n" +
+          "=====================================================================\n" +
+          "BAD SQL:\n" +
+          "  ALTER TABLE customers RENAME COLUMN full_name TO first_name;\n" +
+          "  CREATE INDEX idx_big ON ledger_entries(tenant_id, created_at); -- missing CONCURRENTLY!\n\n" +
+          "WHAT BREAKS IN PRODUCTION:\n" +
+          "  1. Every running v1 pod immediately throws 500: column 'full_name' does not exist!\n" +
+          "  2. Non-concurrent CREATE INDEX blocks ALL writes to ledger_entries for minutes!\n" +
+          "  3. Rolling back v2 fails because the schema already broke v1 compatibility.\n" +
+          "Click 'Next Phase' or 'Previous Phase' to return to the safe Expand & Contract flow.";
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>

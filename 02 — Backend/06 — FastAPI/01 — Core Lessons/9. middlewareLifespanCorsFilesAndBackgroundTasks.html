@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 09 — Lifespan, Middleware, CORS, Uploads &amp; BackgroundTasks</title>
+  <link rel="stylesheet" href="fastapi-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html">06 — FastAPI Hub <span class="topbar-badge">Lesson 09 / 12</span></a>
+    <nav class="topbar-nav">
+      <a href="8.%20securityOAuth2JwtPwdlibAndRbac.html">← Prev</a>
+      <a href="../index.html">Dashboard</a>
+      <a href="10.%20websocketsSseStreamingAndRealTimeApis.html">Next: WebSockets &amp; SSE →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 09 · App Lifecycle &amp; Request Interception</span>
+      <h1>Lifespan, Middleware, CORS, File Uploads &amp; BackgroundTasks</h1>
+      <p>
+        Manage startup/shutdown resources safely with <code>lifespan</code>, avoid the infamous <code>BaseHTTPMiddleware</code> streaming trap,
+        configure CORS without browser errors, stream file uploads safely, and know when <code>BackgroundTasks</code> isn't enough.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Modern <code>lifespan</code> (Replaces Deprecated <code>@app.on_event</code>)</h2>
+      <p>
+        Never create a new <code>httpx.AsyncClient()</code> or DB pool inside every request, and don't use deprecated
+        <code>@app.on_event("startup")</code>. Use an async context manager passed to <code>FastAPI(lifespan=lifespan)</code>:
+      </p>
+      <pre><code>from contextlib import asynccontextmanager
+import httpx
+from fastapi import FastAPI, Request
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # --- Startup (runs ONCE per worker before accepting traffic) ---
+    app.state.http = httpx.AsyncClient(timeout=10.0)
+    yield
+    # --- Shutdown (runs on SIGTERM to cleanly close sockets/pools) ---
+    await app.state.http.aclose()
+
+app = FastAPI(lifespan=lifespan)
+
+@app.get("/proxy-status")
+async def proxy_status(request: Request):
+    res = await request.app.state.http.get("https://httpbin.org/status/200")
+    return {"upstream_status": res.status_code}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Pure ASGI Middleware vs <code>@app.middleware("http")</code></h2>
+      <p>
+        Middleware wraps your app like an <strong>onion</strong>: the <em>last</em> middleware added via <code>app.add_middleware(...)</code>
+        is the <em>outermost</em> layer (runs first on requests, last on responses).
+      </p>
+      <div class="danger-box">
+        <strong>Production Trap — <code>@app.middleware("http")</code> Uses <code>BaseHTTPMiddleware</code></strong>
+        Starlette's <code>BaseHTTPMiddleware</code> buffers responses in memory, breaks certain streaming/SSE cancellation semantics,
+        and adds measurable overhead per request. For production observability, request IDs, or timing headers, write a tiny
+        <strong>Pure ASGI Middleware</strong> class instead!
+      </div>
+      <pre><code>import time
+import uuid
+
+class TimingAndRequestIdMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        req_id = str(uuid.uuid4())
+        start = time.perf_counter()
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                elapsed_ms = (time.perf_counter() - start) * 1000
+                headers = list(message.get("headers", []))
+                headers.append((b"x-request-id", req_id.encode()))
+                headers.append((b"x-process-time-ms", f"{elapsed_ms:.2f}".encode()))
+                message["headers"] = headers
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)</code></pre>
+
+      <h3>CORS Pitfall — Wildcard + Credentials</h3>
+      <pre><code>from fastapi.middleware.cors import CORSMiddleware
+
+# ❌ BROWSER REJECTS THIS: allow_origins=["*"] + allow_credentials=True violates Fetch spec!
+# ✅ ALWAYS list explicit origins when cookies or Authorization credentials are enabled:
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://app.example.com", "http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
+)</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Streaming <code>UploadFile</code> &amp; <code>BackgroundTasks</code> vs Durable Queues</h2>
+      <pre><code>from fastapi import BackgroundTasks, HTTPException, UploadFile
+
+MAX_BYTES = 5 * 1024 * 1024  # 5 MB
+
+@app.post("/avatars")
+async def upload_avatar(file: UploadFile):
+    if file.content_type not in {"image/png", "image/jpeg", "image/webp"}:
+        raise HTTPException(status_code=415, detail="Unsupported image type")
+
+    # Stream in chunks instead of calling await file.read() blindly on a 2 GB file!
+    total = 0
+    chunks = []
+    while chunk := await file.read(64 * 1024):
+        total += len(chunk)
+        if total &gt; MAX_BYTES:
+            raise HTTPException(status_code=413, detail="Avatar exceeds 5 MB limit")
+        chunks.append(chunk)
+    return {"filename": file.filename, "bytes": total}</code></pre>
+
+      <table>
+        <thead>
+          <tr><th>Tool</th><th>Survives Process Crash?</th><th>Best Use Case</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>FastAPI <code>BackgroundTasks</code></strong></td>
+            <td><strong>No</strong> (runs in-process right after sending HTTP response)</td>
+            <td>Fast, non-critical follow-ups: writing audit logs, pinging an analytics webhook, firing a quick email where rare loss is acceptable.</td>
+          </tr>
+          <tr>
+            <td><strong>Celery / ARQ / Taskiq / Temporal</strong></td>
+            <td><strong>Yes</strong> (persisted in Redis/Postgres/RabbitMQ with retries &amp; dead-letter queues)</td>
+            <td>Billing webhooks, video encoding, AI batch pipelines, invoice PDFs, anything that MUST retry on failure.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Middleware Onion &amp; CORS Spec Checker</h3>
+        <span class="lab-tag">Interactive Exercise</span>
+      </div>
+      <div class="controls">
+        <label>allow_origins
+          <select id="corsOrigin">
+            <option value="*">["*"] (Wildcard)</option>
+            <option value="explicit">["https://app.example.com"]</option>
+          </select>
+        </label>
+        <label>allow_credentials
+          <select id="corsCreds">
+            <option value="true">True</option>
+            <option value="false">False</option>
+          </select>
+        </label>
+        <button class="btn" onclick="checkCors()">Validate CORS &amp; Onion Order</button>
+      </div>
+      <div id="mwOut" class="output-box"></div>
+    </section>
+
+    <nav class="lesson-footer">
+      <a href="8.%20securityOAuth2JwtPwdlibAndRbac.html">← Lesson 08</a>
+      <a href="10.%20websocketsSseStreamingAndRealTimeApis.html">Next: Lesson 10 — WebSockets &amp; Native SSE →</a>
+    </nav>
+  </main>
+
+  <script>
+    function checkCors() {
+      const origin = document.getElementById("corsOrigin").value;
+      const creds = document.getElementById("corsCreds").value === "true";
+      const verdict = (origin === "*" && creds)
+        ? "❌ BROWSER BLOCKED! Fetch specification forbids Access-Control-Allow-Origin: * when Access-Control-Allow-Credentials: true. List explicit origins instead!"
+        : "✅ VALID CORS CONFIG! Browser preflight (OPTIONS) and credential rules pass cleanly.";
+
+      const onion = [
+        verdict,
+        "",
+        "Middleware Execution Order (if you call add_middleware(A), then add_middleware(B)):",
+        "  Request  -> [B: Outer (CORS)] -> [A: Inner (Timing)] -> [Route Handler]",
+        "  Response <- [B: Outer (CORS)] <- [A: Inner (Timing)] <- [Route Handler]",
+        "Tip: Register CORSMiddleware LAST so it wraps EVERYTHING—even 500 error responses get CORS headers!"
+      ].join("\n");
+      document.getElementById("mwOut").textContent = onion;
+    }
+    checkCors();
+  </script>
+</body>
+</html>

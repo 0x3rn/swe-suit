@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Modern Production SQLite: Litestream, LiteFS, Turso, D1 &amp; Browser WASM</title>
+  <link rel="stylesheet" href="sqlite-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 04 — SQLite Production Hub</span>
+      <span class="topbar-badge">Lesson 07 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="6.%20queryPlanningExplainQueryPlanIndexesAndBulkWrites.html">← Lesson 06</a>
+      <a href="../index.html">Hub</a>
+      <a href="8.%20backupsVacuumIntoIntegrityChecksMigrationsAndTesting.html">Next: Backups, Migrations &amp; Testing →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Replication, Serverless Edge &amp; Browser Engines</span>
+      <h1>Modern Production SQLite: Litestream, LiteFS, Turso, D1 &amp; WASM</h1>
+      <p>
+        Historically, running SQLite in production meant accepting two worries: "What if the single server disk dies?" and
+        "How do I serve global edge users?" Today's SQLite ecosystem solves both with continuous WAL replication
+        (<strong>Litestream</strong>, <strong>LiteFS</strong>), embedded replicas (<strong>libSQL / Turso</strong>),
+        serverless edge SQLite (<strong>Cloudflare D1</strong>), built-in Node <code>node:sqlite</code>, and
+        browser-native <strong>SQLite WASM + OPFS</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Turning a Local File Into a Durable Distributed System</h2>
+      <div class="analogy">
+        <strong>Durability Extension:</strong> Because SQLite WAL mode writes every mutation sequentially to <code>-wal</code> frames, streaming replication tools continuously ship committed frames to object storage (Litestream) or edge read replicas (LiteFS, Turso), combining local microsecond reads with off-node durability.
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>Technology</th><th>Architecture Pattern</th><th>Best Production Use Case</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Litestream</strong></td><td>Standalone sidecar process streaming WAL segments continuously to S3 / Cloudflare R2 / GCS / Azure Blob.</td><td>Single-node VPS/Fly.io/Docker apps needing cheap, sub-second RPO disaster recovery &amp; point-in-time restore.</td></tr>
+          <tr><td><strong>LiteFS</strong></td><td>FUSE (Filesystem in Userspace) proxy intercepting SQLite commits and shipping LTX transaction files to distributed read replicas.</td><td>Multi-region read-heavy apps where one primary handles writes and edge replicas serve local SQLite reads.</td></tr>
+          <tr><td><strong>libSQL / Turso</strong></td><td>Open-source SQLite fork supporting HTTP/HRANA transport, Database-Per-Tenant scaling, and <strong>Embedded Replicas</strong> (local file synced from remote primary).</td><td>Serverless/edge SaaS, multi-tenant apps with thousands of databases, local-speed reads + central primary writes.</td></tr>
+          <tr><td><strong>Cloudflare D1</strong></td><td>Managed serverless SQLite running on Cloudflare's global edge network (backed by Durable Objects with Time Travel PITR).</td><td>Cloudflare Workers applications needing zero-ops relational storage without managing servers or VPC pools.</td></tr>
+          <tr><td><strong>SQLite WASM + OPFS</strong></td><td>Official SQLite compiled to WebAssembly writing synchronously to the browser's Origin Private File System inside a Web Worker.</td><td>Offline-first / local-first web apps (Figma/Linear-class clients), browser analytics, client-side search &amp; sync engines.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Litestream &amp; LiteFS: Single-Node Durability and Read Replicas</h2>
+      <p>
+        With <strong>Litestream</strong>, you don't even change your SQLite driver or SQL queries! Litestream holds a read lock
+        cooperatively with SQLite, monitors <code>app.db-wal</code>, takes control of checkpointing, and uploads compressed WAL frames
+        to S3 or R2 every second. If your server catches fire, booting a new container runs <code>litestream restore</code> from object storage automatically.
+      </p>
+      <pre><code># litestream.yml — Continuous WAL replication to Cloudflare R2 / AWS S3
+dbs:
+  - path: /data/app.db
+    replicas:
+      - type: s3
+        bucket: my-prod-sqlite-backups
+        path: app.db
+        endpoint: https://&lt;account-id&gt;.r2.cloudflarestorage.com
+        sync-interval: 1s
+        retention: 72h
+        snapshot-interval: 24h</code></pre>
+
+      <div class="warn-box">
+        <strong>LiteFS Consistency &amp; Write Forwarding Rule:</strong>
+        In LiteFS, replicas are read-only — if a user POSTs a mutation to a replica in Tokyo while the primary sits in Virginia,
+        the replica replays/forwards the HTTP request to the primary (e.g., via <code>fly-replay</code>) and receives back a
+        <strong>TXID</strong> (transaction ID) cookie so the user's very next GET waits briefly until their local replica catches up (read-your-own-writes consistency!).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Node.js Drivers (<code>node:sqlite</code> vs. <code>better-sqlite3</code>) &amp; Browser WASM + OPFS</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4><code>node:sqlite</code> (Built into Node 22.5+ / 24+)</h4>
+          <p>Zero native compilation, zero <code>npm install</code>! Provides synchronous <code>DatabaseSync</code> with prepared statements, named parameters, and custom functions right inside the Node.js standard library.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>better-sqlite3</code></h4>
+          <p>Battle-tested synchronous C++ addon for Node.js with transaction helpers (<code>db.transaction(...).immediate()</code>), Online Backup API, custom aggregates, and rock-solid performance.</p>
+        </div>
+      </div>
+
+      <pre><code>// Built-in Node.js node:sqlite (zero external dependencies!)
+import { DatabaseSync } from "node:sqlite";
+
+const db = new DatabaseSync("app.db");
+db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+
+const findUser = db.prepare("SELECT id, email FROM users WHERE id = :id");
+const user = findUser.get({ id: 42 });</code></pre>
+
+      <h3>Browser SQLite: Why Official SQLite WASM + OPFS Replaced Legacy <code>sql.js</code></h3>
+      <p>
+        Older browser projects used <strong><code>sql.js</code></strong>, which loads the <strong>entire</strong> database file into JS heap RAM
+        and requires exporting the whole binary array to IndexedDB to persist changes (terrible for databases larger than a few megabytes).
+        Modern browsers support the <strong>Origin Private File System (OPFS)</strong> with synchronous access handles inside a Web Worker —
+        allowing the <strong>official SQLite WASM build</strong> to read and write individual 4 KB B-Tree pages directly to disk at near-native speed!
+      </p>
+      <div class="success-box">
+        <strong>Why Synchronous SQLite Drivers Are Often FASTER Than Async Drivers in Node.js:</strong>
+        Because local SQLite reads finish in 10–50 microseconds, wrapping every query in a libuv thread-pool jump + Promise allocation
+        actually adds MORE latency overhead than just executing the C call synchronously on the event loop!
+        (Just keep every query indexed and fast so you don't block the Node event loop with multi-second table scans.)
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: SQLite Deployment Topology Picker</h3>
+        <span class="lab-tag">Stack Recommender</span>
+      </div>
+      <p>Choose your hosting environment, global read distribution, and runtime to get a complete modern SQLite architecture blueprint.</p>
+      <div class="controls">
+        <label>Execution Environment
+          <select id="topEnv">
+            <option value="vps" selected>Single VPS / Docker / VM with Local NVMe</option>
+            <option value="multiregion_vm">Multi-Region Containers (Fly.io / Edge VMs)</option>
+            <option value="serverless_edge">Serverless Edge (Cloudflare Workers)</option>
+            <option value="saas_tenants">Multi-Tenant SaaS (100 – 50,000 Workspaces)</option>
+            <option value="browser">Offline-First Web App (Browser Client)</option>
+          </select>
+        </label>
+        <label>Primary Runtime
+          <select id="topRt">
+            <option value="node24" selected>Node.js 22/24+</option>
+            <option value="go_rust">Go / Rust / Python</option>
+            <option value="workers">Edge JS / TypeScript Worker</option>
+            <option value="webworker">Browser Web Worker</option>
+          </select>
+        </label>
+        <label>RPO / Durability Target
+          <select id="topRpo">
+            <option value="sec" selected>Sub-second Continuous Replication</option>
+            <option value="local">Local Device Only (Sync Optional)</option>
+          </select>
+        </label>
+        <button class="btn" id="pickTopBtn" type="button">Recommend Topology</button>
+      </div>
+      <div class="output-box" id="topOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20queryPlanningExplainQueryPlanIndexesAndBulkWrites.html">← Lesson 06: EXPLAIN &amp; Bulk Writes</a>
+      <a href="8.%20backupsVacuumIntoIntegrityChecksMigrationsAndTesting.html">Lesson 08: Backups, Migrations &amp; Testing →</a>
+    </footer>
+  </main>
+
+  <script>
+    function pickTopology() {
+      const env = document.getElementById("topEnv").value;
+      const rt = document.getElementById("topRt").value;
+      const rpo = document.getElementById("topRpo").value;
+
+      let stack = "";
+      let driver = "";
+      let replication = "";
+      let caution = "";
+
+      if (env === "vps") {
+        stack = "Single-Node SQLite (WAL Mode) + Litestream Sidecar -> S3 / Cloudflare R2";
+        driver = rt === "node24" ? "better-sqlite3 (full backup/tx helpers) or built-in node:sqlite (zero deps)" : "Native embedded driver (mattn/modernc Go, rusqlite, Python sqlite3)";
+        replication = rpo === "sec" ? "Litestream streams WAL frames every 1s + daily snapshots to S3/R2." : "Scheduled VACUUM INTO snapshots to off-box storage.";
+        caution = "Mount /data on local NVMe or attached block storage — NEVER NFS/EFS.";
+      } else if (env === "multiregion_vm") {
+        stack = "LiteFS (FUSE Replicas) OR Turso / libSQL Embedded Replicas";
+        driver = "Standard SQLite driver (LiteFS) or @libsql/client embedded replica mode";
+        replication = "Single Primary receives writes; global edge nodes hold local read-only SQLite copies synced continuously.";
+        caution = "Propagate TXID/sync tokens on write redirects so users always read their own writes immediately.";
+      } else if (env === "serverless_edge") {
+        stack = "Cloudflare D1 (Native Workers) OR Turso (libSQL over HTTP/HRANA)";
+        driver = "D1 Binding (env.DB.prepare(...)) or @libsql/client/web";
+        replication = "Managed replication + Time Travel point-in-time recovery (D1) or Turso global read replicas.";
+        caution = "Serverless edge functions pay HTTP RTT per query unless using batch() — batch related statements!";
+      } else if (env === "saas_tenants") {
+        stack = "Database-Per-Tenant SQLite via Turso/libSQL OR Local Sharded Files + Litestream";
+        driver = "@libsql/client or LRU-cached local SQLite connection pool";
+        replication = "Each workspace has its own isolated SQLite file + independent single-writer lock!";
+        caution = "Automate schema migrations across all tenant files and cap max open file descriptors.";
+      } else {
+        stack = "Official SQLite WASM + OPFS (Origin Private File System) inside a Dedicated Web Worker";
+        driver = "@sqlite.org/sqlite-wasm (opfs-sahpool VFS avoids COOP/COEP header headaches!)";
+        replication = "Local persistent 4 KB page storage in browser + optional sync layer (PowerSync / Electric / custom delta API).";
+        caution = "Avoid legacy sql.js for large mutable DBs (full-file RAM copy). Always run OPFS inside a Web Worker, not the main UI thread.";
+      }
+
+      document.getElementById("topOut").textContent =
+        "RECOMMENDED STACK : " + stack + "\n" +
+        "DRIVER CHOICE     : " + driver + "\n" +
+        "DURABILITY / SYNC : " + replication + "\n" +
+        "CRITICAL GUARDRAIL: " + caution;
+    }
+
+    document.getElementById("pickTopBtn").addEventListener("click", pickTopology);
+    ["topEnv", "topRt", "topRpo"].forEach(function (id) {
+      document.getElementById(id).addEventListener("change", pickTopology);
+    });
+    pickTopology();
+  </script>
+</body>
+</html>

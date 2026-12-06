@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — Atomic Writes, Batches, Transactions &amp; Distributed Sharded Counters</title>
+  <link rel="stylesheet" href="firestore-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 11 — Firebase &amp; Cloud Firestore</span>
+      <span class="topbar-badge">Lesson 04 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="3.%20queryingCompositeIndexesCollectionGroupsCursorsAndAggregations.html">← Lesson 03</a>
+      <a href="../index.html">Hub</a>
+      <a href="5.%20firestoreSecurityRulesAuthRbacValidationAndQuotas.html">Next: Security Rules &amp; RBAC →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · Concurrency, Atomicity &amp; High-Throughput Counters</span>
+      <h1>Atomic Field Transforms, Batched Writes, Transactions &amp; Distributed Counters</h1>
+      <p>
+        In a distributed app with thousands of concurrent users, naive read-modify-write code
+        (<code>balance = doc.balance - 10</code>) causes race conditions and lost money. Cloud Firestore provides four
+        precision concurrency tools — <strong>server-side FieldValue transforms</strong>, <strong>Batched Writes</strong>,
+        <strong>ACID Transactions</strong>, and <strong>Distributed Sharded Counters</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Server-Side Atomic FieldValue Transforms (Zero Extra Reads!)</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Instead of walking to the vault, counting $500, subtracting $20 on paper, and writing $480 back (while someone
+        else simultaneously withdraws $50!), a server-side transform hands the bank an atomic instruction:
+        <em>"Add -20 to whatever the vault currently holds and stamp it with the bank's official clock."</em>
+        No client read required — and it works offline too!
+      </div>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4><code>serverTimestamp()</code></h4>
+          <p>Writes Google's authoritative TrueTime server timestamp rather than trusting a user's skewed phone clock. Essential for ordering chat messages and enforcing Security Rules time checks.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>increment(n)</code></h4>
+          <p>Atomically adds or subtracts a numeric delta without reading the doc first. Great for low-contention counters (&le;1 write/sec) and sharded counter shards!</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>arrayUnion(...vals)</code> &amp; <code>arrayRemove(...vals)</code></h4>
+          <p>Atomically adds unique elements (set-like) or removes matching elements from an array without clobbering concurrent edits by other users.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>deleteField()</code></h4>
+          <p>Removes a single field from a document inside <code>updateDoc()</code> or <code>setDoc(..., { merge: true })</code> without overwriting sibling fields.</p>
+        </div>
+      </div>
+
+      <pre><code>import {
+  doc, updateDoc, serverTimestamp, increment, arrayUnion, arrayRemove, deleteField
+} from "firebase/firestore";
+
+await updateDoc(doc(db, "posts", "post_42"), {
+  viewCount: increment(1),
+  tags: arrayUnion("firestore", "serverless"),
+  legacyDraftNote: deleteField(),
+  updatedAt: serverTimestamp()
+});</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Batched Writes vs. <code>runTransaction()</code></h2>
+      <table>
+        <thead>
+          <tr><th>Property</th><th>Batched Write (<code>writeBatch</code>)</th><th>Transaction (<code>runTransaction</code>)</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Can Read Before Writing?</strong></td><td>NO (write-only: set, update, delete)</td><td>YES — atomic read-modify-write with serializable isolation</td></tr>
+          <tr><td><strong>Max Operations</strong></td><td>Up to <strong>500</strong> writes per batch (10 MiB max payload)</td><td>Up to 500 writes (plus reads) within a 60s–270s window</td></tr>
+          <tr><td><strong>Offline Support</strong></td><td>YES — queues offline and commits atomically on reconnect</td><td>NO — fails immediately offline (requires live server coordination)</td></tr>
+          <tr><td><strong>Concurrency Model</strong></td><td>No conflict retries (last-write-wins atomic commit)</td><td><strong>Client SDKs:</strong> Optimistic Concurrency Control (auto-retries up to 5x on conflict). <strong>Server/Admin SDKs:</strong> Pessimistic read locks!</td></tr>
+          <tr><td><strong>Best For</strong></td><td>Creating order + audit entry + fan-out copies when new state doesn't depend on reading current values</td><td>Bank transfers, inventory reservation, enforcing balance &ge; 0, claiming unique usernames</td></tr>
+        </tbody>
+      </table>
+
+      <h3>Production Transaction Rules You Must Never Violate</h3>
+      <ol>
+        <li><strong>ALL reads MUST execute before ANY writes:</strong> Calling <code>tx.get()</code> after <code>tx.update()</code> throws an immediate error!</li>
+        <li><strong>Keep the transaction callback pure &amp; idempotent:</strong> Because client SDKs automatically retry the entire callback when another user modifies a read document, <strong>NEVER</strong> mutate React state, send emails, or charge Stripe inside the <code>runTransaction</code> body — do side effects <em>after</em> <code>await runTransaction(...)</code> resolves!</li>
+        <li><strong>Always use the <code>tx</code> object for reads/writes:</strong> Calling <code>getDoc()</code> instead of <code>tx.get()</code> silently escapes transactional isolation!</li>
+      </ol>
+
+      <pre><code>import { doc, runTransaction, serverTimestamp } from "firebase/firestore";
+
+// Atomic inventory decrement + order creation (Reads strictly before Writes!)
+export async function reserveSeat(db, eventId, userId, orderId) {
+  const eventRef = doc(db, "events", eventId);
+  const orderRef = doc(db, "orders", orderId);
+
+  const confirmedSeatNumber = await runTransaction(db, async (tx) =&gt; {
+    // 1) ALL READS FIRST
+    const [eventSnap, existingOrder] = await Promise.all([
+      tx.get(eventRef),
+      tx.get(orderRef)
+    ]);
+
+    // Idempotency guard: if this orderId already succeeded, return safely
+    if (existingOrder.exists()) {
+      return existingOrder.data().seatNumber;
+    }
+    if (!eventSnap.exists()) throw new Error("EVENT_NOT_FOUND");
+
+    const remaining = eventSnap.data().seatsRemaining;
+    if (remaining &lt;= 0) throw new Error("SOLD_OUT");
+
+    const seatNumber = eventSnap.data().capacity - remaining + 1;
+
+    // 2) ALL WRITES AFTER ALL READS
+    tx.update(eventRef, {
+      seatsRemaining: remaining - 1,
+      updatedAt: serverTimestamp()
+    });
+    tx.set(orderRef, {
+      eventId,
+      userId,
+      seatNumber,
+      status: "confirmed",
+      createdAt: serverTimestamp()
+    });
+
+    return seatNumber; // Return data out — NEVER trigger side effects inside tx!
+  });
+
+  // 3) Side effects ONLY after transaction commits cleanly
+  return confirmedSeatNumber;
+}</code></pre>
+      <div class="warn-box">
+        <strong>Client vs. Server SDK Locking Nuance:</strong> Mobile/Web SDKs use <em>optimistic</em> concurrency
+        (no server lock held during user's slow 3G round-trip; server checks read timestamps at commit and retries if
+        stale). Backend Admin SDKs (Node.js/Python/Go/Java) use <em>pessimistic</em> concurrency (acquiring server
+        locks on read docs) because backend servers sit on fast networks and shouldn't starve under contention.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Distributed Sharded Counters (Beating the 1 Write/Sec Wall)</h2>
+      <p>
+        Suppose a viral livestream gets <strong>50 likes per second</strong>. Calling
+        <code>updateDoc(postRef, { likes: increment(1) })</code> directly on one document exceeds Firestore's
+        <strong>~1 sustained write/second per document</strong> contention limit, causing retries, timeouts, and
+        <code>ABORTED</code> failures.
+      </p>
+      <p>
+        The solution is a <strong>Distributed Sharded Counter</strong>: split one logical counter across
+        <code>N</code> shard documents inside a subcollection (e.g., <code>posts/{postId}/shards/0</code> through
+        <code>shards/99</code>). Each write picks a random shard and calls <code>increment(1)</code>, multiplying your
+        sustained throughput by <strong>N×</strong>!
+      </p>
+
+      <pre><code>import { collection, doc, setDoc, getAggregateFromServer, sum, increment } from "firebase/firestore";
+
+const NUM_SHARDS = 50; // Supports ~50 sustained writes/sec cleanly!
+
+// WRITE: Pick a random shard and atomically increment
+export async function incrementPostLikes(db, postId) {
+  const shardId = String(Math.floor(Math.random() * NUM_SHARDS));
+  const shardRef = doc(db, "posts", postId, "shards", shardId);
+  await setDoc(shardRef, { count: increment(1) }, { merge: true });
+}
+
+// READ: Use server-side sum() aggregation (1 read per 1,000 shards -> just 1 read for 50 shards!)
+export async function getPostLikes(db, postId) {
+  const shardsCol = collection(db, "posts", postId, "shards");
+  const aggSnap = await getAggregateFromServer(shardsCol, {
+    totalLikes: sum("count")
+  });
+  return aggSnap.data().totalLikes;
+}</code></pre>
+      <div class="success-box">
+        <strong>Modern Upgrade — Sharded Counters + <code>sum()</code> Aggregation:</strong> Historically, reading a
+        50-shard counter cost 50 document reads (1 per shard). Today, calling <code>getAggregateFromServer(shardsCol, { total: sum("count") })</code>
+        costs just <strong>1 billed read</strong> for up to 1,000 shards! Or use the official Firebase
+        <strong>Distributed Counter Extension</strong> for background rollup into the parent doc.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Sharded Counter &amp; Contention Simulator</h3>
+        <span class="lab-tag">Throughput &amp; Billing Sim</span>
+      </div>
+      <p>Simulate burst write traffic against a single document versus a sharded counter subcollection to see contention risk, shard capacity, and read billing with <code>getDocs()</code> vs <code>sum()</code>.</p>
+      <div class="controls">
+        <label>Incoming Writes / Second
+          <input id="simWps" type="number" min="1" max="5000" value="80" />
+        </label>
+        <label>Number of Counter Shards (N)
+          <input id="simShards" type="number" min="1" max="1000" value="1" />
+        </label>
+        <label>Counter Reads / Minute
+          <input id="simRpm" type="number" min="1" max="100000" value="600" />
+        </label>
+        <button class="btn" id="runSimBtn" type="button">Simulate Load</button>
+        <button class="btn btn-secondary" id="autoSizeBtn" type="button">Auto-Size Shards (2× Safety)</button>
+      </div>
+      <div class="output-box" id="simOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="3.%20queryingCompositeIndexesCollectionGroupsCursorsAndAggregations.html">← Lesson 03: Querying &amp; Indexes</a>
+      <a href="5.%20firestoreSecurityRulesAuthRbacValidationAndQuotas.html">Next: Lesson 05 — Security Rules &amp; RBAC →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var wpsEl = document.getElementById("simWps");
+      var shardsEl = document.getElementById("simShards");
+      var rpmEl = document.getElementById("simRpm");
+      var out = document.getElementById("simOut");
+
+      function runSim() {
+        var wps = Math.max(1, Number(wpsEl.value) || 1);
+        var shards = Math.max(1, Number(shardsEl.value) || 1);
+        var rpm = Math.max(1, Number(rpmEl.value) || 1);
+
+        var loadPerShard = wps / shards;
+        var minSafeShards = Math.ceil(wps * 1.5);
+        var recommendedShards = Math.max(10, Math.ceil(wps * 2));
+        var legacyReadsPerMin = rpm * shards;
+        var aggReadsPerCall = Math.max(1, Math.ceil(shards / 1000));
+        var aggReadsPerMin = rpm * aggReadsPerCall;
+
+        var status = "HEALTHY";
+        var advice = "Write rate per shard (" + loadPerShard.toFixed(2) + " wps) is comfortably below the 1 sustained write/sec contention limit.";
+        if (loadPerShard > 1.0) {
+          status = "CRITICAL CONTENTION (ABORTED ERRORS LIKELY!)";
+          advice = "Each shard receives " + loadPerShard.toFixed(2) + " writes/sec (> 1.0 wps). Increase shards to at least " + minSafeShards + " (recommended: " + recommendedShards + " for burst headroom).";
+        } else if (loadPerShard > 0.7) {
+          status = "WARNING (TIGHT HEADROOM)";
+          advice = "Approaching 1 write/sec per shard (" + loadPerShard.toFixed(2) + " wps). Traffic spikes will cause retries — scale up to " + recommendedShards + " shards.";
+        }
+
+        var lines = [
+          "=== SHARDED COUNTER CONTENTION REPORT ===",
+          "Status:                   " + status,
+          "Incoming Write Traffic:   " + wps + " writes/sec",
+          "Configured Shards:        " + shards + " shard doc(s)",
+          "Average Load per Shard:   " + loadPerShard.toFixed(2) + " writes/sec  (Limit: <= 1.0 sustained)",
+          "",
+          "READ COST COMPARISON (" + rpm.toLocaleString() + " counter reads/min):",
+          "  Legacy getDocs(shards): " + legacyReadsPerMin.toLocaleString() + " billed reads/min (" + shards + " reads/call)",
+          "  Server sum() aggregate: " + aggReadsPerMin.toLocaleString() + " billed reads/min (" + aggReadsPerCall + " read/call)",
+          "  Savings with sum():     " + (legacyReadsPerMin > aggReadsPerMin ? ((1 - aggReadsPerMin / legacyReadsPerMin) * 100).toFixed(1) + "% fewer reads!" : "Same at 1 shard"),
+          "",
+          "Engineer Verdict: " + advice
+        ];
+        out.textContent = lines.join("\n");
+      }
+
+      document.getElementById("runSimBtn").addEventListener("click", runSim);
+      document.getElementById("autoSizeBtn").addEventListener("click", function () {
+        var wps = Math.max(1, Number(wpsEl.value) || 1);
+        shardsEl.value = Math.max(10, Math.ceil(wps * 2));
+        runSim();
+      });
+      runSim();
+    })();
+  </script>
+</body>
+</html>

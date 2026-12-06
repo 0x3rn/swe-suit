@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 12 — Security, Crypto, GC Compaction, jemalloc &amp; YJIT Production Ops</title>
+  <link rel="stylesheet" href="ruby-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 15 — Modern Ruby Hub</span>
+      <span class="topbar-badge">Lesson 12 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="11.%20testingRspecMinitestDoublesWebMockAndTimeTravel.html">← Lesson 11</a>
+      <a href="../index.html">Hub</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-ruby-challenges.html">Open Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 12 · Hardened Security, Memory Allocators &amp; Fast YJIT Ops</span>
+      <h1>Security, Crypto, <code>jemalloc</code>, GC Compaction &amp; YJIT Production Ops</h1>
+      <p>
+        Operating Ruby in production like Shopify and GitHub comes down to four high-leverage habits: zero unsafe
+        deserialization/eval, <strong><code>jemalloc</code></strong> (cutting RSS memory 20–40%!),
+        <strong><code>RUBY_YJIT_ENABLE=1</code></strong>, and <strong><code>GC.compact</code></strong> right before
+        Puma forks workers!
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Production Ruby Security Rules (Zero RCE, Zero Timing Leaks)</h2>
+      <div class="danger-box">
+        <strong>The 4 Forbidden Functions on Untrusted Input (Instant RCE):</strong>
+        (1) <code>eval</code> / <code>instance_eval</code> / <code>send(user_input)</code>;
+        (2) <code>Marshal.load(untrusted)</code> (arbitrary gadget RCE — use <code>JSON.parse</code>!);
+        (3) <code>YAML.unsafe_load</code> (use <code>YAML.safe_load</code>!);
+        (4) Shell interpolation <code>system("convert #{filename}")</code> (use array args <code>system("convert", filename)</code> to bypass the shell completely!).
+      </div>
+      <pre><code>require "securerandom"
+require "openssl"
+
+# 1. Cryptographically secure tokens (NEVER rand()!):
+api_token = SecureRandom.urlsafe_base64(32)
+
+# 2. Constant-time webhook signature verification (prevents timing attacks!):
+expected = OpenSSL::HMAC.hexdigest("SHA256", webhook_secret, raw_body)
+valid = expected.bytesize == provided.bytesize &amp;&amp;
+        OpenSSL.fixed_length_secure_compare(expected, provided)</code></pre>
+      <p>
+        Run <strong><code>bundle audit check --update</code></strong> and <strong><code>brakeman</code></strong> in CI to catch vulnerable gems and injection bugs automatically!
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>2. Memory &amp; Performance Superpowers: <code>jemalloc</code>, <code>GC.compact</code> &amp; YJIT</h2>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4><code>LD_PRELOAD=libjemalloc.so.2</code></h4>
+          <p>Standard Linux glibc <code>malloc</code> suffers severe arena fragmentation in multi-threaded Ruby apps. Enabling <strong>jemalloc</strong> routinely cuts container RAM by <strong>25–45%</strong>!</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>GC.compact</code> Before Fork</h4>
+          <p>Running <code>GC.compact</code> once after app preload (before Puma forks 4 worker processes) packs live objects onto contiguous pages so Linux Copy-on-Write shares maximum RAM across workers!</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>RUBY_YJIT_ENABLE=1</code></h4>
+          <p>Enables Rust-built YJIT (1.5x–2.5x faster!). Cap JIT executable memory cleanly if needed via <code>--yjit-exec-mem-size=64</code> and inspect live stats with <code>RubyVM::YJIT.runtime_stats</code>.</p>
+        </div>
+      </div>
+      <pre><code># Slim Production Multi-Stage Dockerfile (Ruby 4.0 + jemalloc + YJIT + Non-Root):
+FROM ruby:4.0-slim AS builder
+RUN apt-get update -qq &amp;&amp; apt-get install -y --no-install-recommends build-essential libpq-dev
+WORKDIR /app
+COPY Gemfile Gemfile.lock ./
+RUN bundle config set --local deployment 'true' &amp;&amp; bundle config set --local without 'development test' &amp;&amp; bundle install
+
+FROM ruby:4.0-slim
+RUN apt-get update -qq &amp;&amp; apt-get install -y --no-install-recommends libpq5 libjemalloc2 &amp;&amp; rm -rf /var/lib/apt/lists/*
+RUN useradd -m -u 1000 app
+WORKDIR /app
+COPY --from=builder /app/vendor/bundle /app/vendor/bundle
+COPY --chown=app:app . .
+ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
+    RUBY_YJIT_ENABLE=1 \
+    MALLOC_ARENA_MAX=2
+USER app
+CMD ["bundle", "exec", "puma", "-C", "config/puma.rb"]</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Ruby Production Memory &amp; Security Audit</h3>
+        <span class="lab-tag">Cloud Ops Sizer</span>
+      </div>
+      <div class="controls">
+        <label>Production Issue to Diagnose
+          <select id="rbOpsCase">
+            <option value="rss" selected>Puma container RSS grows steadily to 1.8 GB on Linux glibc despite steady Ruby heap</option>
+            <option value="shell">Running ImageMagick: system("convert #{user_file} out.png")</option>
+            <option value="marshal">Deserializing a session cookie using Marshal.load(Base64.decode64(cookie))</option>
+            <option value="slow">API response times 2x slower than benchmarks on Ruby 4.0</option>
+          </select>
+        </label>
+        <button class="btn" id="runRbOps" type="button">Diagnose &amp; Fix</button>
+      </div>
+      <div class="output-box" id="rbOpsOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="11.%20testingRspecMinitestDoublesWebMockAndTimeTravel.html">← Lesson 11: RSpec, Minitest &amp; WebMock</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-ruby-challenges.html">Next: 02 — Interactive Modern Ruby Arcade →</a>
+    </footer>
+  </main>
+
+  <script>
+    const rbOpsMap = {
+      rss: "DIAGNOSIS: Linux glibc malloc arena fragmentation! FIX: Install libjemalloc2 and set LD_PRELOAD=/usr/lib/.../libjemalloc.so.2 (plus call GC.compact before Puma forks workers) -> typically slashes RSS 25–45% immediately!",
+      shell: "CRITICAL COMMAND INJECTION RCE! Passing '; rm -rf /' executes arbitrary shell commands. FIX: Pass arguments as an array: system(\"convert\", user_file, \"out.png\") (bypasses /bin/sh completely!).",
+      marshal: "CRITICAL DESERIALIZATION RCE! Untrusted Marshal.load allows arbitrary Ruby gadget chains to execute shell commands! FIX: Serialize with JSON.parse (or signed/encrypted JSON cookies).",
+      slow: "QUICK WIN: Set RUBY_YJIT_ENABLE=1 (or --yjit) — turns on Rust-built YJIT for an immediate 1.5x–2.5x speedup on typical Rails/Rack web workloads!"
+    };
+    function renderRbOps() {
+      document.getElementById("rbOpsOut").textContent = rbOpsMap[document.getElementById("rbOpsCase").value];
+    }
+    document.getElementById("runRbOps").addEventListener("click", renderRbOps);
+    document.getElementById("rbOpsCase").addEventListener("change", renderRbOps);
+    renderRbOps();
+  </script>
+</body>
+</html>

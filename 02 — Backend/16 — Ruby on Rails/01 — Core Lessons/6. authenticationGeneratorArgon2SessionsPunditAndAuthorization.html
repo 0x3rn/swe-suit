@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Rails 8 Auth Generator, Argon2, Tokens &amp; Authorization</title>
+  <link rel="stylesheet" href="rails-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 16 — Ruby on Rails</span>
+      <span class="topbar-badge">Lesson 06 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="5.%20transactionsLockingCallbacksConcernsAndServiceObjects.html">← Prev</a>
+      <a href="../index.html">Hub</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-rails-challenges.html">Arcade</a>
+      <a href="7.%20hotwireTurbo8MorphingStimulusPropshaftAndMarkdownViews.html">Next →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · Authentication vs Authorization in Modern Rails</span>
+      <h1>Rails 8 Built-In Authentication Generator, Argon2 (8.2), <code>generates_token_for</code> &amp; Pundit</h1>
+      <p>
+        Stop treating authentication as an opaque black box. Learn what <code>bin/rails generate authentication</code>
+        scaffolds into your repo, why Rails 8.2 adds native <strong>Argon2</strong> password hashing, how
+        self-invalidating signed tokens work, and how to enforce resource-level authorization cleanly.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Rails 8 Built-In Authentication Generator</h2>
+      <p>
+        For years, Rails developers immediately installed massive third-party gems like Devise just to get basic login
+        and password resets. Rails 8 ships a first-party generator that writes clean, readable, fully owned code
+        straight into your app:
+      </p>
+      <pre><code>bin/rails generate authentication
+bin/rails db:migrate</code></pre>
+      <p>That single command generates:</p>
+      <ul>
+        <li><strong><code>User</code> model:</strong> Uses <code>has_secure_password</code> + <code>normalizes :email_address</code> + <code>has_many :sessions</code>.</li>
+        <li><strong><code>Session</code> model (DB-backed!):</strong> Stores active logins with <code>user_agent</code> and <code>ip_address</code> — so you can build "Log out all devices" or revoke a stolen session instantly (unlike stateless JWTs!).</li>
+        <li><strong><code>Current</code> (<code>ActiveSupport::CurrentAttributes</code>):</strong> Exposes <code>Current.session</code> and delegates <code>Current.user</code>.</li>
+        <li><strong><code>Authentication</code> controller concern:</strong> Enforces <code>before_action :require_authentication</code> globally by default, with signed, HTTP-only, <code>SameSite=Lax</code> cookies and explicit <code>allow_unauthenticated_access</code> opt-outs.</li>
+        <li><strong><code>SessionsController</code> &amp; <code>PasswordsController</code>:</strong> Login/logout with built-in <code>rate_limit</code>, plus signed password reset emails.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>2. Password Hashing &amp; Rails 8.2 Built-In Argon2 Support</h2>
+      <p>
+        Never store plaintext passwords or fast hashes (SHA-256/MD5). Traditionally, Rails's
+        <code>has_secure_password</code> used BCrypt (which silently truncates passwords beyond 72 bytes).
+        <strong>Rails 8.2</strong> adds native <strong>Argon2</strong> support — memory-hard, GPU/ASIC-resistant, and
+        free of the 72-byte limit — plus <code>ActiveModel::SecurePassword.register_algorithm</code>:
+      </p>
+      <pre><code>class User &lt; ApplicationRecord
+  # Rails 8.2 Argon2 support (or default :bcrypt):
+  has_secure_password algorithm: :argon2
+  has_many :sessions, dependent: :destroy
+
+  normalizes :email_address, with: ->(e) { e.strip.downcase }
+
+  # Safe timing-attack-resistant authentication lookup (Rails 7.1+):
+  # User.authenticate_by(email_address: ..., password: ...)
+  # Always runs password hashing even if email does not exist, blocking user enumeration!
+end</code></pre>
+      <div class="danger-box">
+        <strong>Timing Attack Defense:</strong> Always authenticate with <code>User.authenticate_by(email_address:, password:)</code>
+        instead of <code>User.find_by(...)&.authenticate(...)</code>. If the email doesn't exist, <code>find_by</code>
+        returns in 1ms while a valid user takes 150ms to hash — letting attackers enumerate registered emails by
+        measuring response time! <code>authenticate_by</code> runs a dummy hash to keep timing constant.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Stateless Self-Invalidating Tokens with <code>generates_token_for</code></h2>
+      <p>
+        Need password resets, email confirmation links, or magic sign-in URLs without creating extra DB columns?
+        <code>generates_token_for</code> generates cryptographically signed, expiring tokens bound to a snippet of
+        record state:
+      </p>
+      <pre><code>class User &lt; ApplicationRecord
+  generates_token_for :password_reset, expires_in: 15.minutes do
+    # Embeds last 10 chars of password_salt -> the instant the password changes,
+    # this token AUTOMATICALLY becomes single-use and invalid!
+    password_salt&.last(10)
+  end
+
+  generates_token_for :email_confirmation, expires_in: 24.hours do
+    unconfirmed_email
+  end
+end
+
+# Generating &amp; verifying:
+token = user.generate_token_for(:password_reset)
+user  = User.find_by_token_for(:password_reset, token) # returns nil if expired, tampered, or already used!</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Authorization: Authentication != Permission (IDOR Prevention)</h2>
+      <div class="analogy">
+        <strong>Security Distinction:</strong> Authentication establishes identity via verified sessions or tokens; authorization evaluates resource-level ownership and role policies (such as Pundit policies) before allowing state mutations.
+      </div>
+      <p>
+        Never write <code>@invoice = Invoice.find(params[:id])</code> without scoping to the current user or checking a
+        Policy object (like <strong>Pundit</strong> or Action Policy). Otherwise any logged-in user can change
+        <code>/invoices/101</code> to <code>/invoices/102</code> and steal another customer's data (IDOR):
+      </p>
+      <pre><code># Safe Option 1: Always scope Active Record queries through the owner/tenant!
+@invoice = Current.user.organization.invoices.find(params[:id])
+
+# Safe Option 2: Dedicated Policy class (Pundit pattern — 100% unit-testable in milliseconds!)
+class InvoicePolicy
+  def initialize(user, invoice)
+    @user, @invoice = user, invoice
+  end
+
+  def update?
+    @user.admin? || (@invoice.organization_id == @user.organization_id &amp;&amp; @invoice.draft?)
+  end
+end</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Signed Token &amp; Resource Authorization Policy Tester</h3>
+        <span class="lab-tag">Auth &amp; Policy Lab</span>
+      </div>
+      <p>Inspect how <code>generates_token_for</code> invalidates automatically when state changes, and test resource-level authorization against IDOR attacks.</p>
+      <div class="controls">
+        <label>
+          Signed-In Actor
+          <select id="actorSelect">
+            <option value="alice_member">Alice (Org #1, Member)</option>
+            <option value="bob_admin">Bob (Org #1, Admin)</option>
+            <option value="mallory_other">Mallory (Org #2, Member — Attacker)</option>
+          </select>
+        </label>
+        <label>
+          Target Invoice
+          <select id="invoiceSelect">
+            <option value="org1_draft">Invoice #42 (Org #1, status: draft)</option>
+            <option value="org1_paid">Invoice #43 (Org #1, status: paid)</option>
+          </select>
+        </label>
+        <label>
+          Reset Token State
+          <select id="tokenState">
+            <option value="fresh">Fresh (4 min old, password unchanged)</option>
+            <option value="used">Replayed (password already updated)</option>
+            <option value="expired">Expired (22 min old &gt; 15 min TTL)</option>
+          </select>
+        </label>
+        <button class="btn" id="evalAuthBtn" type="button">Evaluate Auth &amp; Policy</button>
+      </div>
+      <div class="output-box" id="authOutput"></div>
+    </section>
+
+    <div class="lesson-footer">
+      <a href="5.%20transactionsLockingCallbacksConcernsAndServiceObjects.html">← Lesson 05: Transactions &amp; Locking</a>
+      <a href="7.%20hotwireTurbo8MorphingStimulusPropshaftAndMarkdownViews.html">Lesson 07: Hotwire Turbo 8, Stimulus &amp; Propshaft →</a>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      const actorEl = document.getElementById("actorSelect");
+      const invEl = document.getElementById("invoiceSelect");
+      const tokEl = document.getElementById("tokenState");
+      const outEl = document.getElementById("authOutput");
+
+      const actors = {
+        alice_member: { name: "Alice", orgId: 1, admin: false },
+        bob_admin: { name: "Bob", orgId: 1, admin: true },
+        mallory_other: { name: "Mallory", orgId: 2, admin: false }
+      };
+      const invoices = {
+        org1_draft: { id: 42, orgId: 1, status: "draft" },
+        org1_paid: { id: 43, orgId: 1, status: "paid" }
+      };
+
+      function evaluate() {
+        const u = actors[actorEl.value];
+        const inv = invoices[invEl.value];
+        const canUpdate = u.admin || (inv.orgId === u.orgId && inv.status === "draft");
+        const scopedFound = inv.orgId === u.orgId;
+
+        const tokVerdicts = {
+          fresh: "VALID -> User.find_by_token_for(:password_reset, token) returns User (signature + TTL + salt match).",
+          used: "REJECTED (nil) -> Embedded password_salt fingerprint no longer matches! Replay attack blocked automatically.",
+          expired: "REJECTED (nil) -> Token exceeded expires_in: 15.minutes window."
+        };
+
+        outEl.textContent = [
+          "=== 1. RESOURCE AUTHORIZATION (InvoicePolicy#update?) ===",
+          "Actor            : " + u.name + " (org_id=" + u.orgId + ", admin=" + u.admin + ")",
+          "Target Resource  : Invoice #" + inv.id + " (org_id=" + inv.orgId + ", status=" + inv.status + ")",
+          "Tenant Scoping   : Current.user.organization.invoices.find(" + inv.id + ") -> " + (scopedFound ? "FOUND" : "404 ActiveRecord::RecordNotFound (IDOR blocked!)"),
+          "Policy Decision  : " + (canUpdate ? "200 ALLOWED (update permitted)" : "403 FORBIDDEN (Pundit::NotAuthorizedError)"),
+          "",
+          "=== 2. SIGNED TOKEN VERIFICATION (generates_token_for :password_reset) ===",
+          "Token Status     : " + tokVerdicts[tokEl.value]
+        ].join("\n");
+      }
+
+      document.getElementById("evalAuthBtn").addEventListener("click", evaluate);
+      actorEl.addEventListener("change", evaluate);
+      invEl.addEventListener("change", evaluate);
+      tokEl.addEventListener("change", evaluate);
+      evaluate();
+    })();
+  </script>
+</body>
+</html>

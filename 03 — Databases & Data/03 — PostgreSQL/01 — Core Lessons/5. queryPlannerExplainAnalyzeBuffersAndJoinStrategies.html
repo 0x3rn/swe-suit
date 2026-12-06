@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Query Planner, EXPLAIN (ANALYZE, BUFFERS) &amp; Join Strategies</title>
+  <link rel="stylesheet" href="postgres-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 03 — PostgreSQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 05 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="4.%20mvccInternalsXminXmaxHotUpdatesBloatVacuumAndWraparound.html">← Lesson 04</a>
+      <a href="../index.html">Hub</a>
+      <a href="6.%20lockingDeadlocksSkipLockedAdvisoryLocksAndSsi.html">Next: Locking &amp; SSI →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-postgres-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Cost-Based Optimization &amp; Execution Plan Forensics</span>
+      <h1>Query Planner: <code>EXPLAIN (ANALYZE, BUFFERS)</code>, Scans, Joins &amp; Statistics</h1>
+      <p>
+        Never optimize a slow SQL query by guessing! PostgreSQL's cost-based query planner tells you
+        <em>exactly</em> how many 8 KB pages it touched, where estimates diverged from reality, whether sorts
+        spilled to disk, and which scan or join strategy it chose — when you inspect
+        <code>EXPLAIN (ANALYZE, BUFFERS)</code>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Query Planning vs. Actual Execution Costs</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Plain <code>EXPLAIN</code> is the GPS route estimate before you leave the driveway — fast and safe because it
+        does not run the query, but based purely on <strong><code>pg_stats</code></strong> (historical traffic maps).
+        <code>EXPLAIN (ANALYZE, BUFFERS)</code> actually drives the route, records real wall-clock milliseconds per
+        intersection, and counts every gallon of fuel burned (<strong><code>Buffers: shared hit / read</code></strong>).
+        When the planner estimates <code>rows=10</code> and reality returns <code>actual rows=500000</code>, the GPS
+        picked a side street (Nested Loop) instead of the highway (Hash Join)!
+      </div>
+      <div class="danger-box">
+        <strong><code>EXPLAIN ANALYZE</code> Actually Executes the Query</strong>
+        If you run <code>EXPLAIN ANALYZE DELETE FROM orders ...</code> in production, those rows ARE deleted! Always
+        wrap mutating plans in <code>BEGIN; EXPLAIN (ANALYZE, BUFFERS) ...; ROLLBACK;</code> so no changes persist.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Reading <code>EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)</code></h2>
+      <pre><code>EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
+SELECT o.id, o.total_cents, c.email
+FROM orders o
+JOIN customers c ON c.id = o.customer_id
+WHERE o.tenant_id = 42 AND o.created_at &gt;= now() - interval '7 days'
+ORDER BY o.created_at DESC
+LIMIT 50;
+
+-- Sample Annotated Output:
+Limit  (cost=12.40..88.15 rows=50 width=48) (actual time=0.241..0.812 rows=50 loops=1)
+  Buffers: shared hit=162 read=4
+  -&gt;  Nested Loop  (cost=12.40..1240.80 rows=812 width=48) (actual time=0.239..0.798 rows=50 loops=1)
+        Buffers: shared hit=162 read=4
+        -&gt;  Index Scan using idx_orders_tenant_created on orders o
+              Index Cond: ((tenant_id = 42) AND (created_at &gt;= (now() - '7 days'::interval)))
+              Buffers: shared hit=12 read=4
+        -&gt;  Index Scan using customers_pkey on customers c
+              Index Cond: (id = o.customer_id)
+              Buffers: shared hit=150   -- 50 loops * 3 B-Tree pages = 150 hits!
+Planning Time: 0.420 ms
+Execution Time: 0.855 ms</code></pre>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Read Inside-Out &amp; Multiply by <code>loops</code></h4>
+          <p><code>actual time</code> and <code>actual rows</code> on a child node are <strong>per loop</strong>! Multiply by <code>loops=N</code> to see total rows and total work.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>Buffers: shared hit</code> vs <code>read</code></h4>
+          <p><code>hit</code> = found in <code>shared_buffers</code> (fast); <code>read</code> = fetched from OS cache or disk; <code>temp read/written</code> = spilled sort/hash to disk (<code>work_mem</code> too low!).</p>
+        </div>
+        <div class="mini-card">
+          <h4>Watch <code>Rows Removed by Filter</code></h4>
+          <p>If an Index Scan matches 500,000 rows and throws away 499,950 via <code>Filter:</code>, your index is missing a column from the <code>WHERE</code> clause!</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. The Four Scan Nodes &amp; Three Join Algorithms</h2>
+      <table>
+        <thead>
+          <tr><th>Scan Node</th><th>How It Works</th><th>When It Shines</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Seq Scan</strong></td>
+            <td>Reads heap pages linearly from start to finish (streaming/async I/O in PG 17/18).</td>
+            <td>Tiny tables OR queries returning &gt;15–25% of rows (sequential I/O beats random index hops!).</td>
+          </tr>
+          <tr>
+            <td><strong>Index Scan</strong></td>
+            <td>Walks B-Tree for matching TIDs, then fetches each matching heap page for visibility + remaining columns.</td>
+            <td>High-selectivity lookups (&lt;1–5% of rows) or queries needing results already sorted for <code>ORDER BY ... LIMIT</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Index-Only Scan</strong></td>
+            <td>Reads all needed columns straight from the index (e.g., <code>INCLUDE</code>) and checks the Visibility Map instead of the heap!</td>
+            <td>Hot read queries on well-vacuumed tables (look for <code>Heap Fetches: 0</code> in <code>EXPLAIN ANALYZE</code>!).</td>
+          </tr>
+          <tr>
+            <td><strong>Bitmap Index + Bitmap Heap Scan</strong></td>
+            <td>Collects matching TIDs into an in-memory bitmap sorted by physical page number, then reads each heap page once sequentially.</td>
+            <td>Medium selectivity (2–20% of rows), combining multiple indexes (<code>BitmapAnd</code> / <code>BitmapOr</code>), or GIN/GiST/BRIN scans.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <table>
+        <thead>
+          <tr><th>Join Strategy</th><th>Complexity &amp; Memory</th><th>Optimal Scenario</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Nested Loop Join</strong></td>
+            <td>O(Outer * log Inner) with inner index; tiny RAM.</td>
+            <td>Small outer result set (e.g., 1–500 rows, or <code>LIMIT</code>) joining into an indexed inner table. <strong>Disaster</strong> if outer row estimate is wrong and actually has 500,000 rows!</td>
+          </tr>
+          <tr>
+            <td><strong>Hash Join</strong></td>
+            <td>O(N + M); builds in-memory hash table on smaller side (<code>work_mem</code>; spills to batches on disk if oversized).</td>
+            <td>Medium-to-large equi-joins (<code>=</code>) where neither side is pre-sorted. Fast bulk join!</td>
+          </tr>
+          <tr>
+            <td><strong>Merge Join</strong></td>
+            <td>O(N + M) if inputs already sorted (via B-Tree index), else O(N log N) sort cost.</td>
+            <td>Very large equi-joins when both sides have matching B-Tree index order or query also wants sorted output.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>4. Statistics (<code>ANALYZE</code>, <code>CREATE STATISTICS</code>) &amp; CTE Optimization</h2>
+      <p>
+        By default, Postgres assumes columns are statistically independent. If <code>country = 'JP'</code> is 5% of rows
+        and <code>currency = 'JPY'</code> is 5% of rows, the planner multiplies <code>0.05 * 0.05 = 0.0025</code> (20x
+        underestimate!) even though 99% of Japan orders use JPY. Fix correlated-column misestimates with
+        <strong>Extended Statistics</strong>!
+      </p>
+      <pre><code>-- 1. Raise histogram resolution for skewed columns (default_statistics_target = 100)
+ALTER TABLE orders ALTER COLUMN status SET STATISTICS 500;
+ANALYZE orders;
+
+-- 2. Fix correlated-column row misestimates with CREATE STATISTICS (PG 10+)
+CREATE STATISTICS stats_orders_country_currency (dependencies, ndistinct, mcv)
+  ON country, currency FROM orders;
+ANALYZE orders;
+
+-- Inspect what the planner actually believes about your table!
+SELECT attname, n_distinct, most_common_vals, correlation
+FROM pg_stats
+WHERE tablename = 'orders';
+
+-- 3. CTE Optimization (PostgreSQL 12+):
+-- Since PG 12, non-recursive CTEs referenced once are INLINED automatically (predicate pushdown works!).
+-- Force materialization ONLY when you want an expensive subquery computed once:
+WITH recent_scores AS MATERIALIZED (
+  SELECT user_id, expensive_ml_score(features) AS score
+  FROM profiles
+  WHERE updated_at &gt;= now() - interval '1 day'
+)
+SELECT * FROM recent_scores WHERE score &gt; 0.9;</code></pre>
+      <div class="success-box">
+        <strong>Modern CTE Rule (PG 12–18):</strong>
+        You no longer need to avoid CTEs for readability — Postgres inlines single-reference non-recursive CTEs by
+        default! Use <code>AS NOT MATERIALIZED</code> if a CTE is referenced twice and you still want inlining, or
+        <code>AS MATERIALIZED</code> when you intentionally want an optimization fence (e.g., to avoid re-evaluating a
+        volatile or expensive function).
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: EXPLAIN Plan Bottleneck Diagnoser</h3>
+        <span class="lab-tag">Plan Forensics</span>
+      </div>
+      <div class="controls">
+        <label>Select Real-World EXPLAIN (ANALYZE, BUFFERS) Symptom
+          <select id="planCase">
+            <option value="est_mismatch" selected>Nested Loop: estimated rows=12, actual rows=420,000 (loops=1)</option>
+            <option value="disk_sort">Sort Method: external merge  Disk: 184320kB + temp written=23040</option>
+            <option value="filter_drop">Index Scan using idx_tenant: Rows Removed by Filter: 890,120 (returned 14)</option>
+            <option value="heap_fetches">Index Only Scan: Heap Fetches: 245,000 (slow despite covering index!)</option>
+            <option value="lossy_bitmap">Bitmap Heap Scan: Heap Blocks: exact=410 lossy=18420</option>
+            <option value="seq_func">Seq Scan on users: Filter: (lower(email) = 'ada@db.dev')</option>
+          </select>
+        </label>
+        <button class="btn" id="diagnosePlan" type="button">Diagnose Root Cause &amp; Fix</button>
+      </div>
+      <div class="output-box" id="planOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20mvccInternalsXminXmaxHotUpdatesBloatVacuumAndWraparound.html">← Lesson 04: MVCC &amp; Vacuum</a>
+      <a href="6.%20lockingDeadlocksSkipLockedAdvisoryLocksAndSsi.html">Lesson 06: Locking, Deadlocks &amp; SSI →</a>
+    </footer>
+  </main>
+
+  <script>
+    var planCases = {
+      est_mismatch: {
+        symptom: "Nested Loop (cost=0.43..48.20 rows=12) (actual time=0.05..14820.41 rows=420000 loops=1)",
+        cause: "Severe cardinality underestimate (35,000x off!). Stale table stats, skewed column distribution, or correlated predicates (e.g., country='JP' AND currency='JPY') tricked the planner into choosing Nested Loop instead of Hash Join.",
+        fix: "1) Run ANALYZE table_name; immediately.\n2) If predicates span correlated columns, run:\n   CREATE STATISTICS stats_corr (dependencies, mcv) ON col_a, col_b FROM tbl;\n   ANALYZE tbl;\n3) For skewed single columns, raise ALTER TABLE tbl ALTER COLUMN col SET STATISTICS 500;"
+      },
+      disk_sort: {
+        symptom: "Sort Method: external merge  Disk: 184320kB  |  Buffers: temp read=23040 written=23040",
+        cause: "The ORDER BY or Merge Join sort exceeded work_mem (default 4MB) and spilled 184 MB to temporary disk files!",
+        fix: "1) Best fix: Add a matching B-Tree index on the WHERE + ORDER BY columns so rows arrive pre-sorted (zero sort!).\n2) Otherwise, increase work_mem ONLY for this query/session:\n   SET LOCAL work_mem = '256MB';"
+      },
+      filter_drop: {
+        symptom: "Index Scan using idx_orders_tenant on orders  |  Rows Removed by Filter: 890120  |  actual rows=14",
+        cause: "The index only narrowed by tenant_id, forcing Postgres to pull 890,134 heap rows and discard 99.998% in memory on the unindexed status/date filter!",
+        fix: "Replace or augment with a composite or partial B-Tree index matching ALL selective filters:\n  CREATE INDEX CONCURRENTLY idx_orders_tenant_status_created\n    ON orders (tenant_id, status, created_at DESC);"
+      },
+      heap_fetches: {
+        symptom: "Index Only Scan using idx_orders_cov  |  Heap Fetches: 245000",
+        cause: "Index-Only Scan can skip the heap ONLY for pages marked all-visible in the Visibility Map! High Heap Fetches means autovacuum has fallen behind (or heavy writes are constantly dirtying pages).",
+        fix: "1) Run VACUUM orders; to rebuild the Visibility Map.\n2) Tune per-table autovacuum (autovacuum_vacuum_scale_factor = 0.01) so pages get marked all-visible promptly.\n3) Re-run EXPLAIN (ANALYZE, BUFFERS) and confirm Heap Fetches drops near 0!"
+      },
+      lossy_bitmap: {
+        symptom: "Bitmap Heap Scan on events  |  Heap Blocks: exact=410 lossy=18420",
+        cause: "The TID bitmap outgrew work_mem! Postgres degraded from tracking exact row slots to tracking whole 8 KB pages ('lossy'), forcing it to re-check EVERY tuple on those 18,420 pages.",
+        fix: "1) Raise work_mem (locally or modestly globally) so the bitmap stays exact.\n2) Or create a more selective composite index so fewer blocks match in the first place."
+      },
+      seq_func: {
+        symptom: "Seq Scan on users  |  Filter: (lower((email)::text) = 'ada@db.dev'::text)",
+        cause: "Wrapping an indexed column (email) inside a function (LOWER(email)) makes a plain B-Tree index on (email) completely unusable (non-SARGable predicate)!",
+        fix: "Create an expression index matching the exact function:\n  CREATE UNIQUE INDEX CONCURRENTLY idx_users_lower_email ON users (LOWER(email));\n(Or use CITEXT / ICU case-insensitive collation.)"
+      }
+    };
+
+    function renderPlanDiagnosis() {
+      var c = planCases[document.getElementById("planCase").value];
+      document.getElementById("planOut").textContent =
+        "Plan Snippet:\n  " + c.symptom + "\n\n" +
+        "Root Cause Diagnosis:\n  " + c.cause + "\n\n" +
+        "Production Fix:\n" + c.fix;
+    }
+
+    document.getElementById("diagnosePlan").addEventListener("click", renderPlanDiagnosis);
+    document.getElementById("planCase").addEventListener("change", renderPlanDiagnosis);
+    renderPlanDiagnosis();
+  </script>
+</body>
+</html>

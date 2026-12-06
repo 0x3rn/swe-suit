@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Hybrid Search, Reciprocal Rank Fusion (RRF), Reranking &amp; Search Evaluation</title>
+  <link rel="stylesheet" href="search-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 14 — Search &amp; Retrieval Hub</span>
+      <span class="topbar-badge">Lesson 07 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="6.%20vectorSearchSemanticRetrievalEmbeddingsHnswIvfAndPgvector.html">← Lesson 06</a>
+      <a href="8.%20searchIndexingPipelinesOutboxCdcZeroDowntimeReindexAndSecurity.html">Next: Indexing Pipelines &amp; Security →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-search-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Modern Retrieval Architecture &amp; Relevance Eval</span>
+      <h1>Hybrid Search, Reciprocal Rank Fusion (RRF), Reranking &amp; Search Evaluation</h1>
+      <p>
+        Neither BM25 nor Vector Search alone wins on every query. Production retrieval combines both via
+        <strong>Reciprocal Rank Fusion (RRF)</strong>, sharpens top-K precision with <strong>Cross-Encoder Rerankers</strong>,
+        and proves every change scientifically using <strong>Precision@K</strong>, <strong>Recall@K</strong>,
+        <strong>MRR</strong>, and <strong>NDCG@K</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Why Pure BM25 &amp; Pure Vector Both Have Blind Spots</h2>
+      <div class="analogy">
+        <strong>Complementary Retrieval:</strong> Lexical BM25 excels at exact identifiers, part numbers, and rare keywords, while dense vector search captures semantic similarity across synonyms and phrasing. Combining both via Reciprocal Rank Fusion (RRF) eliminates blind spots of either approach alone.
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>Query Type</th><th>Example Query</th><th>Pure BM25</th><th>Pure Vector</th><th>Hybrid (BM25 + Vector + RRF)</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Exact SKU / Error Code</strong></td>
+            <td><code>"SQLSTATE 40P01"</code> or <code>"A2442"</code></td>
+            <td><strong>Excellent</strong></td>
+            <td>Poor (blurs digits)</td>
+            <td><strong>Excellent</strong></td>
+          </tr>
+          <tr>
+            <td><strong>Conceptual / Paraphrase</strong></td>
+            <td><em>"how to lower cloud DB RAM costs"</em></td>
+            <td>Poor (0 keyword overlap)</td>
+            <td><strong>Excellent</strong></td>
+            <td><strong>Excellent</strong></td>
+          </tr>
+          <tr>
+            <td><strong>Mixed Technical Question</strong></td>
+            <td><em>"pgvector HNSW memory leak fix"</em></td>
+            <td>Good (exact terms)</td>
+            <td>Good (concepts)</td>
+            <td><strong>Best (consensus boost!)</strong></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Reciprocal Rank Fusion (RRF) &amp; Two-Stage Cross-Encoder Reranking</h2>
+      <p>
+        Why can't you just compute <code>0.5 * bm25_score + 0.5 * cosine_sim</code>? Because BM25 scores are unbounded
+        (<code>0</code> to <code>45+</code>, varying wildly by query length) while Cosine Similarity is tightly clustered
+        around <code>0.68–0.89</code>! <strong>Reciprocal Rank Fusion (RRF)</strong> ignores raw score scales completely
+        and fuses purely by <strong>rank position</strong>:
+      </p>
+
+      <pre><code>RRF_score(doc) = SUM over retrievers i of:   weight_i / (k + rank_i(doc))
+
+Default smoothing constant: k = 60 (from Cormack et al., SIGIR 2009)
+  - Prevents a #1 rank in one retriever from completely drowning out a strong #2/#3 consensus hit!
+  - Example: Doc X is #1 in BM25 AND #2 in Vector -&gt; 1/(60+1) + 1/(60+2) = 0.01639 + 0.01613 = 0.03252
+  - Doc Y is #1 in BM25 ONLY (not in Vector top-K) -&gt; 1/(60+1) + 0        = 0.01639
+  - Result: Consensus Doc X decisively outranks single-signal Doc Y!</code></pre>
+
+      <h3>Two-Stage Retrieval: Fast Bi-Encoder Recall -&gt; Deep Cross-Encoder Reranking</h3>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Stage 1: Hybrid Candidate Retrieval (~10–25 ms)</h4>
+          <p>Run BM25 inverted index + Dense Vector HNSW in parallel across millions of documents, fuse via RRF, and take the top <strong>50 to 100 candidates</strong>. Maximizes <strong>Recall@50</strong>.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Stage 2: Cross-Encoder Reranker (~35–80 ms)</h4>
+          <p>Feed the top 50 <code>(query, candidate_text)</code> pairs into a <strong>Cross-Encoder</strong> (Cohere Rerank 3, BGE-Reranker-v2-M3, Jina Reranker). Unlike bi-encoders that embed query and doc separately, a cross-encoder runs full self-attention across query AND doc tokens jointly — dramatically boosting <strong>NDCG@5 / Precision@5</strong> for RAG and enterprise search!</p>
+        </div>
+      </div>
+
+      <pre><code>-- Production SQL Hybrid Search with Reciprocal Rank Fusion (PostgreSQL + pgvector + FTS)
+WITH lexical AS (
+  SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank_cd(search_vec, websearch_to_tsquery('english', $2)) DESC) AS rank_lex
+  FROM kb_chunks
+  WHERE tenant_id = $1 AND search_vec @@ websearch_to_tsquery('english', $2)
+  LIMIT 50
+),
+semantic AS (
+  SELECT id, ROW_NUMBER() OVER (ORDER BY embedding &lt;=&gt; $3::halfvec ASC) AS rank_vec
+  FROM kb_chunks
+  WHERE tenant_id = $1
+  ORDER BY embedding &lt;=&gt; $3::halfvec ASC
+  LIMIT 50
+)
+SELECT
+  COALESCE(l.id, s.id) AS chunk_id,
+  COALESCE(1.0 / (60 + l.rank_lex), 0.0) + COALESCE(1.0 / (60 + s.rank_vec), 0.0) AS rrf_score
+FROM lexical l
+FULL OUTER JOIN semantic s ON l.id = s.id
+ORDER BY rrf_score DESC
+LIMIT 20; -- Pass these top 20 chunks to Cross-Encoder Reranker -&gt; return top 5!</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Offline Search Evaluation: Golden Query Sets &amp; IR Metrics</h2>
+      <p>
+        Never tune BM25 weights, chunk sizes, or embedding models by "vibes" on 3 hand-picked queries! Build a
+        <strong>Golden Evaluation Dataset</strong> (100–500 real user queries with human or LLM-as-judge graded relevance
+        labels <code>0 = Irrelevant</code>, <code>1 = Marginal</code>, <code>2 = Relevant</code>, <code>3 = Exact Answer</code>)
+        and run automated CI regression checks on every search change:
+      </p>
+
+      <table>
+        <thead>
+          <tr><th>Metric</th><th>Formula / Definition</th><th>Handles Graded Relevance?</th><th>Best Used For</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Precision@K</strong></td>
+            <td><code>(# relevant in top K) / K</code></td>
+            <td>No (binary)</td>
+            <td>Measuring cleanliness of the top results shown above the fold.</td>
+          </tr>
+          <tr>
+            <td><strong>Recall@K</strong></td>
+            <td><code>(# relevant in top K) / (total relevant in corpus)</code></td>
+            <td>No (binary)</td>
+            <td>Measuring Stage-1 retriever quality (if the right doc isn't in top-50, reranking can't save it!).</td>
+          </tr>
+          <tr>
+            <td><strong>MRR (Mean Reciprocal Rank)</strong></td>
+            <td>Average of <code>1 / rank_of_first_relevant_doc</code> across queries</td>
+            <td>No (binary, 1st hit only)</td>
+            <td>Known-item / navigational search and single-answer QA where only the #1 hit matters.</td>
+          </tr>
+          <tr>
+            <td><strong>NDCG@K</strong></td>
+            <td><code>DCG@K / IDCG@K</code>, where <code>DCG = SUM((2^rel_i - 1) / log2(i + 1))</code></td>
+            <td><strong>Yes! (0..3 grades + rank discount)</strong></td>
+            <td>The industry gold standard for multi-result ranking (e-commerce, web search, multi-chunk RAG).</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Live RRF Hybrid Fusion &amp; NDCG@5 Calculator</h3>
+        <span class="lab-tag">RRF + IR Metrics Sandbox</span>
+      </div>
+      <div class="controls">
+        <label>RRF Constant k: <strong id="rrfKVal">60</strong>
+          <input id="rrfK" type="range" min="1" max="100" step="1" value="60" />
+        </label>
+        <label>Lexical (BM25) Weight: <strong id="wLexVal">1.0</strong>
+          <input id="wLex" type="range" min="0" max="2" step="0.1" value="1.0" />
+        </label>
+        <label>Semantic (Vector) Weight: <strong id="wVecVal">1.0</strong>
+          <input id="wVec" type="range" min="0" max="2" step="0.1" value="1.0" />
+        </label>
+      </div>
+      <p style="margin:6px 0;font-size:0.88rem;color:var(--text-muted);">
+        Assign graded relevance labels (0 = Irrelevant, 1 = Marginal, 2 = Relevant, 3 = Exact Answer) to evaluate the resulting top-5 ranking:
+      </p>
+      <div class="controls">
+        <label>Rank 1 Rel
+          <select id="rel1"><option value="3" selected>3 (Exact)</option><option value="2">2 (Relevant)</option><option value="1">1 (Marginal)</option><option value="0">0 (Noise)</option></select>
+        </label>
+        <label>Rank 2 Rel
+          <select id="rel2"><option value="3">3 (Exact)</option><option value="2" selected>2 (Relevant)</option><option value="1">1 (Marginal)</option><option value="0">0 (Noise)</option></select>
+        </label>
+        <label>Rank 3 Rel
+          <select id="rel3"><option value="3">3 (Exact)</option><option value="2">2 (Relevant)</option><option value="1">1 (Marginal)</option><option value="0" selected>0 (Noise)</option></select>
+        </label>
+        <label>Rank 4 Rel
+          <select id="rel4"><option value="3">3 (Exact)</option><option value="2" selected>2 (Relevant)</option><option value="1">1 (Marginal)</option><option value="0">0 (Noise)</option></select>
+        </label>
+        <label>Rank 5 Rel
+          <select id="rel5"><option value="3">3 (Exact)</option><option value="2">2 (Relevant)</option><option value="1" selected>1 (Marginal)</option><option value="0">0 (Noise)</option></select>
+        </label>
+        <button class="btn btn-secondary" id="presetBadOrder" type="button">Preset: Buried Exact Hit</button>
+      </div>
+      <div class="output-box" id="rrfOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20vectorSearchSemanticRetrievalEmbeddingsHnswIvfAndPgvector.html">← Lesson 06: Vector Search &amp; HNSW</a>
+      <a href="8.%20searchIndexingPipelinesOutboxCdcZeroDowntimeReindexAndSecurity.html">Lesson 08: Indexing Pipelines, Zero-Downtime Reindex &amp; Security →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runRrfAndEval() {
+      const k = parseInt(document.getElementById("rrfK").value, 10);
+      const wLex = parseFloat(document.getElementById("wLex").value);
+      const wVec = parseFloat(document.getElementById("wVec").value);
+      document.getElementById("rrfKVal").textContent = String(k);
+      document.getElementById("wLexVal").textContent = wLex.toFixed(1);
+      document.getElementById("wVecVal").textContent = wVec.toFixed(1);
+
+      // Query: "pgvector HNSW memory OOM fix"
+      const docs = [
+        { id: "D1", title: "pgvector HNSW Tuning & Memory Sizing Guide", lexRank: 2, vecRank: 1 },
+        { id: "D2", title: "SQLSTATE 53200 Out-of-Memory Troubleshooting", lexRank: 1, vecRank: null },
+        { id: "D3", title: "Reducing Vector Index RAM via Binary Quantization", lexRank: null, vecRank: 2 },
+        { id: "D4", title: "PostgreSQL work_mem & shared_buffers Basics", lexRank: 3, vecRank: 4 },
+        { id: "D5", title: "Intro to Embeddings & Cosine Distance", lexRank: null, vecRank: 3 }
+      ];
+
+      const fused = docs.map(d => {
+        const lexPart = d.lexRank ? wLex / (k + d.lexRank) : 0;
+        const vecPart = d.vecRank ? wVec / (k + d.vecRank) : 0;
+        return { ...d, lexPart, vecPart, rrf: lexPart + vecPart };
+      }).sort((a, b) => b.rrf - a.rrf);
+
+      const rels = [1, 2, 3, 4, 5].map(i => parseInt(document.getElementById("rel" + i).value, 10));
+      const totalRelevantInCorpus = Math.max(4, rels.filter(r => r >= 2).length);
+      const relevantInTop5 = rels.filter(r => r >= 2).length;
+      const precision5 = relevantInTop5 / 5;
+      const recall5 = relevantInTop5 / totalRelevantInCorpus;
+
+      const firstRelIdx = rels.findIndex(r => r >= 2);
+      const mrr = firstRelIdx === -1 ? 0 : 1 / (firstRelIdx + 1);
+
+      const dcg = rels.reduce((sum, r, i) => sum + ((Math.pow(2, r) - 1) / Math.log2(i + 2)), 0);
+      const idealRels = [...rels].sort((a, b) => b - a);
+      const idcg = idealRels.reduce((sum, r, i) => sum + ((Math.pow(2, r) - 1) / Math.log2(i + 2)), 0);
+      const ndcg = idcg === 0 ? 0 : dcg / idcg;
+
+      const lines = [
+        "=== RECIPROCAL RANK FUSION (k=" + k + ", w_lex=" + wLex.toFixed(1) + ", w_vec=" + wVec.toFixed(1) + ") ===",
+        "Query: \"pgvector HNSW memory OOM fix\"",
+        ""
+      ];
+      fused.forEach((d, idx) => {
+        lines.push(
+          "#" + (idx + 1) + " [" + d.id + "] " + d.title +
+          "\n    BM25 rank=" + (d.lexRank || "-") + " (" + d.lexPart.toFixed(5) + ")" +
+          " | Vector rank=" + (d.vecRank || "-") + " (" + d.vecPart.toFixed(5) + ")" +
+          " => RRF = " + d.rrf.toFixed(5)
+        );
+      });
+
+      lines.push("\n=== OFFLINE SEARCH QUALITY METRICS (TOP 5) ===");
+      lines.push("Graded Judgments [r1..r5]: [" + rels.join(", ") + "]  |  Ideal Order: [" + idealRels.join(", ") + "]");
+      lines.push("  Precision@5 (rel >= 2):  " + (precision5 * 100).toFixed(1) + "% (" + relevantInTop5 + "/5)");
+      lines.push("  Recall@5 (of " + totalRelevantInCorpus + " rel):    " + (recall5 * 100).toFixed(1) + "%");
+      lines.push("  MRR (1st rel >= 2):      " + mrr.toFixed(4) + (firstRelIdx >= 0 ? " (found at rank #" + (firstRelIdx + 1) + ")" : " (none found)"));
+      lines.push("  DCG@5 / IDCG@5:          " + dcg.toFixed(4) + " / " + idcg.toFixed(4));
+      lines.push("  NDCG@5:                  " + ndcg.toFixed(4) + " (" + (ndcg * 100).toFixed(1) + "%)");
+
+      document.getElementById("rrfOut").textContent = lines.join("\n");
+    }
+
+    ["rrfK", "wLex", "wVec", "rel1", "rel2", "rel3", "rel4", "rel5"].forEach(id => {
+      document.getElementById(id).addEventListener("input", runRrfAndEval);
+      document.getElementById(id).addEventListener("change", runRrfAndEval);
+    });
+    document.getElementById("presetBadOrder").addEventListener("click", () => {
+      document.getElementById("rel1").value = "0";
+      document.getElementById("rel2").value = "0";
+      document.getElementById("rel3").value = "1";
+      document.getElementById("rel4").value = "2";
+      document.getElementById("rel5").value = "3";
+      runRrfAndEval();
+    });
+    runRrfAndEval();
+  </script>
+</body>
+</html>

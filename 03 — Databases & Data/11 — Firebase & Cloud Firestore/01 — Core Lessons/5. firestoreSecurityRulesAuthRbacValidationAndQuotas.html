@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Firestore Security Rules, Auth RBAC, Validation &amp; Quotas</title>
+  <link rel="stylesheet" href="firestore-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 11 — Firebase &amp; Cloud Firestore</span>
+      <span class="topbar-badge">Lesson 05 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="4.%20atomicWritesBatchesTransactionsAndDistributedCounters.html">← Lesson 04</a>
+      <a href="../index.html">Hub</a>
+      <a href="6.%20realtimeListenersOfflineCacheAndCostOptimization.html">Next: Realtime &amp; Cost Optimization →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Zero-Trust Serverless Authorization</span>
+      <h1>Firestore Security Rules: Auth, RBAC, Field Validation &amp; Cross-Doc Quotas</h1>
+      <p>
+        Because Web and Mobile SDKs connect <strong>directly</strong> to Cloud Firestore without a traditional REST
+        server in the middle, <code>firestore.rules</code> IS your production authorization &amp; schema enforcement
+        firewall. One sloppy <code>allow write: if request.auth != null;</code> lets any signed-in user overwrite
+        everyone's data or promote themselves to <code>role: "admin"</code>!
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Default-Deny &amp; Granular Verbs</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Treat <code>firestore.rules</code> like an international border gate. By default, <strong>every door is
+        locked</strong> (<code>allow read, write: if false;</code>). You never grant a blanket "all-access badge"
+        (<code>read, write</code>). Instead, you split permissions into exact verbs: checking a single passport
+        (<code>get</code>) vs. scanning a whole passenger manifest (<code>list</code>), and registering a new traveler
+        (<code>create</code>) vs. editing specific allowed fields (<code>update</code>) vs. revoking a record
+        (<code>delete</code>). Note that the <strong>Admin SDK</strong> (Cloud Functions / backend servers) bypasses
+        Security Rules completely via GCP IAM credentials!
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>Broad Verb</th><th>Granular Split</th><th>When Splitting Is Mandatory</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>read</code></td>
+            <td><code>get</code> (single doc) + <code>list</code> (collection query)</td>
+            <td>Allow users to <code>get</code> a shared doc by unguessable ID/invite token, while denying <code>list</code> so attackers cannot scrape the entire collection!</td>
+          </tr>
+          <tr>
+            <td><code>write</code></td>
+            <td><code>create</code> + <code>update</code> + <code>delete</code></td>
+            <td><code>create</code> checks <code>request.resource.data</code> (incoming doc; <code>resource</code> is null!). <code>update</code> enforces ownership on existing <code>resource.data</code> AND blocks immutable field tampering. <code>delete</code> is often restricted to admins or owners only.</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="danger-box">
+        <strong>NEVER Use Wildcard Match-All Cascade by Mistake:</strong> In Firestore rules, if <strong>ANY</strong>
+        matching <code>allow</code> statement evaluates to <code>true</code>, the request is <strong>GRANTED</strong>
+        (logical OR across matching blocks!). Never leave a debug block like <code>match /{document=**} { allow read, write: if true; }</code>
+        anywhere in your rules file — it silently overrides every strict rule below it!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Auth, Custom Claims, <code>hasOnly()</code> &amp; <code>affectedKeys()</code></h2>
+      <p>
+        A production rule must answer four questions on every mutation:
+        (1) <strong>Who</strong> is calling (<code>request.auth.uid</code>, verified email, Custom Claims like
+        <code>request.auth.token.role == "admin"</code>)?
+        (2) Do they <strong>own</strong> or belong to the resource?
+        (3) Are <strong>ONLY allow-listed keys</strong> present with valid data types &amp; sizes
+        (<code>hasOnly([...])</code>)?
+        (4) On <code>update</code>, are immutable/privileged fields (<code>ownerUid</code>, <code>role</code>,
+        <code>plan</code>, <code>createdAt</code>) strictly untouched (<code>affectedKeys()</code>)?
+      </p>
+
+      <pre><code>rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1) Default-deny baseline
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isAdmin() {
+      return isSignedIn() &amp;&amp; request.auth.token.role == 'admin';
+    }
+    function isValidPost(data) {
+      return data.keys().hasOnly(['title', 'body', 'ownerUid', 'visibility', 'createdAt', 'updatedAt'])
+        &amp;&amp; data.title is string &amp;&amp; data.title.size() &gt;= 3 &amp;&amp; data.title.size() &lt;= 140
+        &amp;&amp; data.body is string &amp;&amp; data.body.size() &lt;= 20000
+        &amp;&amp; data.visibility in ['public', 'private'];
+    }
+
+    // 2) User profiles: owner cannot self-escalate role or plan!
+    match /users/{uid} {
+      allow get: if isSignedIn() &amp;&amp; (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin(); // Prevent user directory scraping!
+
+      allow create: if isSignedIn()
+        &amp;&amp; request.auth.uid == uid
+        &amp;&amp; request.resource.data.keys().hasOnly(['displayName', 'avatarUrl', 'createdAt'])
+        &amp;&amp; request.resource.data.displayName is string
+        &amp;&amp; request.resource.data.createdAt == request.time;
+
+      allow update: if isSignedIn()
+        &amp;&amp; request.auth.uid == uid
+        // ONLY displayName and avatarUrl may change — role/plan/createdAt cannot be touched!
+        &amp;&amp; request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'avatarUrl'])
+        &amp;&amp; request.resource.data.displayName is string
+        &amp;&amp; request.resource.data.displayName.size() &lt;= 60;
+
+      allow delete: if isAdmin();
+    }
+
+    // 3) Posts with ownership + visibility + immutable ownerUid/createdAt
+    match /posts/{postId} {
+      allow get, list: if resource.data.visibility == 'public'
+        || (isSignedIn() &amp;&amp; resource.data.ownerUid == request.auth.uid)
+        || isAdmin();
+
+      allow create: if isSignedIn()
+        &amp;&amp; isValidPost(request.resource.data)
+        &amp;&amp; request.resource.data.ownerUid == request.auth.uid
+        &amp;&amp; request.resource.data.createdAt == request.time
+        &amp;&amp; request.resource.data.updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        &amp;&amp; resource.data.ownerUid == request.auth.uid
+        &amp;&amp; isValidPost(request.resource.data)
+        &amp;&amp; request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'body', 'visibility', 'updatedAt'])
+        &amp;&amp; request.resource.data.updatedAt == request.time;
+
+      allow delete: if isSignedIn() &amp;&amp; (resource.data.ownerUid == request.auth.uid || isAdmin());
+    }
+  }
+}</code></pre>
+      <div class="success-box">
+        <strong>Pro Tip — Enforcing Server Timestamps in Rules:</strong> Checking
+        <code>request.resource.data.createdAt == request.time</code> guarantees the client used
+        <code>serverTimestamp()</code> and did NOT forge a fake backdated or future timestamp!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Cross-Doc Reads (<code>get()</code>/<code>exists()</code>) &amp; Rules Are NOT Filters</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Cross-Doc <code>get()</code> / <code>exists()</code> Quotas &amp; Billing</h4>
+          <p>
+            You can look up an org membership doc inside rules via
+            <code>exists(/databases/$(database)/documents/orgs/$(orgId)/members/$(request.auth.uid))</code>.
+            <strong>Two critical traps:</strong>
+            (1) Hard cap of <strong>10</strong> <code>get()/exists()</code> calls per single-doc request (and <strong>20</strong> for multi-doc batches/transactions).
+            (2) <strong>Every <code>get()/exists()</code> call is BILLED as an extra document read</strong> (even if the rule ends up denying the request!). Use Auth <strong>Custom Claims</strong> for coarse RBAC to avoid per-request <code>get()</code> bills!
+          </p>
+        </div>
+        <div class="mini-card">
+          <h4>Rules Are NOT Filters (QAP)</h4>
+          <p>
+            Firestore evaluates query rules <strong>statically before reading documents</strong> (Queries Are Atomic / QAP).
+            If your rule says <code>allow list: if resource.data.ownerUid == request.auth.uid;</code>, and the client
+            runs <code>getDocs(collection(db, "posts"))</code> WITHOUT <code>where("ownerUid", "==", uid)</code>,
+            Firestore does <em>NOT</em> filter out other users' posts — it rejects the entire query immediately with
+            <strong><code>PERMISSION_DENIED</code></strong>!
+          </p>
+        </div>
+      </div>
+
+      <pre><code>// RULE: allow list: if resource.data.visibility == 'public' || resource.data.ownerUid == request.auth.uid;
+
+// FAILS WITH PERMISSION_DENIED (even if ALL existing docs happen to be public!)
+await getDocs(collection(db, "posts"));
+
+// SUCCEEDS (client query mathematically proves every returned doc satisfies the rule!)
+await getDocs(query(collection(db, "posts"), where("visibility", "==", "public")));
+await getDocs(query(collection(db, "posts"), where("ownerUid", "==", currentUser.uid)));</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Security Rules Simulator &amp; Bug Catcher</h3>
+        <span class="lab-tag">Zero-Trust Evaluator</span>
+      </div>
+      <p>Test real-world client operations against our hardened <code>firestore.rules</code> above to see whether Firestore ALLOWS or DENIES — plus the exact billing impact of cross-doc <code>get()</code> rules.</p>
+      <div class="controls">
+        <label>Caller Identity
+          <select id="simAuth">
+            <option value="anon">Unauthenticated (request.auth == null)</option>
+            <option value="alice" selected>Signed-in User: uid="alice" (role: "member")</option>
+            <option value="bob">Signed-in User: uid="bob" (role: "member")</option>
+            <option value="admin">Signed-in Admin: uid="ops_1" (token.role: "admin")</option>
+          </select>
+        </label>
+        <label>Client Request Scenario
+          <select id="simAction">
+            <option value="update_own_profile" selected>UPDATE users/alice -> { displayName: "Alice K." }</option>
+            <option value="escalate_role">UPDATE users/alice -> { displayName: "Alice", role: "admin" }</option>
+            <option value="list_unfiltered_posts">LIST posts (NO where() filter!)</option>
+            <option value="list_public_posts">LIST posts WHERE visibility == "public"</option>
+            <option value="update_other_post">UPDATE posts/p1 (ownerUid="alice") -> { title: "Hacked" }</option>
+            <option value="forge_timestamp">CREATE posts/p9 -> { ownerUid: "alice", createdAt: "2020-01-01" }</option>
+            <option value="list_users">LIST users (enumerate all user accounts)</option>
+          </select>
+        </label>
+        <button class="btn" id="evalRuleBtn" type="button">Evaluate Request</button>
+      </div>
+      <div class="output-box" id="ruleSimOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20atomicWritesBatchesTransactionsAndDistributedCounters.html">← Lesson 04: Atomic Writes &amp; Transactions</a>
+      <a href="6.%20realtimeListenersOfflineCacheAndCostOptimization.html">Next: Lesson 06 — Realtime Listeners &amp; Cost Optimization →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var authEl = document.getElementById("simAuth");
+      var actEl = document.getElementById("simAction");
+      var out = document.getElementById("ruleSimOut");
+
+      function simulate() {
+        var auth = authEl.value;
+        var act = actEl.value;
+        var allowed = false;
+        var reason = "";
+        var ruleChecked = "";
+
+        if (act === "update_own_profile") {
+          ruleChecked = "match /users/{uid} -> allow update";
+          if (auth === "alice") {
+            allowed = true;
+            reason = "request.auth.uid == 'alice' AND affectedKeys().hasOnly(['displayName', 'avatarUrl']) passed.";
+          } else {
+            reason = "Caller uid ('" + auth + "') does not match target document uid 'alice' (horizontal privilege escalation blocked!).";
+          }
+        } else if (act === "escalate_role") {
+          ruleChecked = "match /users/{uid} -> allow update (affectedKeys guard)";
+          allowed = false;
+          reason = "BLOCKED PRIVILEGE ESCALATION! 'role' is NOT in affectedKeys().hasOnly(['displayName', 'avatarUrl']). Even the profile owner cannot grant themselves admin privileges.";
+        } else if (act === "list_unfiltered_posts") {
+          ruleChecked = "match /posts/{postId} -> allow list (QAP check)";
+          if (auth === "admin") {
+            allowed = true;
+            reason = "Admin Custom Claim (request.auth.token.role == 'admin') grants unrestricted list access.";
+          } else {
+            allowed = false;
+            reason = "PERMISSION_DENIED — RULES ARE NOT FILTERS! Query lacks where('visibility','==','public') or where('ownerUid','==',uid), so Firestore cannot statically prove every returned doc is authorized.";
+          }
+        } else if (act === "list_public_posts") {
+          ruleChecked = "match /posts/{postId} -> allow list";
+          allowed = true;
+          reason = "Query filter where('visibility','==','public') matches rule condition resource.data.visibility == 'public' — allowed even for unauthenticated readers!";
+        } else if (act === "update_other_post") {
+          ruleChecked = "match /posts/{postId} -> allow update";
+          if (auth === "alice") {
+            allowed = true;
+            reason = "Caller 'alice' matches resource.data.ownerUid == 'alice' and only updates 'title' (+ server updatedAt).";
+          } else {
+            allowed = false;
+            reason = "DENIED: resource.data.ownerUid ('alice') != caller ('" + auth + "'). Note that even admins must be explicitly granted update permission if desired.";
+          }
+        } else if (act === "forge_timestamp") {
+          ruleChecked = "match /posts/{postId} -> allow create (request.time check)";
+          allowed = false;
+          reason = "DENIED: request.resource.data.createdAt ('2020-01-01') != request.time. Client MUST pass FieldValue.serverTimestamp() to prevent timestamp spoofing!";
+        } else if (act === "list_users") {
+          ruleChecked = "match /users/{uid} -> allow list";
+          if (auth === "admin") {
+            allowed = true;
+            reason = "Admin role is explicitly permitted to list /users.";
+          } else {
+            allowed = false;
+            reason = "DENIED: Splitting 'read' into 'get' vs 'list' stopped account enumeration / scraping by non-admin caller '" + auth + "'.";
+          }
+        }
+
+        var lines = [
+          "=== FIRESTORE SECURITY RULES EVALUATION ===",
+          "Caller:    " + auth,
+          "Rule Path: " + ruleChecked,
+          "Verdict:   " + (allowed ? "ALLOW (200 OK)" : "DENY (PERMISSION_DENIED)"),
+          "",
+          "Explanation:",
+          "  " + reason
+        ];
+        out.textContent = lines.join("\n");
+      }
+
+      document.getElementById("evalRuleBtn").addEventListener("click", simulate);
+      simulate();
+    })();
+  </script>
+</body>
+</html>

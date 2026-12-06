@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — Rate Limiting, Idempotency Keys &amp; Session Stores</title>
+  <link rel="stylesheet" href="redis-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 07 — Redis &amp; Valkey Hub</span>
+      <span class="topbar-badge">Lesson 04 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="3.%20cachingPatternsTtlJitterStampedePreventionAndEviction.html">← Lesson 03</a>
+      <a href="../index.html">Hub</a>
+      <a href="5.%20pubSubVsRedisStreamsConsumerGroupsAndDeadLetters.html">Next: Pub/Sub vs Streams →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-redis-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · API Protection, Payments &amp; Auth</span>
+      <h1>Rate Limiting, Idempotency Keys &amp; Session Stores</h1>
+      <p>
+        Beyond caching, Redis is the universal control plane for distributed API gateways and authentication systems.
+        Learn all five rate-limiting algorithms (and why <strong>Fixed Window</strong> has a 2x boundary burst bug!),
+        atomic <strong>Lua Token Bucket</strong> scripts, duplicate-charge-proof <strong>Idempotency Keys</strong>,
+        and sub-millisecond <strong>Session Stores &amp; JWT Revocation Blocklists</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Five Rate-Limiting Algorithms</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        (1) <strong>Fixed Window</strong> resets the clicker every minute on the clock — so 100 guests can enter at 12:00:59 and 100 more at 12:01:01 (200 guests in 2 seconds!).
+        (2) <strong>Sliding Window Log</strong> writes down every guest's exact arrival millisecond in a ledger (<code>ZSET</code>) — 100% accurate, higher RAM.
+        (3) <strong>Sliding Window Counter</strong> blends the previous minute's count with the current minute using weighted overlap — nearly exact in just 2 tiny integers!
+        (4) <strong>Token Bucket</strong> refills tokens steadily up to a burst cap (great for real APIs that allow short bursts).
+        (5) <strong>Leaky Bucket</strong> drains requests at a rigid constant outflow rate (smooths traffic to fragile downstream services).
+      </div>
+      <table>
+        <thead>
+          <tr><th>Algorithm</th><th>Redis Structure</th><th>Memory / User</th><th>Boundary Burst Bug?</th><th>Best Production Fit</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Fixed Window</strong></td>
+            <td><code>STRING</code> (<code>INCR</code> + <code>EXPIRE</code>)</td>
+            <td>~64 bytes</td>
+            <td><strong>YES (up to 2x limit at window edge!)</strong></td>
+            <td>Coarse non-critical quotas or DDoS tripwires.</td>
+          </tr>
+          <tr>
+            <td><strong>Sliding Window Log</strong></td>
+            <td><code>ZSET</code> (score = timestamp ms)</td>
+            <td>O(limit) members</td>
+            <td>No (100% exact)</td>
+            <td>Low-limit strict rules (e.g., max 5 OTP logins per 15 minutes).</td>
+          </tr>
+          <tr>
+            <td><strong>Sliding Window Counter</strong></td>
+            <td>2 <code>STRING</code> keys (prev + curr bucket)</td>
+            <td>~128 bytes</td>
+            <td>Negligible (~0.003% error in practice)</td>
+            <td>High-scale API gateways (Cloudflare-style) balancing RAM and accuracy.</td>
+          </tr>
+          <tr>
+            <td><strong>Token Bucket</strong></td>
+            <td><code>HASH</code> (<code>tokens</code>, <code>last_ts</code>) + Lua</td>
+            <td>~120 bytes</td>
+            <td>Controlled burst up to bucket capacity</td>
+            <td><strong>Industry standard</strong> (Stripe, AWS API Gateway) — allows bursts while capping sustained rate!</td>
+          </tr>
+          <tr>
+            <td><strong>Leaky Bucket (GCRA)</strong></td>
+            <td>1 <code>STRING</code> (<code>tat</code> theoretical arrival time) + Lua</td>
+            <td>~64 bytes</td>
+            <td>No (strict smooth spacing)</td>
+            <td>Protecting rate-sensitive third-party webhooks or payment processors.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Atomic Lua Implementations (Zero Race Conditions!)</h2>
+      <div class="warn-box">
+        <strong>Why Naive <code>INCR</code> + <code>EXPIRE</code> Breaks:</strong>
+        If your app runs <code>INCR rate:u1</code> and crashes BEFORE running <code>EXPIRE rate:u1 60</code>, that key lives forever and permanently locks out the user! Always wrap read-check-write rate-limit logic inside a single atomic <strong>Lua script</strong> (or Redis 7+ <code>EXPIRE ... NX</code> inside a Lua script).
+      </div>
+
+      <h3>A) Atomic Token Bucket in Lua (Stripe / API Gateway Standard)</h3>
+      <pre><code>-- KEYS[1] = "rl:tb:" .. user_id
+-- ARGV[1] = capacity (max burst, e.g., 20)
+-- ARGV[2] = refill_rate_per_sec (e.g., 5)
+-- ARGV[3] = now_ms (passed by app or redis.call('TIME'))
+-- ARGV[4] = requested_tokens (usually 1)
+local capacity = tonumber(ARGV[1])
+local refill_rate = tonumber(ARGV[2])
+local now_ms = tonumber(ARGV[3])
+local requested = tonumber(ARGV[4])
+
+local data = redis.call("HMGET", KEYS[1], "tokens", "last_ms")
+local tokens = tonumber(data[1])
+local last_ms = tonumber(data[2])
+
+if tokens == nil then
+  tokens = capacity
+  last_ms = now_ms
+end
+
+local elapsed_sec = math.max(0, (now_ms - last_ms) / 1000.0)
+tokens = math.min(capacity, tokens + (elapsed_sec * refill_rate))
+
+local allowed = 0
+if tokens &gt;= requested then
+  tokens = tokens - requested
+  allowed = 1
+end
+
+local ttl_sec = math.ceil((capacity / refill_rate) * 2)
+redis.call("HSET", KEYS[1], "tokens", tokens, "last_ms", now_ms)
+redis.call("EXPIRE", KEYS[1], ttl_sec)
+return { allowed, math.floor(tokens) }</code></pre>
+
+      <h3>B) Sliding Window Log using <code>ZSET</code> (Exact Strict Limit)</h3>
+      <pre><code>-- KEYS[1] = "rl:swl:login:" .. ip
+-- ARGV[1] = now_ms, ARGV[2] = window_ms (60000), ARGV[3] = limit (5), ARGV[4] = unique_req_id
+local now_ms = tonumber(ARGV[1])
+local window_ms = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+
+redis.call("ZREMRANGEBYSCORE", KEYS[1], 0, now_ms - window_ms)
+local count = redis.call("ZCARD", KEYS[1])
+if count &gt;= limit then
+  return 0 -- Reject 429 Too Many Requests
+end
+redis.call("ZADD", KEYS[1], now_ms, ARGV[4])
+redis.call("PEXPIRE", KEYS[1], window_ms)
+return 1</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Distributed API Idempotency Keys, Sessions &amp; JWT Blocklists</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Idempotency Keys (<code>SET ... NX EX</code>)</h4>
+          <p>Mobile networks retry <code>POST /charges</code> automatically on timeout. Store a state machine under <code>idem:{tenant}:{key}</code> using atomic <code>SET ... NX EX 86400</code>: if already <code>IN_PROGRESS</code> return <code>409</code>; if <code>COMPLETED</code> replay the exact cached HTTP response instead of double-charging!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Sessions &amp; JWT Revocation Blocklists</h4>
+          <p><strong>Stateful Sessions:</strong> Store opaque random session IDs in Redis <code>HASH</code> (instant logout via <code>DEL</code>, sliding TTL via <code>EXPIRE</code>).<br>
+          <strong>Stateless JWTs:</strong> Cannot be revoked alone — keep access tokens short (10 min) and store revoked <code>jti</code> claims in Redis <code>SETEX jwt:revoked:{jti} remaining_ttl 1</code> so entries auto-expire when the token would have expired anyway!</p>
+        </div>
+      </div>
+      <pre><code># 1) Atomic Idempotency Claim (returns OK only for the FIRST caller; nil for duplicates)
+SET idem:acct_9:pay_7f2a '{"status":"IN_PROGRESS"}' NX EX 86400
+
+# After payment succeeds, overwrite with immutable result payload (preserve 24h TTL)
+SET idem:acct_9:pay_7f2a '{"status":"COMPLETED","http":201,"chargeId":"ch_991"}' XX EX 86400
+
+# 2) Stateful Session Store with Redis 8 field-level MFA TTL
+HSET sess:9b8c7d user_id 42 role "owner" device "chrome-mac" mfa_ok 1
+EXPIRE sess:9b8c7d 1800
+HEXPIRE sess:9b8c7d 300 FIELDS 1 mfa_ok
+
+# 3) Instant JWT Revocation Blocklist (auto-cleans after token's remaining lifetime!)
+# Suppose user logs out or password resets while JWT jti=a1b2c3 has 420s left before exp:
+SET jwt:revoked:a1b2c3 1 EX 420
+# On every protected request, check O(1):
+EXISTS jwt:revoked:a1b2c3    # 1 =&gt; reject 401 Unauthorized!</code></pre>
+      <div class="danger-box">
+        <strong>Security Warning — Fail-Open vs Fail-Closed:</strong>
+        If Redis goes unreachable, what should your middleware do? For <strong>Rate Limiting</strong> on public read APIs, teams often fail-open (with local fallback limits) to avoid total outage. For <strong>JWT Revocation / Financial Idempotency</strong>, you MUST <strong>fail-closed</strong> (reject with <code>503 Service Unavailable</code>) so revoked tokens or duplicate charges never slip through!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Rate Limiter Algorithm Simulator</h3>
+        <span class="lab-tag">Burst &amp; Window Lab</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Fire single requests, simulate a <strong>Boundary Burst Attack</strong> (at t=59s and t=61s), or advance time to compare Fixed Window vs Sliding Window Log vs Token Bucket live!
+      </p>
+      <div class="controls">
+        <label>Algorithm
+          <select id="rlAlgo">
+            <option value="fixed" selected>Fixed Window (limit 5 / 10s)</option>
+            <option value="sliding">Sliding Window Log ZSET (limit 5 / 10s)</option>
+            <option value="token">Token Bucket (cap 5, refill 0.5/sec)</option>
+          </select>
+        </label>
+        <button class="btn" id="rlSend1" type="button">Send 1 Request</button>
+        <button class="btn" id="rlBurst" type="button">Simulate Boundary Burst (5 at t=9s + 5 at t=11s)</button>
+        <button class="btn btn-secondary" id="rlTick" type="button">Advance Clock +2s</button>
+        <button class="btn btn-secondary" id="rlReset" type="button">Reset</button>
+      </div>
+      <div class="output-box" id="rlOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="3.%20cachingPatternsTtlJitterStampedePreventionAndEviction.html">← Lesson 03: Caching Patterns &amp; Eviction</a>
+      <a href="5.%20pubSubVsRedisStreamsConsumerGroupsAndDeadLetters.html">Lesson 05: Pub/Sub vs Redis Streams →</a>
+    </footer>
+  </main>
+
+  <script>
+    var rlState = {
+      nowSec: 0,
+      fixedBuckets: {},
+      zsetLog: [],
+      tokens: 5,
+      lastRefillSec: 0,
+      logs: []
+    };
+
+    function resetRl() {
+      rlState.nowSec = 0;
+      rlState.fixedBuckets = {};
+      rlState.zsetLog = [];
+      rlState.tokens = 5;
+      rlState.lastRefillSec = 0;
+      rlState.logs = ["Clock reset to t=0s. Limit = 5 requests per 10s window (Token Bucket cap=5, refill=0.5 tok/s)."];
+      renderRl();
+    }
+
+    function checkRequest(tSec, algo) {
+      var limit = 5;
+      var windowSec = 10;
+      if (algo === "fixed") {
+        var bucket = Math.floor(tSec / windowSec);
+        var cur = rlState.fixedBuckets[bucket] || 0;
+        if (cur >= limit) {
+          return { ok: false, detail: "bucket=" + bucket + " count=" + cur + "/" + limit };
+        }
+        rlState.fixedBuckets[bucket] = cur + 1;
+        return { ok: true, detail: "bucket=" + bucket + " count=" + (cur + 1) + "/" + limit };
+      } else if (algo === "sliding") {
+        rlState.zsetLog = rlState.zsetLog.filter(function (ts) { return ts > tSec - windowSec; });
+        if (rlState.zsetLog.length >= limit) {
+          return { ok: false, detail: "ZCARD=" + rlState.zsetLog.length + "/" + limit + " in last 10s" };
+        }
+        rlState.zsetLog.push(tSec);
+        return { ok: true, detail: "ZCARD=" + rlState.zsetLog.length + "/" + limit + " in last 10s" };
+      } else {
+        var elapsed = Math.max(0, tSec - rlState.lastRefillSec);
+        rlState.tokens = Math.min(limit, rlState.tokens + elapsed * 0.5);
+        rlState.lastRefillSec = tSec;
+        if (rlState.tokens >= 1) {
+          rlState.tokens -= 1;
+          return { ok: true, detail: "tokens_left=" + rlState.tokens.toFixed(1) + "/5.0" };
+        }
+        return { ok: false, detail: "tokens_left=" + rlState.tokens.toFixed(1) + " (need 1.0)" };
+      }
+    }
+
+    function renderRl() {
+      var algo = document.getElementById("rlAlgo").value;
+      var header = "Algorithm: " + algo.toUpperCase() + " | Current Virtual Clock: t=" + rlState.nowSec + "s\n" +
+                   "--------------------------------------------------------------\n";
+      var recent = rlState.logs.slice(-12).join("\n");
+      document.getElementById("rlOut").textContent = header + recent;
+    }
+
+    document.getElementById("rlSend1").addEventListener("click", function () {
+      var algo = document.getElementById("rlAlgo").value;
+      var res = checkRequest(rlState.nowSec, algo);
+      rlState.logs.push("t=" + rlState.nowSec + "s -> " + (res.ok ? "200 ALLOW" : "429 BLOCK") + " (" + res.detail + ")");
+      renderRl();
+    });
+
+    document.getElementById("rlTick").addEventListener("click", function () {
+      rlState.nowSec += 2;
+      rlState.logs.push("--- Advanced virtual clock to t=" + rlState.nowSec + "s ---");
+      renderRl();
+    });
+
+    document.getElementById("rlBurst").addEventListener("click", function () {
+      var algo = document.getElementById("rlAlgo").value;
+      resetRl();
+      rlState.logs = ["Running Boundary Burst Test: 5 requests at t=9s, then 5 requests at t=11s (10 requests in 2 seconds!):"];
+      var allowed = 0;
+      rlState.nowSec = 9;
+      for (var i = 1; i <= 5; i++) {
+        var r1 = checkRequest(9, algo);
+        if (r1.ok) allowed++;
+        rlState.logs.push("t=9s  req#" + i + " -> " + (r1.ok ? "200 ALLOW" : "429 BLOCK") + " (" + r1.detail + ")");
+      }
+      rlState.nowSec = 11;
+      for (var j = 6; j <= 10; j++) {
+        var r2 = checkRequest(11, algo);
+        if (r2.ok) allowed++;
+        rlState.logs.push("t=11s req#" + j + " -> " + (r2.ok ? "200 ALLOW" : "429 BLOCK") + " (" + r2.detail + ")");
+      }
+      if (algo === "fixed") {
+        rlState.logs.push("RESULT: " + allowed + "/10 ALLOWED in 2 seconds! Fixed Window suffered the classic 2x boundary burst bug!");
+      } else if (algo === "sliding") {
+        rlState.logs.push("RESULT: " + allowed + "/10 ALLOWED in 2 seconds! Sliding Window Log strictly enforced 5 req / 10s!");
+      } else {
+        rlState.logs.push("RESULT: " + allowed + "/10 ALLOWED (5 burst + 1 refilled over 2s). Token Bucket capped the spike cleanly!");
+      }
+      renderRl();
+    });
+
+    document.getElementById("rlReset").addEventListener("click", resetRl);
+    document.getElementById("rlAlgo").addEventListener("change", resetRl);
+    resetRl();
+  </script>
+</body>
+</html>

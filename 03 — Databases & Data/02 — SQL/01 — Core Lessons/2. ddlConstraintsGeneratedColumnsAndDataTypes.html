@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 02 — DDL, Constraints, Generated Columns &amp; Data Types</title>
+  <link rel="stylesheet" href="sql-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 02 — SQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 02 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="1.%20sqlStandardAndLogicalQueryExecutionOrder.html">← Lesson 01</a>
+      <a href="3.%20filteringThreeValuedNullLogicPatternMatchingAndSorting.html">Next: 3-Valued NULL &amp; Sorting →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-sql-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 02 · Schema Integrity &amp; Exact Storage Contracts</span>
+      <h1>DDL, Constraints, Generated Columns &amp; Production Data Types</h1>
+      <p>
+        Application code comes and goes — bugs, background scripts, microservices, and ad-hoc migrations all hit
+        your database. <strong>DDL constraints</strong> are the last, unbypassable firewall protecting your data
+        invariants: exact monetary precision with <code>NUMERIC</code>, timezone-safe <code>TIMESTAMPTZ</code>,
+        referential integrity via <code>FOREIGN KEY</code>, domain guards via <code>CHECK</code>, and computed
+        <code>GENERATED ALWAYS AS (...) STORED</code> columns.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Schema Constraints as Data Invariants</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Validating inputs in your API controller is like asking a contractor to measure carefully.
+        Putting <code>NOT NULL</code>, <code>UNIQUE</code>, <code>CHECK</code>, and <code>FOREIGN KEY</code>
+        constraints into DDL is like pouring steel-reinforced concrete walls: even if a hurried hotfix script,
+        a second microservice, or two concurrent API requests collide, the database engine physically refuses
+        to store corrupt state.
+      </div>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4><code>PRIMARY KEY</code></h4>
+          <p>Uniquely identifies every row. Combines <code>UNIQUE</code> + <code>NOT NULL</code> + an automatic unique index. Prefer <code>BIGINT GENERATED ALWAYS AS IDENTITY</code> or UUIDv7.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>FOREIGN KEY</code></h4>
+          <p>Enforces referential integrity across tables. Always explicitly choose <code>ON DELETE RESTRICT</code>, <code>CASCADE</code>, or <code>SET NULL</code> — and index FK columns!</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>CHECK</code> &amp; <code>UNIQUE</code></h4>
+          <p><code>CHECK (price_cents &gt;= 0)</code> blocks impossible domain values. <code>UNIQUE</code> prevents duplicate emails or idempotency keys even under concurrent races.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Production-Grade <code>CREATE TABLE</code>, <code>ALTER TABLE</code> &amp; Generated Columns</h2>
+<pre><code>CREATE TABLE customers (
+  id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  email        TEXT NOT NULL UNIQUE,
+  status       TEXT NOT NULL DEFAULT 'active'
+               CONSTRAINT chk_customers_status CHECK (status IN ('active', 'suspended', 'closed')),
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE order_items (
+  id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  customer_id    BIGINT NOT NULL
+                 REFERENCES customers(id) ON DELETE RESTRICT,
+  sku            TEXT NOT NULL,
+  quantity       INTEGER NOT NULL CHECK (quantity &gt; 0),
+  unit_price     NUMERIC(12, 2) NOT NULL CHECK (unit_price &gt;= 0),
+  discount_rate  NUMERIC(5, 4) NOT NULL DEFAULT 0.0000
+                 CHECK (discount_rate &gt;= 0 AND discount_rate &lt;= 1),
+  -- Automatically computed &amp; persisted on disk; can be indexed!
+  line_total     NUMERIC(14, 2) GENERATED ALWAYS AS (
+                   ROUND(quantity * unit_price * (1 - discount_rate), 2)
+                 ) STORED,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uq_order_customer_sku UNIQUE (customer_id, sku)
+);
+
+-- Safe schema evolution with ALTER TABLE (avoid locking large tables with defaults carelessly)
+ALTER TABLE customers
+  ADD COLUMN loyalty_points INTEGER NOT NULL DEFAULT 0,
+  ADD CONSTRAINT chk_loyalty_nonneg CHECK (loyalty_points &gt;= 0);
+
+-- Dropping safely in migrations
+DROP TABLE IF EXISTS legacy_staging_orders;</code></pre>
+
+      <div class="success-box">
+        <strong>Why <code>GENERATED ALWAYS AS (...) STORED</code> Beats App-Computed Columns:</strong>
+        The expression is guaranteed to stay synchronized with <code>quantity</code>, <code>unit_price</code>,
+        and <code>discount_rate</code> on every <code>INSERT</code> and <code>UPDATE</code> from any client,
+        and because it is <code>STORED</code> (persisted on disk), you can create a B-Tree index directly on
+        <code>line_total</code> for fast sorting and range queries! (Some engines like MySQL/SQLite also support
+        <code>VIRTUAL</code> generated columns computed on read.)
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Critical Production Data Type Choices</h2>
+      <table>
+        <thead>
+          <tr><th>Domain</th><th>Production Choice</th><th>Anti-Pattern</th><th>Why It Matters</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Money / Balances</strong></td>
+            <td><code>NUMERIC(12, 2)</code> / <code>DECIMAL(12, 2)</code> or integer minor units (<code>BIGINT</code> cents)</td>
+            <td><code>FLOAT</code> / <code>REAL</code> / <code>DOUBLE PRECISION</code></td>
+            <td>Binary floating-point cannot represent <code>0.10 + 0.20</code> exactly (gives <code>0.30000000000000004</code>), causing penny drift and failed ledger reconciliations.</td>
+          </tr>
+          <tr>
+            <td><strong>Timestamps / Events</strong></td>
+            <td><code>TIMESTAMPTZ</code> (<code>TIMESTAMP WITH TIME ZONE</code>)</td>
+            <td><code>TIMESTAMP</code> (without time zone) or <code>VARCHAR</code></td>
+            <td><code>TIMESTAMPTZ</code> stores an unambiguous UTC instant; naive <code>TIMESTAMP</code> breaks during Daylight Saving Time transitions and multi-region deployments.</td>
+          </tr>
+          <tr>
+            <td><strong>Text Strings</strong></td>
+            <td><code>TEXT</code> (with optional <code>CHECK (char_length(col) &lt;= 255)</code>)</td>
+            <td>Arbitrary <code>VARCHAR(255)</code> or space-padded <code>CHAR(n)</code></td>
+            <td>In PostgreSQL, <code>TEXT</code> and <code>VARCHAR(n)</code> have identical storage/speed, while <code>TEXT</code> avoids painful table-rewrite migrations when limits change. (In MySQL, indexed short strings still often use <code>VARCHAR(255)</code>.)</td>
+          </tr>
+          <tr>
+            <td><strong>Auto-Increment Keys</strong></td>
+            <td><code>BIGINT GENERATED ALWAYS AS IDENTITY</code></td>
+            <td>32-bit <code>INT</code> / <code>SERIAL</code></td>
+            <td>32-bit signed integers overflow at 2.14 billion rows (a famous production outage!). <code>BIGINT</code> holds 9.22 quintillion rows, and <code>GENERATED ALWAYS AS IDENTITY</code> is ANSI SQL standard.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="warn-box">
+        <strong><code>UNIQUE</code> + <code>NULL</code> Subtlety (SQL:2023):</strong>
+        In standard SQL prior to SQL:2023, two <code>NULL</code> values in a <code>UNIQUE</code> column are
+        considered <em>distinct</em>, so multiple <code>NULL</code> rows are allowed! If you want at most ONE
+        <code>NULL</code> row (e.g., a default global config row), SQL:2023 and PostgreSQL 15+ support
+        <code>UNIQUE NULLS NOT DISTINCT (tenant_id, key)</code>.
+      </div>
+      <div class="danger-box">
+        <strong><code>ON DELETE CASCADE</code> Danger:</strong>
+        Never blindly attach <code>ON DELETE CASCADE</code> to core financial entities like <code>customers</code>
+        referencing <code>invoices</code> or <code>payments</code>. Deleting one customer row could silently wipe
+        years of auditable financial history. Use <code>ON DELETE RESTRICT</code> (or soft-archival) for audit-critical
+        tables, and reserve <code>CASCADE</code> for owned child rows like <code>cart_items</code> or <code>session_tokens</code>.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: DDL Constraint &amp; Generated Column Validator</h3>
+        <span class="lab-tag">Live Schema Engine Simulator</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Test candidate rows against the <code>order_items</code> DDL contract above (existing customers:
+        <code>1, 2, 3</code>; existing <code>(customer_id, sku)</code> pair: <code>(1, 'PRO-YEAR')</code>).
+        Watch which constraint catches invalid writes and how <code>line_total</code> is generated.
+      </p>
+      <div class="controls">
+        <label>customer_id (FK: 1, 2, 3)
+          <input id="ddlCust" type="number" value="2" />
+        </label>
+        <label>sku (NOT NULL)
+          <input id="ddlSku" type="text" value="TEAM-SEAT" />
+        </label>
+        <label>quantity (CHECK &gt; 0)
+          <input id="ddlQty" type="number" value="5" />
+        </label>
+        <label>unit_price (NUMERIC &gt;= 0)
+          <input id="ddlPrice" type="number" step="0.01" value="19.99" />
+        </label>
+        <label>discount_rate (0.00–1.00)
+          <input id="ddlDisc" type="number" step="0.05" value="0.10" />
+        </label>
+        <button class="btn" id="runDdl" type="button">Execute INSERT</button>
+        <button class="btn btn-secondary" id="presetBadFk" type="button">Try Bad FK</button>
+        <button class="btn btn-secondary" id="presetDupUq" type="button">Try Duplicate UNIQUE</button>
+        <button class="btn btn-secondary" id="presetBadCheck" type="button">Try Negative Qty</button>
+      </div>
+      <div class="output-box" id="ddlOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="1.%20sqlStandardAndLogicalQueryExecutionOrder.html">← Lesson 01: Logical Execution Order</a>
+      <a href="3.%20filteringThreeValuedNullLogicPatternMatchingAndSorting.html">Lesson 03: 3-Valued NULL Logic &amp; Sorting →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var validCustomers = [1, 2, 3];
+      var existingPairs = ["1|PRO-YEAR"];
+
+      function validateInsert() {
+        var cid = Number(document.getElementById("ddlCust").value);
+        var sku = document.getElementById("ddlSku").value.trim();
+        var qty = Number(document.getElementById("ddlQty").value);
+        var price = Number(document.getElementById("ddlPrice").value);
+        var disc = Number(document.getElementById("ddlDisc").value);
+        var errors = [];
+
+        if (!sku) {
+          errors.push("ERROR 23502 [NOT NULL VIOLATION]: column \"sku\" violates not-null constraint.");
+        }
+        if (validCustomers.indexOf(cid) === -1) {
+          errors.push("ERROR 23503 [FOREIGN KEY VIOLATION]: Key (customer_id)=(" + cid + ") is not present in table \"customers\".");
+        }
+        if (!(qty > 0) || !Number.isInteger(qty)) {
+          errors.push("ERROR 23514 [CHECK VIOLATION]: new row violates check constraint \"order_items_quantity_check\" (quantity > 0).");
+        }
+        if (isNaN(price) || price < 0) {
+          errors.push("ERROR 23514 [CHECK VIOLATION]: new row violates check constraint \"order_items_unit_price_check\" (unit_price >= 0).");
+        }
+        if (isNaN(disc) || disc < 0 || disc > 1) {
+          errors.push("ERROR 23514 [CHECK VIOLATION]: new row violates check constraint \"order_items_discount_rate_check\" (0 <= discount_rate <= 1).");
+        }
+        if (sku && existingPairs.indexOf(cid + "|" + sku) !== -1) {
+          errors.push("ERROR 23505 [UNIQUE VIOLATION]: duplicate key value violates unique constraint \"uq_order_customer_sku\" for (" + cid + ", '" + sku + "').");
+        }
+
+        var out = document.getElementById("ddlOut");
+        if (errors.length > 0) {
+          out.textContent =
+            "INSERT REJECTED BY DATABASE ENGINE (0 rows inserted)\n" +
+            "--------------------------------------------------------------------\n" +
+            errors.join("\n") + "\n\n" +
+            "Defense-in-Depth Win: The database refused corrupt state before writing a single byte to disk.";
+          return;
+        }
+
+        // Exact integer-scaled calculation to illustrate NUMERIC(14,2) vs IEEE-754 FLOAT
+        var priceCents = Math.round(price * 100);
+        var discBasis = Math.round(disc * 10000);
+        var exactTotalCents = Math.round((qty * priceCents * (10000 - discBasis)) / 10000);
+        var exactFormatted = (exactTotalCents / 100).toFixed(2);
+        var rawFloat = qty * price * (1 - disc);
+
+        out.textContent =
+          "INSERT 0 1 — ALL DDL CONSTRAINTS PASSED!\n" +
+          "--------------------------------------------------------------------\n" +
+          "  NOT NULL     : PASS (sku='" + sku + "')\n" +
+          "  FOREIGN KEY  : PASS (customer_id=" + cid + " exists in customers)\n" +
+          "  CHECK guards : PASS (quantity=" + qty + ", unit_price=" + price.toFixed(2) + ", discount_rate=" + disc.toFixed(4) + ")\n" +
+          "  UNIQUE key   : PASS ((" + cid + ", '" + sku + "') is unique)\n" +
+          "  GENERATED    : line_total (NUMERIC(14,2) STORED) = " + exactFormatted + "\n" +
+          "  (Compare raw binary FLOAT arithmetic: " + String(rawFloat) + ")\n" +
+          "  created_at   : TIMESTAMPTZ DEFAULT = " + new Date().toISOString();
+      }
+
+      document.getElementById("runDdl").addEventListener("click", validateInsert);
+      document.getElementById("presetBadFk").addEventListener("click", function () {
+        document.getElementById("ddlCust").value = "999";
+        document.getElementById("ddlSku").value = "TEAM-SEAT";
+        document.getElementById("ddlQty").value = "2";
+        document.getElementById("ddlPrice").value = "19.99";
+        document.getElementById("ddlDisc").value = "0.10";
+        validateInsert();
+      });
+      document.getElementById("presetDupUq").addEventListener("click", function () {
+        document.getElementById("ddlCust").value = "1";
+        document.getElementById("ddlSku").value = "PRO-YEAR";
+        document.getElementById("ddlQty").value = "1";
+        document.getElementById("ddlPrice").value = "120.00";
+        document.getElementById("ddlDisc").value = "0.00";
+        validateInsert();
+      });
+      document.getElementById("presetBadCheck").addEventListener("click", function () {
+        document.getElementById("ddlCust").value = "2";
+        document.getElementById("ddlSku").value = "ADDON-API";
+        document.getElementById("ddlQty").value = "-3";
+        document.getElementById("ddlPrice").value = "10.00";
+        document.getElementById("ddlDisc").value = "1.50";
+        validateInsert();
+      });
+
+      validateInsert();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Scaling MySQL: Read Replicas, ProxySQL, Vitess &amp; Online DDL</title>
+  <link rel="stylesheet" href="mysql-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 05 — MySQL &amp; MariaDB Hub</span>
+      <span class="topbar-badge">Lesson 07 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="6.%20replicationBinlogGtidsSemiSyncGroupReplicationAndGalera.html">← Lesson 06</a>
+      <a href="../index.html">Hub</a>
+      <a href="8.%20operationsPerformanceSchemaSlowLogBackupsAndSecurity.html">Next: Ops, Backups &amp; Security →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Horizontal Scale &amp; Zero-Downtime Schema Migrations</span>
+      <h1>Scaling MySQL: Read Replicas, ProxySQL, Vitess &amp; Online DDL (<code>INSTANT</code> / <code>gh-ost</code>)</h1>
+      <p>
+        MySQL scales from a single $20 VPS to YouTube, Slack, GitHub, and Shopify scale when paired with the right
+        routing, sharding, and migration discipline. Learn how <strong>ProxySQL</strong> multiplexes connections and splits
+        reads/writes, how <strong>Vitess</strong> turns hundreds of MySQL shards into one logical database, and how to alter
+        500 GB production tables with <strong>zero table-lock downtime</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Connection Multiplexing &amp; Read/Write Splitting with ProxySQL</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        If 200 microservices each open 50 MySQL connections, your primary gets hit with 10,000 OS threads — crushing RAM
+        and CPU mutexes. <strong>ProxySQL</strong> sits between your app fleet and MySQL: it accepts 10,000 lightweight
+        client connections, multiplexes them onto 150 warm persistent MySQL backend threads, routes <code>SELECT</code>
+        queries to healthy read replicas (hostgroup 20), sends writes and <code>SELECT ... FOR UPDATE</code> to the primary
+        (hostgroup 10), and automatically pulls lagging replicas out of rotation!
+      </div>
+      <pre><code>-- ProxySQL admin routing rules (port 6032): Hostgroup 10 = Primary, Hostgroup 20 = Read Replicas
+INSERT INTO mysql_query_rules (rule_id, active, match_pattern, destination_hostgroup, apply)
+VALUES
+  (10, 1, '^SELECT.*FOR UPDATE$', 10, 1),  -- Locking reads MUST hit primary!
+  (20, 1, '^SELECT',              20, 1);  -- Standard reads fan out to replicas
+
+-- Evict any replica lagging &gt; 2 seconds automatically
+UPDATE mysql_servers SET max_replication_lag = 2 WHERE hostgroup_id = 20;
+
+LOAD MYSQL QUERY RULES TO RUNTIME; SAVE MYSQL QUERY RULES TO DISK;
+LOAD MYSQL SERVERS TO RUNTIME;     SAVE MYSQL SERVERS TO DISK;</code></pre>
+      <div class="warn-box">
+        <strong>ProxySQL Multiplexing Pitfalls:</strong> Temporary tables, user variables (<code>@x := 1</code>),
+        <code>SQL_CALC_FOUND_ROWS</code>, or explicit transactions disable multiplexing for that session (pinning it to a
+        backend connection). Keep read queries stateless and concise so multiplexing hits 95%+ efficiency!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Horizontal Sharding at Planet Scale with Vitess</h2>
+      <p>
+        Read replicas scale <em>reads</em>, not <em>writes</em> — every replica still replays 100% of writes!
+        Once a single primary saturates NVMe IOPS or exceeds multi-terabyte backup/DDL limits, you shard horizontally.
+        <strong>Vitess</strong> (CNCF graduated, originally built at YouTube and powering Slack, GitHub, and PlanetScale)
+        makes sharded MySQL feel like one logical database:
+      </p>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>VTGate (Stateless Proxy)</h4>
+          <p>Speaks standard MySQL wire protocol. Parses SQL, inspects the <strong>VSchema</strong> sharding key (Vindex, e.g., <code>tenant_id</code>), routes to the exact shard(s), and merges results.</p>
+        </div>
+        <div class="mini-card">
+          <h4>VTTablet (Per-MySQL Sidecar)</h4>
+          <p>Runs beside each <code>mysqld</code> instance, managing connection pooling, query timeouts, row limits, VReplication streams, and automated failover via VTOrc.</p>
+        </div>
+        <div class="mini-card">
+          <h4>VReplication &amp; Live Resharding</h4>
+          <p>Splits shard <code>-</code> into <code>-80</code> and <code>80-</code> online via binlog streaming, validates row checksums, and cuts traffic over in milliseconds with zero downtime!</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Native InnoDB Online DDL: <code>INSTANT</code> vs <code>INPLACE</code> vs <code>COPY</code></h2>
+      <p>
+        Running a blind <code>ALTER TABLE</code> on a 300 GB production table is one of the fastest ways to cause a P0 outage.
+        ALWAYS declare explicit <code>ALGORITHM=</code> and <code>LOCK=</code> clauses so MySQL <strong>fails fast</strong>
+        instead of unexpectedly blocking traffic!
+      </p>
+      <table>
+        <thead>
+          <tr><th>Algorithm</th><th>How It Works</th><th>Speed &amp; Risk</th><th>Common Operations (MySQL 8.4)</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong><code>ALGORITHM=INSTANT</code></strong></td>
+            <td>Updates Data Dictionary metadata ONLY (adds row-version metadata). Touches ZERO data pages!</td>
+            <td><strong>Milliseconds!</strong> Still needs a brief Metadata Lock (MDL) — watch long-running SELECTs! (Max 64 instant row versions per table.)</td>
+            <td>Add column (anywhere in 8.0.29+/8.4!), drop column, rename column, set/drop column default, append ENUM value (&lt;255).</td>
+          </tr>
+          <tr>
+            <td><strong><code>ALGORITHM=INPLACE, LOCK=NONE</code></strong></td>
+            <td>Rebuilds or builds indexes inside InnoDB while logging concurrent DML into an online row log.</td>
+            <td>Minutes–hours; allows concurrent reads &amp; writes, but causes heavy I/O and <strong>replication lag</strong> on replicas (single-threaded apply!).</td>
+            <td><code>ADD INDEX</code>, <code>DROP INDEX</code>, change <code>VARCHAR</code> length within same byte-prefix boundary (e.g., 50 → 200 bytes; crossing 255 bytes requires COPY!).</td>
+          </tr>
+          <tr>
+            <td><strong><code>ALGORITHM=COPY</code></strong></td>
+            <td>Creates a brand-new temporary table, copies every row, and blocks ALL concurrent writes (<code>LOCK=SHARED</code>) for the entire duration!</td>
+            <td><strong>DANGER!</strong> Outage on large tables — use <code>gh-ost</code> or <code>pt-osc</code> instead!</td>
+            <td>Changing column data type (<code>INT</code> → <code>BIGINT</code>), changing <code>PRIMARY KEY</code>, converting charset (<code>utf8mb3</code> → <code>utf8mb4</code>), crossing 255-byte <code>VARCHAR</code> boundary.</td>
+          </tr>
+        </tbody>
+      </table>
+      <pre><code>-- SAFE: Fail immediately if MySQL cannot execute as metadata-only INSTANT!
+ALTER TABLE orders
+  ADD COLUMN promo_code VARCHAR(32) NULL,
+  ALGORITHM=INSTANT;
+
+-- SAFE: Online secondary index build — fail immediately if a table lock would be required!
+ALTER TABLE orders
+  ADD INDEX idx_orders_promo (promo_code),
+  ALGORITHM=INPLACE, LOCK=NONE;</code></pre>
+      <div class="danger-box">
+        <strong>The Metadata Lock (MDL) Queue Pile-Up Trap:</strong>
+        Even an <code>ALGORITHM=INSTANT</code> DDL needs an exclusive <strong>Metadata Lock</strong> for 1 millisecond.
+        If a forgotten BI report <code>SELECT</code> has been running for 20 minutes, the <code>ALTER TABLE</code> waits in
+        the MDL queue — and <strong>every subsequent query on that table queues behind the waiting ALTER</strong>, freezing
+        your entire application! Always set <code>SET SESSION lock_wait_timeout = 5;</code> before running any production DDL.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. External Zero-Downtime Migration Tools: <code>gh-ost</code> vs <code>pt-online-schema-change</code></h2>
+      <p>
+        Whenever an <code>ALTER TABLE</code> requires <code>ALGORITHM=COPY</code>, or when a huge <code>INPLACE</code> rebuild
+        would spike replica lag to 30 minutes, use an external shadow-table migrator:
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4><code>gh-ost</code> (GitHub Online Schema Transmogrifier)</h4>
+          <p><strong>Triggerless!</strong> Creates a shadow table (<code>_orders_gho</code>), copies rows in throttled chunks, and tails the <strong>binary log</strong> (usually from a replica!) to apply live changes to the shadow table, then performs an atomic <code>RENAME TABLE</code> cutover. Can be dynamically paused/throttled via Unix socket when replica lag rises!</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>pt-online-schema-change</code> (Percona Toolkit)</h4>
+          <p>Creates a shadow table plus <strong>three triggers</strong> (<code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>) on the live table to mirror writes while chunk-copying old rows, monitoring replica lag continuously before atomic swap. Works when tables already lack binlog streaming access, though triggers add write overhead and fail if the table already has triggers.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Production Online DDL Safety Checker</h3>
+        <span class="lab-tag">Zero-Downtime Migration Advisor</span>
+      </div>
+      <div class="controls">
+        <label>Planned Schema Change
+          <select id="ddlOp">
+            <option value="add_col" selected>ADD COLUMN nullable VARCHAR(64) (MySQL 8.4)</option>
+            <option value="add_idx">ADD SECONDARY INDEX idx_status_created</option>
+            <option value="int_bigint">MODIFY COLUMN id INT → BIGINT</option>
+            <option value="varchar_255">MODIFY COLUMN title VARCHAR(100) → VARCHAR(500) (utf8mb4)</option>
+            <option value="charset">CONVERT TO CHARACTER SET utf8mb4</option>
+          </select>
+        </label>
+        <label>Table Size
+          <select id="ddlSize">
+            <option value="small">Small (&lt; 1 GB, &lt; 1M rows)</option>
+            <option value="large" selected>Large Production Table (80 GB, 250M rows + Read Replicas)</option>
+          </select>
+        </label>
+        <button class="btn" id="runDdl" type="button">Evaluate DDL Safety</button>
+      </div>
+      <div class="output-box" id="ddlOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20replicationBinlogGtidsSemiSyncGroupReplicationAndGalera.html">← Lesson 06: Replication &amp; GTIDs</a>
+      <a href="8.%20operationsPerformanceSchemaSlowLogBackupsAndSecurity.html">Lesson 08: Ops, Backups &amp; Security →</a>
+    </footer>
+  </main>
+
+  <script>
+    function checkDdlSafety() {
+      var op = document.getElementById("ddlOp").value;
+      var sz = document.getElementById("ddlSize").value;
+      var algo, risk, strategy, cmd;
+
+      if (op === "add_col") {
+        algo = "ALGORITHM=INSTANT (Metadata-only)";
+        risk = "LOW — completes in milliseconds, EXCEPT guard against Metadata Lock (MDL) pile-up!";
+        strategy = "Run native ALTER TABLE with explicit ALGORITHM=INSTANT and SET SESSION lock_wait_timeout = 5.";
+        cmd = "SET SESSION lock_wait_timeout = 5;\nALTER TABLE t ADD COLUMN col VARCHAR(64) NULL, ALGORITHM=INSTANT;";
+      } else if (op === "add_idx") {
+        algo = "ALGORITHM=INPLACE, LOCK=NONE";
+        risk = sz === "large" ? "MEDIUM — concurrent DML allowed, but heavy disk I/O + causes replica apply lag spike!" : "LOW — finishes quickly online.";
+        strategy = sz === "large"
+          ? "Consider gh-ost (throttled on replica lag) OR run native INPLACE, LOCK=NONE during off-peak while monitoring replica lag."
+          : "Run native ALTER TABLE ... ADD INDEX ..., ALGORITHM=INPLACE, LOCK=NONE.";
+        cmd = "SET SESSION lock_wait_timeout = 5;\nALTER TABLE t ADD INDEX idx_status_created (status, created_at), ALGORITHM=INPLACE, LOCK=NONE;";
+      } else if (op === "int_bigint") {
+        algo = "ALGORITHM=COPY (BLOCKS ALL WRITES!)";
+        risk = sz === "large" ? "CRITICAL P0 OUTAGE RISK — blocks writes for hours on an 80 GB table!" : "MODERATE — brief write pause.";
+        strategy = sz === "large"
+          ? "MUST use gh-ost (triggerless binlog shadow table) or pt-online-schema-change with --max-lag-millis=1500!"
+          : "Acceptable in maintenance window or use gh-ost for zero write downtime.";
+        cmd = "gh-ost --database=app --table=t --alter=\"MODIFY COLUMN id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT\" --max-lag-millis=1500 --execute";
+      } else if (op === "varchar_255") {
+        algo = "ALGORITHM=COPY (Crosses 255-byte length prefix boundary!)";
+        risk = sz === "large" ? "CRITICAL — VARCHAR(100) in utf8mb4 uses up to 400B (already 2-byte prefix), whereas VARCHAR(50)->VARCHAR(100) crosses 255 bytes (200B->400B) forcing COPY!" : "MODERATE.";
+        strategy = "Always verify byte length = chars * 4 (for utf8mb4). If crossing 255 bytes (e.g., VARCHAR(60) -> VARCHAR(100)), MySQL forces COPY — use gh-ost! If both are already > 63 chars in utf8mb4 (both 2-byte length prefix), INPLACE succeeds!";
+        cmd = "SET SESSION lock_wait_timeout = 5;\n-- Test with ALGORITHM=INPLACE, LOCK=NONE first so MySQL fails fast if COPY is required!\nALTER TABLE t MODIFY COLUMN title VARCHAR(500), ALGORITHM=INPLACE, LOCK=NONE;";
+      } else {
+        algo = "ALGORITHM=COPY (Full table rewrite)";
+        risk = sz === "large" ? "CRITICAL — rewrites every clustered & secondary index page, locking writes!" : "MODERATE.";
+        strategy = "Use gh-ost or pt-online-schema-change with chunk throttling and replica lag protection.";
+        cmd = "gh-ost --database=app --table=t --alter=\"CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci\" --max-lag-millis=1500 --execute";
+      }
+
+      document.getElementById("ddlOut").textContent =
+        "MYSQL 8.4 ALGORITHM : " + algo + "\n" +
+        "OUTAGE RISK         : " + risk + "\n" +
+        "RECOMMENDED PLAN    : " + strategy + "\n\n" +
+        "SAFE COMMAND:\n" + cmd;
+    }
+    document.getElementById("runDdl").addEventListener("click", checkDdlSafety);
+    checkDdlSafety();
+  </script>
+</body>
+</html>

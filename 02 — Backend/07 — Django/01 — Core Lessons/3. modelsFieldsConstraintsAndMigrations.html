@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — Models, Composite Keys, Constraints &amp; Migrations</title>
+  <link rel="stylesheet" href="django-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html">07 — Django Hub <span class="topbar-badge">Lesson 03 / 12</span></a>
+    <nav class="topbar-nav">
+      <a href="2.%20urlsViewsMiddlewareAndRequestResponse.html">← Prev</a>
+      <a href="../index.html">Dashboard</a>
+      <a href="4.%20deepOrmQuerysetsOptimizationAndTransactions.html">Next: Deep ORM &amp; fetch_mode →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 03 · Data Modeling &amp; Schema Evolution</span>
+      <h1>Models, Composite Keys, Constraints &amp; Safe Migrations</h1>
+      <p>
+        Design rock-solid database schemas in Django: modern <code>CompositePrimaryKey</code> (Django 5.2+),
+        <code>GeneratedField</code>, <code>db_default</code>, database-level <code>CheckConstraint</code> &amp; <code>UniqueConstraint</code>,
+        and zero-downtime migration strategies.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Modern Django Model Patterns (5.0 – 6.1)</h2>
+      <p>
+        Never trust Python validation alone to guard critical invariants—enforce them directly in PostgreSQL via
+        <code>Meta.constraints</code> and <code>Meta.indexes</code> so concurrent writes or admin scripts can never corrupt data.
+      </p>
+      <pre><code>from django.db import models
+from django.db.models import F, Q
+
+class Order(models.Model):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        PAID = "paid", "Paid"
+        REFUNDED = "refunded", "Refunded"
+
+    customer = models.ForeignKey(
+        "accounts.User",
+        on_delete=models.PROTECT,  # Safer than CASCADE for financial history!
+        related_name="orders",
+    )
+    status = models.CharField(max_length=16, choices=Status, db_default=Status.DRAFT)
+    subtotal_cents = models.PositiveIntegerField()
+    tax_cents = models.PositiveIntegerField(db_default=0)
+    # Database-computed column (PostgreSQL GENERATED ALWAYS AS)
+    total_cents = models.GeneratedField(
+        expression=F("subtotal_cents") + F("tax_cents"),
+        output_field=models.BigIntegerField(),
+        db_persist=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["customer", "-created_at"], name="order_cust_created_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=Q(subtotal_cents__gt=0), name="order_subtotal_positive"),
+        ]
+
+
+# NEW in Django 5.2 LTS: Native Composite Primary Keys!
+class TenantMembership(models.Model):
+    pk = models.CompositePrimaryKey("tenant_id", "user_id")
+    tenant = models.ForeignKey("tenants.Tenant", on_delete=models.CASCADE)
+    user = models.ForeignKey("accounts.User", on_delete=models.CASCADE)
+    role = models.CharField(max_length=32, db_default="member")</code></pre>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4><code>db_default</code> vs <code>default</code></h4>
+          <p><code>default</code> runs in Python only. <code>db_default</code> sets an actual SQL <code>DEFAULT</code> in Postgres—safe for zero-downtime migrations and raw SQL tools!</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>on_delete</code> Choices</h4>
+          <p><code>PROTECT</code> blocks accidental parent deletion (great for invoices); <code>SET_NULL</code> preserves rows when parent leaves; <code>CASCADE</code> deletes children automatically.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>null=True</code> on <code>CharField</code></h4>
+          <p>Django convention: avoid <code>null=True</code> on string fields (use <code>blank=True, default=""</code>) unless the field is <code>unique=True</code> (where multiple <code>NULL</code>s are allowed in SQL).</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Zero-Downtime Migrations (Expand-and-Contract)</h2>
+      <p>
+        During a rolling deploy, <strong>old code and new code run simultaneously</strong> against the SAME database for several minutes.
+        A naive migration can lock tables or crash live pods!
+      </p>
+      <table>
+        <thead>
+          <tr><th>Dangerous Migration</th><th>Why It Breaks Production</th><th>Zero-Downtime Safe Alternative</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Adding a <code>NOT NULL</code> column without <code>db_default</code></td>
+            <td>Old app code inserts rows omitting the new column -> Postgres rejects with <code>IntegrityError</code>!</td>
+            <td>Add with <code>null=True</code> or SQL <code>db_default=...</code> first; enforce <code>NOT NULL</code> in a second deploy.</td>
+          </tr>
+          <tr>
+            <td>Deleting or renaming a column in one deploy</td>
+            <td>Old pods still execute <code>SELECT old_col</code> -> instant 500 storm!</td>
+            <td>Deploy 1: stop reading column in code (or dual-write). Deploy 2: drop the old column.</td>
+          </tr>
+          <tr>
+            <td>Standard <code>AddIndex</code> on a 50M-row table</td>
+            <td>Locks all writes on the table until index build finishes.</td>
+            <td>Use <code>django.contrib.postgres.operations.AddIndexConcurrently</code> with <code>atomic = False</code>!</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Production Migration Safety Checker</h3>
+        <span class="lab-tag">Zero-Downtime Auditor</span>
+      </div>
+      <div class="controls">
+        <label>Planned Schema Change
+          <select id="migChange">
+            <option value="rename">Rename column `price` -> `amount_cents` directly</option>
+            <option value="notnull">Add `NOT NULL` column with Python-only `default=0`</option>
+            <option value="dbdef">Add `NOT NULL` column with `db_default=0`</option>
+            <option value="idx">Add index on 20M-row table using AddIndexConcurrently</option>
+          </select>
+        </label>
+        <button class="btn" onclick="checkMig()">Audit Migration Safety</button>
+      </div>
+      <div id="migOut" class="output-box"></div>
+    </section>
+
+    <nav class="lesson-footer">
+      <a href="2.%20urlsViewsMiddlewareAndRequestResponse.html">← Lesson 02</a>
+      <a href="4.%20deepOrmQuerysetsOptimizationAndTransactions.html">Next: Lesson 04 — Deep ORM &amp; fetch_mode →</a>
+    </nav>
+  </main>
+
+  <script>
+    const MIG_ADVICE = {
+      rename: "❌ UNSAFE FOR ROLLING DEPLOYS!\nOld pods still run `SELECT price` during deployment and crash with ProgrammingError.\nSafe Plan (Expand-and-Contract):\n  Release 1: Add nullable `amount_cents` + dual-write both columns + backfill.\n  Release 2: Switch reads to `amount_cents`.\n  Release 3: Remove `price` column.",
+      notnull: "⚠️ RISKY DURING ROLLING DEPLOYS!\nPython-only `default=0` does NOT leave a SQL DEFAULT on Postgres after migration—old pods inserting rows without the new column will fail NOT NULL!\nFix: Use `db_default=0` (Django 5.0+) or make it nullable in Release 1.",
+      dbdef: "✅ SAFE! PostgreSQL 11+ adds columns with constant SQL DEFAULT (`db_default=0`) instantly as a metadata-only operation without rewriting the table, and old pods insert smoothly!",
+      idx: "✅ SAFE! `AddIndexConcurrently` (with `atomic = False` on the Migration class) builds the index in PostgreSQL without blocking live INSERT/UPDATE/DELETE traffic."
+    };
+    function checkMig() { document.getElementById("migOut").textContent = MIG_ADVICE[document.getElementById("migChange").value]; }
+    checkMig();
+  </script>
+</body>
+</html>

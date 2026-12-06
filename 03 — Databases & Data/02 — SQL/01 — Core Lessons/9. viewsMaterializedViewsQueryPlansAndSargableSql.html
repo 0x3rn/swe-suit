@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 09 — Views, Materialized Views, Query Plans &amp; SARGable SQL</title>
+  <link rel="stylesheet" href="sql-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 02 — SQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 09 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="8.%20setOperationsUpsertMergeTransactionsAndSavepoints.html">← Lesson 08</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-sql-challenges.html">Next: Interactive Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 09 · Performance Tuning, Caching &amp; Security Hardening</span>
+      <h1>Views, Materialized Views, Query Plans, SARGable Predicates &amp; SQLi Defense</h1>
+      <p>
+        Writing SQL that returns the right answer on 50 test rows is easy; writing SQL that stays fast and secure
+        at 500 million rows is true database engineering. Master Views vs Materialized Views
+        (<code>REFRESH CONCURRENTLY</code>), reading <code>EXPLAIN ANALYZE</code> plans, SARGable predicates that
+        unlock B-Tree indexes, eliminating <code>SELECT *</code>, and bulletproofing against SQL injection with
+        parameterized queries.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Virtual Views vs. Materialized Views</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        A standard <strong><code>VIEW</code></strong> is a glass window looking directly at the live base tables —
+        it stores <em>zero data</em> on disk and re-runs its underlying query every time you select from it (always
+        100% fresh!). A <strong><code>MATERIALIZED VIEW</code></strong> is a printed photograph saved to disk —
+        reading it is blazing fast (and you can even put indexes on it!), at the cost of slight staleness until you
+        run <code>REFRESH MATERIALIZED VIEW CONCURRENTLY</code>.
+      </div>
+      <table>
+        <thead>
+          <tr><th>Feature</th><th>Standard <code>VIEW</code></th><th><code>MATERIALIZED VIEW</code></th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Storage</strong></td><td>Stores SQL definition only (0 data bytes)</td><td>Persists computed result rows on disk</td></tr>
+          <tr><td><strong>Freshness</strong></td><td>Always real-time live data</td><td>Point-in-time snapshot until refreshed</td></tr>
+          <tr><td><strong>Indexes</strong></td><td>Uses underlying table indexes only</td><td>Supports its OWN dedicated indexes (e.g., <code>UNIQUE INDEX</code>)</td></tr>
+          <tr><td><strong>Non-Blocking Refresh</strong></td><td>N/A</td><td><code>REFRESH MATERIALIZED VIEW CONCURRENTLY mv_name</code> (requires a <code>UNIQUE INDEX</code> on the MV so readers are never blocked!)</td></tr>
+          <tr><td><strong>Best Use Case</strong></td><td>Security column-hiding, reusable joins, schema abstraction</td><td>Heavy multi-table BI rollups, leaderboards, executive dashboards</td></tr>
+        </tbody>
+      </table>
+<pre><code>CREATE MATERIALIZED VIEW mv_daily_revenue AS
+SELECT
+  date_trunc('day', created_at) AS day,
+  region,
+  COUNT(*)    AS order_count,
+  SUM(amount) AS total_revenue
+FROM orders
+WHERE status = 'paid'
+GROUP BY 1, 2;
+
+-- Required so CONCURRENTLY can diff old vs new rows without taking an ACCESS EXCLUSIVE read lock!
+CREATE UNIQUE INDEX uq_mv_daily_rev_day_region
+  ON mv_daily_revenue (day, region);
+
+-- Safe production refresh (readers keep querying the old snapshot with zero downtime):
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv_daily_revenue;</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Reading Query Plans (<code>EXPLAIN (ANALYZE, BUFFERS)</code>) &amp; SARGable SQL</h2>
+      <p>
+        <strong>SARGable</strong> stands for <em>Search ARGument ABLE</em>: a predicate written in a form that lets
+        the query optimizer perform a fast B-Tree <strong>Index Scan</strong> or <strong>Index Only Scan</strong>
+        instead of falling back to a full-table <strong>Seq Scan</strong>.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Non-SARGable Anti-Pattern (Kills Index!)</th><th>SARGable Production Rewrite (Uses Index!)</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>WHERE EXTRACT(YEAR FROM created_at) = 2025</code> or <code>YEAR(created_at) = 2025</code></td>
+            <td><code>WHERE created_at &gt;= '2025-01-01' AND created_at &lt; '2026-01-01'</code></td>
+          </tr>
+          <tr>
+            <td><code>WHERE LOWER(email) = 'ada@acme.io'</code> (on plain <code>email</code> index)</td>
+            <td>Use functional index <code>CREATE INDEX ON users (LOWER(email))</code> or case-insensitive collation / <code>citext</code></td>
+          </tr>
+          <tr>
+            <td><code>WHERE price * 1.10 &gt; 100</code></td>
+            <td><code>WHERE price &gt; 100 / 1.10</code> (isolate the indexed column on one side!)</td>
+          </tr>
+          <tr>
+            <td><code>WHERE sku LIKE '%PRO%'</code> (leading wildcard breaks B-Tree!)</td>
+            <td>Use prefix <code>sku LIKE 'PRO%'</code> (with pattern index) OR a trigram GIN index (<code>pg_trgm</code>) / full-text search</td>
+          </tr>
+          <tr>
+            <td><code>WHERE user_id = '42'</code> (string literal vs <code>BIGINT</code> column)</td>
+            <td><code>WHERE user_id = 42</code> (matching types prevents implicit cast disabling indexes!)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Reading <code>EXPLAIN (ANALYZE, BUFFERS)</code> Red Flags</h3>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4><code>Seq Scan</code> + High <code>Rows Removed by Filter</code></h4>
+          <p>Scanning 5 million rows to return 12 means a missing or non-SARGable index. Check predicate shape and composite column order!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Huge Estimated vs Actual Row Mismatch</h4>
+          <p><code>rows=10</code> estimated vs <code>actual rows=500000</code> causes bad Nested Loop joins. Run <code>ANALYZE table_name</code> or add extended statistics.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>Buffers: shared read</code> &amp; Disk Sorts</h4>
+          <p><code>Sort Method: external merge Disk</code> means <code>work_mem</code> overflowed to disk; an index matching <code>ORDER BY</code> eliminates the sort entirely.</p>
+        </div>
+      </div>
+
+      <div class="warn-box">
+        <strong>Why You Must Avoid <code>SELECT *</code> in Production Code:</strong>
+        (1) Prevents fast <strong>Index Only Scans</strong> because the engine must fetch unused columns from the
+        table heap. (2) Transfers bloated <code>TEXT</code>/<code>JSONB</code> columns across the network.
+        (3) Breaks silently when a future migration adds or reorders columns (or leaks newly added PII columns like
+        <code>password_hash</code> into API responses!).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Parameterized Queries &amp; Bulletproof SQL Injection Prevention</h2>
+      <p>
+        SQL Injection happens whenever untrusted user input is concatenated into a SQL string so the parser cannot
+        tell <em>SQL code</em> from <em>data</em>. <strong>Parameterized queries (prepared statements)</strong> send
+        the SQL template and parameter values separately over the wire protocol — making it structurally impossible
+        for user input to alter the query's syntax tree!
+      </p>
+<pre><code>// VULNERABLE: String interpolation lets input "' OR '1'='1" bypass authentication!
+const badSql = "SELECT id, email FROM users WHERE email = '" + userInput + "'";
+
+// SAFE: Parameterized query (PostgreSQL $1, MySQL/SQLite ?, SQL Server @p1)
+const safeResult = await db.query(
+  "SELECT id, email FROM users WHERE email = $1 AND status = $2",
+  [userInput, "active"]
+);
+
+// SAFE dynamic ORDER BY / column identifiers: parameters CANNOT bind column names!
+// Always enforce an explicit strict allowlist map in application code:
+const ALLOWED_SORTS = {
+  newest: "created_at DESC, id DESC",
+  price:  "unit_price ASC, id ASC"
+};
+const orderClause = ALLOWED_SORTS[req.query.sort] || ALLOWED_SORTS.newest;</code></pre>
+      <div class="danger-box">
+        <strong>Never Rely on Manual String Escaping or Regex Blacklists:</strong>
+        Character-encoding tricks, multi-byte escapes, and numeric contexts defeat ad-hoc escaping. Use
+        <strong>bind parameters</strong> for every data value and <strong>strict allowlists</strong> for any dynamic
+        table name, column name, or sort direction.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: SARGable Query Rewriter &amp; Plan Estimator</h3>
+        <span class="lab-tag">Index &amp; Plan Optimizer</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Pick a slow production query anti-pattern below to inspect why the query planner falls back to a full-table
+        <code>Seq Scan</code>, see the exact SARGable rewrite, and compare estimated scanned rows on a 10M-row table!
+      </p>
+      <div class="controls">
+        <label>Select Slow Production Anti-Pattern
+          <select id="sargCase">
+            <option value="year_fn" selected>1. WHERE EXTRACT(YEAR FROM created_at) = 2025</option>
+            <option value="leading_like">2. WHERE email LIKE '%@acme.io'</option>
+            <option value="math_col">3. WHERE amount * 1.08 &gt;= 500</option>
+            <option value="coalesce_col">4. WHERE COALESCE(status, 'pending') = 'pending'</option>
+            <option value="select_star">5. SELECT * FROM orders WHERE customer_id = 42</option>
+            <option value="sqli_concat">6. Dynamic SQL string concatenation with user email</option>
+          </select>
+        </label>
+        <button class="btn" id="runSarg" type="button">Analyze &amp; Rewrite</button>
+      </div>
+      <div class="output-box" id="sargOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="8.%20setOperationsUpsertMergeTransactionsAndSavepoints.html">← Lesson 08: Set Ops, Upsert &amp; Transactions</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-sql-challenges.html">Open Interactive SQL Arcade →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var cases = {
+        year_fn: {
+          bad: "SELECT id, amount FROM orders WHERE EXTRACT(YEAR FROM created_at) = 2025;",
+          badPlan: "Seq Scan on orders (rows=10,000,000 -> filtered 9,150,000) | ~1,420 ms",
+          good: "SELECT id, amount FROM orders\nWHERE created_at >= TIMESTAMPTZ '2025-01-01 00:00:00+00'\n  AND created_at <  TIMESTAMPTZ '2026-01-01 00:00:00+00';",
+          goodPlan: "Index Range Scan using idx_orders_created_at (rows=850,000) | ~48 ms",
+          why: "Wrapping created_at inside EXTRACT/YEAR hides its B-Tree sort order. A half-open [start, end) range preserves exact boundaries (including leap seconds/microseconds) and seeks directly in the B-Tree!"
+        },
+        leading_like: {
+          bad: "SELECT id, email FROM users WHERE email LIKE '%@acme.io';",
+          badPlan: "Seq Scan on users (rows=10,000,000) | ~1,890 ms",
+          good: "-- Option A (Suffix): Functional index on reverse(email) + LIKE reverse('%@acme.io')\n-- Option B (Contains): CREATE INDEX idx_users_email_trgm ON users USING GIN (email gin_trgm_ops);",
+          goodPlan: "Bitmap Index Scan using idx_users_email_trgm (rows=420) | ~2.4 ms",
+          why: "A B-Tree sorts left-to-right; a leading '%' means any prefix could match, forcing a full scan. Use pg_trgm GIN indexes for arbitrary substring search or reverse() index for pure suffix search."
+        },
+        math_col: {
+          bad: "SELECT id, amount FROM invoices WHERE amount * 1.08 >= 500;",
+          badPlan: "Seq Scan on invoices (rows=10,000,000) | ~1,150 ms",
+          good: "SELECT id, amount FROM invoices WHERE amount >= 500 / 1.08;",
+          goodPlan: "Index Scan using idx_invoices_amount (rows=12,400) | ~8.1 ms",
+          why: "Always isolate the indexed column alone on one side of the comparison operator so the planner can compute the constant boundary once and seek the B-Tree."
+        },
+        coalesce_col: {
+          bad: "SELECT id FROM jobs WHERE COALESCE(status, 'pending') = 'pending';",
+          badPlan: "Seq Scan on jobs (rows=10,000,000) | ~1,210 ms",
+          good: "SELECT id FROM jobs WHERE status = 'pending' OR status IS NULL;\n-- Better yet: make status NOT NULL DEFAULT 'pending' + partial index WHERE status = 'pending'!",
+          goodPlan: "Index Scan using idx_jobs_pending_partial (rows=310) | ~0.9 ms",
+          why: "COALESCE() around an indexed column disables standard B-Tree lookup. Rewriting as explicit equality + IS NULL (or enforcing NOT NULL) unlocks index scans."
+        },
+        select_star: {
+          bad: "SELECT * FROM orders WHERE customer_id = 42 ORDER BY created_at DESC LIMIT 20;",
+          badPlan: "Index Scan + 20 random heap page fetches + wide JSONB payload transfer | ~14 ms",
+          good: "-- With covering index: CREATE INDEX idx_orders_cust_cov ON orders (customer_id, created_at DESC) INCLUDE (status, amount);\nSELECT id, created_at, status, amount FROM orders WHERE customer_id = 42 ORDER BY created_at DESC LIMIT 20;",
+          goodPlan: "Index Only Scan using idx_orders_cust_cov (Heap Fetches: 0!) | ~0.4 ms",
+          why: "Selecting only needed columns lets the engine answer straight from the covering index without touching table heap pages, slashing I/O and preventing accidental PII leaks."
+        },
+        sqli_concat: {
+          bad: "db.query(\"SELECT id FROM users WHERE email = '\" + req.body.email + \"'\")",
+          badPlan: "CRITICAL SECURITY FAILURE: Input \"' OR '1'='1\" dumps entire table!",
+          good: "db.query(\"SELECT id FROM users WHERE email = $1\", [req.body.email])",
+          goodPlan: "Parameterized Prepared Plan: Data strictly separated from SQL grammar + reusable cached plan!",
+          why: "Bind parameters guarantee user input is ALWAYS treated as inert data, never executable SQL tokens — zero SQL injection surface."
+        }
+      };
+
+      function renderSarg() {
+        var c = cases[document.getElementById("sargCase").value];
+        document.getElementById("sargOut").textContent =
+          "BEFORE (Anti-Pattern):\n  " + c.bad + "\n" +
+          "  Plan: " + c.badPlan + "\n\n" +
+          "AFTER (Production SARGable / Hardened):\n  " + c.good.replace(/\n/g, "\n  ") + "\n" +
+          "  Plan: " + c.goodPlan + "\n\n" +
+          "Engineering Takeaway:\n  " + c.why;
+      }
+
+      document.getElementById("runSarg").addEventListener("click", renderSarg);
+      document.getElementById("sargCase").addEventListener("change", renderSarg);
+      renderSarg();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Temporal Audit, Soft Deletes, Multi-Tenancy &amp; Double-Entry Ledgers</title>
+  <link rel="stylesheet" href="modeling-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 01 — Database Fundamentals &amp; Data Modeling</span>
+      <span class="topbar-badge">Lesson 07 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="6.%20diskStoragePagesBufferPoolHeapFilesAndIndexInternals.html">← Prev: Disk Storage &amp; Indexes</a>
+      <a href="../index.html">Hub</a>
+      <a href="8.%20dimensionalModelingStarSnowflakeFactsDimensionsAndScd.html">Next: Dimensional Modeling &amp; SCD →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Enterprise Production Schema Patterns</span>
+      <h1>Temporal Audit, Soft Deletes, Multi-Tenancy &amp; Double-Entry Ledgers</h1>
+      <p>
+        Real production databases are not toy CRUD apps. They must survive compliance audits, undo accidental deletes without
+        breaking unique constraints, isolate B2B tenants safely, track retroactive bitemporal corrections, and move money
+        with immutable double-entry accounting precision.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Soft Delete Traps vs. Clean Archive Tables</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Adding <code>deleted_at TIMESTAMPTZ</code> to every table feels like a free undo button — until your rug grows 5 feet tall!
+        Every query must remember <code>WHERE deleted_at IS NULL</code>, unique constraints break when users re-register,
+        and foreign keys happily link brand-new rows to "deleted" parents.
+      </div>
+      <div class="danger-box">
+        <strong>The 4 Classic Soft Delete Production Traps:</strong>
+        <ol style="margin:6px 0 0;padding-left:20px;">
+          <li><strong>Unique Constraint Breakage:</strong> Alice deletes her account (<code>email = 'alice@co.com', deleted_at = now()</code>) and re-registers — <code>UNIQUE(email)</code> crashes! (Requires partial unique index: <code>CREATE UNIQUE INDEX ... ON users(email) WHERE deleted_at IS NULL</code>.)</li>
+          <li><strong>Foreign Key Leaks:</strong> <code>ON DELETE RESTRICT/CASCADE</code> NEVER fires on an <code>UPDATE SET deleted_at = now()</code>! Orphaned active child rows remain pointing at soft-deleted parents, AND new child rows can still legally attach to deleted parents!</li>
+          <li><strong>Silent Query Bugs:</strong> Every single SQL query, join, report, and analytics pipeline across every service must filter <code>deleted_at IS NULL</code> — one forgotten filter leaks deleted data to customers!</li>
+          <li><strong>Bloat &amp; GDPR Violation:</strong> Deleted rows pollute hot indexes and Buffer Pool RAM forever, and "soft deleting" PII does NOT satisfy GDPR Right to Erasure!</li>
+        </ol>
+      </div>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>When Soft Delete Is Acceptable</h4>
+          <p>Short-lived user "Trash / Undo" states (e.g., 30-day recycle bin before permanent purge) where you pair <code>deleted_at</code> with partial unique indexes and a strict scheduled purge job.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Cleaner Alternative: Archive / Tombstone Tables</h4>
+          <p>Inside one transaction, <code>INSERT INTO deleted_records_archive ...</code> (or <code>DELETE ... RETURNING *</code> into an archive table), then <code>DELETE</code> from the live table! Live tables stay fast, FKs work natively, and unique constraints never collide!</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Immutable Audit Logs &amp; Bitemporal Data Modeling</h2>
+      <p>
+        Never rely on a single <code>updated_at</code> column for security or regulatory auditing — it overwrites history!
+        Use an <strong>append-only immutable audit log</strong> (revoke <code>UPDATE</code> and <code>DELETE</code> privileges
+        from the application DB role!).
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Valid Time (Business Time)</h4>
+          <p><em>When a fact is true in the real world.</em> Example: An employee's raise takes effect on <code>[2026-04-01, infinity)</code> — even if HR enters it into the system on April 10 or schedules it in advance on March 15.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Transaction Time (System / As-Recorded Time)</h4>
+          <p><em>When the database knew that fact.</em> Append-only! Allows answering regulators: "What did we believe Alice's salary was on April 5 (before HR entered the retroactive correction on April 10)?"</p>
+        </div>
+      </div>
+      <pre><code>-- Bitemporal Salary History with PostgreSQL Exclusion Constraint
+-- Guarantees NO two currently-recorded rows overlap in valid_during for the same employee!
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+CREATE TABLE employee_salaries (
+  id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  employee_id    UUID NOT NULL REFERENCES employees(id),
+  salary_cents   BIGINT NOT NULL CHECK (salary_cents &gt; 0),
+  valid_during   DATERANGE NOT NULL,                       -- Business / Valid Time
+  recorded_at    TIMESTAMPTZ NOT NULL DEFAULT now(),       -- System / Transaction Time start
+  superseded_at  TIMESTAMPTZ NULL,                         -- NULL = current authoritative record
+  EXCLUDE USING gist (
+    employee_id WITH =,
+    valid_during WITH &amp;&amp;
+  ) WHERE (superseded_at IS NULL)
+);</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Multi-Tenancy Architectures (SaaS Isolation Trade-Offs)</h2>
+      <table>
+        <thead>
+          <tr><th>Pattern</th><th>Isolation &amp; Security</th><th>Schema Migrations</th><th>Cost &amp; Density</th><th>Best Fit</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Shared DB, Shared Schema (<code>tenant_id</code> + RLS)</strong></td>
+            <td>Logical isolation; enforce PostgreSQL <strong>Row-Level Security (RLS)</strong> + composite FKs <code>(tenant_id, id)</code> so a missing <code>WHERE</code> clause can NEVER leak cross-tenant data!</td>
+            <td>Single migration updates all tenants in seconds.</td>
+            <td>Lowest cost; scales cleanly to 100,000+ tenants with shared connection pools.</td>
+            <td>90% of B2B &amp; B2C SaaS apps.</td>
+          </tr>
+          <tr>
+            <td><strong>Shared DB, Schema-per-Tenant</strong></td>
+            <td>Separate namespaces (<code>tenant_a.orders</code>), still shares CPU, WAL, and buffer pool.</td>
+            <td>Must run N migrations! PostgreSQL catalog bloat &amp; connection pool pain past ~500–1,000 schemas.</td>
+            <td>Medium cost; noisy-neighbor CPU contention remains.</td>
+            <td>Small tenant count (10–200) needing per-tenant schema customization or easy per-tenant dump/restore.</td>
+          </tr>
+          <tr>
+            <td><strong>Database-per-Tenant (Silo)</strong></td>
+            <td>Strongest isolation: dedicated encryption keys (BYOK), regional data residency (EU/US), independent backup/restore, zero noisy neighbor.</td>
+            <td>Orchestrated fleet rollouts (automated migration runner per DB).</td>
+            <td>Highest infrastructure &amp; connection overhead.</td>
+            <td>Enterprise / Gov / Healthcare / FinTech VIP tiers (often paired with Shared Pool for SMB tiers = Hybrid Silo+Pool!).</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <pre><code>-- Production Shared-Schema Multi-Tenancy with Composite FK + Row-Level Security (RLS)
+CREATE TABLE projects (
+  tenant_id  UUID NOT NULL,
+  id         UUID NOT NULL,
+  name       TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, id)
+);
+
+CREATE TABLE tasks (
+  tenant_id   UUID NOT NULL,
+  id          UUID NOT NULL,
+  project_id  UUID NOT NULL,
+  title       TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, id),
+  -- Composite FK makes cross-tenant foreign key attachment physically IMPOSSIBLE!
+  FOREIGN KEY (tenant_id, project_id) REFERENCES projects (tenant_id, id) ON DELETE CASCADE
+);
+
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tasks FORCE ROW LEVEL SECURITY;
+CREATE POLICY tasks_tenant_isolation ON tasks
+  USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid);</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Immutable Double-Entry Financial Ledger Pattern</h2>
+      <div class="success-box">
+        <strong>Golden Rule of Money in Databases:</strong>
+        Never treat a mutable <code>users.balance</code> column as your source of truth! Store every cent as an immutable
+        <strong>integer minor unit</strong> (<code>BIGINT</code> cents/satoshis — NEVER <code>FLOAT</code>!) in an
+        <strong>append-only double-entry ledger</strong> where every journal transaction sums to <strong>exact zero</strong>
+        (every debit has an equal and opposite credit). Refunds and corrections are NEW reversing entries, never <code>UPDATE</code>s!
+      </div>
+      <pre><code>CREATE TABLE ledger_accounts (
+  id          UUID PRIMARY KEY,
+  code        TEXT NOT NULL UNIQUE,      -- e.g., 'asset:cash', 'liability:user_42_wallet', 'revenue:fees'
+  currency    CHAR(3) NOT NULL,
+  account_type TEXT NOT NULL CHECK (account_type IN ('asset', 'liability', 'equity', 'revenue', 'expense'))
+);
+
+CREATE TABLE ledger_transactions (
+  id              UUID PRIMARY KEY,
+  idempotency_key TEXT NOT NULL UNIQUE,  -- Prevents duplicate charges on network retries!
+  description     TEXT NOT NULL,
+  posted_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE ledger_entries (
+  id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  transaction_id  UUID NOT NULL REFERENCES ledger_transactions(id) ON DELETE RESTRICT,
+  account_id      UUID NOT NULL REFERENCES ledger_accounts(id) ON DELETE RESTRICT,
+  -- Signed minor units: positive = debit, negative = credit (or explicit direction + positive amount)
+  amount_cents    BIGINT NOT NULL CHECK (amount_cents &lt;&gt; 0),
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_ledger_entries_account ON ledger_entries (account_id, created_at);
+CREATE INDEX idx_ledger_entries_txn     ON ledger_entries (transaction_id);
+
+-- Enforce via DEFERRABLE CONSTRAINT TRIGGER at COMMIT:
+-- SELECT SUM(amount_cents) FROM ledger_entries WHERE transaction_id = NEW.transaction_id MUST EQUAL 0!</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Multi-Tenant Pattern Advisor</h3>
+        <span class="lab-tag">SaaS Architecture Advisor</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Input your SaaS tenant scale, compliance/residency mandates, and noisy-neighbor risk to receive the recommended database tenancy model and operational guardrails.
+      </p>
+      <div class="controls">
+        <label>Expected Tenant Count
+          <select id="mtCount">
+            <option value="50">10 – 100 Enterprise Tenants</option>
+            <option value="2000">500 – 5,000 Mid-Market Tenants</option>
+            <option value="50000" selected>10,000 – 500,000+ Self-Serve Tenants</option>
+          </select>
+        </label>
+        <label>Compliance &amp; Data Residency
+          <select id="mtComp">
+            <option value="standard" selected>Standard SOC2 / HTTPS / Logical Isolation</option>
+            <option value="residency">Strict EU/US Residency or BYOK Encryption Keys</option>
+            <option value="hipaa_vip">Mixed: Self-Serve SMB + Strict Dedicated Enterprise VIPs</option>
+          </select>
+        </label>
+        <label>Per-Tenant Schema Customization?
+          <select id="mtCustom">
+            <option value="no" selected>No (Uniform Schema + JSONB custom fields)</option>
+            <option value="yes">Yes (Custom Tables/Columns per Tenant)</option>
+          </select>
+        </label>
+        <button class="btn" id="evalMtBtn" type="button">Recommend Tenancy Architecture</button>
+      </div>
+      <div class="output-box" id="mtOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20diskStoragePagesBufferPoolHeapFilesAndIndexInternals.html">← Lesson 06: Disk Storage, Pages &amp; Indexes</a>
+      <a href="8.%20dimensionalModelingStarSnowflakeFactsDimensionsAndScd.html">Lesson 08: Dimensional Modeling, Star/Snowflake &amp; SCDs →</a>
+    </footer>
+  </main>
+
+  <script>
+    function evaluateMultiTenant() {
+      var count = Number(document.getElementById("mtCount").value);
+      var comp = document.getElementById("mtComp").value;
+      var custom = document.getElementById("mtCustom").value;
+
+      var model, guards, warning;
+      if (comp === "hipaa_vip") {
+        model = "Hybrid Pool + Silo (Shared Schema + RLS for SMBs; Dedicated DB-per-Tenant for Enterprise VIPs)";
+        guards = [
+          "1. Keep tenant_id on EVERY table even inside dedicated VIP databases so code & migrations stay 100% identical!",
+          "2. Route connections via a lightweight Tenant Control Plane / lookup directory (tenant_id -> cluster DSN).",
+          "3. Enforce PostgreSQL RLS + composite (tenant_id, id) FKs on pooled clusters."
+        ].join("\n");
+        warning = "Never diverge SQL schemas between Pool and Silo tiers — maintain one unified migration pipeline!";
+      } else if (comp === "residency" || (count <= 100 && custom === "yes")) {
+        model = "Database-per-Tenant (Silo Architecture) — or Regional Pooled Clusters per Geo";
+        guards = [
+          "1. Provision per-region or per-tenant databases with dedicated KMS/BYOK encryption keys.",
+          "2. Automate zero-downtime fleet migrations with canary tenant rollouts first.",
+          "3. Use a connection pooler (PgBouncer / RDS Proxy) and right-size idle DB compute."
+        ].join("\n");
+        warning = count >= 2000
+          ? "Running 2,000+ isolated DB instances drives high infra & migration costs — consider Regional Pooled Clusters (1 pooled DB in EU, 1 in US) unless contractual single-tenant isolation is paid for!"
+          : "Silo fits cleanly at <=100 high-value enterprise tenants; automate backup drills & migration health checks.";
+      } else if (count <= 100 && custom === "no") {
+        model = "Shared DB, Shared Schema (tenant_id + RLS) — OR Schema-per-Tenant if per-tenant dump/restore is vital";
+        guards = [
+          "1. Start with Shared Schema + PostgreSQL RLS (FORCE ROW LEVEL SECURITY) + composite FKs (tenant_id, id).",
+          "2. Prefix every major B-Tree index with tenant_id (e.g., (tenant_id, created_at DESC)) for cache locality.",
+          "3. Set statement_timeout and per-tenant rate limits to prevent noisy-neighbor queries."
+        ].join("\n");
+        warning = "Avoid Schema-per-Tenant if you expect to grow past ~300-500 tenants (PostgreSQL pg_class catalog bloat & slow migrations!).";
+      } else {
+        model = "Shared DB, Shared Schema with tenant_id + PostgreSQL RLS (Horizontal Sharding / Citus at Hyper-Scale)";
+        guards = [
+          "1. Composite PKs/FKs (tenant_id, id) prevent cross-tenant joins/references at the database level.",
+          "2. Enable FORCE ROW LEVEL SECURITY using SET LOCAL app.current_tenant_id inside every transaction.",
+          "3. Never use a superuser or BYPASSRLS role for application traffic!",
+          "4. Index with tenant_id as the leading column; consider range/hash partitioning or Citus sharding by tenant_id if >500GB."
+        ].join("\n");
+        warning = custom === "yes"
+          ? "At high tenant counts, model custom per-tenant attributes via validated JSONB + GIN or metadata-driven EAV/typed-extension tables — NOT thousands of DDL schemas!"
+          : "Watch for whale tenants (1 tenant = 40% of rows) — plan a clean migration path to move whale tenants onto dedicated Silo clusters.";
+      }
+
+      document.getElementById("mtOut").textContent =
+        "=== MULTI-TENANT ARCHITECTURE RECOMMENDATION ===\n" +
+        "Recommended Model : " + model + "\n\n" +
+        "Mandatory Production Guardrails:\n" + guards + "\n\n" +
+        "Operational Watch-Out:\n" + warning;
+    }
+
+    document.getElementById("evalMtBtn").addEventListener("click", evaluateMultiTenant);
+    ["mtCount", "mtComp", "mtCustom"].forEach(function(id) {
+      document.getElementById(id).addEventListener("change", evaluateMultiTenant);
+    });
+    evaluateMultiTenant();
+  </script>
+</body>
+</html>

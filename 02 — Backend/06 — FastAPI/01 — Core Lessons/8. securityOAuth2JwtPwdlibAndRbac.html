@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Security: OAuth2, PyJWT, pwdlib (Argon2) &amp; RBAC</title>
+  <link rel="stylesheet" href="fastapi-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html">06 — FastAPI Hub <span class="topbar-badge">Lesson 08 / 12</span></a>
+    <nav class="topbar-nav">
+      <a href="7.%20databasesSqlAlchemyAsyncSqlModelAndAlembic.html">← Prev</a>
+      <a href="../index.html">Dashboard</a>
+      <a href="9.%20middlewareLifespanCorsFilesAndBackgroundTasks.html">Next: Lifespan &amp; Middleware →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Authentication &amp; Authorization</span>
+      <h1>Security: OAuth2, PyJWT, <code>pwdlib</code> (Argon2) &amp; RBAC</h1>
+      <p>
+        Build modern, production-safe authentication using FastAPI's current official stack:
+        <strong><code>pwdlib[argon2]</code></strong> (replacing deprecated <code>passlib</code>),
+        <strong><code>PyJWT</code></strong> (replacing unmaintained <code>python-jose</code>),
+        OAuth2 Bearer flows, scopes, and resource-level ownership guards.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Why Modern FastAPI Replaced <code>passlib</code> and <code>python-jose</code></h2>
+      <div class="warning-box">
+        <strong>Update Your Stack (Official FastAPI Docs 2025/2026):</strong>
+        Older tutorials use <code>passlib[bcrypt]</code> (unmaintained, breaks on Python 3.13+ due to removed stdlib <code>crypt</code> and bcrypt 4.1+ changes) and <code>python-jose</code> (stale).
+        FastAPI's official security guide now recommends:
+        <code>uv add "pwdlib[argon2]" pyjwt python-multipart</code>.
+      </div>
+      <pre><code>import asyncio
+from datetime import datetime, timedelta, timezone
+from typing import Annotated
+import jwt
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from pwdlib import PasswordHash
+
+app = FastAPI()
+password_hash = PasswordHash.recommended()  # Uses Argon2id with safe memory/time cost!
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
+
+SECRET_KEY = "LOAD_FROM_ENV_NEVER_HARDCODE"
+ALGORITHM = "HS256"
+
+async def verify_password(plain: str, hashed: str) -&gt; bool:
+    # Offload CPU-heavy Argon2 verification to threadpool so event loop stays snappy!
+    return await asyncio.to_thread(password_hash.verify, plain, hashed)
+
+def create_access_token(user_id: str, role: str, minutes: int = 15) -&gt; str:
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": user_id,
+        "role": role,
+        "iat": now,
+        "exp": now + timedelta(minutes=minutes),
+        "type": "access",
+    }
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -&gt; dict:
+    unauthorized = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        # ALWAYS pass explicit algorithms=[ALGORITHM] to prevent 'alg: none' forgery!
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        if payload.get("type") != "access" or not payload.get("sub"):
+            raise unauthorized
+        return {"user_id": payload["sub"], "role": payload.get("role", "member")}
+    except jwt.InvalidTokenError:
+        raise unauthorized</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Authentication vs Authorization (Preventing IDOR)</h2>
+      <p>
+        <strong>Authentication (401 Unauthorized)</strong> proves <em>who</em> you are.
+        <strong>Authorization (403 Forbidden)</strong> proves <em>what you are allowed to touch</em>.
+        Checking only that a user is logged in is NOT enough—you must enforce <strong>resource ownership</strong> on every query!
+      </p>
+      <pre><code># ❌ VULNERABLE (IDOR): Any logged-in user can read invoice #999 belonging to someone else!
+@app.get("/invoices/{invoice_id}")
+async def bad_get_invoice(invoice_id: int, user: CurrentUser, db: SessionDep):
+    return await db.get(Invoice, invoice_id)
+
+# ✅ SECURE: Scope the query directly to the authenticated owner (or admin role)
+@app.get("/invoices/{invoice_id}")
+async def safe_get_invoice(invoice_id: int, user: CurrentUser, db: SessionDep):
+    stmt = select(Invoice).where(Invoice.id == invoice_id)
+    if user["role"] != "admin":
+        stmt = stmt.where(Invoice.owner_id == user["user_id"])
+    invoice = (await db.execute(stmt)).scalar_one_or_none()
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    return invoice</code></pre>
+
+      <h3>Three Extra Production Security Rules</h3>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Constant-Time API Keys</h4>
+          <p>Never compare API keys or webhook signatures with <code>==</code>. Always use <code>secrets.compare_digest(a, b)</code> to stop timing attacks.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Short Access + Rotating Refresh</h4>
+          <p>Keep JWT access tokens short-lived (15 min) and store revocable refresh tokens hashed in your DB (sent via <code>HttpOnly; Secure; SameSite=Lax</code> cookies for web apps).</p>
+        </div>
+        <div class="mini-card">
+          <h4>OAuth2 <code>SecurityScopes</code></h4>
+          <p>Use <code>Security(get_current_user, scopes=["billing:write"])</code> when you need fine-grained permission scopes documented right inside Swagger UI.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: JWT + RBAC + Ownership Access Guard</h3>
+        <span class="lab-tag">Interactive Exercise</span>
+      </div>
+      <div class="controls">
+        <label>Caller Role
+          <select id="secRole">
+            <option value="anon">Anonymous (No Token)</option>
+            <option value="expired">Expired JWT Token</option>
+            <option value="member_owner">Member (user_id=42 — Owner of Invoice #10)</option>
+            <option value="member_other">Member (user_id=99 — NOT Owner of Invoice #10)</option>
+            <option value="admin">Admin (user_id=1 — Global Access)</option>
+          </select>
+        </label>
+        <button class="btn" onclick="testAuth()">Send GET /invoices/10</button>
+      </div>
+      <div id="secOut" class="output-box"></div>
+    </section>
+
+    <nav class="lesson-footer">
+      <a href="7.%20databasesSqlAlchemyAsyncSqlModelAndAlembic.html">← Lesson 07</a>
+      <a href="9.%20middlewareLifespanCorsFilesAndBackgroundTasks.html">Next: Lesson 09 — Lifespan, Middleware &amp; CORS →</a>
+    </nav>
+  </main>
+
+  <script>
+    function testAuth() {
+      const role = document.getElementById("secRole").value;
+      const out = document.getElementById("secOut");
+      const responses = {
+        anon: "HTTP 401 Unauthorized\nWWW-Authenticate: Bearer\n{ \"detail\": \"Not authenticated\" }\n-> Blocked at OAuth2PasswordBearer dependency before handler ran.",
+        expired: "HTTP 401 Unauthorized\nWWW-Authenticate: Bearer\n{ \"detail\": \"Invalid or expired credentials\" }\n-> PyJWT raised ExpiredSignatureError on `exp` claim.",
+        member_owner: "HTTP 200 OK\n{ \"invoice_id\": 10, \"owner_id\": 42, \"amount_cents\": 4900 }\n-> Authenticated (user 42) AND ownership check (owner_id == 42) passed!",
+        member_other: "HTTP 404 Not Found (or 403 Forbidden)\n{ \"detail\": \"Invoice not found\" }\n-> Authenticated (user 99), but ownership WHERE clause prevented IDOR leak!\nTip: Returning 404 avoids revealing whether Invoice #10 even exists.",
+        admin: "HTTP 200 OK\n{ \"invoice_id\": 10, \"owner_id\": 42, \"amount_cents\": 4900 }\n-> Authenticated (admin) — role policy grants read access; logged in audit trail."
+      };
+      out.textContent = responses[role];
+    }
+    testAuth();
+  </script>
+</body>
+</html>

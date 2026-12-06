@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — Deep ORM, Django 6.1 fetch_mode &amp; Transactions</title>
+  <link rel="stylesheet" href="django-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html">07 — Django Hub <span class="topbar-badge">Lesson 04 / 12</span></a>
+    <nav class="topbar-nav">
+      <a href="3.%20modelsFieldsConstraintsAndMigrations.html">← Prev</a>
+      <a href="../index.html">Dashboard</a>
+      <a href="5.%20templatesPartialsFormsAndHtmx.html">Next: Templates &amp; Partials →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · ORM Performance &amp; ACID Safety</span>
+      <h1>Deep ORM, <code>fetch_mode</code> (Django 6.1) &amp; Transactions</h1>
+      <p>
+        Eliminate N+1 queries with <code>select_related</code>, <code>prefetch_related</code>, and Django 6.1's groundbreaking
+        <code>fetch_mode(FETCH_PEERS / FETCH_RAISE)</code>. Prevent race conditions using <code>F()</code>,
+        <code>transaction.atomic()</code>, <code>select_for_update()</code>, and <code>transaction.on_commit()</code>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Crushing N+1 Queries (Classic + Django 6.1 <code>fetch_mode</code>)</h2>
+      <p>
+        Django QuerySets are <strong>lazy</strong>: chaining <code>.filter().exclude().order_by()</code> touches the database ZERO times
+        until you iterate, slice, or call <code>list()</code>. However, looping over rows and touching related foreign keys triggers one extra SQL query per row (N+1)!
+      </p>
+      <pre><code>from django.db import models
+
+# 1. select_related(): SQL JOIN (1 query) -> Use for ForeignKey &amp; OneToOneField
+orders = Order.objects.select_related("customer").filter(status="paid")
+
+# 2. prefetch_related(): 2 queries (WHERE id IN (...)) -> Use for ManyToMany &amp; reverse FK
+customers = Customer.objects.prefetch_related("orders").all()
+
+# 3. NEW in Django 6.1: Model Field Fetch Modes!
+# FETCH_PEERS automatically batch-fetches missing relations/deferred fields for ALL sibling rows!
+orders_safe = Order.objects.fetch_mode(models.FETCH_PEERS).all()
+
+# FETCH_RAISE raises FieldFetchBlocked immediately if code accidentally triggers a lazy N+1 query!
+orders_strict = Order.objects.select_related("customer").fetch_mode(models.FETCH_RAISE)</code></pre>
+
+      <div class="analogy">
+        <strong>Why Django 6.1's <code>FETCH_RAISE</code> Is Huge:</strong>
+        Put <code>.fetch_mode(models.FETCH_RAISE)</code> on performance-critical queries in tests or services.
+        If a teammate adds <code>{{ order.coupon.code }}</code> in a template without adding <code>select_related("coupon")</code>,
+        Django immediately raises <code>FieldFetchBlocked</code> instead of silently executing 1,000 queries in production!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Database-Side Power: <code>F()</code>, <code>Q()</code>, <code>Subquery</code> &amp; <code>annotate</code></h2>
+      <pre><code>from django.db.models import Count, F, OuterRef, Q, Subquery
+
+# F(): Atomic SQL increment/decrement — NO Python read-modify-write race condition!
+updated = Product.objects.filter(pk=item_id, stock__gte=qty).update(stock=F("stock") - qty)
+if updated == 0:
+    raise OutOfStockError()
+
+# Q(): Complex OR / NOT boolean logic
+vip_or_recent = Customer.objects.filter(Q(tier="vip") | Q(orders_count__gte=10), ~Q(is_banned=True))
+
+# Subquery + OuterRef: Annotate each post with its latest comment in 1 SQL query!
+latest_comment = Comment.objects.filter(post=OuterRef("pk")).order_by("-created_at")
+posts = Post.objects.annotate(
+    latest_text=Subquery(latest_comment.values("body")[:1]),
+    comment_total=Count("comments"),
+)</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Transactions: <code>atomic()</code>, <code>select_for_update()</code> &amp; <code>on_commit()</code></h2>
+      <pre><code>from django.db import transaction
+
+def transfer_funds(from_id: int, to_id: int, amount: int) -&gt; None:
+    with transaction.atomic():
+        # Always lock rows in deterministic PK order to prevent deadlocks!
+        first_id, second_id = sorted([from_id, to_id])
+        locked = {
+            acc.pk: acc
+            for acc in Account.objects.select_for_update().filter(pk__in=[first_id, second_id])
+        }
+        src, dst = locked[from_id], locked[to_id]
+        if src.balance &lt; amount:
+            raise InsufficientFundsError()
+        src.balance -= amount
+        dst.balance += amount
+        src.save(update_fields=["balance"])
+        dst.save(update_fields=["balance"])
+
+        # CRITICAL: Enqueue background tasks ONLY AFTER the DB commit succeeds!
+        transaction.on_commit(lambda: send_transfer_receipt.enqueue(from_id, to_id, amount))</code></pre>
+
+      <div class="danger-box">
+        <strong>Classic Bug — Enqueuing Tasks Inside <code>atomic()</code> Without <code>on_commit()</code></strong>
+        If you call <code>send_email.enqueue(order.id)</code> directly inside <code>with transaction.atomic():</code>,
+        two bad things happen: (1) a fast worker picks up the job BEFORE Postgres commits and crashes with <code>Order.DoesNotExist</code>,
+        and (2) if the transaction later rolls back, the email was ALREADY sent for an order that doesn't exist! Always wrap side-effects in <code>transaction.on_commit(...)</code>.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Django 6.1 <code>fetch_mode</code> &amp; N+1 Query Simulator</h3>
+        <span class="lab-tag">Interactive Exercise</span>
+      </div>
+      <div class="controls">
+        <label>Orders Fetched
+          <input id="ormN" type="number" value="40" min="1" max="500" />
+        </label>
+        <label>ORM Strategy
+          <select id="ormStrat">
+            <option value="fetch_one">Default FETCH_ONE (Unoptimized Loop)</option>
+            <option value="select_related">select_related("customer")</option>
+            <option value="fetch_peers">Django 6.1 fetch_mode(FETCH_PEERS)</option>
+            <option value="fetch_raise">Django 6.1 fetch_mode(FETCH_RAISE) without select_related</option>
+          </select>
+        </label>
+        <button class="btn" onclick="simOrm()">Run Loop `for o in orders: o.customer.email`</button>
+      </div>
+      <div id="ormOut" class="output-box"></div>
+    </section>
+
+    <nav class="lesson-footer">
+      <a href="3.%20modelsFieldsConstraintsAndMigrations.html">← Lesson 03</a>
+      <a href="5.%20templatesPartialsFormsAndHtmx.html">Next: Lesson 05 — Templates, Partials &amp; HTMX →</a>
+    </nav>
+  </main>
+
+  <script>
+    function simOrm() {
+      const n = Math.max(1, Math.min(500, Number(document.getElementById("ormN").value) || 40));
+      const s = document.getElementById("ormStrat").value;
+      const out = document.getElementById("ormOut");
+      if (s === "fetch_one") {
+        out.textContent = `❌ N+1 PROBLEM! Executed ${1 + n} SQL queries:\n1. SELECT * FROM orders LIMIT ${n}\n2..${1 + n}. SELECT * FROM customers WHERE id = ? (repeated ${n} times!)`;
+      } else if (s === "select_related") {
+        out.textContent = `✅ OPTIMAL! Executed 1 SQL query:\n1. SELECT orders.*, customers.* FROM orders INNER JOIN customers ON orders.customer_id = customers.id LIMIT ${n}`;
+      } else if (s === "fetch_peers") {
+        out.textContent = `🚀 DJANGO 6.1 FETCH_PEERS! Executed 2 SQL queries automatically:\n1. SELECT * FROM orders LIMIT ${n}\n2. On first access to order[0].customer -> automatically batches SELECT * FROM customers WHERE id IN (all ${n} customer_ids)!`;
+      } else {
+        out.textContent = `🛡️ DJANGO 6.1 FETCH_RAISE! Raised FieldFetchBlocked immediately on order[0].customer!\n-> Caught the N+1 bug loudly during development/CI instead of melting production Postgres!`;
+      }
+    }
+    simOrm();
+  </script>
+</body>
+</html>

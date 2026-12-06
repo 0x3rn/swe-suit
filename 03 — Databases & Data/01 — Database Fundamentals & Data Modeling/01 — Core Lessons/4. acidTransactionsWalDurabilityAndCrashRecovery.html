@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — ACID Transactions, WAL Durability &amp; Crash Recovery</title>
+  <link rel="stylesheet" href="modeling-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 01 — Database Fundamentals &amp; Data Modeling</span>
+      <span class="topbar-badge">Lesson 04 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="3.%20normalization1nf2nf3nfBcnfAndIntentionalDenormalization.html">← Prev: Normalization</a>
+      <a href="../index.html">Hub</a>
+      <a href="5.%20concurrencyControlMvccLockingAndIsolationLevels.html">Next: MVCC &amp; Isolation →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · Transactions, Write-Ahead Logging &amp; ARIES Recovery</span>
+      <h1>ACID Transactions, WAL Durability &amp; Crash Recovery</h1>
+      <p>
+        How can a database commit a bank transfer in 1 millisecond AND guarantee zero lost money even if someone yanks
+        the server power cord mid-write? The secret is <strong>Write-Ahead Logging (WAL)</strong>, <code>fsync</code>,
+        checkpoints, and <strong>ARIES-style Redo/Undo recovery</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: ACID Decoded (Especially the Truth About "C")</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Updating scattered 8KB data pages on disk takes slow random I/O. So before touching any data page on disk,
+        the database appends a compact sequential record of the change to its black-box journal (the <strong>WAL</strong>)
+        and flushes that journal to non-volatile storage with <code>fsync()</code>. Even if the server loses power before
+        the dirty RAM pages ever reach disk, replaying the black box on reboot reconstructs the exact committed state!
+      </div>
+      <table>
+        <thead>
+          <tr><th>Property</th><th>What It Really Guarantees</th><th>How the Engine Implements It</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>A — Atomicity</strong></td>
+            <td>All-or-nothing execution (often called "abortability"). If step 2 of a transfer crashes or fails, step 1 is completely undone — no half-finished transactions survive.</td>
+            <td>Undo logs (MySQL InnoDB) or MVCC uncommitted transaction IDs ignored via CLOG/commit status (PostgreSQL) + WAL abort records.</td>
+          </tr>
+          <tr>
+            <td><strong>C — Consistency</strong></td>
+            <td>The database transitions from one valid business state to another. <strong>Crucial truth:</strong> Unlike A, I, and D (database engine properties), "C" is a <em>shared contract</em> between your schema constraints (<code>CHECK</code>, <code>FK</code>, <code>UNIQUE</code>) AND your application logic!</td>
+            <td>Database enforces declared constraints (e.g., <code>CHECK (balance_cents &gt;= 0)</code>); application ensures domain invariants (e.g., debits equal credits).</td>
+          </tr>
+          <tr>
+            <td><strong>I — Isolation</strong></td>
+            <td>Concurrent transactions do not corrupt each other's intermediate state (exact strength depends on the chosen Isolation Level — covered in Lesson 05!).</td>
+            <td>MVCC snapshots, row/gap/predicate locks (2PL), or Serializable Snapshot Isolation (SSI).</td>
+          </tr>
+          <tr>
+            <td><strong>D — Durability</strong></td>
+            <td>Once the database returns <code>COMMIT OK</code> to the client, the changes survive OS crashes, process kills, and power loss.</td>
+            <td>WAL sequential append + <code>fsync()</code> to durable storage (and/or synchronous replication to standby nodes).</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="warn-box">
+        <strong>Why "C" Is Often Misunderstood in Interviews:</strong> The database has no magic AI understanding of your business rules. If your application mistakenly debits $100 from Alice and credits $50 to Bob inside a transaction, the engine will happily commit it with full Atomicity, Isolation, and Durability — unless you declared a database constraint or wrote correct transaction logic!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Write-Ahead Logging (WAL), fsync &amp; Checkpoints</h2>
+      <p>The fundamental <strong>WAL Golden Rule</strong> has two parts:</p>
+      <ol>
+        <li><strong>Before a dirty data page in RAM (Buffer Pool) can be flushed to disk</strong>, every WAL log record describing modifications to that page MUST already be flushed to disk (guarantees Atomicity / Undo capability).</li>
+        <li><strong>Before a transaction reports <code>COMMIT</code> to the client</strong>, its WAL commit record (and all prior WAL records for that transaction) MUST be flushed to non-volatile disk via <code>fsync()</code> (guarantees Durability / Redo capability).</li>
+      </ol>
+
+      <div class="diagram-box">Client: COMMIT
+   |
+   v
+[1] Modify data page in RAM Buffer Pool (fast, marks page DIRTY, stamps PageLSN = 1042)
+[2] Append WAL record LSN=1042 + COMMIT record LSN=1043 to sequential WAL buffer
+[3] fsync(WAL segment)  ---&gt; Sequential disk write! Fast! (Group Commit batches multiple txns into 1 fsync)
+   |
+   v
+Return "COMMIT OK" to client! (Dirty data page still sits in RAM — flushed lazily later by Background Writer / Checkpoint)</div>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Steal / No-Force Policy</h4>
+          <p>Modern engines use <strong>Steal</strong> (buffer manager may evict an uncommitted dirty page to disk to free RAM — hence we need <strong>Undo</strong>) and <strong>No-Force</strong> (committed dirty pages don't have to flush to heap files on commit — hence we need <strong>Redo</strong>).</p>
+        </div>
+        <div class="mini-card">
+          <h4>Checkpoints</h4>
+          <p>If WAL grew forever, crash recovery would take hours! Periodically, a <strong>Checkpoint</strong> flushes dirty pages to disk and writes a <code>CHECKPOINT</code> record into the WAL — giving crash recovery a recent starting bookmark and letting old WAL segments be recycled or archived.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>fsync</code> &amp; Torn Pages</h4>
+          <p>OS page cache lies — <code>write()</code> only copies to kernel RAM. <code>fsync()</code> forces hardware disk flush. Because OS/disk sectors (512B/4KB) are smaller than DB pages (8KB/16KB), crashes can leave a "torn page" — solved by PostgreSQL <code>full_page_writes</code> or InnoDB's Doublewrite Buffer.</p>
+        </div>
+      </div>
+
+      <div class="danger-box">
+        <strong><code>synchronous_commit = off</code> vs <code>fsync = off</code>:</strong>
+        Turning off <code>synchronous_commit</code> in PostgreSQL risks losing a few hundred milliseconds of recent commits on a crash, but the database remains 100% consistent and uncorrupted. Turning off <code>fsync = off</code> risks <strong>total database corruption</strong> on power loss — NEVER set <code>fsync = off</code> in production!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. ARIES-Style Crash Recovery Intuition (Analysis → Redo → Undo)</h2>
+      <p>
+        Designed by C. Mohan at IBM, <strong>ARIES</strong> (Algorithms for Recovery and Isolation Exploiting Semantics) is the
+        blueprint behind InnoDB, SQL Server, DB2, and conceptually related to PostgreSQL's WAL recovery. Every WAL record has a
+        monotonically increasing <strong>LSN (Log Sequence Number)</strong>, and every data page records the <code>PageLSN</code>
+        of the latest WAL change applied to it.
+      </p>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Phase 1: Analysis</h4>
+          <p>Scan forward from the last <code>CHECKPOINT</code> to the end of the WAL. Rebuild two tables: the <strong>Active Transaction Table</strong> (which transactions were uncommitted at crash time?) and the <strong>Dirty Page Table</strong> (which pages may be behind the WAL on disk?).</p>
+        </div>
+        <div class="mini-card">
+          <h4>Phase 2: Redo ("Repeating History")</h4>
+          <p>Start from the earliest dirty page LSN and scan forward to the end of the WAL. For each logged change, if the disk page's <code>PageLSN &lt; record.LSN</code>, re-apply the change! This restores the exact state at the instant of the crash — including committed AND uncommitted edits.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Phase 3: Undo (Rolling Back Losers)</h4>
+          <p>Walk backward through the WAL for every <strong>loser transaction</strong> (uncommitted at crash time) and reverse their changes, writing <strong>CLR (Compensation Log Records)</strong> so that even a second crash mid-recovery is completely idempotent!</p>
+        </div>
+      </div>
+
+      <pre><code>-- Production Transaction Pattern: Explicit atomic transfer + constraint enforcement
+BEGIN;
+
+-- 1. Lock accounts in deterministic ID order to prevent deadlocks
+SELECT id, balance_cents
+FROM ledger_accounts
+WHERE id IN (101, 202)
+ORDER BY id ASC
+FOR UPDATE;
+
+-- 2. Apply balanced state changes (DB CHECK constraint balance_cents &gt;= 0 protects invariant)
+UPDATE ledger_accounts SET balance_cents = balance_cents - 5000 WHERE id = 101;
+UPDATE ledger_accounts SET balance_cents = balance_cents + 5000 WHERE id = 202;
+
+INSERT INTO transfer_events (from_account, to_account, amount_cents)
+VALUES (101, 202, 5000);
+
+COMMIT; -- WAL flushed via fsync before returning success!</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: WAL Crash Recovery Simulator (ARIES Phases)</h3>
+        <span class="lab-tag">Crash Recovery Engine</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Choose a crash scenario to step through the WAL stream, see what reached disk vs RAM before power loss, and watch Analysis, Redo, and Undo recover the database!
+      </p>
+      <div class="controls">
+        <label>Crash Scenario
+          <select id="walScenario">
+            <option value="committed_ram" selected>Power loss AFTER T1 COMMIT, BEFORE dirty Page #42 flushed to disk</option>
+            <option value="uncommitted_steal">Power loss WHILE T2 active (Steal flushed uncommitted Page #17 to disk!)</option>
+            <option value="mixed">Mixed Crash: T1 committed, T2 aborted, T3 in-flight after Checkpoint</option>
+            <option value="pre_commit">Power loss BEFORE T4 COMMIT fsync completed</option>
+          </select>
+        </label>
+        <label>Recovery Phase View
+          <select id="walPhase">
+            <option value="all" selected>All 3 ARIES Phases (Analysis + Redo + Undo)</option>
+            <option value="analysis">Phase 1 Only: Analysis</option>
+            <option value="redo">Phase 2 Only: Redo (Repeating History)</option>
+            <option value="undo">Phase 3 Only: Undo (Rolling Back Losers)</option>
+          </select>
+        </label>
+        <button class="btn" id="runWalBtn" type="button">Simulate Crash &amp; Recovery</button>
+      </div>
+      <div class="output-box" id="walOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="3.%20normalization1nf2nf3nfBcnfAndIntentionalDenormalization.html">← Lesson 03: Normalization &amp; Denormalization</a>
+      <a href="5.%20concurrencyControlMvccLockingAndIsolationLevels.html">Lesson 05: MVCC, Locking &amp; Isolation Levels →</a>
+    </footer>
+  </main>
+
+  <script>
+    var WAL_SCENARIOS = {
+      committed_ram: {
+        log: [
+          "LSN 100 | CHECKPOINT (DirtyPages: none, ActiveTxns: none)",
+          "LSN 101 | T1 UPDATE Page#42 (Alice: 500 -> 400)   [WAL flushed; Page#42 still ONLY in RAM!]",
+          "LSN 102 | T1 UPDATE Page#43 (Bob:   200 -> 300)   [WAL flushed; Page#43 still ONLY in RAM!]",
+          "LSN 103 | T1 COMMIT                               [fsync(WAL) DONE -> Client got COMMIT OK]",
+          "*** SUDDEN POWER LOSS! RAM Buffer Pool wiped! Disk Page#42 PageLSN=90, Page#43 PageLSN=88 ***"
+        ],
+        analysis: "Scans from LSN 100. Sees T1 COMMIT at LSN 103 -> T1 is a WINNER (0 losers to undo). Marks Page#42 & Page#43 potentially dirty.",
+        redo: "Checks LSN 101: Disk Page#42 has PageLSN=90 < 101 -> RE-APPLIES Alice=400! Checks LSN 102: Disk Page#43 has PageLSN=88 < 102 -> RE-APPLIES Bob=300!",
+        undo: "Zero loser transactions active at crash time -> Undo phase finishes immediately.",
+        finalState: "Alice = 400, Bob = 300. DURABILITY PRESERVED 100% despite zero heap-page disk flushes before crash!"
+      },
+      uncommitted_steal: {
+        log: [
+          "LSN 200 | CHECKPOINT",
+          "LSN 201 | T2 UPDATE Page#17 (Balance: 1000 -> 0)  [WAL flushed first (WAL rule)]",
+          "--- Buffer Pool low on RAM -> STEAL policy flushes dirty Page#17 (Balance=0, PageLSN=201) to disk! ---",
+          "*** SUDDEN POWER LOSS before T2 commits! ***"
+        ],
+        analysis: "Scans from LSN 200. T2 has NO COMMIT record -> T2 added to Active/Loser Transaction Table (lastLSN=201).",
+        redo: "Checks LSN 201: Disk Page#17 already has PageLSN=201 >= 201 -> Skips Redo (already on disk).",
+        undo: "Walks backward for loser T2: undoes LSN 201 (restores Page#17 Balance: 0 -> 1000), writes CLR LSN 202, writes T2 END record!",
+        finalState: "Balance = 1000. ATOMICITY PRESERVED 100% even though Steal policy wrote the dirty page to disk!"
+      },
+      mixed: {
+        log: [
+          "LSN 300 | CHECKPOINT (ActiveTxns: T1)",
+          "LSN 301 | T1 UPDATE Page#10 (X: 10 -> 20)",
+          "LSN 302 | T2 UPDATE Page#11 (Y: 50 -> 99)",
+          "LSN 303 | T1 COMMIT                               [fsync DONE]",
+          "LSN 304 | T2 CLR UNDO LSN 302 (Y: 99 -> 50) + T2 ABORT",
+          "LSN 305 | T3 UPDATE Page#10 (X: 20 -> 777)        [No commit yet]",
+          "*** SUDDEN POWER LOSS! ***"
+        ],
+        analysis: "From LSN 300: T1 committed (winner), T2 already rolled back cleanly (ended), T3 still active (LOSER!). Dirty pages: #10, #11.",
+        redo: "Replays LSN 301, 302, 304, 305 where PageLSN < LSN, faithfully reconstructing exact pre-crash state (X=777, Y=50).",
+        undo: "Reverses ONLY loser T3 (LSN 305): restores Page#10 X from 777 back to 20, logs CLR LSN 306 and T3 END.",
+        finalState: "X = 20 (T1 preserved, T3 undone), Y = 50 (T2 aborted). Exact transactional consistency restored!"
+      },
+      pre_commit: {
+        log: [
+          "LSN 400 | CHECKPOINT",
+          "LSN 401 | T4 UPDATE Page#88 (Inventory: 5 -> 4)",
+          "LSN 402 | T4 COMMIT written to OS kernel buffer... fsync() NOT YET COMPLETE!",
+          "*** SUDDEN POWER LOSS! Un-fsynced LSN 402 lost in volatile OS cache; client connection dropped! ***"
+        ],
+        analysis: "On reboot, WAL ends at LSN 401 (no durable COMMIT record for T4). T4 is classified as a LOSER transaction.",
+        redo: "Replays LSN 401 if needed to ensure page consistency before undo.",
+        undo: "Undoes LSN 401 (Inventory restored 4 -> 5) and writes CLR.",
+        finalState: "Inventory = 5. Client never received COMMIT OK (got socket error) and must safely retry with an idempotency key!"
+      }
+    };
+
+    function runWalSim() {
+      var sKey = document.getElementById("walScenario").value;
+      var pKey = document.getElementById("walPhase").value;
+      var sc = WAL_SCENARIOS[sKey];
+      var out = ["=== WAL STREAM BEFORE CRASH ===", sc.log.join("\n"), ""];
+
+      if (pKey === "all" || pKey === "analysis") {
+        out.push("[PHASE 1 — ANALYSIS]\n" + sc.analysis + "\n");
+      }
+      if (pKey === "all" || pKey === "redo") {
+        out.push("[PHASE 2 — REDO (REPEATING HISTORY)]\n" + sc.redo + "\n");
+      }
+      if (pKey === "all" || pKey === "undo") {
+        out.push("[PHASE 3 — UNDO (ROLLBACK LOSERS + CLRs)]\n" + sc.undo + "\n");
+      }
+      out.push("=== RECOVERED DATABASE STATE ===\n" + sc.finalState);
+      document.getElementById("walOut").textContent = out.join("\n");
+    }
+
+    document.getElementById("runWalBtn").addEventListener("click", runWalSim);
+    document.getElementById("walScenario").addEventListener("change", runWalSim);
+    document.getElementById("walPhase").addEventListener("change", runWalSim);
+    runWalSim();
+  </script>
+</body>
+</html>

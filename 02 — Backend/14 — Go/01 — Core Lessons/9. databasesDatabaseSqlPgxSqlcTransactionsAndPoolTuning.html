@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 09 — Databases: database/sql, pgxpool, sqlc vs GORM, Transactions &amp; Pool Tuning</title>
+  <link rel="stylesheet" href="go-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 14 — Modern Go Hub</span>
+      <span class="topbar-badge">Lesson 09 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="8.%20httpClientConnectionPoolingContextRetriesAndGrpc.html">← Lesson 08</a>
+      <a href="../index.html">Hub</a>
+      <a href="10.%20testingTableDrivenSubtestsSynctestFuzzingAndBenchmarks.html">Next: Table Tests, synctest &amp; Fuzzing →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 09 · Idiomatic, Type-Safe SQL in Modern Go</span>
+      <h1>Databases: <code>database/sql</code>, <code>pgxpool</code>, <code>sqlc</code> vs GORM &amp; ACID Transactions</h1>
+      <p>
+        Unlike Java/C# where heavy ORMs dominate, senior Go teams strongly prefer <strong>SQL-first</strong> tooling:
+        <strong><code>pgx/v5</code> (<code>pgxpool</code>)</strong> paired with <strong><code>sqlc</code></strong>
+        (which parses your real SQL queries and generates 100% type-safe, zero-reflection Go code at compile time!).
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Comparing Go Database Stacks</h2>
+      <table>
+        <thead>
+          <tr><th>Stack</th><th>How It Works</th><th>Best Production Fit</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong><code>pgx/v5</code> + <code>sqlc</code></strong></td><td>You write real PostgreSQL SQL; <code>sqlc</code> verifies columns/types against your schema and generates blazing-fast Go structs &amp; methods!</td><td><strong>Gold standard for Go PostgreSQL microservices!</strong> Zero N+1 surprises, zero reflection, binary protocol speed.</td></tr>
+          <tr><td><strong><code>database/sql</code> + <code>sqlx</code></strong></td><td>Standard library SQL interface + struct scanning helpers across Postgres, MySQL, SQLite.</td><td>Multi-database tools or simple services.</td></tr>
+          <tr><td><strong>GORM / Ent</strong></td><td>Runtime reflection ORM (GORM) or code-generated graph ORM (Ent).</td><td>Rapid CRUD prototypes (GORM) or complex graph schemas (Ent); watch out for hidden queries &amp; reflection in GORM.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Leak-Proof <code>rows</code> Scanning, ACID Transactions &amp; Pool Tuning</h2>
+      <pre><code>// 1. Always close rows AND check rows.Err() after iterating!
+rows, err := pool.Query(ctx, "SELECT id, email FROM users WHERE tenant_id = $1", tenantID)
+if err != nil { return nil, err }
+defer rows.Close() // Crucial: returns DB connection back to pool!
+for rows.Next() {
+    var u User
+    if err := rows.Scan(&amp;u.ID, &amp;u.Email); err != nil { return nil, err }
+    users = append(users, u)
+}
+if err := rows.Err(); err != nil { return nil, err } // Catches mid-stream network/DB errors!
+
+// 2. Idiomatic ACID Transaction (defer tx.Rollback is a safe no-op after Commit!):
+tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+if err != nil { return err }
+defer func() { _ = tx.Rollback(ctx) }()
+
+if _, err := tx.Exec(ctx, "UPDATE accounts SET balance = balance - $1 WHERE id = $2 AND balance &gt;= $1", amt, fromID); err != nil {
+    return err
+}
+if _, err := tx.Exec(ctx, "UPDATE accounts SET balance = balance + $1 WHERE id = $2", amt, toID); err != nil {
+    return err
+}
+return tx.Commit(ctx)</code></pre>
+      <div class="danger-box">
+        <strong>Two Deadly <code>database/sql</code> Pool Traps:</strong>
+        (1) Default <code>db.SetMaxOpenConns(0)</code> means <strong>UNLIMITED open connections</strong> — one traffic spike opens 5,000 connections and kills PostgreSQL! Always set explicit <code>MaxConns</code> (e.g., 10–25 per pod) and <code>MaxConnLifetime</code> (e.g., 30 min) so stale TCP sockets recycle before firewalls drop them!
+        (2) Never concatenate strings into SQL (<code>fmt.Sprintf("... '%s'", email)</code>) — always pass positional parameters (<code>$1, $2</code>) to stop SQL Injection!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Go <code>pgxpool</code> / <code>database/sql</code> Pool Configurator</h3>
+        <span class="lab-tag">DB Pool Sizer</span>
+      </div>
+      <div class="controls">
+        <label>Postgres CPU Cores
+          <input id="goDbCores" type="number" min="1" max="64" value="8" />
+        </label>
+        <label>Go Service Replicas
+          <input id="goPods" type="number" min="1" max="50" value="4" />
+        </label>
+        <button class="btn" id="runGoDb" type="button">Generate Pool Config</button>
+      </div>
+      <div class="output-box" id="goDbOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="8.%20httpClientConnectionPoolingContextRetriesAndGrpc.html">← Lesson 08: http.Client, SSRF &amp; gRPC</a>
+      <a href="10.%20testingTableDrivenSubtestsSynctestFuzzingAndBenchmarks.html">Lesson 10: Table-Driven Tests, Go 1.25 synctest &amp; Fuzzing →</a>
+    </footer>
+  </main>
+
+  <script>
+    function renderGoDb() {
+      const cores = Math.max(1, parseInt(document.getElementById("goDbCores").value, 10) || 8);
+      const pods = Math.max(1, parseInt(document.getElementById("goPods").value, 10) || 4);
+      const targetTotal = cores * 2 + 1;
+      const perPod = Math.max(4, Math.ceil((targetTotal * 1.5) / pods));
+      document.getElementById("goDbOut").textContent =
+        "=== Recommended pgxpool.Config (per pod across " + pods + " Go replicas) ===\n" +
+        "cfg.MaxConns          = " + perPod + "       // Total max across cluster: " + (perPod * pods) + "\n" +
+        "cfg.MinConns          = " + Math.max(2, Math.floor(perPod / 3)) + "\n" +
+        "cfg.MaxConnLifetime   = 30 * time.Minute  // Recycle before cloud NAT/DB idle kill\n" +
+        "cfg.MaxConnIdleTime   = 5 * time.Minute\n" +
+        "cfg.HealthCheckPeriod = 1 * time.Minute\n" +
+        (perPod * pods > 80 ? "\nNOTE: Cluster pool > 80 -> front PostgreSQL with PgBouncer (transaction mode)!" : "\nHealthy direct pool budget — remember to ALWAYS defer rows.Close() and check rows.Err()!");
+    }
+    document.getElementById("runGoDb").addEventListener("click", renderGoDb);
+    renderGoDb();
+  </script>
+</body>
+</html>

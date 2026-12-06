@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Replication: Binlogs, GTIDs, Semi-Sync, Group Replication &amp; Galera</title>
+  <link rel="stylesheet" href="mysql-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 05 — MySQL &amp; MariaDB Hub</span>
+      <span class="topbar-badge">Lesson 06 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="5.%20innodbLockingRecordGapNextKeyLocksRepeatableReadAndDeadlocks.html">← Lesson 05</a>
+      <a href="../index.html">Hub</a>
+      <a href="7.%20scalingMysqlReadReplicasProxySqlVitessAndOnlineDdl.html">Next: Scaling, ProxySQL &amp; Online DDL →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · High Availability &amp; Distributed Consensus</span>
+      <h1>Replication Mastery: Binlogs, GTIDs, Semi-Sync, InnoDB Cluster &amp; MariaDB Galera</h1>
+      <p>
+        Every production MySQL and MariaDB fleet runs on the <strong>Binary Log (binlog)</strong> — powering read replicas,
+        automatic failover, point-in-time recovery, and Kafka/Debezium CDC streams. Learn why <code>ROW</code> format and
+        <strong>GTIDs</strong> are mandatory today, how semi-sync guards against lost commits, and how MySQL Group Replication
+        compares to MariaDB Galera Cluster.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Logical Binary Log (Binlog) vs. Physical InnoDB Redo Log</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Students often confuse the InnoDB <strong>Redo Log</strong> with the Server <strong>Binary Log (binlog)</strong>.
+        The <strong>Redo Log</strong> is InnoDB's internal physical crash-recovery ring buffer ("byte 412 on page 88 changed to 0x2A").
+        The <strong>Binary Log</strong> lives in the SQL Layer above storage engines and is an append-only logical ledger of committed
+        changes shipped over the network to replicas and archived for Point-in-Time Recovery (PITR).
+        On every commit, InnoDB uses <strong>Internal Two-Phase Commit (2PC)</strong> to keep the Redo Log and Binary Log atomically in sync!
+      </div>
+      <h3>Binary Log Formats: <code>ROW</code> vs <code>STATEMENT</code> vs <code>MIXED</code></h3>
+      <table>
+        <thead>
+          <tr><th>Format</th><th>What Gets Logged</th><th>Production Verdict</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong><code>ROW</code></strong><br>(Default in MySQL 8.4)</td>
+            <td>Exact before/after image of every modified row (<code>binlog_row_image=MINIMAL</code> saves disk/network!).</td>
+            <td><strong>GOLD STANDARD.</strong> 100% deterministic for <code>UUID()</code>, <code>NOW()</code>, <code>LIMIT</code>, required for <code>READ COMMITTED</code>, Group Replication, Galera, and Debezium CDC!</td>
+          </tr>
+          <tr>
+            <td><strong><code>STATEMENT</code></strong> (SBR)</td>
+            <td>The literal SQL statement string.</td>
+            <td><strong>AVOID.</strong> Non-deterministic functions diverge between primary and replica; large batch <code>UPDATE</code>s re-scan on replicas.</td>
+          </tr>
+          <tr>
+            <td><strong><code>MIXED</code></strong></td>
+            <td><code>STATEMENT</code> by default, switches to <code>ROW</code> when MySQL flags a statement as unsafe.</td>
+            <td>Legacy compromise — still lacks full CDC row images; use <code>ROW</code> instead.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Global Transaction Identifiers (GTIDs)</h2>
+      <p>
+        Old MySQL replication tracked fragile file-and-byte offsets (<code>mysql-bin.000042</code> at position <code>819204</code>).
+        If the primary crashed, manually aligning three replicas to a new promoted primary was terrifying and error-prone.
+        <strong>GTIDs</strong> assign every committed transaction a globally unique ID across the entire cluster:
+      </p>
+      <ul>
+        <li><strong>MySQL 8.4 GTID format:</strong> <code>source_uuid:transaction_id</code> (e.g., <code>3e11fa47-71ca-11ef-9e33-080027a1b2c3:1-54892</code>).</li>
+        <li><strong>MariaDB 11.4 GTID format:</strong> <code>domain_id-server_id-seq_no</code> (e.g., <code>0-1-54892</code>).</li>
+      </ul>
+      <pre><code>-- Enable GTID replication in MySQL 8.4 my.cnf
+[mysqld]
+server_id                   = 101
+log_bin                     = mysql-bin
+binlog_format               = ROW
+gtid_mode                   = ON
+enforce_gtid_consistency    = ON
+log_replica_updates         = ON
+
+-- Point a replica to a new primary effortlessly with AUTO_POSITION (MySQL 8.4 syntax!)
+CHANGE REPLICATION SOURCE TO
+  SOURCE_HOST = 'db-primary-02.internal',
+  SOURCE_USER = 'repl_user',
+  SOURCE_PASSWORD = 'strong-secret-password',
+  SOURCE_SSL = 1,
+  SOURCE_AUTO_POSITION = 1;
+START REPLICA;
+SHOW REPLICA STATUS\G   -- Note: MySQL 8.4 removed legacy SHOW SLAVE STATUS terminology!</code></pre>
+      <div class="warn-box">
+        <strong>MySQL 8.4 Terminology Breaking Change:</strong> MySQL 8.4 removed deprecated <code>SHOW SLAVE STATUS</code>,
+        <code>START SLAVE</code>, and <code>CHANGE MASTER TO</code> commands! Automation scripts and monitoring agents MUST use
+        <code>SHOW REPLICA STATUS</code>, <code>START REPLICA</code>, and <code>CHANGE REPLICATION SOURCE TO</code>.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Asynchronous vs Semi-Synchronous Replication &amp; Replication Lag</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Asynchronous Replication (Default)</h4>
+          <p>Primary commits locally and immediately replies <code>OK</code> to the client without waiting for any replica. Lowest write latency, but if the primary's disk catches fire, recent unshipped commits are permanently lost (<strong>RPO &gt; 0</strong>).</p>
+        </div>
+        <div class="mini-card">
+          <h4>Semi-Synchronous (<code>AFTER_SYNC</code>)</h4>
+          <p>Primary waits until at least one replica confirms it received and fsynced the transaction into its <strong>Relay Log</strong> before returning <code>OK</code> to the client. Guarantees <strong>Zero Data Loss (RPO = 0)</strong> on single-node primary crash! (Falls back to async if timeout expires so writes don't hang forever.)</p>
+        </div>
+      </div>
+      <h3>Handling Replication Lag &amp; Read-After-Write Consistency</h3>
+      <p>
+        Even with semi-sync, replicas <em>apply</em> transactions asynchronously (use multi-threaded workers:
+        <code>replica_parallel_workers = 8</code> with <code>WRITESET</code> dependency tracking to slash apply lag!).
+        When a user updates their profile and immediately refreshes the page, hitting a lagging read replica returns stale data!
+        Production fixes:
+      </p>
+      <ol>
+        <li><strong>Session Stickiness / Pin-to-Primary:</strong> After a user writes, route that user's reads to the primary for 2–5 seconds (or for critical checkout/auth reads, always read from primary).</li>
+        <li><strong>GTID Session Wait:</strong> Capture the GTID returned by the write and call <code>SELECT WAIT_FOR_EXECUTED_GTID_SET('uuid:txn', 2);</code> on the replica before reading.</li>
+        <li><strong>ProxySQL Lag Eviction:</strong> Automatically pull any replica out of the read hostgroup if <code>Seconds_Behind_Source &gt; 2</code>.</li>
+      </ol>
+    </section>
+
+    <section class="card">
+      <h2>4. High-Availability Clusters: MySQL Group Replication / InnoDB Cluster vs MariaDB Galera</h2>
+      <table>
+        <thead>
+          <tr><th>Feature</th><th>MySQL Group Replication (InnoDB Cluster)</th><th>MariaDB Galera Cluster</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Consensus Engine</strong></td>
+            <td>Built-in XCom (Paxos variant) + MySQL Router + MySQL Shell.</td>
+            <td>Galera wsrep library (virtually synchronous certification-based replication).</td>
+          </tr>
+          <tr>
+            <td><strong>Commit Semantics</strong></td>
+            <td>Majority quorum (3 or 5 nodes) certifies &amp; persists transaction before commit; configurable consistency levels (<code>EVENTUAL</code>, <code>BEFORE_ON_PRIMARY_FAILOVER</code>, <code>AFTER</code>).</td>
+            <td>All active nodes certify writeset before commit; strict causal reads available via <code>wsrep_sync_wait</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Recommended Mode</strong></td>
+            <td><strong>Single-Primary Mode</strong> (automatic failover in seconds, avoids multi-writer certification rollbacks).</td>
+            <td>Active-Passive (write to 1 node via ProxySQL/MaxScale) for OLTP safety; multi-master possible for disjoint tenants.</td>
+          </tr>
+          <tr>
+            <td><strong>Strict Requirements</strong></td>
+            <td>InnoDB tables only, explicit <code>PRIMARY KEY</code> on every table, <code>binlog_format=ROW</code>, GTIDs ON.</td>
+            <td>InnoDB tables only, explicit <code>PRIMARY KEY</code> on every table, <code>binlog_format=ROW</code>, odd node count (3+) to prevent split-brain.</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="danger-box">
+        <strong>Never Deploy a 2-Node Consensus Cluster</strong> Both InnoDB Cluster and Galera require a strict majority
+        (quorum) to survive a network partition. In a 2-node cluster, losing 1 node drops quorum to 50% and halts the entire
+        cluster! Always run <strong>3 nodes</strong> (or 2 data nodes + 1 lightweight arbitrator/garbd).
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: MySQL / MariaDB Replication Topology Picker</h3>
+        <span class="lab-tag">HA &amp; Failover Architect</span>
+      </div>
+      <div class="controls">
+        <label>Data Loss Tolerance (RPO)
+          <select id="repRpo">
+            <option value="zero" selected>RPO = 0 (Zero committed transaction loss on primary failure)</option>
+            <option value="seconds">RPO &lt; 2 seconds acceptable (maximize write speed)</option>
+          </select>
+        </label>
+        <label>Engine &amp; Read Scale Profile
+          <select id="repEngine">
+            <option value="mysql_cluster" selected>MySQL 8.4 — Automated HA Failover + Moderate Reads</option>
+            <option value="mysql_heavy_read">MySQL 8.4 — 95% Reads (10+ Read Replicas)</option>
+            <option value="maria_ha">MariaDB 11.4 — Open-Source Synchronous HA Cluster</option>
+          </select>
+        </label>
+        <label>Cluster Region Layout
+          <select id="repRegion">
+            <option value="multi_az" selected>Single Region / 3 Availability Zones (1-2 ms RTT)</option>
+            <option value="cross_region">Cross-Continent WAN (80+ ms RTT)</option>
+          </select>
+        </label>
+        <button class="btn" id="runRepPicker" type="button">Design Replication Topology</button>
+      </div>
+      <div class="output-box" id="repPickerOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20innodbLockingRecordGapNextKeyLocksRepeatableReadAndDeadlocks.html">← Lesson 05: InnoDB Locking &amp; Deadlocks</a>
+      <a href="7.%20scalingMysqlReadReplicasProxySqlVitessAndOnlineDdl.html">Lesson 07: Scaling, ProxySQL &amp; Online DDL →</a>
+    </footer>
+  </main>
+
+  <script>
+    function pickReplicationTopology() {
+      var rpo = document.getElementById("repRpo").value;
+      var eng = document.getElementById("repEngine").value;
+      var reg = document.getElementById("repRegion").value;
+      var topo, nodes, config, caution;
+
+      if (reg === "cross_region" && rpo === "zero") {
+        topo = "Local 3-AZ Synchronous Cluster (InnoDB Cluster / Galera) + Async Cross-Region DR Replica (or MySQL ClusterSet)";
+        nodes = "3 local AZ nodes (quorum) + 1-2 async cross-region DR nodes";
+        config = "Never run synchronous quorum across 80+ ms WAN links unless your app tolerates 100-200 ms commit latency per write!";
+        caution = "Accept near-zero local AZ RPO while keeping cross-continent DR asynchronous via GTIDs.";
+      } else if (eng === "maria_ha") {
+        topo = rpo === "zero" ? "MariaDB 11.4 Galera Cluster (Single-Writer via MaxScale/ProxySQL)" : "MariaDB 11.4 Primary + Async GTID Read Replicas";
+        nodes = rpo === "zero" ? "3 MariaDB Galera nodes across 3 AZs (odd quorum!)" : "1 Primary + 2+ Async Replicas";
+        config = "binlog_format=ROW, gtid_strict_mode=ON, wsrep_on=ON (for Galera), parallel slave threads enabled.";
+        caution = "Route all writes to 1 active Galera node to avoid multi-writer optimistic certification rollbacks.";
+      } else if (eng === "mysql_heavy_read") {
+        topo = rpo === "zero" ? "MySQL 8.4 Semi-Sync (AFTER_SYNC) Primary + Async Read Replica Fan-Out + ProxySQL" : "MySQL 8.4 Async GTID Primary + 10+ Read Replicas + ProxySQL";
+        nodes = "1 Primary + 2 Semi-Sync Standby/HA nodes + N Async Read Replicas";
+        config = "binlog_format=ROW, gtid_mode=ON, rpl_semi_sync_source_wait_point=AFTER_SYNC, replica_parallel_workers=8 (WRITESET).";
+        caution = "Use ProxySQL lag checks (max_replication_lag=2) and pin post-write user sessions to primary for read-after-write consistency.";
+      } else {
+        topo = rpo === "zero" ? "MySQL 8.4 InnoDB Cluster (Group Replication, Single-Primary Mode) + MySQL Router" : "MySQL 8.4 Async GTID Primary + Standby (Orchestrator failover)";
+        nodes = rpo === "zero" ? "3 MySQL 8.4 nodes across 3 AZs + MySQL Router on app tier" : "1 Primary + 2 Replicas";
+        config = "binlog_format=ROW, gtid_mode=ON, enforce_gtid_consistency=ON, group_replication_consistency=BEFORE_ON_PRIMARY_FAILOVER.";
+        caution = "Ensure every table has an explicit PRIMARY KEY and uses InnoDB — Group Replication rejects tables without PKs!";
+      }
+
+      document.getElementById("repPickerOut").textContent =
+        "RECOMMENDED TOPOLOGY : " + topo + "\n" +
+        "NODE LAYOUT          : " + nodes + "\n" +
+        "KEY SETTINGS         : " + config + "\n" +
+        "CRITICAL GUARDRAIL   : " + caution;
+    }
+    document.getElementById("runRepPicker").addEventListener("click", pickReplicationTopology);
+    pickReplicationTopology();
+  </script>
+</body>
+</html>

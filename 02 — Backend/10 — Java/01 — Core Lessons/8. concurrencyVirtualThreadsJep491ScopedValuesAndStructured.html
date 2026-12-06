@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Concurrency, Virtual Threads (JEP 491), Scoped Values (JEP 506) &amp; Structured Concurrency</title>
+  <link rel="stylesheet" href="java-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 10 — Modern Java Hub</span>
+      <span class="topbar-badge">Lesson 08 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="7.%20jvmMemoryModelGarbageCollectionG1ZgcAndCompactHeaders.html">← Lesson 07</a>
+      <a href="../index.html">Hub</a>
+      <a href="9.%20ioNio2HttpClientHttp3AndJsonSerialization.html">Next: NIO.2, HTTP/3 &amp; JSON →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · The Crown Jewel of Modern Java (21–27)</span>
+      <h1>Concurrency, Virtual Threads (JEP 491), Scoped Values (JEP 506) &amp; Structured Concurrency</h1>
+      <p>
+        Modern Java revolutionized backend concurrency: write simple, linear, debuggable blocking code that scales to
+        <strong>millions of concurrent requests</strong> using lightweight Virtual Threads — now completely free of
+        <code>synchronized</code> pinning (JEP 491) and paired with Java 25 LTS's finalized <strong>Scoped Values (JEP 506)</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Java Memory Model (JMM): Visibility vs Atomicity</h2>
+      <p>
+        Each CPU core has private L1/L2 caches. Without synchronization, Thread A writing <code>running = false</code> may sit in Core 1's cache forever while Thread B loops endlessly reading stale <code>true</code> from Core 2's cache!
+      </p>
+      <ul>
+        <li><strong><code>volatile</code>:</strong> Guarantees <strong>visibility</strong> and <strong>ordering</strong> (establishes a <em>happens-before</em> edge across cores), but does NOT make compound operations like <code>count++</code> atomic!</li>
+        <li><strong><code>AtomicLong</code> / <code>LongAdder</code>:</strong> Lock-free atomic CAS (Compare-And-Swap) updates. Use <code>LongAdder</code> for ultra-hot request counters.</li>
+        <li><strong><code>ConcurrentHashMap</code> + immutable <code>record</code>s:</strong> The cleanest way to eliminate shared mutable state bugs altogether.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>2. Virtual Threads (JEP 444) + Zero <code>synchronized</code> Pinning (JEP 491)</h2>
+      <div class="analogy">
+        <strong>Concurrency Architecture:</strong> Traditional platform threads map 1:1 to kernel threads (~1 MB stack each), limiting concurrency under heavy I/O waiting. Virtual Threads (Java 21+) multiplex hundreds of thousands of lightweight user-mode threads over a small pool of OS carrier threads by unmounting transparently at blocking I/O points.
+      </div>
+      <pre><code>import java.util.concurrent.Executors;
+
+// NEVER pool Virtual Threads! Create a fresh one per task — they are cheap and disposable.
+try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+    var userFuture   = executor.submit(() -&gt; userClient.fetch(userId));
+    var ordersFuture = executor.submit(() -&gt; orderRepo.findRecent(userId));
+    var prefsFuture  = executor.submit(() -&gt; prefsClient.get(userId));
+
+    return new Dashboard(userFuture.get(), ordersFuture.get(), prefsFuture.get());
+}</code></pre>
+      <div class="success-box">
+        <strong>Huge Java 24 / Java 25 LTS Upgrade — JEP 491 (Synchronize Virtual Threads Without Pinning):</strong>
+        In Java 21, blocking I/O inside a <code>synchronized</code> block "pinned" the virtual thread to its OS carrier thread, throttling throughput on legacy JDBC drivers. Starting in <strong>Java 24 &amp; Java 25 LTS</strong>, the JVM unmounts virtual threads cleanly even inside <code>synchronized</code> blocks! (Only native JNI calls still pin.)
+      </div>
+      <div class="warning-box">
+        <strong>When NOT to Use Virtual Threads:</strong> Virtual Threads speed up <strong>I/O-bound</strong> concurrency (HTTP, DB, Redis, Kafka). They do NOT speed up pure CPU-bound math (video encoding, hashing) — for CPU-heavy work, bound concurrency to CPU core count, and use a <code>Semaphore</code> if you need to rate-limit downstream DB connections instead of pooling Virtual Threads!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Java 25 LTS Finalized: Scoped Values (JEP 506) vs Legacy <code>ThreadLocal</code></h2>
+      <p>
+        With 1 million Virtual Threads, legacy <code>ThreadLocal</code> causes huge memory overhead, mutable spaghetti state, and memory leaks when developers forget <code>.remove()</code>. <strong>Java 25 LTS finalized <code>ScopedValue</code> (JEP 506)</strong>:
+      </p>
+      <table>
+        <thead>
+          <tr><th>Property</th><th>Legacy <code>ThreadLocal</code></th><th>Java 25 <code>ScopedValue</code> (JEP 506)</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Mutability</td><td>Mutable anywhere in call stack</td><td><strong>Immutable</strong> once bound for a dynamic scope</td></tr>
+          <tr><td>Lifetime</td><td>Lives until thread dies or manual <code>.remove()</code> (leak risk!)</td><td><strong>Automatically unbound</strong> when <code>where(...).run/call(...)</code> exits</td></tr>
+          <tr><td>Child Virtual Threads</td><td><code>InheritableThreadLocal</code> copies entire map per thread</td><td><strong>Zero-copy sharing</strong> across Structured Concurrency child tasks!</td></tr>
+        </tbody>
+      </table>
+      <pre><code>import java.lang.ScopedValue;
+
+public final class RequestContext {
+    public static final ScopedValue&lt;String&gt; TRACE_ID = ScopedValue.newInstance();
+    public static final ScopedValue&lt;String&gt; TENANT_ID = ScopedValue.newInstance();
+}
+
+// At HTTP filter entry:
+ScopedValue.where(RequestContext.TRACE_ID, "trc-9f2a")
+           .where(RequestContext.TENANT_ID, "acme-corp")
+           .run(() -&gt; handleRequest());
+
+// Deep inside any service or repository — no parameter drilling, zero leak risk:
+String currentTenant = RequestContext.TENANT_ID.get();</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Structured Concurrency (Preview in Java 25–27: JEP 505 / 525 / 533)</h2>
+      <p>
+        Structured Concurrency treats concurrent subtasks forked within a lexical block as a <strong>single unit of work</strong>: if subtask A fails, subtask B is automatically cancelled (no orphaned background threads!), thread dumps show clear parent-child trees, and <code>ScopedValue</code> bindings propagate automatically.
+      </p>
+      <pre><code>// Preview API (--enable-preview in JDK 25–27; evolving toward finalization):
+try (var scope = StructuredTaskScope.open()) {
+    var userTask   = scope.fork(() -&gt; findUser(id));
+    var creditTask = scope.fork(() -&gt; checkCreditScore(id));
+    scope.join(); // Waits for both; if either fails, cancels the other immediately!
+    return new Profile(userTask.get(), creditTask.get());
+}</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Platform Threads vs Virtual Threads Capacity Simulator</h3>
+        <span class="lab-tag">Throughput &amp; RAM Model</span>
+      </div>
+      <div class="controls">
+        <label>Concurrent Incoming I/O Requests
+          <input id="reqCount" type="number" min="100" max="500000" step="500" value="50000" />
+        </label>
+        <label>Average Downstream DB/API Wait (ms)
+          <input id="ioWait" type="number" min="5" max="2000" value="80" />
+        </label>
+        <label>JDK Version (JEP 491 Synchronized Pinning Check)
+          <select id="vtJdk">
+            <option value="21">Java 21 LTS (synchronized pins carriers)</option>
+            <option value="25" selected>Java 25 LTS / 27 (JEP 491 — zero synchronized pinning)</option>
+          </select>
+        </label>
+        <button class="btn" id="runVtSim" type="button">Compare Thread Models</button>
+      </div>
+      <div class="output-box" id="vtOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20jvmMemoryModelGarbageCollectionG1ZgcAndCompactHeaders.html">← Lesson 07: JVM Memory &amp; GC</a>
+      <a href="9.%20ioNio2HttpClientHttp3AndJsonSerialization.html">Lesson 09: NIO.2, HTTP/3 Client &amp; Jackson JSON →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runVtSim() {
+      const reqs = Math.max(100, parseInt(document.getElementById("reqCount").value, 10) || 50000);
+      const waitMs = Math.max(5, parseInt(document.getElementById("ioWait").value, 10) || 80);
+      const jdk = document.getElementById("vtJdk").value;
+
+      const platformStackMb = Math.round(reqs * 1.0);
+      const virtualStackMb = Math.max(4, Math.round((reqs * 2.5) / 1024));
+      const poolThroughput = Math.round((200 / (waitMs / 1000)));
+      const vtThroughput = Math.round((reqs / (waitMs / 1000)));
+
+      document.getElementById("vtOut").textContent =
+        "=== Workload: " + reqs.toLocaleString() + " concurrent I/O requests (" + waitMs + " ms wait each) ===\n\n" +
+        "1) 1:1 Platform Threads (1 MB stack/thread):\n" +
+        "   - Stack RAM required : ~" + platformStackMb.toLocaleString() + " MB (" + (platformStackMb / 1024).toFixed(1) + " GB!) -> OS CRASH / OOM!\n" +
+        "   - Bounded 200-thread pool max throughput: ~" + poolThroughput.toLocaleString() + " req/sec (49,800 requests queued!)\n\n" +
+        "2) Modern Virtual Threads (Java " + jdk + "):\n" +
+        "   - Heap stack footprint: ~" + virtualStackMb.toLocaleString() + " MB (dynamic heap frames)\n" +
+        "   - Carrier OS threads  : ~8–16 (CPU cores only)\n" +
+        "   - Theoretical I/O concurrency ceiling: ~" + vtThroughput.toLocaleString() + " req/sec (protect DB with Semaphore/HikariCP!)\n" +
+        "   - synchronized blocks : " + (jdk === "25" ? "UNMOUNTS CLEANLY (JEP 491 — zero carrier pinning!)" : "WARNING: Pins carrier threads in JDK 21 — migrate to ReentrantLock or upgrade to JDK 25 LTS!") + "\n" +
+        "   - Request Context     : Use ScopedValue (JEP 506) instead of ThreadLocal.";
+    }
+
+    document.getElementById("runVtSim").addEventListener("click", runVtSim);
+    document.getElementById("vtJdk").addEventListener("change", runVtSim);
+    runVtSim();
+  </script>
+</body>
+</html>

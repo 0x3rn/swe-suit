@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Privacy &amp; Compliance: GDPR Crypto-Shredding, CCPA, HIPAA &amp; PCI-DSS</title>
+  <link rel="stylesheet" href="data-security-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 12 — Data Security, Recovery &amp; Governance</span>
+      <span class="topbar-badge">Lesson 07 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="6.%20auditLoggingImmutableTrailsHashChainsAndAnomalyDetection.html">← Lesson 06</a>
+      <a href="8.%20dataGovernanceClassificationRetentionLineageAndCatalogs.html">Next: Data Governance &amp; Lineage →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-data-security-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Privacy Engineering, Regulatory Architecture &amp; Data Residency</span>
+      <h1>Privacy &amp; Compliance: GDPR Crypto-Shredding, CCPA, HIPAA &amp; PCI-DSS</h1>
+      <p>
+        How do you honor a user's legal GDPR "Right to Erasure" when their records also live inside immutable WORM backups,
+        append-only Kafka event logs, and 7-year financial audit trails? Privacy engineering solves regulatory paradoxes
+        using architecture — <strong>Crypto-Shredding</strong>, PII isolation, PCI scope elimination, and regional data sharding.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Privacy Compliance and Cryptographic Erasure</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        You cannot open 90 days of immutable S3 Object Lock backups or rewrite an append-only event stream just to erase one
+        person's name and email. Instead, write every person's PII locked with <strong>their own unique cryptographic key</strong>
+        (<code>user_dek</code>) stored in a separate Key Vault table. When the user requests GDPR Art. 17 deletion, you
+        <strong>permanently destroy their <code>user_dek</code></strong> (Crypto-Shredding). Every copy of their PII across live DBs,
+        replicas, Kafka topics, data lakes, and immutable backups instantaneously becomes mathematically unrecoverable random noise!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. GDPR Article 17 &amp; Crypto-Shredding Architecture</h2>
+      <p>
+        GDPR requires honoring deletion requests without undue delay (typically within 30 days) unless a legal retention exemption
+        applies (such as statutory tax invoices). Notice how separating <strong>identity/PII</strong> from <strong>domain facts</strong>
+        keeps your referential integrity and financial totals 100% intact after erasure:
+      </p>
+<pre><code>-- Separate Key Table (NOT backed up to WORM indefinitely, or rotated/purged on erasure!)
+CREATE TABLE user_encryption_keys (
+  user_id         UUID PRIMARY KEY,
+  wrapped_dek     BYTEA,                -- Set to NULL / row deleted upon GDPR erasure!
+  shredded_at     TIMESTAMPTZ,
+  CONSTRAINT key_or_shredded CHECK (
+    (wrapped_dek IS NOT NULL AND shredded_at IS NULL) OR
+    (wrapped_dek IS NULL AND shredded_at IS NOT NULL)
+  )
+);
+
+-- Domain tables store ONLY opaque user_id + AES-256-GCM ciphertext encrypted with user's DEK
+CREATE TABLE user_profiles (
+  user_id           UUID PRIMARY KEY REFERENCES user_encryption_keys(user_id),
+  pii_ciphertext    BYTEA NOT NULL,     -- Encrypted JSON {name, email, phone, address}
+  email_blind_idx   BYTEA               -- Set to NULL upon erasure so no correlation remains!
+);
+
+-- Financial invoices keep legal amounts &amp; dates without raw PII, linked only by pseudonymized user_id
+CREATE TABLE invoices (
+  id                UUID PRIMARY KEY,
+  user_id           UUID NOT NULL,      -- No PII in this table; legal 7-year tax retention preserved!
+  total_cents       BIGINT NOT NULL,
+  issued_at         TIMESTAMPTZ NOT NULL
+);
+
+-- Executing GDPR Art. 17 Erasure:
+BEGIN;
+  UPDATE user_encryption_keys
+     SET wrapped_dek = NULL, shredded_at = now()
+   WHERE user_id = $1;
+
+  UPDATE user_profiles
+     SET email_blind_idx = NULL
+   WHERE user_id = $1;
+COMMIT;
+-- Even if a 60-day-old immutable backup is restored tomorrow, user_id $1's PII cannot be decrypted
+-- once the key table is reconciled against the tombstone shred registry!</code></pre>
+      <div class="warn-box">
+        <strong>Critical Operational Detail — The Shred Tombstone Registry:</strong> If you restore an entire database cluster from a
+        30-day-old backup, the restored <code>user_encryption_keys</code> table would briefly contain old keys! Therefore, maintain an
+        independent <strong>GDPR Erasure Tombstone Log</strong> (storing only hashed/opaque <code>user_id</code>s and shred timestamps — zero PII)
+        and replay it automatically as a mandatory step in every DR restore runbook to re-purge shredded keys before reopening traffic!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Major Regulatory Frameworks Compared for Database Engineers</h2>
+      <table>
+        <thead>
+          <tr><th>Regulation</th><th>Scope &amp; Data Covered</th><th>Mandatory Database &amp; Architecture Controls</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>GDPR (EU / UK)</strong></td>
+            <td>Any personal data of EU/UK residents (names, emails, IPs, cookies, behavioral profiles).</td>
+            <td>Data minimization, explicit purpose/consent tracking, Art. 15 Access/Export, Art. 17 Erasure (Crypto-Shredding / tombstone purge), 72-hour breach notification.</td>
+          </tr>
+          <tr>
+            <td><strong>CCPA / CPRA (California)</strong></td>
+            <td>Personal info of California consumers, household data, ad/analytics sharing.</td>
+            <td>Right to Know, Right to Delete, Right to Opt-Out of Sale/Sharing (propagate opt-out flags to CDC/warehouse/ad-tech sinks!), sensitive PII limits.</td>
+          </tr>
+          <tr>
+            <td><strong>HIPAA (US Healthcare)</strong></td>
+            <td>Protected Health Information (PHI) handled by Covered Entities &amp; Business Associates.</td>
+            <td>Signed <strong>BAA</strong> with every cloud/DB vendor, encryption at rest &amp; in transit, strict RBAC ("minimum necessary"), tamper-evident access audit logs (6-year retention).</td>
+          </tr>
+          <tr>
+            <td><strong>PCI-DSS v4.0 (Payments)</strong></td>
+            <td>Cardholder Data (PAN, cardholder name, expiry) &amp; Sensitive Auth Data (CVV/CVC).</td>
+            <td><strong>NEVER store CVV/CVC after authorization</strong> (even encrypted!). Tokenize PANs via Stripe/Adyen/Braintree hosted fields so your app DB stays completely out of CDE scope!</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="success-box">
+        <strong>Golden Rule of Compliance — Data Minimization &amp; Scope Reduction:</strong> The cheapest, safest, most compliant way to
+        protect sensitive data is to <strong>never collect or store it in the first place</strong>. Offloading credit card capture to
+        tokenized PSP iframes shrinks your PCI-DSS audit from a 300-control SAQ-D nightmare down to a lightweight SAQ-A!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Data Residency, Sovereignty &amp; Regional Cell Sharding</h2>
+      <p>
+        Regulations and enterprise contracts in the EU, Germany, Switzerland, India, and healthcare/government sectors often require
+        customer data to remain physically stored and processed inside a designated geographic boundary (<strong>Data Residency</strong>).
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Regional Cell / Shard Architecture</h4>
+          <p>
+            Deploy independent database clusters + KMS keys + backup buckets per region (<code>eu-central-1</code> for EU tenants,
+            <code>us-east-1</code> for US tenants). A tiny global routing directory maps <code>tenant_slug → region_cell</code>
+            using non-PII metadata only.
+          </p>
+        </div>
+        <div class="mini-card">
+          <h4>Watch Hidden Cross-Region Leaks</h4>
+          <p>
+            Teams often shard the primary OLTP DB in Frankfurt (<code>eu-central-1</code>) — then accidentally ship EU customer PII
+            to a US-based Datadog log index, US Snowflake warehouse, US Sentry stack traces, or US-region S3 disaster recovery backups!
+            Audit EVERY telemetry, backup, and analytics sink for residency compliance.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Compliance &amp; Erasure Pattern Picker</h3>
+        <span class="lab-tag">Privacy Architecture Advisor</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Select the data type, regulatory regime, and storage topology to get the exact engineering architecture pattern
+        and common audit traps to avoid.
+      </p>
+      <div class="controls">
+        <label>Data Category
+          <select id="cmpData">
+            <option value="eu_pii" selected>EU Customer PII (Email, Name, Address)</option>
+            <option value="cards">Credit Card PAN &amp; CVV Checkout Data</option>
+            <option value="phi">US Medical Records / Diagnoses (PHI)</option>
+            <option value="invoices">Tax Invoices + Statutory Financial Ledger</option>
+          </select>
+        </label>
+        <label>Storage Architecture
+          <select id="cmpStore">
+            <option value="immutable" selected>OLTP + Kafka Event Log + Immutable WORM Backups</option>
+            <option value="oltp_only">Single Regional OLTP Database Only</option>
+            <option value="global_saas">Global Multi-Region SaaS (US + EU Tenants)</option>
+          </select>
+        </label>
+        <button class="btn" id="cmpBtn" type="button">Recommend Compliance Pattern</button>
+      </div>
+      <div class="output-box" id="cmpOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20auditLoggingImmutableTrailsHashChainsAndAnomalyDetection.html">← Lesson 06: Audit Logging &amp; Hash Chains</a>
+      <a href="8.%20dataGovernanceClassificationRetentionLineageAndCatalogs.html">Next: Lesson 08 — Data Governance, Retention &amp; Lineage →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const dataEl = document.getElementById("cmpData");
+      const storeEl = document.getElementById("cmpStore");
+      const outEl = document.getElementById("cmpOut");
+      const btn = document.getElementById("cmpBtn");
+
+      function advise() {
+        const d = dataEl.value;
+        const s = storeEl.value;
+        const lines = ["=== PRIVACY & COMPLIANCE ARCHITECTURE RECOMMENDATION ==="];
+
+        if (d === "eu_pii") {
+          lines.push("Framework          : GDPR (EU/UK) + CCPA/CPRA");
+          lines.push("Recommended Pattern: Per-User Envelope Encryption + Crypto-Shredding + Tombstone Replay Registry.");
+          lines.push("Implementation     : Store PII ciphertext encrypted with per-user DEK; delete/null DEK and blind index on Art. 17 request.");
+        } else if (d === "cards") {
+          lines.push("Framework          : PCI-DSS v4.0");
+          lines.push("Recommended Pattern: ZERO raw PAN/CVV storage — use PSP Hosted Fields / Tokenization Vault (Stripe, Adyen, Basis Theory).");
+          lines.push("Implementation     : Store only opaque surrogate payment_method_id + last4 + brand. Keeps your DB completely out of CDE scope!");
+        } else if (d === "phi") {
+          lines.push("Framework          : HIPAA Security & Privacy Rules");
+          lines.push("Recommended Pattern: BAA-covered Cloud/DB + Envelope KMS Encryption + Object-Level pgaudit Read Logging (6-year WORM retention).");
+          lines.push("Implementation     : Separate PHI vault tables from non-PHI operational telemetry; scrub all PHI from APM/error trackers.");
+        } else {
+          lines.push("Framework          : Statutory Tax / Financial Law vs GDPR Art. 17(3)(b) Legal Exemption");
+          lines.push("Recommended Pattern: Pseudonymization — keep immutable ledger amounts/dates under opaque user_id, while crypto-shredding linked PII profile.");
+          lines.push("Implementation     : Never delete financial ledger rows for GDPR! Sever the link to personal identity instead.");
+        }
+
+        lines.push("");
+        if (s === "immutable") {
+          lines.push("STORAGE TOPOLOGY GUIDANCE (Immutable Event Logs & WORM Backups):");
+          lines.push("- Never place plaintext PII inside Kafka events or immutable backups; emit only encrypted PII or opaque user_id references.");
+          lines.push("- Maintain a PII-free Erasure Tombstone list and replay it automatically during any PITR/DR restore.");
+        } else if (s === "global_saas") {
+          lines.push("STORAGE TOPOLOGY GUIDANCE (Global Multi-Region Residency):");
+          lines.push("- Deploy isolated regional cells (eu-central-1 vs us-east-1) with local KMS keys, local S3 backups, and local observability/log sinks.");
+          lines.push("- Keep global tenant router strictly free of PII (store only tenant_id -> cell_region).");
+        } else {
+          lines.push("STORAGE TOPOLOGY GUIDANCE (Single Regional OLTP):");
+          lines.push("- Still design for backups! Even a single OLTP DB has 30-day snapshots; use Crypto-Shredding or an automated post-restore tombstone script.");
+        }
+
+        outEl.textContent = lines.join("\n");
+      }
+
+      btn.addEventListener("click", advise);
+      [dataEl, storeEl].forEach(el => el.addEventListener("change", advise));
+      advise();
+    })();
+  </script>
+</body>
+</html>

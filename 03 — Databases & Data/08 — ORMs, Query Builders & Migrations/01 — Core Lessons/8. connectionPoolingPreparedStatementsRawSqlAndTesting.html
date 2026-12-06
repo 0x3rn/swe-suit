@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Connection Pooling, Prepared Statements, Raw SQL &amp; Testing</title>
+  <link rel="stylesheet" href="orms-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 08 — ORMs, Query Builders &amp; Migrations</span>
+      <span class="topbar-badge">Lesson 08 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="7.%20zeroDowntimeMigrationsExpandAndContractLockTimeoutsBackfills.html">← Lesson 07</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-orms-challenges.html">Next: Practice Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Production Operations, Security &amp; Testing</span>
+      <h1>Connection Pooling, Prepared Statements, Raw SQL &amp; Testing</h1>
+      <p>
+        Shipping a rock-solid data layer in production requires mastering the runtime plumbing beneath your ORM:
+        <strong>connection pool lifecycle &amp; sizing</strong>, <strong>prepared statement caching vs PgBouncer
+        transaction pooling</strong>, <strong>safe parameterized raw SQL escape hatches</strong> (never string
+        concatenation SQL injection!), <strong>ephemeral test databases</strong> (Testcontainers, per-test
+        transaction rollback vs truncation), and automated <strong>slow-query &amp; N+1 assertions in CI</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Connection Pools &amp; PgBouncer Multiplexing</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Opening a brand-new PostgreSQL TCP + TLS + backend-process connection takes 15–50 ms and consumes ~5–10 MB of RAM on the DB server. A <strong>Connection Pool</strong> keeps a warm set of reusable connections open inside your app so queries borrow a connection in microseconds and return it immediately.
+        When you scale to 200 serverless functions or 50 Kubernetes pods, <code>50 pods &times; 20 connections = 1,000 connections</code> — which thrashes PostgreSQL's CPU! Placing <strong>PgBouncer</strong> (in <strong>Transaction Pooling</strong> mode) in front multiplexes those 1,000 app connections onto just <strong>30–50 real PostgreSQL server connections</strong>!
+      </div>
+
+      <h3>Prepared Statements vs PgBouncer Transaction Pooling</h3>
+      <p>
+        In PostgreSQL, a <strong>named prepared statement</strong> (<code>PREPARE stmt_1 AS SELECT ...</code>) lives in the memory of ONE specific backend PostgreSQL server connection.
+        In <strong>PgBouncer Transaction Pooling</strong> mode, Transaction #1 from your app might run on PG Backend #4, while Transaction #2 runs on PG Backend #9!
+      </p>
+      <table>
+        <thead>
+          <tr><th>Scenario</th><th>What Happens</th><th>Production Fix</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>PgBouncer &lt; 1.21 (or <code>max_prepared_statements = 0</code>)</strong></td>
+            <td>Driver caches <code>stmt_1</code> expecting it on the connection, lands on Backend #9, and crashes with <code>ERROR: prepared statement "stmt_1" does not exist</code> (or <code>already exists</code>)!</td>
+            <td>Disable client-side named prepared statements (e.g., <code>prepare: false</code> in <code>postgres.js</code>, <code>pgbouncer=true</code> in Prisma URL, <code>prepared_statement_cache_size=0</code> in SQLAlchemy/asyncpg).</td>
+          </tr>
+          <tr>
+            <td><strong>PgBouncer 1.21+ / Supavisor / RDS Proxy</strong></td>
+            <td>PgBouncer natively tracks protocol-level prepared statements across multiplexed backends when <code>max_prepared_statements &gt; 0</code> is configured.</td>
+            <td>Verify your exact pooler version and run an integration test through PgBouncer in CI before enabling prepared statement caching!</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="warn-box">
+        <strong>Pool Sizing Formula (Avoid Oversized Pools):</strong> More connections do NOT equal more speed — PostgreSQL context-switches aggressively past 2–4x CPU cores! Keep total <em>active server connections</em> roughly around <code>(CPU cores &times; 2) + effective_spindle_count</code> (typically 20–60 active connections on an 8–16 vCPU DB), and ALWAYS set a bounded <code>connectionTimeoutMillis</code> (e.g., 5s) and <code>statement_timeout</code> (e.g., 10s).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Safe Raw SQL Escape Hatches (Zero SQL Injection!)</h2>
+      <p>
+        Every ORM and query builder provides a raw SQL escape hatch for window functions, PostGIS, or full-text search. The #1 security mistake developers make is confusing <strong>parameterized tagged templates</strong> with <strong>unsafe string interpolation</strong>!
+      </p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>VULNERABLE — String Concatenation / Unsafe Helper</h4>
+          <pre><code>// CRITICAL SQL INJECTION VULNERABILITY!
+// Attacker sends email: "' OR 1=1 --"
+const rows = await prisma.$queryRawUnsafe(
+  "SELECT id, email FROM users WHERE email = '" + email + "'"
+);
+
+// ALSO VULNERABLE: Drizzle sql.raw() with user input!
+const bad = await db.execute(
+  sql.raw("SELECT * FROM orders ORDER BY " + req.query.sort)
+);</code></pre>
+        </div>
+        <div class="mini-card">
+          <h4>SAFE — Parameterized Tagged Template + Allowlist</h4>
+          <pre><code>// 1. Values are sent as bind parameters ($1), NEVER SQL syntax!
+const rows = await prisma.$queryRaw`
+  SELECT id, email FROM users WHERE email = ${email}
+`;
+
+// 2. Dynamic identifiers (ORDER BY / column names) CANNOT use $1 —
+//    ALWAYS map through a strict server-side allowlist!
+const SORT_COLS = { created: orders.createdAt, total: orders.totalCents } as const;
+const sortCol = SORT_COLS[req.query.sort] ?? orders.createdAt;</code></pre>
+        </div>
+      </div>
+
+      <div class="danger-box">
+        <strong>Critical Distinction — Values vs Identifiers:</strong> SQL bind parameters (<code>$1</code>, <code>?</code>) ONLY work for <em>data values</em> (strings, numbers, UUIDs), NOT for table names, column names, or <code>ASC</code>/<code>DESC</code> keywords! Whenever a user chooses a sort column or filter field, validate it against a hardcoded <strong>allowlist dictionary</strong> before building SQL.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Testing Data Access Properly: Ephemeral DBs, Rollbacks &amp; CI Assertions</h2>
+      <p>
+        Mocking your ORM in unit tests (e.g., <code>vi.spyOn(prisma.order, "findMany").mockResolvedValue(...)</code>) proves almost nothing about your SQL — mocks happily pass broken joins, missing unique constraints, PostgreSQL type mismatches, and deadlocks!
+      </p>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Testcontainers (Real Postgres in CI)</h4>
+          <p>Spin up an ephemeral PostgreSQL Docker container matching your exact production version (e.g., <code>postgres:16-alpine</code>), apply ALL real migrations once at suite start, and test real constraints, triggers, and indexes!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Per-Test TX Rollback vs Truncation</h4>
+          <p><strong>TX Rollback</strong> wraps each test in <code>BEGIN ... ROLLBACK</code> (~1–3 ms/test!), but fails if tested code commits/opens separate pool connections. <strong>TRUNCATE ... RESTART IDENTITY CASCADE</strong> (or per-worker DB schema) works cleanly for full multi-connection HTTP tests.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Query-Count &amp; Slow-Query CI Gates</h4>
+          <p>Attach a query event listener during integration tests to fail CI if <code>GET /api/orders?limit=50</code> runs more than <code>3</code> SQL queries (catching N+1 regressions instantly!) or performs a sequential scan on large fixtures.</p>
+        </div>
+      </div>
+
+      <pre><code>// CI Query-Count Guardrail (Catches N+1 Regressions Automatically!)
+it("lists 50 orders in at most 2 SQL queries (zero N+1)", async () =&gt; {
+  let queryCount = 0;
+  const unsubscribe = dbLogger.onQuery(() =&gt; { queryCount += 1; });
+  try {
+    const res = await request(app).get("/api/orders?limit=50").expect(200);
+    expect(res.body.items).toHaveLength(50);
+    expect(queryCount).toBeLessThanOrEqual(2); // Fails PR immediately if N+1 sneaks in!
+  } finally {
+    unsubscribe();
+  }
+});</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Safe vs Unsafe ORM &amp; Raw SQL Query Auditor</h3>
+        <span class="lab-tag">Security &amp; Perf Auditor</span>
+      </div>
+      <p>Select a real-world data-access snippet (or paste your own pattern) to audit it for SQL injection, PgBouncer incompatibility, connection-pool starvation, and testing blind spots.</p>
+      <div class="controls">
+        <label>Inspect Production Snippet
+          <select id="auditSample">
+            <option value="sqli_concat">1. Prisma $queryRawUnsafe with template interpolation</option>
+            <option value="sort_inject">2. Dynamic ORDER BY using req.query.sort directly</option>
+            <option value="safe_tagged">3. Drizzle sql tagged template + allowlisted sort column</option>
+            <option value="pgbouncer_prep">4. Named prepared statements on PgBouncer transaction pool (v1.18)</option>
+            <option value="mocked_orm">5. Testing SQL repositories by mocking ORM methods only</option>
+          </select>
+        </label>
+        <button class="btn" id="runAuditBtn" type="button">Run Security &amp; Ops Audit</button>
+      </div>
+      <div class="output-box" id="auditOutput"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20zeroDowntimeMigrationsExpandAndContractLockTimeoutsBackfills.html">← Lesson 07: Zero-Downtime Migrations</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-orms-challenges.html">Continue to Interactive Practice Arcade →</a>
+    </footer>
+  </main>
+
+  <script>
+    var AUDIT_CASES = {
+      sqli_concat: {
+        snippet: 'await prisma.$queryRawUnsafe(`SELECT * FROM users WHERE email = \'${req.body.email}\'`);',
+        severity: "CRITICAL (SQL INJECTION + OVER-FETCHING)",
+        risk: "Using $queryRawUnsafe with JS string interpolation embeds attacker input directly into SQL grammar. Sending \"' OR '1'='1\" dumps the entire users table (including password_hash due to SELECT *!).",
+        fix: "Use tagged template prisma.$queryRaw`SELECT id, email FROM users WHERE email = ${req.body.email}` which transmits values strictly as bind parameters ($1)."
+      },
+      sort_inject: {
+        snippet: 'await db.execute(sql.raw("SELECT id, total_cents FROM orders ORDER BY " + req.query.sort));',
+        severity: "CRITICAL (SQL INJECTION VIA IDENTIFIER)",
+        risk: "Attackers can pass sort=\"(CASE WHEN (SELECT substring(password_hash,1,1) FROM users LIMIT 1)='a' THEN id ELSE total_cents END)\" to exfiltrate secrets via blind SQLi!",
+        fix: "Never interpolate user input into ORDER BY. Map req.query.sort through a strict allowlist object: const ALLOWED = { total: orders.totalCents, created: orders.createdAt };"
+      },
+      safe_tagged: {
+        snippet: 'const col = ALLOWED_SORTS[req.query.sort] ?? orders.createdAt;\nawait db.select({ id: orders.id, totalCents: orders.totalCents }).from(orders).where(eq(orders.orgId, auth.orgId)).orderBy(desc(col)).limit(50);',
+        severity: "PASS (SECURE & PERFORMANT)",
+        risk: "Zero SQL injection vectors: values are parameterized, ORDER BY identifier is strictly allowlisted, projection selects only needed columns, and query is bounded with LIMIT 50.",
+        fix: "Keep enforcing tenant scoping (orgId from verified auth session) and add a composite index on (org_id, created_at DESC)."
+      },
+      pgbouncer_prep: {
+        snippet: 'const client = postgres(PGBOUNCER_TX_URL, { max: 20, prepare: true }); // PgBouncer 1.18',
+        severity: "HIGH (RUNTIME CRASH UNDER LOAD)",
+        risk: "PgBouncer < 1.21 in Transaction Pooling mode reassigns server connections between transactions. Client-side named prepared statements crash randomly with 'prepared statement does not exist'.",
+        fix: "Set prepare: false in postgres.js (or upgrade to PgBouncer 1.21+ with max_prepared_statements > 0 and verify via staging load tests)."
+      },
+      mocked_orm: {
+        snippet: 'vi.spyOn(db, "select").mockResolvedValue([{ id: "1", email: "a@b.com" }]);',
+        severity: "MEDIUM (TEST BLIND SPOT)",
+        risk: "Mocking the ORM hides broken SQL syntax, violated UNIQUE/FK/CHECK constraints, NULL edge cases, N+1 regressions, and real PostgreSQL lock/isolation behavior.",
+        fix: "Run repository integration tests against an ephemeral PostgreSQL Testcontainer with real migrations applied and a query-count assertion."
+      }
+    };
+
+    function runAudit() {
+      var key = document.getElementById("auditSample").value;
+      var item = AUDIT_CASES[key];
+      var out = [
+        "SNIPPET UNDER AUDIT:",
+        "  " + item.snippet.replace(/\n/g, "\n  "),
+        "========================================================================",
+        "SEVERITY : " + item.severity,
+        "ANALYSIS : " + item.risk,
+        "FIX      : " + item.fix
+      ];
+      document.getElementById("auditOutput").textContent = out.join("\n");
+    }
+
+    document.getElementById("runAuditBtn").addEventListener("click", runAudit);
+    document.getElementById("auditSample").addEventListener("change", runAudit);
+    runAudit();
+  </script>
+</body>
+</html>

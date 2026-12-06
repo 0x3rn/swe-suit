@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Operations: performance_schema, Slow Query Log, Backups, PITR &amp; Security</title>
+  <link rel="stylesheet" href="mysql-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 05 — MySQL &amp; MariaDB Hub</span>
+      <span class="topbar-badge">Lesson 08 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="7.%20scalingMysqlReadReplicasProxySqlVitessAndOnlineDdl.html">← Lesson 07</a>
+      <a href="../index.html">Hub</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-mysql-challenges.html">Next: Interactive Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Production Observability, Disaster Recovery &amp; Hardening</span>
+      <h1>Operations: <code>performance_schema</code>, Slow Log, Hot Backups + PITR &amp; Security</h1>
+      <p>
+        Writing great SQL gets you to launch; observability, tested Point-in-Time Recovery (PITR), and defense-in-depth
+        security keep your company alive at 3:00 AM. Master the <strong><code>sys</code> schema</strong>, slow query log
+        hygiene, logical (<code>mysqldump</code>/<code>mydumper</code>) vs physical hot backups (Percona <code>XtraBackup</code> /
+        <code>mariabackup</code>), <code>caching_sha2_password</code>, TLS, and least-privilege roles.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Observability: <code>performance_schema</code> &amp; the Human-Friendly <code>sys</code> Schema</h2>
+      <div class="analogy">
+        <strong>Observability Stack:</strong> <code>performance_schema</code> instruments SQL digests, lock waits, file I/O, and memory usage in picoseconds, while the built-in <code>sys</code> schema exposes pre-aggregated views that surface slow queries, unused indexes, and buffer pool bottlenecks directly.
+      </div>
+      <pre><code>-- 1. Top 10 queries by total latency (normalized SQL digests!)
+SELECT query, exec_count, total_latency, avg_latency, rows_examined_avg
+FROM sys.statement_analysis
+ORDER BY total_latency DESC
+LIMIT 10;
+
+-- 2. Find unused secondary indexes wasting RAM and write IOPS!
+SELECT object_schema, object_name, index_name
+FROM sys.schema_unused_indexes
+WHERE object_schema NOT IN ('mysql', 'performance_schema', 'sys');
+
+-- 3. Inspect live InnoDB row lock waits right now (who is blocking whom?)
+SELECT waiting_pid, waiting_query, blocking_pid, blocking_query, wait_age
+FROM sys.innodb_lock_waits;
+
+-- 4. Find redundant indexes (e.g., INDEX(a) when INDEX(a, b) already exists!)
+SELECT table_schema, table_name, redundant_index_name, dominant_index_name
+FROM sys.schema_redundant_indexes;</code></pre>
+      <h3>Slow Query Log Best Practices</h3>
+      <pre><code>[mysqld]
+slow_query_log                  = ON
+long_query_time                 = 0.25    # Log queries slower than 250 ms (default 10s is way too high!)
+log_queries_not_using_indexes   = ON      # Catch unindexed scans early
+log_throttle_queries_not_using_indexes = 20  # CRITICAL: cap to 20/min so slow log never fills disk!
+min_examined_row_limit          = 1000    # Ignore tiny 10-row lookup tables scanning without an index</code></pre>
+      <div class="warn-box">
+        <strong>Always Pair <code>log_queries_not_using_indexes</code> with Throttling</strong> Enabling
+        <code>log_queries_not_using_indexes = ON</code> without <code>log_throttle_queries_not_using_indexes</code> and
+        <code>min_examined_row_limit</code> can write gigabytes per hour of harmless 5-row lookup queries and fill your
+        root disk! Analyze logs cleanly with Percona's <code>pt-query-digest</code>.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Backups &amp; Point-in-Time Recovery (PITR): Logical vs Physical Hot Backups</h2>
+      <table>
+        <thead>
+          <tr><th>Method &amp; Tool</th><th>How It Works</th><th>Pros &amp; Best Use Case</th><th>Cons &amp; Limits</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong><code>mysqldump --single-transaction</code></strong></td>
+            <td>Logical SQL dump using one consistent InnoDB MVCC snapshot (no table lock for InnoDB!).</td>
+            <td>Portable across versions/engines; great for databases <strong>&lt; 20–50 GB</strong> and selective table exports.</td>
+            <td>Single-threaded; restoring 200 GB replays millions of <code>INSERT</code>s + rebuilds every secondary index (takes hours/days!).</td>
+          </tr>
+          <tr>
+            <td><strong><code>mydumper</code> / <code>myloader</code></strong><br>(or MySQL Shell <code>util.dumpInstance()</code>)</td>
+            <td>Multi-threaded parallel logical dump and parallel restore with chunking and compression.</td>
+            <td>5x–10x faster than <code>mysqldump</code>; ideal for cloud migrations (RDS/Aurora) and 50–300 GB logical exports.</td>
+            <td>Still rebuilds B+Tree indexes on restore; slower recovery than raw physical page copy.</td>
+          </tr>
+          <tr>
+            <td><strong>Percona <code>XtraBackup</code> / <code>mariabackup</code></strong></td>
+            <td><strong>Physical hot backup!</strong> Copies raw 16 KB InnoDB data files while continuously tailing the Redo Log, then applies redo during <code>--prepare</code>.</td>
+            <td><strong>Production gold standard for 100 GB – 10 TB+!</strong> Supports incremental backups and near-disk-speed restores with zero index rebuild!</td>
+            <td>Requires filesystem access to data directory (self-hosted/K8s); tied to exact MySQL/MariaDB major version.</td>
+          </tr>
+        </tbody>
+      </table>
+      <h3>How Point-in-Time Recovery (PITR) Saves You from <code>DROP TABLE</code></h3>
+      <p>
+        Suppose a buggy migration drops <code>invoices</code> at <strong>14:23:10 UTC</strong>. A nightly backup from 02:00 UTC
+        would lose 12 hours of orders — UNLESS you archive Binary Logs continuously!
+      </p>
+      <pre><code># Step 1: Restore latest full physical backup (02:00 UTC) and record its binlog/GTID coordinate
+xtrabackup --copy-back --target-dir=/backups/2026-04-06-full
+
+# Step 2: Replay archived binlogs up to 1 second BEFORE the accidental DROP TABLE!
+mysqlbinlog --stop-datetime="2026-04-06 14:23:09" \
+  /binlog-archive/mysql-bin.000104 /binlog-archive/mysql-bin.000105 \
+  | mysql -u root -p</code></pre>
+      <div class="danger-box">
+        <strong>An Untested Backup Is NOT a Backup:</strong> Automate weekly restore drills into an isolated staging
+        instance and verify row counts, checksums, and actual <strong>RTO (Recovery Time Objective)</strong>. Also watch
+        <code>binlog_expire_logs_seconds</code> so local binlogs do not fill disk before they are archived to S3/GCS!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Production Security Hardening (MySQL 8.4 &amp; MariaDB 11.4)</h2>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Modern Auth Plugins</h4>
+          <p>MySQL 8.4 enforces <code>caching_sha2_password</code> (fast SHA-256 + RSA/TLS handshake; <code>mysql_native_password</code> is disabled in 8.4 and removed in 9.0!). MariaDB uses <code>unix_socket</code> locally + <code>ed25519</code>/<code>parsec</code>.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Mandatory TLS in Transit</h4>
+          <p>Enforce <code>require_secure_transport = ON</code> globally and per-user <code>REQUIRE X509</code> or <code>REQUIRE SSL</code> so credentials and data never traverse plaintext networks.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Least-Privilege RBAC Roles</h4>
+          <p>Never run your web app as <code>root</code> or with <code>ALL PRIVILEGES</code>! Separate <code>app_rw</code> (DML only: SELECT/INSERT/UPDATE/DELETE) from <code>migrator_ddl</code> (ALTER/CREATE) and <code>readonly_bi</code>.</p>
+        </div>
+      </div>
+      <pre><code>-- Least-privilege Role-Based Access Control (MySQL 8.4 &amp; MariaDB 11.4)
+CREATE ROLE 'role_app_rw', 'role_readonly';
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON app_db.* TO 'role_app_rw';
+GRANT SELECT ON app_db.* TO 'role_readonly';
+
+CREATE USER 'checkout_svc'@'10.24.%'
+  IDENTIFIED WITH caching_sha2_password BY 'RotatedVaultSecret#99!'
+  REQUIRE SSL;
+
+GRANT 'role_app_rw' TO 'checkout_svc'@'10.24.%';
+SET DEFAULT ROLE 'role_app_rw' TO 'checkout_svc'@'10.24.%';
+
+-- Prevent local file exfiltration and disable dangerous remote root logins
+-- my.cnf: local_infile = OFF, require_secure_transport = ON, bind_address = 10.24.0.15</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: MySQL Production Ops, Backup &amp; Security Readiness Checker</h3>
+        <span class="lab-tag">Production Audit Score</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Select your database size and check off every operational safeguard currently active in your environment:
+      </p>
+      <div class="controls">
+        <label>Database Footprint
+          <select id="opsSize">
+            <option value="small">Under 25 GB</option>
+            <option value="medium" selected>25 GB – 250 GB</option>
+            <option value="large">Over 250 GB (Multi-TB OLTP)</option>
+          </select>
+        </label>
+      </div>
+      <div class="grid-2" style="margin-bottom:14px;">
+        <label style="display:flex;gap:8px;align-items:center;font-size:0.92rem;cursor:pointer;">
+          <input type="checkbox" class="ops-chk" value="backup_pitr" checked /> Hot backup + continuous Binlog PITR archival
+        </label>
+        <label style="display:flex;gap:8px;align-items:center;font-size:0.92rem;cursor:pointer;">
+          <input type="checkbox" class="ops-chk" value="restore_drill" /> Automated monthly restore &amp; RTO verification drill
+        </label>
+        <label style="display:flex;gap:8px;align-items:center;font-size:0.92rem;cursor:pointer;">
+          <input type="checkbox" class="ops-chk" value="slow_log" checked /> Slow query log (long_query_time &lt;= 0.5s) + throttle
+        </label>
+        <label style="display:flex;gap:8px;align-items:center;font-size:0.92rem;cursor:pointer;">
+          <input type="checkbox" class="ops-chk" value="tls_auth" checked /> TLS enforced (require_secure_transport=ON) + caching_sha2_password
+        </label>
+        <label style="display:flex;gap:8px;align-items:center;font-size:0.92rem;cursor:pointer;">
+          <input type="checkbox" class="ops-chk" value="rbac" /> App user separated from DDL/root via least-privilege Roles
+        </label>
+        <label style="display:flex;gap:8px;align-items:center;font-size:0.92rem;cursor:pointer;">
+          <input type="checkbox" class="ops-chk" value="perf_sys" checked /> performance_schema &amp; sys dashboards monitored (lock waits / unused indexes)
+        </label>
+      </div>
+      <button class="btn" id="runOpsAudit" type="button">Evaluate Production Readiness</button>
+      <div class="output-box" id="opsOut" style="margin-top:14px;"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20scalingMysqlReadReplicasProxySqlVitessAndOnlineDdl.html">← Lesson 07: Scaling, ProxySQL &amp; Online DDL</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-mysql-challenges.html">Open Practice Arcade →</a>
+    </footer>
+  </main>
+
+  <script>
+    function evaluateOps() {
+      var sz = document.getElementById("opsSize").value;
+      var checks = Array.prototype.slice.call(document.querySelectorAll(".ops-chk"));
+      var passed = [];
+      var missing = [];
+      checks.forEach(function (c) {
+        if (c.checked) passed.push(c.value);
+        else missing.push(c.value);
+      });
+
+      var backupRec = sz === "small"
+        ? "mysqldump --single-transaction --source-data=2 (or MySQL Shell util.dumpInstance) + Binlog PITR"
+        : (sz === "medium"
+            ? "mydumper/myloader OR Percona XtraBackup / mariabackup + continuous S3 binlog archive"
+            : "Percona XtraBackup / mariabackup (full + daily incremental) or NVMe snapshots + continuous S3 binlog PITR");
+
+      var labels = {
+        backup_pitr: "Configure hot backups + continuous binlog shipping for PITR.",
+        restore_drill: "Schedule automated staging restore drills to prove backups actually restore within RTO.",
+        slow_log: "Lower long_query_time to 0.25s and throttle log_queries_not_using_indexes.",
+        tls_auth: "Enable require_secure_transport=ON and migrate users off mysql_native_password.",
+        rbac: "Split app_rw (DML only) from migrator_ddl so SQLi cannot DROP TABLE.",
+        perf_sys: "Monitor sys.statement_analysis, sys.innodb_lock_waits, and sys.schema_unused_indexes."
+      };
+
+      var score = Math.round((passed.length / checks.length) * 100);
+      var grade = score === 100 ? "PRODUCTION READY (A+)" : (score >= 67 ? "NEEDS HARDENING (B)" : "HIGH INCIDENT RISK (C/F)");
+      var gapText = missing.length === 0
+        ? "Zero gaps! All 6 operational guardrails are active."
+        : missing.map(function (k, i) { return (i + 1) + ". " + labels[k]; }).join("\n");
+
+      document.getElementById("opsOut").textContent =
+        "READINESS SCORE      : " + score + "% — " + grade + "\n" +
+        "RECOMMENDED BACKUP   : " + backupRec + "\n\n" +
+        "ACTION ITEMS:\n" + gapText;
+    }
+    document.getElementById("runOpsAudit").addEventListener("click", evaluateOps);
+    evaluateOps();
+  </script>
+</body>
+</html>

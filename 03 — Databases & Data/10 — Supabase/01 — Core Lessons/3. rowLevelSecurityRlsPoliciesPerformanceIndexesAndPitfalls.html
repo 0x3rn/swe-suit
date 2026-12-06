@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — Row Level Security (RLS): Policies, Performance Indexes &amp; Pitfalls</title>
+  <link rel="stylesheet" href="supabase-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 10 — Supabase Hub</span>
+      <span class="topbar-badge">Lesson 03 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="2.%20postgrestSdkFilteringJoinsRpcsAndGeneratedTypescriptTypes.html">← Lesson 02</a>
+      <a href="../index.html">Hub</a>
+      <a href="4.%20supabaseAuthProfilesTriggerSsrCookiesAndCustomJwtClaims.html">Next: Supabase Auth &amp; SSR →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-supabase-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 03 · PostgreSQL Authorization &amp; 100x Query Performance</span>
+      <h1>Row Level Security (RLS): Policies, Performance Indexes &amp; Pitfalls</h1>
+      <p>
+        Row Level Security is the beating heart of Supabase security — and the #1 source of both silent data leaks
+        and mysterious slow queries when written carelessly. Master <code>USING</code> vs <code>WITH CHECK</code>,
+        the <strong><code>(select auth.uid())</code> initPlan trick</strong> for 100x faster RLS, indexing policy columns,
+        <code>SECURITY DEFINER</code> helpers to crush infinite recursion, multi-tenant org policies, and deterministic SQL testing.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Automatic <code>WHERE</code> Clauses Enforced by Postgres</h2>
+      <div class="analogy">
+        <strong>The Invisible Security Guard Inside Every Query:</strong>
+        When you run <code>ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY;</code>, PostgreSQL switches the table to
+        <strong>default-deny</strong> for non-owner roles (<code>anon</code> and <code>authenticated</code>). With zero policies,
+        every query returns 0 rows and every write fails. Each <code>CREATE POLICY</code> attaches an un-bypassable predicate
+        that Postgres injects straight into the query planner — even if the frontend forgets a <code>.eq("user_id", ...)</code> filter!
+      </div>
+
+      <h3><code>USING</code> vs <code>WITH CHECK</code> Matrix</h3>
+      <table>
+        <thead>
+          <tr><th>SQL Command</th><th><code>USING (expr)</code></th><th><code>WITH CHECK (expr)</code></th><th>Production Rule</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>SELECT</code></td>
+            <td>Filters which existing rows are visible.</td>
+            <td>Not applicable.</td>
+            <td>Always specify <code>TO authenticated</code> (or <code>TO anon</code>) so Postgres skips the policy for irrelevant roles.</td>
+          </tr>
+          <tr>
+            <td><code>INSERT</code></td>
+            <td>Not applicable.</td>
+            <td>Validates the <strong>new row</strong> being inserted.</td>
+            <td>If returning inserted rows (<code>.insert(...).select()</code>), the user ALSO needs a matching <code>SELECT</code> policy!</td>
+          </tr>
+          <tr>
+            <td><code>UPDATE</code></td>
+            <td>Checks which existing rows the user is allowed to target.</td>
+            <td>Validates the <strong>post-update row state</strong> (prevents changing <code>user_id</code> to someone else!).</td>
+            <td>If you omit <code>WITH CHECK</code>, Postgres reuses <code>USING</code> — still prefer writing both explicitly for clarity.</td>
+          </tr>
+          <tr>
+            <td><code>DELETE</code></td>
+            <td>Checks which existing rows the user is allowed to delete.</td>
+            <td>Not applicable.</td>
+            <td>Combine with soft-delete triggers or strict ownership checks.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="warn-box">
+        <strong>PERMISSIVE (OR) vs RESTRICTIVE (AND) Policies:</strong>
+        By default, policies are <code>PERMISSIVE</code> — meaning multiple <code>SELECT</code> policies on the same table are combined with <strong>OR</strong> (if ANY policy passes, the row is visible). Use <code>AS RESTRICTIVE</code> when a condition MUST always hold in addition to permissive policies (for example, requiring MFA <code>(select auth.jwt() -&gt;&gt; 'aal') = 'aal2'</code> on sensitive tables).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. High-Performance RLS: The <code>(select auth.uid())</code> initPlan &amp; Indexes</h2>
+      <p>
+        Writing <code>USING (auth.uid() = user_id)</code> looks clean, but on a 1,000,000-row table it can be
+        <strong>10x to 100x slower</strong> than wrapping the function in a scalar subselect:
+        <code>USING ((select auth.uid()) = user_id)</code>!
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Slow: Per-Row Function Call</h4>
+          <p><code>auth.uid() = user_id</code> can prevent Postgres from caching the JWT lookup across rows, evaluating <code>auth.uid()</code> repeatedly during scans.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Fast: Cached Scalar <code>initPlan</code></h4>
+          <p><code>(select auth.uid()) = user_id</code> forces Postgres's optimizer to compute <code>auth.uid()</code> <strong>ONCE per query</strong> as an <code>InitPlan</code>, then use a B-Tree Index Scan on <code>user_id</code>!</p>
+        </div>
+      </div>
+
+      <pre><code>-- 1. Enable RLS immediately after creating any public table
+ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY;
+
+-- 2. ALWAYS index columns referenced in RLS policies!
+CREATE INDEX idx_documents_user_id ON public.documents (user_id);
+
+-- 3. Explicit TO authenticated + (select auth.uid()) initPlan!
+CREATE POLICY "documents_select_own"
+  ON public.documents
+  FOR SELECT
+  TO authenticated
+  USING ((select auth.uid()) = user_id);
+
+CREATE POLICY "documents_insert_own"
+  ON public.documents
+  FOR INSERT
+  TO authenticated
+  WITH CHECK ((select auth.uid()) = user_id);
+
+CREATE POLICY "documents_update_own"
+  ON public.documents
+  FOR UPDATE
+  TO authenticated
+  USING ((select auth.uid()) = user_id)
+  WITH CHECK ((select auth.uid()) = user_id);
+
+CREATE POLICY "documents_delete_own"
+  ON public.documents
+  FOR DELETE
+  TO authenticated
+  USING ((select auth.uid()) = user_id);</code></pre>
+
+      <div class="success-box">
+        <strong>Always Pair RLS With Client Filters Too:</strong>
+        Even though RLS guarantees security, explicitly include <code>.eq("user_id", userId)</code> or <code>.eq("org_id", orgId)</code> in application queries so Postgres always receives crisp partition/index bounds and your intent is obvious to readers.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Multi-Tenant Org Policies &amp; Avoiding Infinite Policy Recursion</h2>
+      <p>
+        The #1 intermediate RLS bug happens on membership tables (like <code>org_members</code>): if a <code>SELECT</code>
+        policy on <code>org_members</code> runs <code>EXISTS (SELECT 1 FROM public.org_members ...)</code>, Postgres triggers
+        the exact same RLS policy inside itself and crashes with:
+        <code>ERROR: infinite recursion detected in policy for relation "org_members"</code>!
+      </p>
+
+      <h3>The Production Fix: A <code>SECURITY DEFINER</code> Helper in a Private Schema</h3>
+      <pre><code>CREATE SCHEMA IF NOT EXISTS private;
+
+-- Index the membership lookup columns!
+CREATE INDEX idx_org_members_user_org ON public.org_members (user_id, org_id);
+
+-- SECURITY DEFINER runs as function owner (bypassing RLS recursion safely)
+-- CRITICAL: Always pin SET search_path = '' and place in private schema (not exposed via PostgREST)!
+CREATE OR REPLACE FUNCTION private.user_org_ids()
+RETURNS SETOF uuid
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT org_id
+  FROM public.org_members
+  WHERE user_id = (select auth.uid());
+$$;
+
+-- Now policies on org_members AND org-scoped tables are clean, fast, and recursion-free!
+ALTER TABLE public.org_members ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "org_members_read_same_org"
+  ON public.org_members
+  FOR SELECT
+  TO authenticated
+  USING (org_id IN (SELECT private.user_org_ids()));
+
+ALTER TABLE public.projects ENABLE ROW LEVEL SECURITY;
+CREATE INDEX idx_projects_org_id ON public.projects (org_id);
+
+CREATE POLICY "projects_tenant_read"
+  ON public.projects
+  FOR SELECT
+  TO authenticated
+  USING (org_id IN (SELECT private.user_org_ids()));</code></pre>
+
+      <div class="danger-box">
+        <strong>Two Security Traps to Never Miss:</strong>
+        1) <strong>Views bypass caller RLS by default in older Postgres!</strong> Always declare views with <code>WITH (security_invoker = true)</code> in Postgres 15+ so underlying table RLS is enforced for the querying user.<br />
+        2) <strong>Never trust <code>user_metadata</code> in RLS!</strong> Users can modify their own <code>raw_user_meta_data</code> via <code>supabase.auth.updateUser()</code>. For admin/role checks in RLS, ONLY read <code>app_metadata</code> or Custom Access Token Hook claims, or look up a server-managed table!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Testing RLS Deterministically in SQL (<code>SET LOCAL role</code> + JWT Claims)</h2>
+      <p>
+        Never test RLS only by clicking around in a browser — and remember that the Supabase SQL Editor runs as the
+        <code>postgres</code> role (which bypasses RLS!). Test every policy inside a rolled-back transaction in psql or pgTAP:
+      </p>
+      <pre><code>BEGIN;
+
+-- Impersonate an authenticated user with exact JWT claims
+SET LOCAL role authenticated;
+SELECT set_config(
+  'request.jwt.claims',
+  '{"sub":"11111111-1111-1111-1111-111111111111","role":"authenticated","org_role":"member"}',
+  true
+);
+
+-- Verify Alice sees ONLY her own rows and CANNOT update Bob's row
+SELECT id, title FROM public.documents;
+EXPLAIN ANALYZE SELECT id, title FROM public.documents;
+
+-- Verify anonymous role sees zero rows
+RESET role;
+SET LOCAL role anon;
+SELECT set_config('request.jwt.claims', '{}', true);
+SELECT count(*) FROM public.documents; -- Must be 0!
+
+ROLLBACK;</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: RLS Policy Simulator &amp; Performance Auditor</h3>
+        <span class="lab-tag">RLS Auditor</span>
+      </div>
+      <p>Select a policy pattern and simulated caller to evaluate row visibility, mutation security, recursion hazards, and Postgres <code>EXPLAIN</code> performance.</p>
+      <div class="controls">
+        <label>Policy Pattern to Audit
+          <select id="rlsPattern">
+            <option value="naive_uid">Naive: USING (auth.uid() = user_id) [no role, no index]</option>
+            <option value="initplan" selected>Optimized: TO authenticated USING ((select auth.uid()) = user_id) + Index</option>
+            <option value="recursive">Self-Join on org_members inside org_members RLS policy</option>
+            <option value="user_meta">Admin check using auth.jwt() -&gt; 'user_metadata' -&gt;&gt; 'role'</option>
+            <option value="sec_definer">Multi-tenant private.user_org_ids() SECURITY DEFINER + Index</option>
+          </select>
+        </label>
+        <label>Simulated Caller
+          <select id="rlsCaller">
+            <option value="alice" selected>Alice (authenticated, uuid: 1111..., Org A)</option>
+            <option value="bob">Bob (authenticated, uuid: 2222..., Org B)</option>
+            <option value="anon">Anonymous Visitor (role: anon, no JWT)</option>
+          </select>
+        </label>
+        <label>Simulated Action
+          <select id="rlsAction">
+            <option value="select" selected>SELECT * FROM documents</option>
+            <option value="update_other">UPDATE documents SET title='hacked' WHERE owner='bob'</option>
+          </select>
+        </label>
+        <button class="btn" id="runRlsAudit" type="button">Run RLS Audit &amp; Simulation</button>
+      </div>
+      <div class="output-box" id="rlsOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="2.%20postgrestSdkFilteringJoinsRpcsAndGeneratedTypescriptTypes.html">← Lesson 02: PostgREST SDK &amp; Types</a>
+      <a href="4.%20supabaseAuthProfilesTriggerSsrCookiesAndCustomJwtClaims.html">Lesson 04: Supabase Auth, SSR Cookies &amp; Custom Claims →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runRlsAudit() {
+      var pat = document.getElementById("rlsPattern").value;
+      var caller = document.getElementById("rlsCaller").value;
+      var action = document.getElementById("rlsAction").value;
+
+      var report = {
+        naive_uid: {
+          grade: "WARN — Works functionally, but fails Performance & Role Hygiene checks",
+          perf: "Seq Scan evaluating auth.uid() per row (~180 ms on 500k rows; missing B-Tree index on user_id).",
+          risk: "Policy omitted TO authenticated (evaluated needlessly for anon) and omitted (select auth.uid()) initPlan wrapper.",
+          fix: "CREATE INDEX idx_docs_user_id ON public.documents(user_id);\nCREATE POLICY ... FOR SELECT TO authenticated USING ((select auth.uid()) = user_id);"
+        },
+        initplan: {
+          grade: "PASS — Production Gold Standard (A+)",
+          perf: "InitPlan evaluates auth.uid() ONCE -> Index Scan on idx_docs_user_id (~0.8 ms on 500k rows — >100x faster!).",
+          risk: "Zero privilege leaks. Role-scoped to authenticated; WITH CHECK prevents owner spoofing.",
+          fix: "Already optimal! Keep paired with .eq('user_id', userId) in app queries and test with SET LOCAL role."
+        },
+        recursive: {
+          grade: "FAIL — Runtime Crash (PostgreSQL Error 42P17)",
+          perf: "ERROR: infinite recursion detected in policy for relation \"org_members\"!",
+          risk: "Every query against org_members fails immediately in production.",
+          fix: "Extract membership lookup into private.user_org_ids() with SECURITY DEFINER SET search_path = '' and index (user_id, org_id)."
+        },
+        user_meta: {
+          grade: "CRITICAL SECURITY FAILURE — Privilege Escalation Vulnerability!",
+          perf: "N/A — Security broken regardless of speed.",
+          risk: "ANY logged-in user can run supabase.auth.updateUser({ data: { role: 'admin' } }) from DevTools and become admin!",
+          fix: "NEVER read user_metadata in RLS! Read app_metadata or Custom Access Token Hook JWT claims (or a server-managed roles table)."
+        },
+        sec_definer: {
+          grade: "PASS — Enterprise Multi-Tenant Gold Standard (A+)",
+          perf: "STABLE helper + composite index (user_id, org_id) + index on projects(org_id) yields fast Bitmap/Index Scan.",
+          risk: "No recursion; helper lives in private schema (not exposed to PostgREST) with SET search_path = ''.",
+          fix: "Verify org_id has a B-Tree index on every tenant-scoped table and add pgTAP cross-tenant isolation tests."
+        }
+      }[pat];
+
+      var simResult = "";
+      if (pat === "recursive") {
+        simResult = "PostgreSQL aborted query: ERROR 42P17 infinite recursion detected in policy.";
+      } else if (pat === "user_meta") {
+        simResult = (caller === "anon")
+          ? "0 rows returned (anon has no JWT)."
+          : "DANGER: " + caller.toUpperCase() + " self-mutated user_metadata.role='admin' and accessed/modified ALL rows!";
+      } else if (caller === "anon") {
+        simResult = "0 rows visible / 0 rows affected (RLS default-deny for anon; TO authenticated skipped).";
+      } else if (action === "select") {
+        simResult = (caller === "alice")
+          ? "Returned ONLY Alice's / Org A rows: [doc_101, doc_102]. Bob's / Org B rows invisibly filtered out."
+          : "Returned ONLY Bob's / Org B rows: [doc_201]. Alice's / Org A rows invisibly filtered out.";
+      } else {
+        simResult = (caller === "alice")
+          ? "BLOCKED (0 rows updated): Alice failed USING predicate on Bob's row — cross-tenant write prevented!"
+          : "ALLOWED on Bob's own row ONLY if WITH CHECK confirms owner remains Bob (cannot reassign owner to Alice).";
+      }
+
+      document.getElementById("rlsOut").textContent =
+        "Audit Grade      : " + report.grade + "\n" +
+        "Simulated Result : " + simResult + "\n" +
+        "Planner / Perf   : " + report.perf + "\n" +
+        "Security Note    : " + report.risk + "\n\n" +
+        "Recommended Action / SQL:\n" + report.fix;
+    }
+
+    document.getElementById("runRlsAudit").addEventListener("click", runRlsAudit);
+    document.getElementById("rlsPattern").addEventListener("change", runRlsAudit);
+    document.getElementById("rlsCaller").addEventListener("change", runRlsAudit);
+    document.getElementById("rlsAction").addEventListener("change", runRlsAudit);
+    runRlsAudit();
+  </script>
+</body>
+</html>

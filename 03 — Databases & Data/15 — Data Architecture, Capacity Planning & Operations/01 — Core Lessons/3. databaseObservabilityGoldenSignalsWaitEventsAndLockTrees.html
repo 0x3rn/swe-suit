@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — Database Observability, Golden Signals, Wait Events &amp; Lock Trees</title>
+  <link rel="stylesheet" href="data-ops-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 15 — Data Architecture &amp; Ops Hub</span>
+      <span class="topbar-badge">Lesson 03 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="2.%20connectionManagementPoolingQueueingTheoryAndConnectionStorms.html">← Lesson 02</a>
+      <a href="4.%20highAvailabilityFailoverMultiRegionPatroniAndSplitBrain.html">Next: High Availability →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-data-ops-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 03 · Production Telemetry &amp; Root-Cause Forensics</span>
+      <h1>Database Observability: Golden Signals, <code>pg_stat_statements</code>, Wait Events &amp; Lock Trees</h1>
+      <p>
+        Looking only at CPU percentage during an outage is like staring at a car speedometer while the engine is on fire.
+        Learn how principal DBREs read the <strong>Four Golden Signals</strong>, hunt total-time hogs in
+        <code>pg_stat_statements</code>, decode <strong>PostgreSQL wait events</strong>, trace recursive
+        <code>pg_blocking_pids()</code> lock trees, and avoid the <strong>99.9% cache hit trap</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Golden Signals and Database Wait-Event Analysis</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        A dashboard showing "CPU = 92%" only tells you the patient has a high fever. To treat the actual illness,
+        you need three diagnostics immediately: (1) <strong>Golden Signals</strong> (vital signs: Latency p50/p95/p99, Traffic QPS/TPS, Errors, Saturation),
+        (2) <strong>Wait Events</strong> (what is every active session actually <em>waiting on</em> right now — CPU, disk I/O, a row lock, or an internal LWLock?),
+        and (3) <strong>Lock Trees</strong> (which single root PID is holding the lock that stalled 200 other queries behind it!).
+      </div>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Latency (p50 / p95 / p99)</h4>
+          <p>Never alert on average latency! If 99% of queries take 2 ms and 1% time out at 10,000 ms, the average looks calm (~102 ms) while checkout is broken for 1 in 100 customers. Always track <strong>p95 and p99</strong>.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Traffic (QPS / TPS / Tuples)</h4>
+          <p>Measure Queries/sec, Commits + Rollbacks/sec, and <code>tup_fetched</code> vs. <code>tup_returned</code>. A sudden spike in rollbacks signals serialization failures, constraint violations, or deadlocks.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Errors (SQLSTATE Codes)</h4>
+          <p>Alert on <code>40P01</code> (deadlock), <code>40001</code> (serialization failure), <code>53300</code> (too many connections), <code>57014</code> (query canceled / statement timeout), and <code>55P03</code> (lock not available).</p>
+        </div>
+        <div class="mini-card">
+          <h4>Saturation (CPU, IOPS, Disk, Conns, XID)</h4>
+          <p>Track how close each finite resource is to its cliff: CPU load avg vs cores, EBS/NVMe IOPS queue depth, free disk %, active connections vs pool cap, and Transaction ID (XID) age.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. <code>pg_stat_statements</code>: Why Total Time Beats Max Time</h2>
+      <p>
+        Junior engineers hunt the slowest single query in the slow-query log (e.g., a 2-second admin report run twice an hour = <strong>4 seconds/hour</strong> of DB time).
+        Senior DBREs sort <code>pg_stat_statements</code> by <strong><code>total_exec_time</code></strong> (cumulative database time consumed):
+        a "fast" 5 ms query executing <strong>8,000 times per second</strong> burns <strong>40 full CPU cores continuously</strong>!
+      </p>
+      <pre><code>-- The #1 Production Triage Query: Top 10 Database Time Consumers
+SELECT
+  queryid,
+  calls,
+  round(total_exec_time::numeric, 1)                 AS total_ms,
+  round(mean_exec_time::numeric, 2)                  AS mean_ms,
+  round((100.0 * total_exec_time /
+    NULLIF(sum(total_exec_time) OVER (), 0))::numeric, 1) AS pct_total_time,
+  rows,
+  shared_blks_hit,
+  shared_blks_read,
+  left(regexp_replace(query, '\s+', ' ', 'g'), 100)  AS sample_query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 10;</code></pre>
+
+      <div class="danger-box">
+        <strong>The 99.9% Buffer Cache Hit Ratio Pitfall:</strong>
+        A buffer cache hit ratio of <strong>99.9%</strong> does <em>not</em> mean your database is healthy!
+        If a missing index forces PostgreSQL to scan a hot 400 MB table cached entirely in RAM 500 times per second,
+        your cache hit ratio is a glowing <strong>100.0%</strong> while your CPU melts at <strong>100% utilization</strong> reading millions of
+        <code>shared_blks_hit</code> pages per second! Always check <strong><code>shared_blks_hit</code> per call</strong>, not just the ratio.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Decoding PostgreSQL Wait Events (Active Session History)</h2>
+      <p>
+        Sampling <code>pg_stat_activity</code> every 1 second (or using AWS Performance Insights / pganalyze / <code>pg_wait_sampling</code>)
+        reveals the exact bottleneck instantly:
+      </p>
+      <table>
+        <thead>
+          <tr><th>Wait Event</th><th>What Is Happening Under the Hood</th><th>Immediate Remediation</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong><code>CPU</code> (wait_event IS NULL, state = active)</strong></td>
+            <td>Backends actively burning CPU on sequential scans, hash joins, regexes, JSONB parsing, or missing indexes.</td>
+            <td>Check top <code>total_exec_time</code> queries, inspect <code>EXPLAIN (ANALYZE, BUFFERS)</code>, add targeted index.</td>
+          </tr>
+          <tr>
+            <td><strong><code>IO:DataFileRead</code></strong></td>
+            <td>Pages missed both <code>shared_buffers</code> and OS page cache; reading physical SSD blocks.</td>
+            <td>RAM working-set cliff or giant seq scan; add index, scale RAM, or check EBS IOPS throttling.</td>
+          </tr>
+          <tr>
+            <td><strong><code>IO:WALWrite</code> / <code>IO:WALSync</code></strong></td>
+            <td>Commits stalled waiting for WAL disk flush (<code>fsync</code>).</td>
+            <td>Check storage throughput, enable <code>wal_compression</code>, batch single-row commits, increase IOPS.</td>
+          </tr>
+          <tr>
+            <td><strong><code>Lock:tuple</code> / <code>Lock:transactionid</code></strong></td>
+            <td>Multiple transactions competing to update the exact same hot row (e.g., global counter or merchant balance).</td>
+            <td>Keep transactions short, shard hot counters, or use <code>SELECT ... FOR UPDATE SKIP LOCKED</code> for queues.</td>
+          </tr>
+          <tr>
+            <td><strong><code>Lock:relation</code></strong></td>
+            <td>A DDL statement (<code>ALTER TABLE</code>) requested <code>ACCESS EXCLUSIVE</code> and blocked all reads/writes behind it.</td>
+            <td>Find root blocker via <code>pg_blocking_pids()</code>, set <code>lock_timeout</code>, terminate stalled DDL/idle txn.</td>
+          </tr>
+          <tr>
+            <td><strong><code>LWLock:BufferMapping</code> / <code>LWLock:BufferContent</code></strong></td>
+            <td>Extreme concurrent contention on shared-buffer hash table or one ultra-hot page (e.g., tiny lookup table or B-tree root).</td>
+            <td>Reduce active connection count via PgBouncer; cache hot immutable lookup rows in Redis/app memory.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>4. Recursive <code>pg_blocking_pids()</code> Lock Tree Query</h2>
+      <p>
+        When 180 queries hang simultaneously, killing a blocked victim does nothing — you must find the <strong>single root blocker</strong>
+        at the top of the tree (often an <code>idle in transaction</code> session left open by a crashing app worker!).
+      </p>
+      <pre><code>-- Recursive Lock Tree: Find the EXACT Root Blocker(s) in Seconds
+WITH RECURSIVE activity AS (
+  SELECT pid, usename, state, wait_event_type, wait_event,
+         now() - xact_start AS xact_age,
+         pg_blocking_pids(pid) AS blocked_by,
+         left(query, 90) AS query
+  FROM pg_stat_activity
+  WHERE pid != pg_backend_pid()
+),
+lock_tree AS (
+  -- Anchor: root blockers (blocking someone, but NOT blocked themselves)
+  SELECT pid, pid AS root_pid, 0 AS depth, ARRAY[pid] AS path,
+         state, xact_age, wait_event, query
+  FROM activity a
+  WHERE cardinality(blocked_by) = 0
+    AND EXISTS (SELECT 1 FROM activity b WHERE a.pid = ANY(b.blocked_by))
+  UNION ALL
+  -- Recursive step: sessions directly waiting on the previous level
+  SELECT child.pid, parent.root_pid, parent.depth + 1, parent.path || child.pid,
+         child.state, child.xact_age, child.wait_event, child.query
+  FROM activity child
+  JOIN lock_tree parent ON parent.pid = ANY(child.blocked_by)
+  WHERE NOT (child.pid = ANY(parent.path))
+)
+SELECT repeat('  ', depth) || pid AS lock_hierarchy,
+       root_pid, depth, state, xact_age, wait_event, query
+FROM lock_tree
+ORDER BY root_pid, path;</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Top-Query &amp; Wait-Event Triage Simulator</h3>
+        <span class="lab-tag">Telemetry Triage</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Choose a live production telemetry snapshot below. Analyze the Golden Signals, <code>pg_stat_statements</code> metrics, and wait-event distribution, then pick the root-cause diagnosis to verify your triage instincts.
+      </p>
+      <div class="controls">
+        <label>Production Telemetry Scenario
+          <select id="obsScenario">
+            <option value="freq">Scenario A: High CPU (96%), 99.9% Cache Hit, 5ms vs 2,400ms Queries</option>
+            <option value="io">Scenario B: p99 Latency 420ms, 74% Wait = IO:DataFileRead</option>
+            <option value="lock">Scenario C: Traffic Dropped 90%, 140 Sessions Waiting on Lock:relation</option>
+            <option value="lwlock">Scenario D: 1,400 Active Conns, 62% Wait = LWLock:BufferMapping</option>
+          </select>
+        </label>
+        <label>Your Primary Triage Action
+          <select id="obsGuess">
+            <option value="opt_freq">Optimize the 5ms query called 12,000x/sec (highest total_exec_time)</option>
+            <option value="opt_slow">Optimize the 2,400ms analytics query run 3x/hour</option>
+            <option value="opt_io">Scale RAM / add covering index to pull hot working set back into memory</option>
+            <option value="opt_lock">Inspect pg_blocking_pids(), terminate stalled ALTER/idle-in-txn root blocker</option>
+            <option value="opt_lwlock">Put PgBouncer in transaction mode to cut 1,400 backends down to ~40</option>
+          </select>
+        </label>
+        <button class="btn" id="obsEvalBtn" type="button">Run Triage Evaluation</button>
+      </div>
+      <div class="output-box" id="obsOutput">Select a scenario and click "Run Triage Evaluation".</div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="2.%20connectionManagementPoolingQueueingTheoryAndConnectionStorms.html">← Lesson 02: Connection Pooling</a>
+      <a href="4.%20highAvailabilityFailoverMultiRegionPatroniAndSplitBrain.html">Lesson 04: High Availability &amp; Patroni →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const scenarios = {
+        freq: {
+          telemetry: [
+            "GOLDEN SIGNALS: CPU = 96% | Cache Hit = 99.94% | p95 = 38ms (normally 3ms) | IOPS = 120 (low)",
+            "WAIT EVENTS:    88% On-CPU | 10% Client:ClientRead | 2% IO:WALWrite",
+            "TOP pg_stat_statements:",
+            "  Query #1: mean = 5.1ms  | calls = 12,000/s | total = 61,200 ms/s (89% DB time!) | shared_blks_hit/call = 4,800",
+            "  Query #2: mean = 2400ms | calls = 0.001/s  | total =    2.4 ms/s (0.01% DB time)"
+          ],
+          correct: "opt_freq",
+          explanation: "EXACT HIT! Even though cache hit ratio is 99.94%, Query #1 is scanning 4,800 cached pages per call at 12,000 QPS — consuming 89% of total CPU! Adding a composite index or eliminating the N+1 loop immediately drops CPU from 96% to <15%. Fixing Query #2 would save 0.01%."
+        },
+        io: {
+          telemetry: [
+            "GOLDEN SIGNALS: CPU = 32% | Cache Hit = 78.2% (was 99.4% last week) | p99 = 420ms | Read IOPS = 3,000/3,000 (CAPPED!)",
+            "WAIT EVENTS:    74% IO:DataFileRead | 14% On-CPU | 12% IO:DataFileExtend",
+            "NOTES:          Hot orders index grew to 58 GB on a 64 GB RAM box (~48 GB usable cache)."
+          ],
+          correct: "opt_io",
+          explanation: "EXACT HIT! Classic RAM Working-Set Cliff + EBS gp3 3,000 IOPS saturation. CPU is idle because backends are stalled waiting on SSD blocks (IO:DataFileRead). Immediate relief: raise provisioned IOPS + scale RAM (or drop unused indexes / partition old orders)."
+        },
+        lock: {
+          telemetry: [
+            "GOLDEN SIGNALS: CPU = 4% | Active Queries = 142 (normally 12) | App 504 Timeouts Spiking",
+            "WAIT EVENTS:    91% Lock:relation | 8% Lock:transactionid | 1% Idle",
+            "LOCK TREE ROOT: PID 4812 (state: idle in transaction, age: 18m) -> blocks PID 5109 (ALTER TABLE users ADD COLUMN...) -> blocks 140 SELECT/UPDATE queries!"
+          ],
+          correct: "opt_lock",
+          explanation: "EXACT HIT! Classic Lock Queue Avalanche: PID 4812 left a transaction idle holding AccessShareLock; PID 5109 queued behind it requesting AccessExclusiveLock; all 140 new queries queued behind the ALTER TABLE! Cancel PID 5109 (or terminate PID 4812) and enforce lock_timeout + idle_in_transaction_session_timeout."
+        },
+        lwlock: {
+          telemetry: [
+            "GOLDEN SIGNALS: CPU = 98% (65% kernel sys time!) | Active Backends = 1,400 on 16-vCPU primary",
+            "WAIT EVENTS:    62% LWLock:BufferMapping | 21% LWLock:ProcArrayLock | 17% On-CPU",
+            "NOTES:          Microservices scaled from 20 to 140 pods; no PgBouncer in front of Postgres."
+          ],
+          correct: "opt_lwlock",
+          explanation: "EXACT HIT! 1,400 direct backends on 16 vCPUs are thrashing internal PostgreSQL shared-memory locks (BufferMapping & ProcArrayLock) and OS context switches. Deploying PgBouncer in transaction mode (~40–60 server backends) restores throughput 5x–10x immediately."
+        }
+      };
+
+      function evaluate() {
+        const key = document.getElementById("obsScenario").value;
+        const guess = document.getElementById("obsGuess").value;
+        const sc = scenarios[key];
+        const isCorrect = guess === sc.correct;
+        const statusLine = isCorrect
+          ? "VERDICT: [PASS] — " + sc.explanation
+          : "VERDICT: [MISMATCH] — Re-read the wait events and total_exec_time carefully.\nGUIDANCE: " + sc.explanation;
+
+        document.getElementById("obsOutput").textContent =
+          sc.telemetry.join("\n") + "\n\n" + statusLine;
+      }
+
+      document.getElementById("obsEvalBtn").addEventListener("click", evaluate);
+      document.getElementById("obsScenario").addEventListener("change", evaluate);
+      evaluate();
+    })();
+  </script>
+</body>
+</html>

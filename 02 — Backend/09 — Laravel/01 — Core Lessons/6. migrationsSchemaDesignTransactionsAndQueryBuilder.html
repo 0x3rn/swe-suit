@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Migrations, Schema Design, Transactions &amp; Locking</title>
+  <link rel="stylesheet" href="laravel-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html">09 — Laravel Hub <span class="topbar-badge">Lesson 06 / 12</span></a>
+    <nav class="topbar-nav">
+      <a href="5.%20eloquentOrmRelationshipsStrictModeAndPerformance.html">← Prev</a>
+      <a href="../index.html">Dashboard</a>
+      <a href="7.%20authenticationSanctumPoliciesGatesAndSecurity.html">Next: Auth, Sanctum &amp; Policies →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · Relational Integrity &amp; ACID Safety</span>
+      <h1>Migrations, Constraints, <code>DB::transaction()</code> &amp; Locking</h1>
+      <p>
+        Enforce invariants at the database level with clean Laravel migrations, protect financial updates with
+        <code>DB::transaction()</code> + <code>lockForUpdate()</code>, and prevent ghost queued jobs using <code>DB::afterCommit()</code>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Production-Grade Laravel Migration</h2>
+      <pre><code>&lt;?php
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        Schema::create('orders', function (Blueprint $table): void {
+            $table-&gt;id();
+            $table-&gt;uuid('uuid')-&gt;unique();  // Safe external public identifier!
+            $table-&gt;foreignId('user_id')-&gt;constrained()-&gt;restrictOnDelete();
+            $table-&gt;string('status', 20)-&gt;default('draft');
+            $table-&gt;unsignedBigInteger('total_cents');
+            $table-&gt;timestamps();
+
+            // Composite index matching common query: WHERE user_id = ? ORDER BY created_at DESC
+            $table-&gt;index(['user_id', 'created_at']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('orders');
+    }
+};</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. ACID Transactions, Pessimistic Locking &amp; <code>afterCommit()</code></h2>
+      <pre><code>use App\Jobs\SendTransferReceipt;
+use Illuminate\Support\Facades\DB;
+
+DB::transaction(function () use ($fromId, $toId, $cents): void {
+    // Lock accounts in sorted PK order to prevent circular deadlocks!
+    $accounts = Account::whereIn('id', [$fromId, $toId])
+        -&gt;orderBy('id')
+        -&gt;lockForUpdate()
+        -&gt;get()
+        -&gt;keyBy('id');
+
+    $src = $accounts[$fromId];
+    $dst = $accounts[$toId];
+
+    if ($src-&gt;balance_cents &lt; $cents) {
+        throw new InsufficientFundsException();
+    }
+
+    $src-&gt;decrement('balance_cents', $cents);
+    $dst-&gt;increment('balance_cents', $cents);
+
+    // CRITICAL: Wait until PostgreSQL/MySQL commits before pushing to Redis queue!
+    SendTransferReceipt::dispatch($src-&gt;id, $dst-&gt;id, $cents)-&gt;afterCommit();
+}, attempts: 3); // Automatically retries up to 3 times on transient DB deadlock!</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Transaction Rollback &amp; <code>afterCommit()</code> Safety Simulator</h3>
+        <span class="lab-tag">ACID Simulator</span>
+      </div>
+      <div class="controls">
+        <label>Dispatch Mode
+          <select id="txMode">
+            <option value="no_after">❌ Job::dispatch() WITHOUT ->afterCommit()</option>
+            <option value="after">✅ Job::dispatch()->afterCommit()</option>
+          </select>
+        </label>
+        <label>Payment Step Outcome
+          <select id="txOut">
+            <option value="fail">Card Declined -> Exception -> DB Rollback!</option>
+            <option value="ok">Card Approved -> DB Commit!</option>
+          </select>
+        </label>
+        <button class="btn" onclick="simTx()">Run Transaction</button>
+      </div>
+      <div id="txResult" class="output-box"></div>
+    </section>
+
+    <nav class="lesson-footer">
+      <a href="5.%20eloquentOrmRelationshipsStrictModeAndPerformance.html">← Lesson 05</a>
+      <a href="7.%20authenticationSanctumPoliciesGatesAndSecurity.html">Next: Lesson 07 — Sanctum, Policies &amp; Security →</a>
+    </nav>
+  </main>
+
+  <script>
+    function simTx() {
+      const after = document.getElementById("txMode").value === "after";
+      const ok = document.getElementById("txOut").value === "ok";
+      const out = document.getElementById("txResult");
+      if (!ok && !after) {
+        out.textContent = "❌ GHOST RECEIPT BUG!\n1. Order inserted inside open transaction\n2. Job IMMEDIATELY pushed to Redis -> Horizon worker sends 'Order Confirmed!' email\n3. Card declined -> DB rolls back Order!\nResult: Customer received a confirmation email for a nonexistent order!";
+      } else if (!ok && after) {
+        out.textContent = "✅ CLEAN ROLLBACK!\n1. Order inserted inside transaction\n2. Job queued in Laravel's pending after-commit buffer\n3. Card declined -> DB rolls back AND discards pending job!\nResult: Zero ghost emails, zero orphaned rows!";
+      } else {
+        out.textContent = "✅ COMMITTED CLEANLY!\n1. DB commits Order & balances atomically\n2. Pending job dispatches to Redis AFTER commit so the worker ALWAYS finds the committed Order row!";
+      }
+    }
+    simTx();
+  </script>
+</body>
+</html>

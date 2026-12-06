@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 5 — Authorization: RBAC, ABAC, IDOR/BOLA &amp; Multi-Tenant Isolation</title>
+  <link rel="stylesheet" href="sec-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Module 11</span>
+        <span>Lesson 5 of 10 &mdash; Authorization &amp; Multi-Tenant Isolation</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson Navigation">
+        <a href="4.%20authenticationPasswordsMfaPasskeysSessionsAndOauth2.html">&larr; Prev</a>
+        <a href="../index.html">Dashboard</a>
+        <a href="6.%20injectionDefensesSqlCommandXssSstiAndPathTraversal.html">Next: Injection Defenses &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-shell">
+    <section class="hero">
+      <span class="hero-kicker">Lesson 05 &bull; Access Control &amp; OWASP API #1</span>
+      <h1>Authorization: RBAC, ABAC, IDOR/BOLA &amp; Multi-Tenant Isolation</h1>
+      <p>
+        <strong>Broken Access Control</strong> is #1 on both the OWASP Top 10 Web list and the OWASP API Security Top 10 (as <strong>BOLA</strong>). Why? Because authentication middleware only proves <em>who</em> is calling &mdash; it does NOT automatically check whether that caller is allowed to touch <em>this specific record</em> or perform <em>this specific action</em>.
+      </p>
+      <div class="hero-meta">
+        <span class="hero-pill">RBAC vs ABAC vs ReBAC</span>
+        <span class="hero-pill">BOLA / IDOR</span>
+        <span class="hero-pill">Horizontal vs Vertical Escalation</span>
+        <span class="hero-pill">Multi-Tenant Isolation</span>
+        <span class="hero-pill">PostgreSQL RLS</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>1. Three Core Authorization Models: RBAC, ABAC &amp; ReBAC</h2>
+      <p>
+        Authorization decides: <strong>Can Subject <code>S</code> perform Action <code>A</code> on Resource <code>R</code> right now?</strong> Depending on how complex your permissions are, engineering teams pick one (or a combination) of three models:
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th>How It Decides</th>
+              <th>Concrete Example</th>
+              <th>Best Fit</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>RBAC</strong><br>(Role-Based Access Control)</td>
+              <td>Users are assigned roles (<code>viewer</code>, <code>editor</code>, <code>admin</code>); roles grant permissions.</td>
+              <td>"Admins can delete billing plans; Viewers can only read dashboards."</td>
+              <td>Most web apps and B2B SaaS workspaces &mdash; simple, auditable, easy to reason about.</td>
+            </tr>
+            <tr>
+              <td><strong>ABAC</strong><br>(Attribute-Based Access Control)</td>
+              <td>Evaluates dynamic rules on user, resource, and environment attributes.</td>
+              <td>"Allow <code>approve_expense</code> if <code>user.dept === expense.dept</code> AND <code>expense.amount &lt; 5000</code> AND <code>env.businessHours</code>."</td>
+              <td>Fine-grained compliance, financial approvals, healthcare policies.</td>
+            </tr>
+            <tr>
+              <td><strong>ReBAC</strong><br>(Relationship-Based &mdash; Google Zanzibar)</td>
+              <td>Checks graph relationships between users, groups, folders, and documents.</td>
+              <td>"Alice can view Doc #9 because Alice is in Team Design, which has <code>viewer</code> relation on Folder Q3 containing Doc #9."</td>
+              <td>Google Drive, Notion, GitHub, Figma, complex document/org hierarchies (OpenFGA / SpiceDB).</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>2. BOLA / IDOR &amp; Horizontal vs. Vertical Privilege Escalation</h2>
+      <p>
+        <strong>IDOR (Insecure Direct Object Reference)</strong> &mdash; known in modern API security as <strong>BOLA (Broken Object Level Authorization, OWASP API #1)</strong> &mdash; happens when an API accepts an identifier like <code>GET /api/invoices/1042</code> and loads Invoice #1042 straight from the database without checking whether the authenticated caller actually owns Invoice #1042.
+      </p>
+
+      <div class="two-col">
+        <div class="mini-card">
+          <h4>Horizontal Privilege Escalation</h4>
+          <p><strong>Same role, different user/tenant.</strong> Regular user Alice changes <code>/orders/501</code> to <code>/orders/502</code> and reads Bob's private shipping address and receipt.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Vertical Privilege Escalation</h4>
+          <p><strong>Lower role acting as higher role.</strong> Regular user Alice sends <code>DELETE /api/admin/users/42</code> directly with <code>curl</code> because the backend forgot to verify <code>user.role === 'admin'</code> (only hiding the Delete button in React!).</p>
+        </div>
+      </div>
+
+      <pre><code>// VULNERABLE: Checks authentication, NOT resource ownership (BOLA / IDOR!)
+app.get("/api/invoices/:id", requireLogin, async (req, res) =&gt; {
+  const invoice = await db.invoices.findUnique({ where: { id: req.params.id } });
+  return res.json(invoice); // BUG: Any logged-in user can view ANY invoice!
+});
+
+// SAFE: Scope EVERY database query by server-verified user/tenant identity
+app.get("/api/invoices/:id", requireLogin, async (req, res) =&gt; {
+  const invoice = await db.invoices.findFirst({
+    where: {
+      id: req.params.id,
+      tenantId: req.session.tenantId, // Derived ONLY from verified session, NEVER req.body!
+      ownerId: req.session.userId
+    }
+  });
+  if (!invoice) return res.status(404).json({ error: "Invoice not found" });
+  return res.json(invoice);
+});</code></pre>
+
+      <div class="callout danger">
+        <strong class="callout-title">Two Famous Myths That Still Cause Breaches</strong>
+        <strong>Myth 1: "We hid the Admin button in the React UI!"</strong> &mdash; Attackers never need your React UI. They open the Network tab or run <code>curl</code> directly against your backend API. The frontend is <em>UX</em>, never a security boundary.<br>
+        <strong>Myth 2: "We switched sequential IDs (101, 102) to random UUIDs!"</strong> &mdash; UUIDs reduce casual guessing, which is good hygiene, but UUIDs leak in logs, emails, shared links, and Referer headers. <strong>UUIDs are NOT authorization!</strong> You must still enforce server-side ownership checks.
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>3. Mass Assignment &amp; Broken Function Level Authorization (BFLA)</h2>
+      <p>
+        Even when you check object ownership, two subtle authorization flaws regularly slip through code reviews:
+      </p>
+      <ul>
+        <li><strong>Mass Assignment (BOPLA &mdash; Broken Object Property Level Authorization):</strong> Passing <code>req.body</code> directly into an ORM update (<code>User.update(req.user.id, req.body)</code>) lets an attacker send <code>{"displayName": "Alice", "role": "admin", "plan": "enterprise"}</code> and promote themselves! Always validate with an explicit field allowlist (e.g., Zod schema picking only <code>displayName</code>).</li>
+        <li><strong>BFLA (Broken Function Level Authorization):</strong> Remembering to check admin roles on <code>GET /admin/users</code>, but forgetting to check admin roles on <code>POST /api/v1/export-all</code> or <code>PATCH /api/v1/users/:id/suspend</code>. Centralize authorization middleware and test every route with a non-admin token!</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>4. Multi-Tenant Isolation &amp; PostgreSQL Row-Level Security (RLS)</h2>
+      <p>
+        In a multi-tenant SaaS application (where Acme Corp and Rival Corp share the same PostgreSQL database), a single missing <code>WHERE tenant_id = $1</code> clause in one reporting endpoint causes a catastrophic cross-tenant data leak.
+      </p>
+      <p>
+        How do disciplined teams apply <strong>Defense in Depth</strong> to multi-tenant isolation? They enforce tenant boundaries at <strong>both</strong> the application layer <em>and</em> the database layer using <strong>PostgreSQL Row-Level Security (RLS)</strong>.
+      </p>
+
+      <pre><code>-- Enable Row-Level Security on the invoices table
+ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invoices FORCE ROW LEVEL SECURITY;
+
+-- Policy: Postgres automatically filters EVERY SELECT/UPDATE/DELETE to current tenant!
+CREATE POLICY tenant_isolation_policy ON invoices
+  USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+-- Inside each DB transaction (using a non-superuser app role):
+-- SET LOCAL app.current_tenant_id = '9f1c2e...';
+-- Even if a developer forgets WHERE tenant_id = ..., Postgres returns ZERO rows from other tenants!</code></pre>
+
+      <div class="callout tip">
+        <strong class="callout-title">403 Forbidden vs. 404 Not Found for Unauthorized Objects</strong>
+        Returning <code>403 Forbidden</code> on <code>/api/invoices/999</code> tells an attacker "Invoice #999 definitely exists, you just don't own it." For private tenant resources, returning <code>404 Not Found</code> hides whether the ID even exists in another tenant's workspace.
+      </div>
+    </section>
+
+    <section class="lab-panel" aria-labelledby="lab-title">
+      <div class="lab-header">
+        <h2 id="lab-title">Interactive Lab: Authorization &amp; IDOR / Multi-Tenant Access Tester</h2>
+        <span class="lab-tag">Policy Evaluator</span>
+      </div>
+      <p>
+        Simulate live API calls from different users across two tenants (<code>acme</code> and <code>globex</code>). Toggle vulnerable vs. hardened backend enforcement to see how Horizontal Escalation (IDOR/BOLA), Vertical Escalation, Mass Assignment, and Postgres RLS behave.
+      </p>
+
+      <div class="lab-controls">
+        <div class="field-group">
+          <label for="authz-actor">Authenticated Caller (from Verified Session)</label>
+          <select id="authz-actor">
+            <option value="alice">Alice (role: member, tenant: acme, id: u_1)</option>
+            <option value="carol">Carol (role: admin, tenant: acme, id: u_2)</option>
+            <option value="bob">Bob (role: member, tenant: globex, id: u_9)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="authz-action">HTTP API Request</label>
+          <select id="authz-action">
+            <option value="own-inv">GET /api/invoices/inv_101 (Owner: Alice, Tenant: acme)</option>
+            <option value="other-user-inv">GET /api/invoices/inv_205 (Owner: Bob, Tenant: globex)</option>
+            <option value="admin-delete">DELETE /api/admin/users/u_2 (Requires: acme admin)</option>
+            <option value="mass-assign">PATCH /api/profile Body: {"name":"Alice","role":"admin"}</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="authz-mode">Backend Security Posture</label>
+          <select id="authz-mode">
+            <option value="hardened">Hardened (Server AuthZ + Allowlist + Postgres RLS)</option>
+            <option value="vulnerable">Vulnerable (Login-Only / UI-Hidden / Raw req.body)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="btn-group">
+        <button type="button" class="btn btn-primary" id="authz-test-btn">Evaluate API Request</button>
+      </div>
+
+      <div class="lab-result-card" id="authz-result" aria-live="polite"></div>
+      <div class="lab-output" id="authz-sql"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="footer-link" href="4.%20authenticationPasswordsMfaPasskeysSessionsAndOauth2.html">&larr; Prev: Authentication</a>
+      <a class="footer-link primary" href="6.%20injectionDefensesSqlCommandXssSstiAndPathTraversal.html">Next Lesson: Injection Defenses &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var actorEl = document.getElementById("authz-actor");
+      var actionEl = document.getElementById("authz-action");
+      var modeEl = document.getElementById("authz-mode");
+      var resultEl = document.getElementById("authz-result");
+      var sqlEl = document.getElementById("authz-sql");
+
+      var actors = {
+        alice: { name: "Alice", id: "u_1", role: "member", tenant: "acme" },
+        carol: { name: "Carol", id: "u_2", role: "admin", tenant: "acme" },
+        bob: { name: "Bob", id: "u_9", role: "member", tenant: "globex" }
+      };
+
+      function evaluate() {
+        var u = actors[actorEl.value];
+        var act = actionEl.value;
+        var hardened = modeEl.value === "hardened";
+        var status = "";
+        var badge = "badge-green";
+        var explanation = "";
+        var trace = "";
+
+        if (act === "own-inv") {
+          var targetOwner = "u_1";
+          var targetTenant = "acme";
+          if (!hardened) {
+            status = "200 OK — Returned inv_101" + (u.tenant !== targetTenant ? " (CROSS-TENANT IDOR BREACH!)" : " (Allowed, but unprotected!)");
+            badge = u.tenant !== targetTenant ? "badge-red" : "badge-amber";
+            explanation = u.tenant !== targetTenant
+              ? "CRITICAL BOLA/IDOR: " + u.name + " (" + u.tenant + ") read Alice's invoice in tenant acme because backend only checked login!"
+              : "Request succeeded for Alice, but the query lacks tenant/owner filtering so any other user could steal this invoice.";
+            trace = "SELECT * FROM invoices WHERE id = 'inv_101'; -- NO tenant_id or owner_id filter!";
+          } else {
+            var allowed = (u.tenant === targetTenant) && (u.id === targetOwner || u.role === "admin");
+            if (allowed) {
+              status = "200 OK — Authorized Access Granted";
+              badge = "badge-green";
+              explanation = u.name + " belongs to tenant 'acme' and satisfies policy (owner or tenant admin).";
+            } else {
+              status = "404 Not Found — Blocked by Tenant & Ownership Check";
+              badge = "badge-green";
+              explanation = "DEFENDED: " + u.name + " (tenant: " + u.tenant + ") cannot access an acme invoice. Returning 404 prevents resource enumeration.";
+            }
+            trace = "SET LOCAL app.current_tenant_id = '" + u.tenant + "';\nSELECT * FROM invoices WHERE id = 'inv_101' AND tenant_id = '" + u.tenant + "' AND (owner_id = '" + u.id + "' OR '" + u.role + "' = 'admin');";
+          }
+        } else if (act === "other-user-inv") {
+          if (!hardened) {
+            if (u.tenant !== "globex") {
+              status = "200 OK — HORIZONTAL PRIVILEGE ESCALATION (BOLA / IDOR BREACH!)";
+              badge = "badge-red";
+              explanation = "CRITICAL BREACH: " + u.name + " (tenant: " + u.tenant + ") swapped the invoice ID to inv_205 and stole Globex's private billing record!";
+            } else {
+              status = "200 OK — Returned inv_205 (Vulnerable Endpoint)";
+              badge = "badge-amber";
+              explanation = "Bob owns inv_205, so this looks normal, yet the endpoint has zero authorization checks if Alice or Carol calls it.";
+            }
+            trace = "SELECT * FROM invoices WHERE id = 'inv_205'; -- Missing tenant_id & owner_id check!";
+          } else {
+            if (u.tenant === "globex" && u.id === "u_9") {
+              status = "200 OK — Authorized Owner Access";
+              badge = "badge-green";
+              explanation = "Bob is authenticated, belongs to tenant 'globex', and owns inv_205.";
+            } else {
+              status = "404 Not Found — Cross-Tenant IDOR Blocked!";
+              badge = "badge-green";
+              explanation = "DEFENDED: Both application ownership check AND Postgres RLS policy rejected " + u.name + " (" + u.tenant + ") from reading globex's inv_205.";
+            }
+            trace = "SET LOCAL app.current_tenant_id = '" + u.tenant + "';\nSELECT * FROM invoices WHERE id = 'inv_205' AND tenant_id = '" + u.tenant + "' AND owner_id = '" + u.id + "';\n-- Postgres RLS returns 0 rows for non-globex callers.";
+          }
+        } else if (act === "admin-delete") {
+          if (!hardened) {
+            status = "200 OK — VERTICAL PRIVILEGE ESCALATION (BFLA BREACH!)";
+            badge = u.role === "admin" && u.tenant === "acme" ? "badge-amber" : "badge-red";
+            explanation = (u.role === "admin" && u.tenant === "acme")
+              ? "Carol is an acme admin, but the route has NO server-side RBAC middleware — any normal member can call it via curl!"
+              : "CRITICAL BREACH: " + u.name + " (role: " + u.role + ", tenant: " + u.tenant + ") deleted an acme user by bypassing the hidden UI button!";
+            trace = "// Route only ran requireLogin(), NOT requireRole('admin')!\nDELETE FROM users WHERE id = 'u_2';";
+          } else {
+            if (u.role === "admin" && u.tenant === "acme") {
+              status = "200 OK — Admin Action Authorized & Audited";
+              badge = "badge-green";
+              explanation = "Carol passed server-side RBAC (role === 'admin'), same-tenant scope ('acme'), and step-up audit logging.";
+            } else {
+              status = "403 Forbidden — Vertical/Cross-Tenant Escalation Blocked!";
+              badge = "badge-green";
+              explanation = "DEFENDED: Server-side RBAC verified caller (" + u.role + "@" + u.tenant + ") lacks 'admin' permission on tenant 'acme'.";
+            }
+            trace = "Policy Check: caller.role === 'admin' && caller.tenant === target.tenant\nEvaluated: ('" + u.role + "' === 'admin') && ('" + u.tenant + "' === 'acme') => " + (u.role === "admin" && u.tenant === "acme");
+          }
+        } else if (act === "mass-assign") {
+          if (!hardened) {
+            status = "200 OK — MASS ASSIGNMENT BREACH (Self-Promoted to Admin!)";
+            badge = "badge-red";
+            explanation = "CRITICAL BREACH: Backend passed raw req.body into ORM update. " + u.name + " injected \"role\": \"admin\" and escalated privileges!";
+            trace = "UPDATE users SET name = 'Alice', role = 'admin' WHERE id = '" + u.id + "'; -- DANGEROUS!";
+          } else {
+            status = "200 OK — Safe Allowlist Update (Ignored Untrusted 'role' Field)";
+            badge = "badge-green";
+            explanation = "DEFENDED: Strict schema allowlist picked ONLY { name } and stripped/rejected unexpected 'role' property before touching the database.";
+            trace = "const safePatch = ProfilePatchSchema.parse(req.body); // { name: 'Alice' } ONLY\nUPDATE users SET name = $1 WHERE id = $2 AND tenant_id = $3;";
+          }
+        }
+
+        resultEl.innerHTML = "<span class=\"badge " + badge + "\">" + status + "</span><p style=\"margin:0.55rem 0 0;\">" + explanation + "</p>";
+        sqlEl.textContent = trace;
+      }
+
+      document.getElementById("authz-test-btn").addEventListener("click", evaluate);
+      actorEl.addEventListener("change", evaluate);
+      actionEl.addEventListener("change", evaluate);
+      modeEl.addEventListener("change", evaluate);
+      evaluate();
+    })();
+  </script>
+</body>
+</html>

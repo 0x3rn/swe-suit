@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 3 — TCP Handshake, Congestion Control, TIME_WAIT &amp; UDP</title>
+  <link rel="stylesheet" href="net-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Lesson 3 / 10</span>
+        <span>TCP Handshake, Congestion Control, TIME_WAIT &amp; UDP</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a href="2.%20ipAddressingSubnetsCidrNatAndIpv6.html">&larr; Lesson 2</a>
+        <a href="../index.html">Hub Dashboard</a>
+        <a href="4.%20socketsPortsBindingLoopbackAndEphemeralPorts.html">Next: Lesson 4 &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-shell">
+    <section class="hero">
+      <span class="hero-kicker">Module 08 • Lesson 03</span>
+      <h1>TCP Handshake, Congestion Control, TIME_WAIT &amp; UDP</h1>
+      <p>
+        IP only promises "best-effort" delivery — packets can arrive out of order, duplicated, or vanish completely. TCP turns that chaotic packet network into an ordered, reliable byte stream. Understanding its handshake, congestion window, and <code>TIME_WAIT</code> state explains why servers stall under bursty load.
+      </p>
+      <div class="hero-meta">
+        <span class="hero-pill">3-Way SYN/SYN-ACK/ACK</span>
+        <span class="hero-pill">Flow vs Congestion Control</span>
+        <span class="hero-pill">CUBIC &amp; BBR</span>
+        <span class="hero-pill">TIME_WAIT, UDP &amp; QUIC</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>1. The TCP 3-Way Handshake &amp; Sequence Numbers</h2>
+      <p>
+        Before sending a single byte of HTTP or SQL, TCP establishes bidirectional agreement on starting byte numbers (Initial Sequence Numbers, or <strong>ISN</strong>) and buffer sizes in <strong>1 Round-Trip Time (1 RTT)</strong>:
+      </p>
+      <div class="diagram-box">Client (CLOSED)                                        Server (LISTEN)
+   |                                                          |
+   |--- 1. SYN (seq=1000) ----------------------------------->|  Client -> SYN_SENT
+   |                                                          |  Server -> SYN_RCVD
+   |<-- 2. SYN-ACK (seq=5000, ack=1001) ----------------------|
+   |                                                          |
+   |--- 3. ACK (seq=1001, ack=5001) ------------------------->|  Client -> ESTABLISHED
+   |    (Now application data / TLS ClientHello can flow)     |  Server -> ESTABLISHED</div>
+      <ul>
+        <li><strong>Sequence Number (<code>seq</code>):</strong> The byte offset of the first payload byte in this segment. If you send 500 bytes starting at <code>seq=1001</code>, your next segment starts at <code>seq=1501</code>.</li>
+        <li><strong>Acknowledgment Number (<code>ack</code>):</strong> "I have received every byte up to <code>ack - 1</code>; send me byte <code>ack</code> next." Note that <code>SYN</code> and <code>FIN</code> flags each consume 1 virtual sequence number.</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>2. Flow Control vs. Congestion Control (Slow Start, CUBIC, BBR)</h2>
+      <p>
+        Engineers constantly confuse these two throttling mechanisms. They protect <strong>different</strong> bottlenecks:
+      </p>
+      <div class="two-col">
+        <div class="mini-card">
+          <h4>Flow Control (<code>rwnd</code> — Receiver Window)</h4>
+          <p><strong>Protects the receiver.</strong> The receiver advertises free space in its kernel socket receive buffer (<code>rwnd</code>) on every ACK so a fast sender does not overflow a slow reader's RAM.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Congestion Control (<code>cwnd</code> — Congestion Window)</h4>
+          <p><strong>Protects the network pipes between you.</strong> The sender tracks its own <code>cwnd</code> estimate of how many bytes can safely be "in flight" without congesting intermediate routers.</p>
+        </div>
+      </div>
+      <p>
+        The effective bytes allowed in flight without waiting for an ACK is always <code>min(rwnd, cwnd)</code>.
+      </p>
+      <ul>
+        <li><strong>Slow Start:</strong> New TCP connections begin conservatively (typically <code>IW10</code> = 10 MSS &approx; 14.6 KB) and <em>double</em> <code>cwnd</code> every RTT until hitting a threshold (<code>ssthresh</code>) or packet loss. That is why brand-new TCP connections start slower than reused HTTP keep-alive connections!</li>
+        <li><strong>CUBIC (Loss-based, Linux default):</strong> Grows <code>cwnd</code> along a cubic curve and slashes it when packet loss occurs. Works great on clean links, but suffers when routers have huge buffers (<em>bufferbloat</em>) or random wireless loss.</li>
+        <li><strong>BBR (Bottleneck Bandwidth &amp; Round-trip time):</strong> Built by Google; instead of waiting for packet loss, BBR measures actual delivery rate and minimum RTT to pace packets smoothly right at the pipe's capacity — drastically improving tail latency on lossy mobile/WAN links.</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>3. 4-Way Teardown, <code>TIME_WAIT</code> &amp; Ephemeral Port Exhaustion</h2>
+      <p>
+        Because TCP is full-duplex, each side closes independently (<code>FIN</code> &rarr; <code>ACK</code>, then <code>FIN</code> &rarr; <code>ACK</code>). Crucially, <strong>whoever sends the first <code>FIN</code> (the active closer) enters <code>TIME_WAIT</code></strong> for <code>2 &times; MSL</code> (typically <strong>60 seconds</strong> on Linux).
+      </p>
+      <div class="callout warn">
+        <strong class="callout-title">Why Does <code>TIME_WAIT</code> Exist — And How Does It Cause Outages?</strong>
+        <code>TIME_WAIT</code> ensures two things: (1) if the final <code>ACK</code> was lost, the closer can re-send it when the peer retries <code>FIN</code>, and (2) delayed duplicate packets from the old connection die in the network instead of corrupting a brand-new connection on the same port pair.<br><br>
+        <strong>The Trap:</strong> If an API server opens a brand-new short-lived TCP connection to Redis or Postgres on every HTTP request (instead of using a persistent connection pool), it can burn through all ~28,000 ephemeral ports in seconds, piling up <code>TIME_WAIT</code> sockets until new outbound connections fail with <code>EADDRNOTAVAIL</code>!
+      </div>
+      <p>
+        <strong>TCP Keepalive:</strong> Long-lived idle connections can silently die when a firewall or NAT drops idle state. Enabling TCP keepalive (or application-level heartbeats) sends small probe packets to detect dead peers and keep NAT entries fresh.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>4. TCP vs. UDP vs. QUIC (HTTP/3)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Feature</th>
+              <th>TCP</th>
+              <th>UDP</th>
+              <th>QUIC (Built on UDP)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Connection Setup</strong></td>
+              <td>1 RTT TCP + 1 RTT TLS 1.3 = 2 RTT</td>
+              <td>0 RTT (connectionless)</td>
+              <td>1 RTT combined transport + TLS 1.3 (0-RTT resume)</td>
+            </tr>
+            <tr>
+              <td><strong>Reliability &amp; Order</strong></td>
+              <td>Guaranteed ordered byte stream</td>
+              <td>Best-effort discrete datagrams</td>
+              <td>Reliable per-stream (independent streams)</td>
+            </tr>
+            <tr>
+              <td><strong>Head-of-Line (HoL) Blocking</strong></td>
+              <td>Yes — 1 lost packet stalls entire connection</td>
+              <td>No</td>
+              <td>Solved across streams — loss in Stream A never stalls Stream B</td>
+            </tr>
+            <tr>
+              <td><strong>Best For</strong></td>
+              <td>Databases, SSH, HTTP/1.1 &amp; HTTP/2, file transfer</td>
+              <td>DNS queries, VoIP/WebRTC, online gaming, metrics</td>
+              <td>HTTP/3, mobile apps roaming Wi-Fi &harr; 5G (Connection IDs)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="lab-panel" aria-label="Interactive TCP State Machine and Handshake Simulator">
+      <div class="lab-header">
+        <h2>Interactive Lab: TCP State Machine &amp; Handshake Simulator</h2>
+        <span class="lab-tag">Step-by-Step Simulator</span>
+      </div>
+      <p>Walk through the complete lifecycle of a TCP connection — from <code>CLOSED</code> through the 3-way handshake, data transfer with sequence/ACK math, optional packet loss, and 4-way teardown into <code>TIME_WAIT</code>.</p>
+
+      <div class="stepper-track" id="tcpSteps"></div>
+      <div class="btn-group">
+        <button class="btn btn-secondary btn-sm" id="tcpPrev" type="button">&larr; Previous Step</button>
+        <button class="btn btn-primary btn-sm" id="tcpNext" type="button">Next Step &rarr;</button>
+        <button class="btn btn-dark btn-sm" id="tcpReset" type="button">Reset to Step 1</button>
+      </div>
+
+      <div class="metric-grid" id="tcpStates"></div>
+      <div class="lab-result-card" id="tcpExplain"></div>
+      <pre class="lab-output" id="tcpWire" style="margin-top:0.85rem;"></pre>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="footer-link" href="2.%20ipAddressingSubnetsCidrNatAndIpv6.html">&larr; Lesson 2: IP, CIDR, NAT &amp; IPv6</a>
+      <a class="footer-link primary" href="4.%20socketsPortsBindingLoopbackAndEphemeralPorts.html">Lesson 4: Sockets, Ports &amp; Binding &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const stages = [
+        {
+          short: '1. LISTEN',
+          clientState: 'CLOSED',
+          serverState: 'LISTEN',
+          cwnd: 'N/A',
+          packet: 'No packet on wire yet',
+          title: 'Server Calls bind() and listen()',
+          desc: 'The server process binds to 0.0.0.0:443 and transitions its listening socket to LISTEN. The OS allocates a SYN queue and an accept queue. The client has not initiated a connection yet.',
+          wire: 'Client (CLOSED)                           Server (LISTEN :443)\n  [idle]                                    [waiting for SYN]'
+        },
+        {
+          short: '2. SYN',
+          clientState: 'SYN_SENT',
+          serverState: 'SYN_RCVD',
+          cwnd: '10 MSS (~14.6 KB)',
+          packet: 'Client -> Server: SYN (seq=1000, MSS=1460, rwnd=65535)',
+          title: 'Step 1 of 3-Way Handshake: Client Sends SYN',
+          desc: 'Client picks a random Initial Sequence Number (ISN=1000) and sends SYN. Server records the half-open connection in its SYN backlog queue and enters SYN_RCVD.',
+          wire: 'Client (SYN_SENT)  --- SYN seq=1000 ------------------->  Server (SYN_RCVD)'
+        },
+        {
+          short: '3. SYN-ACK',
+          clientState: 'SYN_SENT -> EST',
+          serverState: 'SYN_RCVD',
+          cwnd: '10 MSS (~14.6 KB)',
+          packet: 'Server -> Client: SYN, ACK (seq=5000, ack=1001, MSS=1460)',
+          title: 'Step 2 of 3-Way Handshake: Server Replies SYN-ACK',
+          desc: 'Server acknowledges the client SYN with ack=1001 (1000 + 1) and sends its own random ISN (seq=5000). Both sides now know each other\'s MSS and window scaling options.',
+          wire: 'Client             <-- SYN-ACK seq=5000, ack=1001 ------  Server (SYN_RCVD)'
+        },
+        {
+          short: '4. ACK (EST)',
+          clientState: 'ESTABLISHED',
+          serverState: 'ESTABLISHED',
+          cwnd: '10 MSS (Slow Start)',
+          packet: 'Client -> Server: ACK (seq=1001, ack=5001)',
+          title: 'Step 3 of 3-Way Handshake: Connection ESTABLISHED',
+          desc: 'Client acknowledges server ISN (ack=5001). Server moves the completed connection from the SYN queue to the accept queue for the application to accept(). Total handshake cost: 1 RTT.',
+          wire: 'Client (ESTABLISHED) --- ACK seq=1001, ack=5001 ------->  Server (ESTABLISHED)'
+        },
+        {
+          short: '5. DATA',
+          clientState: 'ESTABLISHED',
+          serverState: 'ESTABLISHED',
+          cwnd: '20 MSS (Doubled!)',
+          packet: 'Client -> Server: PSH, ACK (seq=1001, len=512) | Server -> Client: ACK (ack=1513)',
+          title: 'Ordered Byte Stream & Slow Start Growth',
+          desc: 'Client sends a 512-byte HTTP request starting at seq=1001. Server receives bytes 1001..1512 and replies ack=1513. Because ACKs arrived without loss, Slow Start doubles cwnd on the next RTT.',
+          wire: 'Client (ESTABLISHED) --- DATA seq=1001 len=512 -------->  Server (ESTABLISHED)\nClient (ESTABLISHED) <-- ACK  seq=5001 ack=1513 --------  Server (ESTABLISHED)'
+        },
+        {
+          short: '6. LOSS/RETX',
+          clientState: 'ESTABLISHED',
+          serverState: 'ESTABLISHED',
+          cwnd: 'Cut by ~30% (CUBIC)',
+          packet: 'Server -> Client: 3x Dup ACK (ack=1513) -> Fast Retransmit',
+          title: 'Packet Loss Triggers Congestion Control',
+          desc: 'If segment seq=1513 is dropped by a congested router, later segments cause the server to send duplicate ACKs for 1513. Client performs Fast Retransmit and shrinks cwnd (CUBIC reduces by 30%) to relieve router congestion.',
+          wire: 'Client --- DATA seq=1513 [DROPPED IN ROUTER!] X\nClient <-- 3x DUP-ACK ack=1513 -------------------------- Server\nClient --- FAST RETRANSMIT seq=1513 --------------------> Server'
+        },
+        {
+          short: '7. FIN/CLOSE',
+          clientState: 'FIN_WAIT_1 -> 2',
+          serverState: 'CLOSE_WAIT -> LAST_ACK',
+          cwnd: 'Draining',
+          packet: 'Client -> FIN -> Server -> ACK + FIN',
+          title: '4-Way Teardown Initiated by Client (Active Closer)',
+          desc: 'Client finishes sending and sends FIN. Server ACKs it (entering CLOSE_WAIT until app calls close()). When the server app closes its socket, server sends its own FIN and enters LAST_ACK.',
+          wire: 'Client (FIN_WAIT_1)  --- FIN seq=2513 ----------------->  Server (CLOSE_WAIT)\nClient (FIN_WAIT_2)  <-- ACK ack=2514 ------------------  Server (CLOSE_WAIT)\nClient (FIN_WAIT_2)  <-- FIN seq=8000 ------------------  Server (LAST_ACK)'
+        },
+        {
+          short: '8. TIME_WAIT',
+          clientState: 'TIME_WAIT (60s)',
+          serverState: 'CLOSED',
+          cwnd: 'Closed',
+          packet: 'Client -> Server: Final ACK (ack=8001)',
+          title: 'Active Closer Enters TIME_WAIT (2 * MSL)',
+          desc: 'Client sends the final ACK. Server immediately becomes CLOSED. Client stays in TIME_WAIT for 60s on Linux to protect against lost final ACKs or stray delayed packets. Avoid making high-QPS clients close connections on every request!',
+          wire: 'Client (TIME_WAIT 60s) --- ACK ack=8001 --------------->  Server (CLOSED)\n[Active closer holds 5-tuple for 60s to absorb stray packets]'
+        }
+      ];
+
+      let current = 0;
+      const stepsEl = document.getElementById('tcpSteps');
+      const statesEl = document.getElementById('tcpStates');
+      const explainEl = document.getElementById('tcpExplain');
+      const wireEl = document.getElementById('tcpWire');
+
+      function render() {
+        stepsEl.innerHTML = stages.map(function (s, idx) {
+          const cls = idx === current ? 'step-btn active' : (idx < current ? 'step-btn done' : 'step-btn');
+          return '<button class="' + cls + '" type="button" data-idx="' + idx + '">' + s.short + '</button>';
+        }).join('');
+
+        stepsEl.querySelectorAll('.step-btn').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            current = parseInt(btn.getAttribute('data-idx'), 10);
+            render();
+          });
+        });
+
+        const st = stages[current];
+        statesEl.innerHTML =
+          '<div class="metric-tile"><span class="m-label">Client State</span><span class="m-val">' + st.clientState + '</span></div>' +
+          '<div class="metric-tile"><span class="m-label">Server State</span><span class="m-val">' + st.serverState + '</span></div>' +
+          '<div class="metric-tile"><span class="m-label">Sender cwnd</span><span class="m-val">' + st.cwnd + '</span></div>';
+
+        explainEl.innerHTML =
+          '<h4 style="margin:0 0 0.4rem;color:#134e4a;">' + st.title + '</h4>' +
+          '<p style="margin:0 0 0.5rem;font-size:0.9rem;color:#334155;">' + st.desc + '</p>' +
+          '<div style="font-size:0.84rem;font-family:var(--font-mono);color:#0f766e;"><strong>Segment:</strong> ' + st.packet + '</div>';
+
+        wireEl.textContent = st.wire;
+      }
+
+      document.getElementById('tcpPrev').addEventListener('click', function () {
+        if (current > 0) { current--; render(); }
+      });
+      document.getElementById('tcpNext').addEventListener('click', function () {
+        if (current < stages.length - 1) { current++; render(); }
+      });
+      document.getElementById('tcpReset').addEventListener('click', function () {
+        current = 0; render();
+      });
+      render();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — Preventing Breaches: SQL/NoSQL Injection, Tenant Leaks &amp; Data Masking</title>
+  <link rel="stylesheet" href="data-security-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 12 — Data Security, Recovery &amp; Governance</span>
+      <span class="topbar-badge">Lesson 03 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="2.%20encryptionAtRestEnvelopeKmsFieldEncryptionHashingAndTokenization.html">← Lesson 02</a>
+      <a href="4.%20backupStrategiesLogicalPhysicalWalArchivingAnd32110Rule.html">Next: Backup Strategies →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-data-security-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 03 · Application-Layer Database Defenses &amp; Safe Lower Environments</span>
+      <h1>Preventing Breaches: SQL/NoSQL Injection, Tenant Leaks &amp; Data Masking</h1>
+      <p>
+        Even with private subnets and KMS encryption, application-layer query bugs let attackers walk straight through
+        your authorized service role. Mastering parameterized queries, strict identifier allowlists, NoSQL type
+        validation, PostgreSQL Row-Level Security (RLS), and automated staging anonymization closes the top real-world breach vectors.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Parameterization and Tenant Access Isolation</h2>
+      <div class="analogy">
+        <strong>Structural Input Safety:</strong> Injection flaws arise when untrusted strings alter the query parser syntax tree. Parameterized queries compile the AST independently from bound scalar inputs so user values are never interpreted as SQL or query operators.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. SQL Injection &amp; The Dynamic <code>ORDER BY</code> Identifier Trap</h2>
+      <p>
+        Almost every engineer knows to bind values with <code>$1</code> or <code>?</code>. The #1 SQL injection bug that still slips past
+        ORMs and senior reviews is <strong>dynamic identifiers</strong>: table names, column names, and sort directions
+        (<code>ORDER BY</code> / <code>ASC</code> / <code>DESC</code>), because SQL drivers CANNOT parameterize identifiers!
+      </p>
+<pre><code>// VULNERABLE: User controls req.query.sort -> "id; DROP TABLE invoices; --" or blind boolean subquery
+const badSql = "SELECT id, total_cents FROM invoices WHERE tenant_id = $1 ORDER BY " + req.query.sort;
+
+// SAFE: Strict static allowlist map (never interpolate raw user input!)
+const SORT_COLUMNS = Object.freeze({
+  created_at: "created_at",
+  total:      "total_cents",
+  status:     "status"
+});
+const SORT_DIRS = Object.freeze({ asc: "ASC", desc: "DESC" });
+
+const col = SORT_COLUMNS[req.query.sort] ?? "created_at";
+const dir = SORT_DIRS[(req.query.dir || "").toLowerCase()] ?? "DESC";
+
+// Safe because both col and dir come exclusively from frozen server-side constants
+const safeSql = `SELECT id, total_cents FROM invoices WHERE tenant_id = $1 ORDER BY ${col} ${dir} LIMIT $2`;
+const result = await db.query(safeSql, [auth.tenantId, Math.min(Number(req.query.limit) || 25, 100)]);</code></pre>
+      <div class="warn-box">
+        <strong>ORM False Security:</strong> Prisma's <code>$queryRawUnsafe</code>, Sequelize's <code>literal()</code>, Django's <code>.extra()</code>,
+        and Rails' <code>order(params[:sort])</code> all bypass parameterization! Audit every raw escape hatch in CI with static analysis (Semgrep / CodeQL).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. NoSQL Operator Injection (MongoDB / Document Databases)</h2>
+      <p>
+        "We use MongoDB, so we don't have SQL injection!" — That myth causes massive auth bypasses. If an Express/Node API passes
+        parsed JSON <code>req.body</code> directly into a MongoDB filter, an attacker can send operator objects instead of strings:
+      </p>
+<pre><code>// Attacker sends JSON body:
+// { "email": "admin@company.com", "password": { "$ne": null } }
+
+// VULNERABLE: MongoDB evaluates { password: { $ne: null } } -> matches admin without knowing password!
+const user = await db.collection("users").findOne({
+  email: req.body.email,
+  passwordHash: req.body.password
+});
+
+// SAFE: 1) Validate strict primitive schema (Zod/Valibot) rejecting objects/$-keys
+//       2) Never query by password in DB — fetch by string email, then verify Argon2id hash in app!
+if (typeof req.body.email !== "string" || typeof req.body.password !== "string") {
+  throw new ValidationError("email and password must be strings");
+}
+const account = await db.collection("users").findOne({ email: req.body.email.trim().toLowerCase() });
+// Constant-time Argon2id verify in application code...</code></pre>
+      <p>
+        Also beware <code>$where</code> (executes server-side JavaScript — disable it!), <code>$regex</code> ReDoS attacks on unescaped input,
+        and prototype pollution keys (<code>__proto__</code>, <code>$gt</code>, <code>$exists</code>).
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Stopping Broken Tenant Isolation &amp; IDOR with Row-Level Security (RLS)</h2>
+      <p>
+        In multi-tenant SaaS databases, a single forgotten <code>AND tenant_id = $2</code> in a <code>WHERE</code> clause lets Tenant A read
+        or overwrite Tenant B's invoices (classic horizontal privilege escalation / IDOR). Enforce tenant boundaries inside the database
+        engine itself with <strong>PostgreSQL Row-Level Security</strong>:
+      </p>
+<pre><code>ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+-- Force RLS even if someone accidentally connects as the table owner!
+ALTER TABLE invoices FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY invoices_tenant_isolation ON invoices
+  USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+
+-- Inside EVERY authenticated request transaction (works cleanly with PgBouncer transaction pooling!):
+BEGIN;
+  SELECT set_config('app.current_tenant_id', $1, true); -- true = transaction-local ONLY!
+  SELECT id, total_cents FROM invoices WHERE id = $2;   -- returns 0 rows if wrong tenant!
+COMMIT;</code></pre>
+      <div class="danger-box">
+        <strong>Connection Pool Leakage Trap:</strong> NEVER use session-level <code>SET app.current_tenant_id = ...</code> when using
+        PgBouncer or connection pooling — the next HTTP request reusing that pooled connection could inherit the previous tenant's ID!
+        Always pass <code>is_local = true</code> to <code>set_config(..., true)</code> inside an explicit transaction block, and never grant
+        <code>BYPASSRLS</code> to your runtime role.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>5. Secrets in Logs/Backups &amp; Never Restoring Raw Prod Data to Staging</h2>
+      <p>
+        One of the easiest ways attackers steal customer PII is not from hardened production — it is from a loosely secured staging
+        database, QA sandbox, or developer laptop loaded with a raw <code>pg_dump</code> from production.
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Stop Secret &amp; PII Leakage in Logs</h4>
+          <p>
+            Configure PostgreSQL <code>log_min_duration_statement</code> carefully — slow-query logs print bind parameters containing
+            emails, reset tokens, or medical notes! Scrub sensitive headers/fields in structured loggers and use <code>pg_stat_statements</code>
+            (which normalizes literals to <code>$1</code>) for performance diagnostics instead of full query-body logging.
+          </p>
+        </div>
+        <div class="mini-card">
+          <h4>Automated Anonymization Before Staging Restore</h4>
+          <p>
+            Never restore raw production backups into dev/staging! Run an automated <strong>ephemeral sanitize pipeline</strong>
+            (e.g., PostgreSQL Anonymizer, Tonic, Neosync, or SQL masking jobs) in an isolated clean-room VPC that replaces emails, names,
+            phones, tokens, and API keys with deterministic synthetic/pseudonymized data — THEN snapshots the sanitized database for staging.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Injection &amp; Breach Vector Analyzer</h3>
+        <span class="lab-tag">Red-Team / Blue-Team Lab</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Choose an attack scenario below to inspect the vulnerable code, the exact attacker payload, what leaks, and the production-hardened fix.
+      </p>
+      <div class="controls">
+        <label>Breach Vector Scenario
+          <select id="vecSelect">
+            <option value="sqli_order">1. Dynamic ORDER BY SQL Injection</option>
+            <option value="nosql_op">2. MongoDB Operator Injection ({ "$ne": null })</option>
+            <option value="idor_rls">3. Multi-Tenant IDOR + Missing RLS</option>
+            <option value="pool_leak">4. PgBouncer Session-Scoped Tenant Leakage</option>
+            <option value="staging_dump">5. Raw Production Backup Restored to Staging</option>
+          </select>
+        </label>
+        <button class="btn" id="vecRun" type="button">Analyze Breach Vector</button>
+      </div>
+      <div class="output-box" id="vecOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="2.%20encryptionAtRestEnvelopeKmsFieldEncryptionHashingAndTokenization.html">← Lesson 02: Encryption &amp; KMS</a>
+      <a href="4.%20backupStrategiesLogicalPhysicalWalArchivingAnd32110Rule.html">Next: Lesson 04 — Backup Strategies &amp; 3-2-1-1-0 Rule →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const sel = document.getElementById("vecSelect");
+      const out = document.getElementById("vecOut");
+      const btn = document.getElementById("vecRun");
+
+      const vectors = {
+        sqli_order: [
+          "=== VECTOR 1: DYNAMIC ORDER BY SQL INJECTION ===",
+          "Attacker Payload : ?sort=(CASE WHEN (SELECT substr(password_hash,1,1) FROM users LIMIT 1)='a' THEN id ELSE total_cents END)",
+          "Why Bind Fails   : SQL drivers cannot bind column names with $1 — developers fall back to string concatenation.",
+          "Blast Radius     : Blind boolean/time-based exfiltration of any table readable by the app role.",
+          "",
+          "HARDENED FIX:",
+          "- Map req.query.sort through an explicit frozen server-side allowlist (e.g., { date: 'created_at', total: 'total_cents' }).",
+          "- Reject unknown keys with HTTP 400 or fall back to a hardcoded default column and direction."
+        ].join("\n"),
+        nosql_op: [
+          "=== VECTOR 2: NOSQL OPERATOR INJECTION ===",
+          "Attacker Payload : POST /login  {\"email\": {\"$gt\": \"\"}, \"password\": {\"$ne\": null}}",
+          "Why It Happens   : Express JSON body parser preserves nested objects; MongoDB interprets $-keys as query operators.",
+          "Blast Radius     : Complete authentication bypass or dumping user records via $regex character-by-character extraction.",
+          "",
+          "HARDENED FIX:",
+          "- Enforce strict schema validation (Zod/AJV) requiring z.string() for scalar fields.",
+          "- Strip/reject keys starting with '$' or containing '.' at API boundary; verify passwords with Argon2id in app memory."
+        ].join("\n"),
+        idor_rls: [
+          "=== VECTOR 3: BROKEN TENANT ISOLATION / IDOR ===",
+          "Attacker Payload : GET /api/invoices/inv_99482 (authenticated as Tenant A, requesting Tenant B's invoice UUID)",
+          "Why It Happens   : Developer wrote SELECT * FROM invoices WHERE id = $1 and forgot AND tenant_id = $2.",
+          "Blast Radius     : Full cross-tenant customer data breach across every endpoint missing the filter.",
+          "",
+          "HARDENED FIX:",
+          "- Enable + FORCE PostgreSQL Row-Level Security (RLS) on every multi-tenant table.",
+          "- Bind tenant context via transaction-local set_config('app.current_tenant_id', $tenant, true).",
+          "- Write automated cross-tenant negative integration tests for every API endpoint."
+        ].join("\n"),
+        pool_leak: [
+          "=== VECTOR 4: POOLED CONNECTION CONTEXT LEAKAGE ===",
+          "Failure Mode     : Request 1 runs SET app.current_tenant_id = 'tenant_A' without LOCAL; connection returns to PgBouncer.",
+          "                   Request 2 (Tenant B or unauthenticated worker) reuses the connection and reads Tenant A's rows!",
+          "Blast Radius     : Intermittent, nightmare-to-reproduce cross-tenant data leaks under production concurrency.",
+          "",
+          "HARDENED FIX:",
+          "- ALWAYS wrap tenant queries in BEGIN ... COMMIT and call SELECT set_config('app.current_tenant_id', $1, true).",
+          "- If app.current_tenant_id is unset, RLS evaluates NULL = tenant_id -> FALSE (fail-closed, 0 rows returned)."
+        ].join("\n"),
+        staging_dump: [
+          "=== VECTOR 5: RAW PROD DUMP IN STAGING / DEV ===",
+          "Failure Mode     : Engineer runs pg_dump prod | psql staging to debug a bug. Staging has weak passwords & 3rd-party APM.",
+          "Blast Radius     : Full production customer PII, emails, OAuth tokens, and webhook URLs leak; staging emails real customers!",
+          "",
+          "HARDENED FIX:",
+          "- Block direct prod -> staging restores via IAM & VPC isolation.",
+          "- Run an automated anonymization pipeline in a clean-room VPC (mask emails/PII, wipe OAuth tokens/webhooks, generate synthetic data).",
+          "- Only publish the verified sanitized snapshot to lower environments."
+        ].join("\n")
+      };
+
+      function render() {
+        out.textContent = vectors[sel.value] || "";
+      }
+      btn.addEventListener("click", render);
+      sel.addEventListener("change", render);
+      render();
+    })();
+  </script>
+</body>
+</html>

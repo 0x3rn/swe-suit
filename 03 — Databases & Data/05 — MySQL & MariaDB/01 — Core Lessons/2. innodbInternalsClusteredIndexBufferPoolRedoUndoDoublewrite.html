@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 02 — InnoDB Internals: Clustered Index, Buffer Pool, Redo, Undo &amp; Doublewrite</title>
+  <link rel="stylesheet" href="mysql-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 05 — MySQL &amp; MariaDB Hub</span>
+      <span class="topbar-badge">Lesson 02 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="1.%20mysql84AndMariadb114ArchitectureAndEngineMap.html">← Lesson 01</a>
+      <a href="../index.html">Hub</a>
+      <a href="3.%20dataTypesUtf8mb4CollationsStrictModeJsonAndGeneratedCols.html">Next: Data Types &amp; utf8mb4 →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 02 · Storage Engine Architecture</span>
+      <h1>InnoDB Internals: Clustered Primary Key, Buffer Pool, Redo, Undo &amp; Doublewrite</h1>
+      <p>
+        Nearly every MySQL performance myth or production outage traces back to <strong>InnoDB's physical storage layout</strong>.
+        Unlike PostgreSQL's unordered heap table, an InnoDB table <em>is</em> its Primary Key B+Tree. Master how 16 KB pages,
+        secondary index double lookups, the Buffer Pool, Redo/Undo logs, Change Buffer, and Doublewrite Buffer work together.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Clustered Primary Key Index &amp; Buffer Pool Storage</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        In PostgreSQL, rows live in a giant unsorted pile (a <em>Heap</em>) and every index (including the Primary Key) holds
+        a physical page pointer (<code>ctid</code>). In <strong>InnoDB</strong>, the table itself is a giant hardcover phone book
+        physically sorted by the <strong>Primary Key</strong> (the <strong>Clustered Index</strong>) in <strong>16 KB pages</strong>.
+        Every leaf page of the Primary Key B+Tree stores the <strong>complete row</strong> right inside it!
+        Meanwhile, every secondary index (like <code>idx_email</code>) is a smaller back-of-the-book index that does NOT store a
+        disk address — instead, its leaf pages store the <strong>Primary Key value</strong>!
+      </div>
+      <pre><code>CLUSTERED INDEX (PRIMARY KEY = id)            SECONDARY INDEX (idx_email)
+┌───────────────────────────┐                 ┌──────────────────────────────┐
+│ Root / Branch Pages       │                 │ Root / Branch Pages          │
+└─────────────┬─────────────┘                 └──────────────┬───────────────┘
+              ▼                                              ▼
+┌───────────────────────────┐                 ┌──────────────────────────────┐
+│ 16 KB Leaf Page (Sorted)  │ ◀── Double ──── │ Leaf Entry:                  │
+│ id=101 | full row columns │     Lookup      │ email="ada@ex.com" → PK=101  │
+│ id=102 | full row columns │     by PK       │ email="bob@ex.com" → PK=102  │
+└───────────────────────────┘                 └──────────────────────────────┘</code></pre>
+      <div class="danger-box">
+        <strong>Why Random UUIDv4 Primary Keys Destroy InnoDB Performance:</strong>
+        <br>1. <strong>Random Page Splits &amp; Fragmentation:</strong> Inserting monotonic keys (<code>BIGINT AUTO_INCREMENT</code> or time-ordered UUIDv7 / swapped UUIDv1) appends cleanly to the rightmost 16 KB leaf page (~93% fill factor). Inserting random UUIDv4 forces InnoDB to load a random cold page from disk, split full 16 KB pages in half, leave pages ~50–69% full, and thrash the Buffer Pool.
+        <br>2. <strong>Silent Bloat on EVERY Secondary Index:</strong> Because every secondary index leaf stores a full copy of the Primary Key, using a <code>CHAR(36)</code> UUIDv4 PK (36–144 bytes depending on charset!) instead of an 8-byte <code>BIGINT</code> inflates <em>every single secondary index</em> on the table — starving your Buffer Pool of RAM!
+      </div>
+      <div class="warn-box">
+        <strong>What If You Omit a Primary Key?</strong> InnoDB still needs a clustered key. It promotes the first
+        <code>UNIQUE NOT NULL</code> index; if none exists, it creates a hidden 6-byte <code>GEN_CLUST_INDEX</code>
+        (<code>DB_ROW_ID</code>) backed by a global mutex that becomes a severe write bottleneck and breaks replication efficiency.
+        <strong>Rule:</strong> ALWAYS declare an explicit narrow, monotonic <code>PRIMARY KEY</code> (<code>BIGINT UNSIGNED AUTO_INCREMENT</code> or <code>BINARY(16)</code> UUIDv7).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Secondary Index Double Lookup vs Covering Indexes</h2>
+      <p>
+        When you run <code>SELECT status, total_cents FROM orders WHERE user_id = 42</code> using <code>INDEX (user_id)</code>:
+      </p>
+      <ol>
+        <li>InnoDB traverses the <code>idx_user_id</code> B+Tree to find all matching <code>(user_id=42, order_id)</code> entries.</li>
+        <li>For each matching <code>order_id</code>, InnoDB performs a <strong>second B+Tree lookup</strong> ("bookmark lookup" / "back-to-table lookup") into the Clustered Primary Key to fetch <code>status</code> and <code>total_cents</code>.</li>
+      </ol>
+      <p>
+        If you instead create a composite index <code>INDEX (user_id, status, total_cents)</code>, every needed column lives inside
+        the secondary index leaf (plus <code>order_id</code> is automatically appended!). InnoDB answers the query with
+        <strong>zero Clustered Index lookups</strong> (<code>Using index</code> in <code>EXPLAIN</code>).
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. The Four Pillars of InnoDB Memory &amp; Crash Safety</h2>
+      <table>
+        <thead>
+          <tr><th>Component</th><th>Location</th><th>Exact Engineering Purpose</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Buffer Pool</strong><br>(<code>innodb_buffer_pool_size</code>)</td>
+            <td>RAM</td>
+            <td>Caches both 16 KB data pages AND index pages using a midpoint-insertion LRU list (prevents full table scans from evicting hot working pages!). Size to <strong>65%–75% of RAM</strong> on dedicated DB hosts.</td>
+          </tr>
+          <tr>
+            <td><strong>Redo Log</strong><br>(WAL — <code>innodb_redo_log_capacity</code>)</td>
+            <td>Disk (sequential ring)</td>
+            <td>Guarantees <strong>Durability (D in ACID)</strong>. Instead of flushing random dirty 16 KB pages on every commit, InnoDB appends tiny physical page deltas sequentially to the Redo Log. After a crash, InnoDB replays committed Redo records onto disk pages.</td>
+          </tr>
+          <tr>
+            <td><strong>Undo Log</strong><br>(Rollback Segments)</td>
+            <td>Disk (undo tablespaces) + cached in Buffer Pool</td>
+            <td>Guarantees <strong>Atomicity + MVCC Isolation</strong>. Stores logical before-images of modified rows so transactions can <code>ROLLBACK</code> and older snapshots can read consistent past versions of rows without blocking writers.</td>
+          </tr>
+          <tr>
+            <td><strong>Doublewrite Buffer</strong></td>
+            <td>Disk (sequential staging area)</td>
+            <td>Protects against <strong>Torn Pages</strong>! An InnoDB page is 16 KB, while OS/disk sectors are 4 KB. If power fails mid-flush after 8 KB is written, the page is corrupted and Redo cannot fix a torn page. InnoDB writes dirty pages sequentially to the Doublewrite Buffer first, fsyncs, then writes to actual tablespace files.</td>
+          </tr>
+          <tr>
+            <td><strong>Change Buffer</strong><br>(<code>innodb_change_buffering</code>)</td>
+            <td>Inside Buffer Pool + system tablespace</td>
+            <td>Optimizes writes to <strong>non-unique secondary indexes</strong> whose pages are not currently in RAM: buffers the index update instead of doing random disk reads, merging it lazily when the page is later loaded. (Note: MySQL 8.4 defaults to <code>none</code> on fast NVMe SSDs where random I/O is cheap, though configurable!)</td>
+          </tr>
+        </tbody>
+      </table>
+      <pre><code>-- Production my.cnf InnoDB baseline (dedicated 32 GB RAM NVMe server, MySQL 8.4 LTS)
+[mysqld]
+innodb_buffer_pool_size          = 22G      # ~70% of dedicated RAM
+innodb_redo_log_capacity         = 4G       # Replaces legacy innodb_log_file_size in 8.0.30+/8.4
+innodb_flush_log_at_trx_commit   = 1        # Full ACID durability (fsync redo every commit)
+sync_binlog                      = 1        # Sync binlog with redo for crash-safe replication
+innodb_flush_method              = O_DIRECT # Bypass OS page cache to avoid double-buffering
+innodb_doublewrite               = ON       # Mandatory torn-page protection (unless atomic-write storage)
+innodb_io_capacity               = 2000     # Tune for NVMe IOPS
+innodb_io_capacity_max           = 4000</code></pre>
+      <div class="success-box">
+        <strong>Buffer Pool Hit Ratio Formula:</strong> Check <code>SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_read%'</code>.
+        Healthy OLTP systems target <code>1 - (Innodb_buffer_pool_reads / Innodb_buffer_pool_read_requests) &gt;= 99%</code>.
+        If physical disk reads spike, either your working set outgrew <code>innodb_buffer_pool_size</code> or a missing index is causing full scans.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: InnoDB Page, Secondary Index Bloat &amp; Buffer Pool Estimator</h3>
+        <span class="lab-tag">Storage Internals Calculator</span>
+      </div>
+      <div class="controls">
+        <label>Row Count (Millions)
+          <input id="inRows" type="number" min="1" max="500" value="25" />
+        </label>
+        <label>Avg Row Payload (Bytes)
+          <input id="inRowBytes" type="number" min="40" max="4000" value="220" />
+        </label>
+        <label>Primary Key Type
+          <select id="inPkType">
+            <option value="bigint" selected>BIGINT UNSIGNED AUTO_INCREMENT (8 bytes, monotonic)</option>
+            <option value="uuid7">BINARY(16) UUIDv7 / Swapped UUID (16 bytes, monotonic)</option>
+            <option value="uuid4_bin">BINARY(16) Random UUIDv4 (16 bytes, random splits)</option>
+            <option value="uuid4_char">CHAR(36) utf8mb4 Random UUIDv4 (144 bytes max / 36B ascii, random splits)</option>
+          </select>
+        </label>
+        <label>Secondary Indexes Count
+          <input id="inSecIdx" type="number" min="0" max="15" value="4" />
+        </label>
+        <button class="btn" id="calcInnodb" type="button">Estimate InnoDB Footprint</button>
+      </div>
+      <div class="output-box" id="innodbOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="1.%20mysql84AndMariadb114ArchitectureAndEngineMap.html">← Lesson 01: Architecture &amp; Engines</a>
+      <a href="3.%20dataTypesUtf8mb4CollationsStrictModeJsonAndGeneratedCols.html">Lesson 03: Data Types &amp; utf8mb4 →</a>
+    </footer>
+  </main>
+
+  <script>
+    function estimateInnoDB() {
+      var rowsM = Math.max(1, Number(document.getElementById("inRows").value) || 1);
+      var rowBytes = Math.max(40, Number(document.getElementById("inRowBytes").value) || 220);
+      var pkType = document.getElementById("inPkType").value;
+      var secCount = Math.max(0, Number(document.getElementById("inSecIdx").value) || 0);
+
+      var pkBytes, fillFactor, splitRisk;
+      if (pkType === "bigint") {
+        pkBytes = 8; fillFactor = 0.93; splitRisk = "LOW (sequential right-edge appends)";
+      } else if (pkType === "uuid7") {
+        pkBytes = 16; fillFactor = 0.90; splitRisk = "LOW (time-ordered monotonic appends)";
+      } else if (pkType === "uuid4_bin") {
+        pkBytes = 16; fillFactor = 0.65; splitRisk = "HIGH (random 16 KB page splits + Buffer Pool churn)";
+      } else {
+        pkBytes = 36; fillFactor = 0.60; splitRisk = "SEVERE (random page splits + massive PK bloat in every secondary index!)";
+      }
+
+      var rows = rowsM * 1000000;
+      var usablePage = 16384 * fillFactor;
+      var rowTotal = rowBytes + pkBytes + 27; // header + trx_id + roll_ptr overhead
+      var clusteredBytes = (rows * rowTotal) / fillFactor;
+      var avgSecKey = 24;
+      var secEntryBytes = avgSecKey + pkBytes + 12;
+      var secondaryBytes = (rows * secEntryBytes * secCount) / fillFactor;
+
+      var clusteredGB = (clusteredBytes / (1024 * 1024 * 1024));
+      var secondaryGB = (secondaryBytes / (1024 * 1024 * 1024));
+      var totalGB = clusteredGB + secondaryGB;
+      var recPoolGB = Math.ceil(totalGB * 1.25);
+      var recHostRam = Math.ceil(recPoolGB / 0.70);
+
+      // Compare against BIGINT baseline
+      var baseClustered = (rows * (rowBytes + 8 + 27)) / 0.93;
+      var baseSec = (rows * (avgSecKey + 8 + 12) * secCount) / 0.93;
+      var baseTotalGB = (baseClustered + baseSec) / (1024 * 1024 * 1024);
+      var bloatPct = ((totalGB - baseTotalGB) / baseTotalGB) * 100;
+
+      document.getElementById("innodbOut").textContent =
+        "ROWS / PAGE FILL FACTOR : " + rowsM + "M rows @ ~" + Math.round(fillFactor * 100) + "% fill (" + Math.round(usablePage) + " usable B / 16 KB page)\n" +
+        "PAGE SPLIT RISK         : " + splitRisk + "\n" +
+        "CLUSTERED PK TABLE SIZE : " + clusteredGB.toFixed(2) + " GB\n" +
+        "SECONDARY INDEXES (" + secCount + ")   : " + secondaryGB.toFixed(2) + " GB  (each entry embeds " + pkBytes + "-byte PK)\n" +
+        "TOTAL FOOTPRINT         : " + totalGB.toFixed(2) + " GB  (" + (bloatPct > 1 ? "+" + bloatPct.toFixed(0) + "% larger than BIGINT baseline!" : "optimal baseline!") + ")\n" +
+        "RECOMMENDED BUFFER POOL : " + recPoolGB + " GB  (target dedicated server RAM: ~" + recHostRam + " GB)";
+    }
+    document.getElementById("calcInnodb").addEventListener("click", estimateInnoDB);
+    estimateInnoDB();
+  </script>
+</body>
+</html>

@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Data Lakes, Lakehouses, Parquet, Iceberg, Delta Lake &amp; dbt Medallion</title>
+  <link rel="stylesheet" href="distributed-data-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 13 — Distributed Data &amp; Analytics</span>
+      <span class="topbar-badge">Lesson 07 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="6.%20olapColumnarAnalyticsClickhouseDuckdbSnowflakeAndBigquery.html">← Lesson 06</a>
+      <a href="8.%20timeSeriesAndNewSqlTimescaledbCockroachdbSpannerFoundationdb.html">Next: Time-Series &amp; NewSQL →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-distributed-data-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Open Table Formats &amp; Modern Data Engineering</span>
+      <h1>Data Lakes, Lakehouses, Parquet, Iceberg, Delta Lake &amp; dbt Medallion</h1>
+      <p>
+        Object storage (Amazon S3, Cloudflare R2, Google Cloud Storage) costs ~$0.02/GB/month — 20x cheaper than managed
+        database disks. Learn how <strong>Apache Parquet</strong> + Open Table Formats (<strong>Apache Iceberg</strong> &amp;
+        <strong>Delta Lake</strong>) turned messy data swamps into ACID <strong>Data Lakehouses</strong>, organized with
+        <strong>Medallion Architecture</strong> and <strong>dbt</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Apache Parquet &amp; Why Raw Data Lakes Become "Data Swamps"</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        <strong>Apache Parquet</strong> is an immutable columnar file format storing data in <strong>Row Groups</strong>
+        (typically 128–512 MB), each split into compressed <strong>Column Chunks</strong> with min/max footer statistics.
+        Dumping millions of raw Parquet/JSON files into S3 folders (<code>s3://lake/orders/dt=2026-03-01/part-001.parquet</code>)
+        quickly rots into a <strong>Data Swamp</strong>: no ACID transactions (a crashed Spark job leaves half-written files
+        visible to readers!), painful schema changes, slow <code>LIST</code> calls across millions of tiny files, and no easy
+        GDPR row deletes!
+      </div>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>The Small-Files Problem</h4>
+          <p>Streaming 1 event per second directly into S3 creates 86,400 tiny 2 KB Parquet files per day — destroying query speed with S3 HTTP overhead. Lakehouses continuously run background <strong>Compaction</strong> to bin-pack small files into optimal 128–512 MB files.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Vendor Lock-In Escape Hatch</h4>
+          <p>Traditional cloud warehouses trap your data in proprietary storage formats. Storing data in open <strong>Iceberg / Delta Parquet</strong> on your own S3/R2 bucket lets DuckDB, Spark, Trino, Snowflake, BigQuery, and ClickHouse ALL read the exact same table with zero copying!</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Open Table Formats: Apache Iceberg &amp; Delta Lake</h2>
+      <p>
+        <strong>Apache Iceberg</strong> (the open industry standard supported by Snowflake, BigQuery, AWS Athena, DuckDB, Spark,
+        Trino, and Cloudflare R2 Data Catalog) and <strong>Delta Lake</strong> (Databricks' transaction-log format) place a
+        versioned <strong>ACID metadata layer</strong> on top of immutable Parquet files in object storage:
+      </p>
+      <pre><code>// Apache Iceberg Metadata Tree (Atomic Pointer Swap!)
+Catalog Pointer (current -&gt; metadata_v42.json)
+  └── Snapshot #42 (timestamp: 2026-03-10T14:00:00Z)
+        └── Manifest List (snap-42-manifest-list.avro)
+              ├── Manifest A (tracks Data Files 1..50 + partition/column min-max bounds)
+              └── Manifest B (tracks Data File 51 + Positional Delete File for GDPR deletes)</code></pre>
+      <table>
+        <thead>
+          <tr><th>Lakehouse Superpower</th><th>How Iceberg / Delta Implements It</th><th>Production Value</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>ACID Snapshot Isolation</strong></td><td>Writers write new Parquet files + new manifest, then atomically CAS-swap the catalog pointer to Snapshot N+1.</td><td>Readers NEVER see half-written jobs; failed ETL jobs leave zero corrupt state.</td></tr>
+          <tr><td><strong>Time Travel &amp; Rollback</strong></td><td>Previous snapshots remain intact until expired (e.g., 7 days). Query <code>FOR SYSTEM_TIME AS OF ...</code> or roll back catalog pointer!</td><td>Instant recovery from bad pipeline deploys + reproducible ML training sets.</td></tr>
+          <tr><td><strong>Schema Evolution</strong></td><td>Iceberg tracks every column by a unique <strong>immutable integer Field ID</strong>, not column name or position!</td><td>Safe column renames, drops, and type widenings (<code>INT -&gt; BIGINT</code>) without rewriting petabytes!</td></tr>
+          <tr><td><strong>Hidden Partitioning &amp; Partition Evolution</strong></td><td>Users query <code>WHERE event_ts &gt;= '2026-03-01'</code>; Iceberg derives <code>day(event_ts)</code> automatically — and lets you evolve daily → hourly partitions without rewriting old data!</td><td>Eliminates accidental full-table scans when analysts forget explicit partition columns.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. Medallion Architecture (Bronze → Silver → Gold) &amp; dbt</h2>
+      <p>
+        Organizing a Lakehouse into three progressive quality tiers — known as the <strong>Medallion Architecture</strong> —
+        separates raw ingestion durability from business-logic transformations:
+      </p>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Bronze (Raw Landing)</h4>
+          <p>Exact immutable copy of raw CDC streams, Kafka events, and API JSON payloads with ingestion timestamps. Never mutated — your permanent replayable safety net!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Silver (Cleaned &amp; Conformed)</h4>
+          <p>Deduplicated, typed, null-validated, PII-masked, and joined entity tables (e.g., <code>silver_orders</code>, <code>silver_users</code>) governed by automated schema &amp; quality tests.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Gold (Business Aggregates)</h4>
+          <p>Curated star-schema marts &amp; KPI metrics (<code>gold_daily_mrr</code>, <code>gold_cohort_retention</code>) powering BI dashboards, finance reports, and ML feature stores.</p>
+        </div>
+      </div>
+
+      <h3>dbt (Data Build Tool): Version-Controlled SQL Transformations + Data Tests</h3>
+      <pre><code>-- models/gold/gold_daily_revenue.sql (Incremental dbt Model)
+{{ config(materialized='incremental', unique_key='revenue_date', file_format='iceberg') }}
+
+SELECT
+  DATE_TRUNC('day', created_at) AS revenue_date,
+  country_code,
+  COUNT(DISTINCT order_id)      AS paid_orders,
+  SUM(total_cents) / 100.0      AS gross_revenue_usd
+FROM {{ ref('silver_orders') }}
+WHERE status = 'PAID'
+{% if is_incremental() %}
+  AND created_at &gt;= (SELECT MAX(revenue_date) - INTERVAL '2 days' FROM {{ this }})
+{% endif %}
+GROUP BY 1, 2;</code></pre>
+      <pre><code># models/gold/schema.yml — Automated dbt Data Quality Tests (Fail CI Before Bad Data Ships!)
+version: 2
+models:
+  - name: gold_daily_revenue
+    columns:
+      - name: revenue_date
+        tests: [not_null]
+      - name: gross_revenue_usd
+        tests:
+          - not_null
+          - dbt_utils.accepted_range: { min_value: 0 }</code></pre>
+      <div class="warn-box">
+        <strong>Lakehouse Maintenance Hygiene (Don't Forget Vacuuming):</strong>
+        Because Iceberg and Delta never overwrite files in place, keeping snapshots forever silently balloons S3 bills!
+        Schedule three routine maintenance jobs: (1) <strong>Compact Small Files</strong> (rewrite to ~256 MB),
+        (2) <strong>Expire Old Snapshots</strong> (e.g., older than 7–14 days), and (3) <strong>Remove Orphan Files</strong> left by crashed writers.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Apache Iceberg Snapshot &amp; Time-Travel Visualizer</h3>
+        <span class="lab-tag">Lakehouse Metadata Simulator</span>
+      </div>
+      <div class="controls">
+        <button class="btn" id="iceAppend" type="button">+ Append Batch (Parquet)</button>
+        <button class="btn btn-secondary" id="iceDelete" type="button">GDPR Delete (Merge-on-Read)</button>
+        <button class="btn btn-secondary" id="iceCompact" type="button">Compact &amp; Rewrite Files</button>
+        <button class="btn btn-secondary" id="iceRollback" type="button">⏪ Rollback 1 Snapshot</button>
+        <label>Time-Travel Inspect Snapshot
+          <select id="iceSnapSelect"></select>
+        </label>
+      </div>
+      <div class="output-box" id="iceOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20olapColumnarAnalyticsClickhouseDuckdbSnowflakeAndBigquery.html">← Lesson 06: Columnar OLAP</a>
+      <a href="8.%20timeSeriesAndNewSqlTimescaledbCockroachdbSpannerFoundationdb.html">Lesson 08: Time-Series &amp; NewSQL →</a>
+    </footer>
+  </main>
+
+  <script>
+    const iceState = {
+      snapshots: [
+        {
+          id: 1001,
+          op: "INITIAL_LOAD (Bronze -> Silver)",
+          dataFiles: ["data-001.parquet (120 MB, 1.2M rows)"],
+          deleteFiles: [],
+          rows: 1200000,
+          schemaFields: ["1:order_id", "2:created_at", "3:amount_cents"]
+        }
+      ],
+      currentIdx: 0,
+      fileSeq: 2
+    };
+
+    function refreshIceSelect() {
+      const sel = document.getElementById("iceSnapSelect");
+      sel.innerHTML = "";
+      iceState.snapshots.forEach((s, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = "Snapshot #" + s.id + (idx === iceState.currentIdx ? " (CURRENT)" : "");
+        if (idx === iceState.currentIdx) opt.selected = true;
+        sel.appendChild(opt);
+      });
+    }
+
+    function renderIceSnapshot(idx) {
+      const s = iceState.snapshots[idx];
+      const isCurrent = idx === iceState.currentIdx;
+      const lines = [];
+      lines.push("=== APACHE ICEBERG METADATA CATALOG ===");
+      lines.push("Catalog Pointer -> Snapshot #" + iceState.snapshots[iceState.currentIdx].id + "  |  Viewing: Snapshot #" + s.id + (isCurrent ? " [LIVE HEAD]" : " [TIME-TRAVEL READ]"));
+      lines.push("Operation:      " + s.op);
+      lines.push("Active Rows:    " + s.rows.toLocaleString());
+      lines.push("Schema IDs:     [" + s.schemaFields.join(", ") + "]");
+      lines.push("");
+      lines.push("Data Files in Manifest (" + s.dataFiles.length + "):");
+      s.dataFiles.forEach(f => lines.push("  + " + f));
+      lines.push("Positional Delete Files (" + s.deleteFiles.length + "):");
+      if (s.deleteFiles.length === 0) lines.push("  (none — clean scan)");
+      else s.deleteFiles.forEach(f => lines.push("  - " + f));
+      lines.push("");
+      if (s.dataFiles.length >= 4 || s.deleteFiles.length >= 2) {
+        lines.push("[!] MAINTENANCE TIP: Fragmented small files or delete files detected! Run 'Compact & Rewrite Files' to restore optimal 256 MB Parquet scans.");
+      } else {
+        lines.push("[OK] Snapshot is ACID-isolated: readers on earlier snapshots remain 100% unaffected by concurrent writers.");
+      }
+      document.getElementById("iceOut").textContent = lines.join("\n");
+    }
+
+    function pushIceSnap(next) {
+      iceState.snapshots = iceState.snapshots.slice(0, iceState.currentIdx + 1);
+      iceState.snapshots.push(next);
+      iceState.currentIdx = iceState.snapshots.length - 1;
+      refreshIceSelect();
+      renderIceSnapshot(iceState.currentIdx);
+    }
+
+    document.getElementById("iceAppend").addEventListener("click", () => {
+      const cur = iceState.snapshots[iceState.currentIdx];
+      const num = String(iceState.fileSeq++).padStart(3, "0");
+      pushIceSnap({
+        id: cur.id + 1,
+        op: "APPEND_STREAMING_MICROBATCH",
+        dataFiles: cur.dataFiles.concat(["data-" + num + ".parquet (14 MB, 150k rows)"]),
+        deleteFiles: cur.deleteFiles.slice(),
+        rows: cur.rows + 150000,
+        schemaFields: cur.schemaFields.slice()
+      });
+    });
+
+    document.getElementById("iceDelete").addEventListener("click", () => {
+      const cur = iceState.snapshots[iceState.currentIdx];
+      const num = String(iceState.fileSeq++).padStart(3, "0");
+      pushIceSnap({
+        id: cur.id + 1,
+        op: "MERGE_ON_READ_GDPR_DELETE (user_id='u_881')",
+        dataFiles: cur.dataFiles.slice(),
+        deleteFiles: cur.deleteFiles.concat(["pos-del-" + num + ".parquet (42 rows tombstoned)"]),
+        rows: Math.max(0, cur.rows - 42),
+        schemaFields: cur.schemaFields.slice()
+      });
+    });
+
+    document.getElementById("iceCompact").addEventListener("click", () => {
+      const cur = iceState.snapshots[iceState.currentIdx];
+      const num = String(iceState.fileSeq++).padStart(3, "0");
+      pushIceSnap({
+        id: cur.id + 1,
+        op: "REWRITE_DATA_FILES (Compacted + Applied Delete Files)",
+        dataFiles: ["compacted-" + num + ".parquet (256 MB, " + cur.rows.toLocaleString() + " rows)"],
+        deleteFiles: [],
+        rows: cur.rows,
+        schemaFields: cur.schemaFields.slice()
+      });
+    });
+
+    document.getElementById("iceRollback").addEventListener("click", () => {
+      if (iceState.currentIdx > 0) {
+        iceState.currentIdx--;
+        refreshIceSelect();
+        renderIceSnapshot(iceState.currentIdx);
+      }
+    });
+
+    document.getElementById("iceSnapSelect").addEventListener("change", (e) => {
+      renderIceSnapshot(Number(e.target.value));
+    });
+
+    refreshIceSelect();
+    renderIceSnapshot(0);
+  </script>
+</body>
+</html>

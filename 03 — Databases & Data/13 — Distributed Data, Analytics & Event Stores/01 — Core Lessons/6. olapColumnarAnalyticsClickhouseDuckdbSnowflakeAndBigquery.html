@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — OLAP &amp; Columnar Analytics: DuckDB, ClickHouse, Snowflake &amp; BigQuery</title>
+  <link rel="stylesheet" href="distributed-data-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 13 — Distributed Data &amp; Analytics</span>
+      <span class="topbar-badge">Lesson 06 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="5.%20eventStreamingKafkaRedpandaEventSourcingAndCqrs.html">← Lesson 05</a>
+      <a href="7.%20dataLakesLakehousesParquetIcebergDeltaAndDbtMedallion.html">Next: Lakehouses &amp; Iceberg →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-distributed-data-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · Analytical Engines Built for Billions of Rows</span>
+      <h1>OLAP &amp; Columnar Analytics: DuckDB, ClickHouse, Snowflake &amp; BigQuery</h1>
+      <p>
+        Running <code>SELECT country, SUM(revenue) FROM events GROUP BY country</code> over 500 million rows in a row-oriented
+        OLTP database destroys your production cache and takes minutes. Columnar OLAP engines answer the exact same query in
+        <strong>50 milliseconds</strong> using <strong>column pruning</strong>, <strong>aggressive compression</strong>, and
+        <strong>SIMD vectorized execution</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Row-Oriented OLTP vs Column-Oriented OLAP</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        PostgreSQL/MySQL store rows contiguously on 8 KB disk pages: <code>[id, ts, user, country, url, payload, revenue]</code>.
+        To sum just 2 columns (<code>country</code> and <code>revenue</code>) across 50 columns, a row store must still load
+        all 50 columns off disk! A <strong>Columnar Store</strong> writes each column into its own separate contiguous file/block:
+        <code>country.col</code> and <code>revenue.col</code>. Reading 2 of 50 columns immediately skips <strong>96% of disk I/O</strong>!
+      </div>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Column Pruning &amp; Zone Maps</h4>
+          <p>Only touch the columns mentioned in <code>SELECT</code>/<code>WHERE</code>. Min/max statistics (<strong>Zone Maps / Granule Marks</strong>) on each block skip 90%+ of blocks whose timestamp or tenant range cannot match.</p>
+        </div>
+        <div class="mini-card">
+          <h4>3x–10x Better Compression</h4>
+          <p>Values inside one column share the same type and repeat heavily! Columnar engines apply <strong>Dictionary Encoding</strong> (<code>"US" -&gt; 1</code>), <strong>Run-Length Encoding (RLE)</strong>, and <strong>Delta Encoding</strong> on sorted timestamps.</p>
+        </div>
+        <div class="mini-card">
+          <h4>SIMD Vectorized Execution</h4>
+          <p>Instead of processing 1 row per function call (Volcano tuple-at-a-time), modern OLAP engines process tight batches of <strong>1,024–4,096 values</strong> in CPU L1/L2 cache using AVX-512 / NEON SIMD vector instructions!</p>
+        </div>
+      </div>
+      <div class="danger-box">
+        <strong>Why You Never Run Point-Update OLTP on ClickHouse / Snowflake:</strong>
+        Updating a single row in a columnar store requires rewriting compressed blocks across dozens of column files!
+        That is why OLAP stores prefer large <strong>append-only batch inserts</strong> (thousands of rows per insert) over single-row <code>UPDATE</code>/<code>DELETE</code> mutations.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Comparing Modern OLAP Engines (DuckDB, ClickHouse, Snowflake, BigQuery)</h2>
+      <table>
+        <thead>
+          <tr><th>Engine</th><th>Architecture</th><th>Best Workload</th><th>Killer Feature</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>DuckDB</strong></td><td>In-process embedded columnar OLAP ("SQLite for Analytics")</td><td>Local/CI analytics, 1 GB–100 GB Parquet on S3, Python/Node data apps</td><td>Zero server ops! Queries remote S3 Parquet/Iceberg directly with vectorized execution in RAM/disk.</td></tr>
+          <tr><td><strong>ClickHouse</strong></td><td>Shared-nothing C++ real-time OLAP (<code>MergeTree</code> family)</td><td>User-facing real-time dashboards, observability logs, high-QPS sub-second queries</td><td>Sparse primary index + <strong>Incremental Materialized Views</strong> that pre-aggregate on insert!</td></tr>
+          <tr><td><strong>Snowflake</strong></td><td>Cloud warehouse with decoupled S3/Blob storage &amp; Virtual Warehouses</td><td>Enterprise BI, multi-team SQL analytics, zero-copy cloning, governance</td><td>Independent compute auto-scaling &amp; instant zero-copy table clones for staging.</td></tr>
+          <tr><td><strong>BigQuery</strong></td><td>Serverless petabyte warehouse (Dremel execution tree + Capacitor storage)</td><td>Ad-hoc petabyte scans, GCP/GA4 analytics, bursty SQL without cluster sizing</td><td>Zero cluster management; billed per TB scanned (or slot reservations) + BI Engine cache.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. Production OLAP SQL: ClickHouse MergeTree Rollups &amp; DuckDB Parquet Queries</h2>
+      <h3>ClickHouse: Sparse Primary Key + Incremental Materialized Rollup</h3>
+      <pre><code>-- 1. Raw Event Table (Ordered by tenant + day + timestamp for granule skipping!)
+CREATE TABLE page_views (
+  tenant_id   LowCardinality(String),
+  event_time  DateTime,
+  country     LowCardinality(String),
+  latency_ms  UInt32
+) ENGINE = MergeTree()
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (tenant_id, toStartOfHour(event_time), country);
+
+-- 2. Pre-Aggregated Rollup Table (Sub-Millisecond Dashboard Reads!)
+CREATE TABLE page_views_hourly (
+  tenant_id    LowCardinality(String),
+  hour_bucket  DateTime,
+  country      LowCardinality(String),
+  views_count  AggregateFunction(count),
+  p95_latency  AggregateFunction(quantile(0.95), UInt32)
+) ENGINE = AggregatingMergeTree()
+ORDER BY (tenant_id, hour_bucket, country);
+
+-- 3. Trigger-Like Materialized View (Updates Incrementally on Every Insert Batch!)
+CREATE MATERIALIZED VIEW mv_page_views_hourly TO page_views_hourly AS
+SELECT
+  tenant_id,
+  toStartOfHour(event_time) AS hour_bucket,
+  country,
+  countState() AS views_count,
+  quantileState(0.95)(latency_ms) AS p95_latency
+FROM page_views
+GROUP BY tenant_id, hour_bucket, country;</code></pre>
+
+      <h3>DuckDB: Querying Remote Partitioned Parquet Directly (Zero ETL Server!)</h3>
+      <pre><code>-- Runs embedded inside Python, Node.js, or CLI in milliseconds
+SELECT
+  country,
+  COUNT(*) AS sessions,
+  ROUND(SUM(revenue_cents) / 100.0, 2) AS total_usd
+FROM read_parquet('s3://analytics-lake/events/year=2026/month=03/*.parquet', hive_partitioning = true)
+WHERE country IN ('US', 'DE', 'JP')
+GROUP BY country
+ORDER BY total_usd DESC;</code></pre>
+      <div class="warn-box">
+        <strong>BigQuery / Snowflake Cost Trap — Never Run <code>SELECT *</code> on Wide Columnar Tables</strong>
+        On BigQuery on-demand pricing (~$6.25 per TB scanned), running <code>SELECT * FROM events LIMIT 10</code> still scans
+        ALL columns across the entire table (unless partitioned/clustered and filtered)! Always select ONLY needed columns and
+        always include a partition filter (<code>WHERE event_date &gt;= '2026-03-01'</code>).
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Row-Store vs Columnar OLAP Scan I/O Calculator</h3>
+        <span class="lab-tag">Column Pruning &amp; Cost Estimator</span>
+      </div>
+      <div class="controls">
+        <label>Total Rows (Millions)
+          <input id="olapRows" type="number" min="1" max="5000" value="250" />
+        </label>
+        <label>Total Columns in Table
+          <input id="olapTotalCols" type="number" min="5" max="200" value="60" />
+        </label>
+        <label>Columns Referenced in Query
+          <input id="olapUsedCols" type="number" min="1" max="200" value="3" />
+        </label>
+        <label>Zone-Map / Partition Pruning Skipped (%)
+          <input id="olapSkip" type="number" min="0" max="98" value="80" />
+        </label>
+        <button class="btn" id="runOlapCalc" type="button">Compare Disk I/O &amp; Scan Cost</button>
+      </div>
+      <div class="output-box" id="olapOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20eventStreamingKafkaRedpandaEventSourcingAndCqrs.html">← Lesson 05: Kafka &amp; Event Sourcing</a>
+      <a href="7.%20dataLakesLakehousesParquetIcebergDeltaAndDbtMedallion.html">Lesson 07: Data Lakes, Iceberg, Delta &amp; dbt →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runOlapCalculator() {
+      const rowsM = Math.max(1, Number(document.getElementById("olapRows").value) || 250);
+      const totalCols = Math.max(1, Number(document.getElementById("olapTotalCols").value) || 60);
+      const usedCols = Math.max(1, Math.min(totalCols, Number(document.getElementById("olapUsedCols").value) || 3));
+      const skipPct = Math.max(0, Math.min(98, Number(document.getElementById("olapSkip").value) || 0));
+
+      document.getElementById("olapUsedCols").value = usedCols;
+
+      const avgColBytes = 16; // uncompressed average per column cell
+      const rowStoreGB = (rowsM * 1e6 * totalCols * avgColBytes * 1.15) / 1e9; // +15% tuple header overhead
+      const colCompressionRatio = 5.5; // Dictionary + RLE + Delta + Zstd typical ratio
+      const colPrunedGB = (rowsM * 1e6 * usedCols * avgColBytes) / colCompressionRatio / 1e9;
+      const colAfterZoneMapGB = colPrunedGB * (1 - skipPct / 100);
+
+      const speedupFactor = rowStoreGB / Math.max(0.001, colAfterZoneMapGB);
+      const bqRowCost = (rowStoreGB / 1000) * 6.25;
+      const bqColCost = (colAfterZoneMapGB / 1000) * 6.25;
+
+      const lines = [];
+      lines.push("=== OLTP ROW-STORE vs COLUMNAR OLAP I/O COMPARISON ===");
+      lines.push("Dataset: " + rowsM + "M rows x " + totalCols + " columns (Query reads " + usedCols + " col(s), skips " + skipPct + "% via partition/zone maps)");
+      lines.push("");
+      lines.push("1. Row-Oriented Full Table Scan (PostgreSQL heap):    " + rowStoreGB.toFixed(2) + " GB read");
+      lines.push("2. Columnar + Pruning + 5.5x Compression (no skip):   " + colPrunedGB.toFixed(2) + " GB read");
+      lines.push("3. Columnar + Pruning + Compression + Zone Maps:      " + colAfterZoneMapGB.toFixed(3) + " GB read");
+      lines.push("");
+      lines.push("I/O Reduction Factor:   " + speedupFactor.toFixed(1) + "x LESS data read from disk/S3!");
+      lines.push("Cloud Scan Cost (@$6.25/TB): Row-like SELECT * = $" + bqRowCost.toFixed(3) + "  vs  Optimized Columnar = $" + bqColCost.toFixed(4));
+      if (usedCols === totalCols) {
+        lines.push("[!] WARNING: Selecting ALL " + totalCols + " columns (SELECT *) destroys Column Pruning savings!");
+      } else {
+        lines.push("[OK] Column pruning skipped " + (((totalCols - usedCols) / totalCols) * 100).toFixed(1) + "% of columns before reading a single byte!");
+      }
+
+      document.getElementById("olapOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runOlapCalc").addEventListener("click", runOlapCalculator);
+    runOlapCalculator();
+  </script>
+</body>
+</html>

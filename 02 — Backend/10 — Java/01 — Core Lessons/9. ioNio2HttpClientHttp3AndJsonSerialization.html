@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 09 — NIO.2 I/O, HttpClient + HTTP/3 (JEP 517) &amp; Jackson JSON</title>
+  <link rel="stylesheet" href="java-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 10 — Modern Java Hub</span>
+      <span class="topbar-badge">Lesson 09 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="8.%20concurrencyVirtualThreadsJep491ScopedValuesAndStructured.html">← Lesson 08</a>
+      <a href="../index.html">Hub</a>
+      <a href="10.%20databasesJdbcPreparedStatementsHikariCpAndTransactions.html">Next: JDBC &amp; HikariCP →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 09 · Files, Resilient HTTP/3 Clients &amp; JSON Contracts</span>
+      <h1>NIO.2 File I/O, Standard HttpClient + HTTP/3 (JEP 517) &amp; Jackson JSON</h1>
+      <p>
+        Backend services constantly read files, call upstream APIs, and parse JSON payloads. Master modern
+        <code>java.nio.file</code> streaming with path-traversal protection, Java's built-in <code>HttpClient</code>
+        (including <strong>Java 26 HTTP/3 support via JEP 517</strong>), and Jackson with immutable Java Records.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Modern NIO.2 (<code>Path</code> &amp; <code>Files</code>) + Path Traversal Defense</h2>
+      <p>
+        Stop using legacy <code>java.io.File</code>. Modern <code>java.nio.file.Path</code> and <code>Files</code> give clean UTF-8 defaults (UTF-8 has been Java's default charset everywhere since Java 18 — JEP 400!), atomic moves, and streaming line readers that never blow up your heap on a 10 GB log file.
+      </p>
+      <pre><code>import java.nio.file.*;
+import java.util.stream.Stream;
+
+// 1. Streaming a huge file lazily (MUST wrap Files.lines in try-with-resources!):
+Path logFile = Path.of("/var/log/app/events.jsonl");
+try (Stream&lt;String&gt; lines = Files.lines(logFile)) {
+    long errors = lines.filter(l -&gt; l.contains("\"level\":\"ERROR\"")).count();
+}
+
+// 2. Defending against Path Traversal (e.g., userId = "../../etc/passwd"):
+public static Path safeResolve(Path baseDir, String userSuppliedName) {
+    Path base = baseDir.toAbsolutePath().normalize();
+    Path target = base.resolve(userSuppliedName).normalize();
+    if (!target.startsWith(base)) {
+        throw new SecurityException("Blocked path traversal attempt: " + userSuppliedName);
+    }
+    return target;
+}</code></pre>
+      <div class="danger-box">
+        <strong>File Handle Leak Trap:</strong> <code>Files.lines(path)</code> and <code>Files.walk(dir)</code> hold open OS file descriptors! Always close them inside <code>try-with-resources</code>, or your container will eventually fail with <code>Too many open files</code>.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Standard <code>java.net.http.HttpClient</code> + Java 26 HTTP/3 (JEP 517)</h2>
+      <div class="analogy">
+        <strong>Client Reuse Rule:</strong> Instantiating a new <code>HttpClient</code> per request discards connection pools and repeats costly TLS handshakes. Maintain a single shared <code>HttpClient</code> instance across requests with explicit connect and request timeouts.
+      </div>
+      <pre><code>import java.net.URI;
+import java.net.http.*;
+import java.time.Duration;
+
+// Reuse ONE HttpClient instance across requests (thread-safe &amp; pools connections):
+HttpClient client = HttpClient.newBuilder()
+    .version(HttpClient.Version.HTTP_3) // Java 26+ (JEP 517): QUIC/HTTP/3 with graceful fallback to HTTP/2!
+    .connectTimeout(Duration.ofSeconds(3))
+    .followRedirects(HttpClient.Redirect.NEVER) // Prevent SSRF redirect bypasses!
+    .build();
+
+HttpRequest req = HttpRequest.newBuilder()
+    .uri(URI.create("https://api.stripe.com/v1/charges"))
+    .timeout(Duration.ofSeconds(5)) // Per-request hard deadline!
+    .header("Authorization", "Bearer " + apiKey)
+    .header("Accept", "application/json")
+    .GET()
+    .build();
+
+// Runs cleanly on a Virtual Thread — unmounts carrier while awaiting socket I/O!
+HttpResponse&lt;String&gt; res = client.send(req, HttpResponse.BodyHandlers.ofString());
+if (res.statusCode() &lt; 200 || res.statusCode() &gt;= 300) {
+    throw new UpstreamApiException(res.statusCode(), res.body());
+}</code></pre>
+      <div class="success-box">
+        <strong>Java 26 HTTP/3 (JEP 517):</strong> Runs over UDP/QUIC with zero TCP head-of-line blocking, faster 0-RTT/1-RTT TLS 1.3 handshakes, and seamless connection migration — and automatically negotiates back down to HTTP/2 or HTTP/1.1 if the upstream server doesn't advertise HTTP/3.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. JSON Serialization with Jackson &amp; Immutable Records</h2>
+      <p>
+        <strong>Jackson</strong> is the universal Java JSON engine (used by Spring Boot, Quarkus, Micronaut, and plain Java services). Modern Jackson natively supports Java <code>record</code>s, <code>java.time</code>, and strict security settings:
+      </p>
+      <pre><code>import com.fasterxml.jackson.databind.*;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import java.time.Instant;
+
+// Reuse ONE configured ObjectMapper (thread-safe after configuration!):
+ObjectMapper mapper = JsonMapper.builder()
+    .addModule(new JavaTimeModule())
+    .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS) // ISO-8601 UTC strings!
+    .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES) // Resilient to upstream additions
+    .build();
+
+public record InvoiceDto(String id, long amountCents, Instant issuedAt) {}
+
+InvoiceDto dto = mapper.readValue(jsonPayload, InvoiceDto.class);
+String serialized = mapper.writeValueAsString(dto);</code></pre>
+      <div class="warning-box">
+        <strong>Security Warning — Never Enable Default Polymorphic Typing</strong> Calling legacy <code>mapper.enableDefaultTyping()</code> allows untrusted JSON to instantiate arbitrary classes on your classpath (Remote Code Execution!). Never use Java's built-in <code>ObjectInputStream</code> serialization on untrusted data either — use JSON/Protobuf with explicit <code>record</code> schemas.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Path Traversal &amp; HttpClient Resilience Checker</h3>
+        <span class="lab-tag">Security &amp; Timeout Audit</span>
+      </div>
+      <div class="controls">
+        <label>User-Supplied Filename to Resolve under <code>/srv/uploads</code>
+          <input id="fileInput" type="text" value="../../etc/passwd" />
+        </label>
+        <label>Upstream HTTP Timeout Setting
+          <select id="httpTimeout">
+            <option value="none">No timeout set (infinite wait)</option>
+            <option value="bounded" selected>connect=3s, request=5s, HTTP/3 + Redirect.NEVER</option>
+          </select>
+        </label>
+        <button class="btn" id="runIoLab" type="button">Audit Path &amp; Client</button>
+      </div>
+      <div class="output-box" id="ioOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="8.%20concurrencyVirtualThreadsJep491ScopedValuesAndStructured.html">← Lesson 08: Virtual Threads &amp; JMM</a>
+      <a href="10.%20databasesJdbcPreparedStatementsHikariCpAndTransactions.html">Lesson 10: JDBC, HikariCP &amp; Transactions →</a>
+    </footer>
+  </main>
+
+  <script>
+    function normalizePath(base, userPath) {
+      const parts = (base + "/" + userPath.replace(/\\/g, "/")).split("/");
+      const stack = [];
+      for (const p of parts) {
+        if (!p || p === ".") continue;
+        if (p === "..") stack.pop();
+        else stack.push(p);
+      }
+      return "/" + stack.join("/");
+    }
+    function runIoLab() {
+      const raw = document.getElementById("fileInput").value.trim() || "report.pdf";
+      const base = "/srv/uploads";
+      const resolved = normalizePath(base, raw);
+      const safe = resolved === base || resolved.startsWith(base + "/");
+      const timeoutMode = document.getElementById("httpTimeout").value;
+
+      document.getElementById("ioOut").textContent =
+        "=== 1. NIO.2 Path Traversal Guard ===\n" +
+        "Base Dir       : " + base + "\n" +
+        "User Input     : " + raw + "\n" +
+        "Normalized Path: " + resolved + "\n" +
+        "Verdict        : " + (safe ? "ALLOWED (stays inside /srv/uploads)" : "BLOCKED! SecurityException thrown — escaped base directory!") + "\n\n" +
+        "=== 2. HttpClient Configuration Audit ===\n" +
+        (timeoutMode === "none"
+          ? "CRITICAL BUG: Missing connectTimeout/request timeout! One hung upstream server will tie up threads & sockets indefinitely until your service collapses."
+          : "PASS: Bounded connectTimeout(3s) + per-request timeout(5s) + Redirect.NEVER (SSRF-safe) + HTTP/3 (JEP 517) ready!");
+    }
+
+    document.getElementById("runIoLab").addEventListener("click", runIoLab);
+    document.getElementById("httpTimeout").addEventListener("change", runIoLab);
+    runIoLab();
+  </script>
+</body>
+</html>

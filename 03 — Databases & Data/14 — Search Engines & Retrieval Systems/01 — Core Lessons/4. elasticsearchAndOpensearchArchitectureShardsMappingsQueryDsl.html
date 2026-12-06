@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — Elasticsearch &amp; OpenSearch: Shards, Lucene Segments, Mappings &amp; Query DSL</title>
+  <link rel="stylesheet" href="search-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 14 — Search &amp; Retrieval Hub</span>
+      <span class="topbar-badge">Lesson 04 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="3.%20postgresNativeSearchTsvectorGinTrigramsVsDedicatedEngines.html">← Lesson 03</a>
+      <a href="5.%20instantSearchEnginesMeilisearchTypesenseAndAlgolia.html">Next: Instant Search Engines →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-search-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · Distributed Search Cluster Architecture</span>
+      <h1>Elasticsearch &amp; OpenSearch: Shards, Lucene Segments, Mappings &amp; Query DSL</h1>
+      <p>
+        Both Elasticsearch and OpenSearch are distributed engines wrapped around <strong>Apache Lucene</strong>.
+        Master cluster topology, primary/replica shards, immutable Lucene segments &amp; <code>refresh_interval</code>,
+        strict mappings, <strong>Query vs. Filter Context</strong>, aggregations, and <code>search_after</code> pagination.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Cluster, Nodes, Shards &amp; Immutable Lucene Segments</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Think of an <strong>Index</strong> (e.g., <code>orders_v2</code>) as a logical library catalog containing 100 million books.
+        Because 100M books won't fit on one server, you split the catalog into <strong>Primary Shards</strong> (say 4 shards of 25M books each).
+        Every single shard is a complete, standalone <strong>Apache Lucene</strong> instance!
+        To survive hardware failure and scale read QPS, you attach <strong>Replica Shards</strong> — exact copies hosted on <em>different</em> Data Nodes.
+        When a search arrives, a <strong>Coordinating Node</strong> fans the query out to 1 copy (primary or replica) of every shard (<strong>Scatter</strong>), merges the top-K hits, and fetches the full JSON source documents (<strong>Gather</strong>).
+      </div>
+
+      <pre><code>Document Routing Formula:
+  shard_num = hash(_routing or _id) % number_of_primary_shards
+  (Why number_of_primary_shards is IMMUTABLE after index creation!)
+
+Write Lifecycle inside a Single Lucene Shard (Near-Real-Time Search):
+  1. Write arrives -&gt; appended to In-Memory Indexing Buffer AND synced to disk Translog (WAL)
+     (Document is DURABLE immediately, but NOT yet searchable!)
+  2. Every refresh_interval (default 1s) -&gt; buffer flushes to a new IMMUTABLE Lucene Segment
+     in OS filesystem cache -&gt; NOW searchable! (Why ES/OS is Near-Real-Time, NOT instant!)
+  3. Background Segment Merge -&gt; combines small segments into larger ones and physically
+     purges soft-deleted documents (deletes initially only set a bit in a .del tombstone file).
+  4. Flush / fsync -&gt; commits segments permanently to disk and truncates the translog.</code></pre>
+
+      <div class="danger-box">
+        <strong>The Oversharding Catastrophe:</strong>
+        Every shard consumes JVM heap, file descriptors, segment memory, and cluster-state metadata. Creating 1,000 tiny 5 MB shards on a 3-node cluster will crash your cluster with OOM errors!
+        <strong>Golden Shard Sizing Rule:</strong> Target <strong>10 GB – 50 GB per shard</strong> (up to ~200M docs per shard), keep <strong>&lt; 20 shards per GB of JVM heap</strong>, and use <code>refresh_interval: "30s"</code> (or <code>-1</code> during bulk backfills) to dramatically cut segment churn.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Explicit Mappings: <code>text</code> vs. <code>keyword</code> &amp; Stopping Mapping Explosion</h2>
+      <p>
+        By default, dynamic mapping guesses field types on first sight — creating <em>both</em> <code>text</code> and
+        <code>keyword</code> subfields for every string. If users ingest arbitrary JSON keys (like UUID keys inside an object),
+        dynamic mapping triggers a <strong>Mapping Explosion</strong> (blowing past the 1,000-field limit and destabilizing cluster state across all nodes!).
+      </p>
+
+      <table>
+        <thead>
+          <tr><th>Field Type</th><th>Analyzed?</th><th>Stored Structures</th><th>Use It For</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong><code>text</code></strong></td>
+            <td><strong>Yes</strong> (tokenized, lowercased, stemmed)</td>
+            <td>Inverted Index (no <code>doc_values</code> — cannot sort or aggregate!)</td>
+            <td>Full-text search on titles, descriptions, articles, comments.</td>
+          </tr>
+          <tr>
+            <td><strong><code>keyword</code></strong></td>
+            <td><strong>No</strong> (indexed verbatim as 1 exact token)</td>
+            <td>Inverted Index + columnar <code>doc_values</code> on disk</td>
+            <td>Exact filters (<code>tenant_id</code>, <code>status</code>, <code>sku</code>), sorting, and <code>terms</code> aggregations/facets.</td>
+          </tr>
+          <tr>
+            <td><strong><code>flattened</code></strong></td>
+            <td>Treats entire nested JSON blob as single keyword field</td>
+            <td>1 field mapping regardless of nested key count</td>
+            <td>Arbitrary user-defined metadata/tags without mapping explosion!</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <pre><code>PUT /products_v1
+{
+  "settings": { "number_of_shards": 2, "number_of_replicas": 1, "refresh_interval": "5s" },
+  "mappings": {
+    "dynamic": "strict",
+    "properties": {
+      "tenant_id":   { "type": "keyword" },
+      "sku":         { "type": "keyword" },
+      "status":      { "type": "keyword" },
+      "price_cents": { "type": "integer" },
+      "created_at":  { "type": "date" },
+      "title": {
+        "type": "text",
+        "fields": { "raw": { "type": "keyword", "ignore_above": 256 } }
+      },
+      "description": { "type": "text" },
+      "custom_attrs": { "type": "flattened" }
+    }
+  }
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Query Context vs. Filter Context &amp; <code>bool</code> Compound Queries</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Query Context (<code>must</code>, <code>should</code>)</h4>
+          <p>Answers: <em>"How WELL does this document match?"</em> Computes a floating-point <strong>BM25 <code>_score</code></strong> for every candidate document. Results are <strong>NOT cached</strong> in the filter bitset cache. Use strictly for full-text relevance clauses!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Filter Context (<code>filter</code>, <code>must_not</code>)</h4>
+          <p>Answers: <em>"Does this document match? YES / NO."</em> Skips all BM25 scoring math AND automatically caches matching document IDs as ultra-compact <strong>Roaring Bitsets</strong> in memory. Always put <code>tenant_id</code>, <code>status</code>, <code>in_stock</code>, and date/price ranges in <code>filter</code>!</p>
+        </div>
+      </div>
+
+      <h3>Aggregations &amp; Deep Pagination (Why <code>from + size</code> Explodes)</h3>
+      <p>
+        Requesting <code>from: 10000, size: 20</code> across 5 shards forces EVERY shard to score, sort, and return 10,020 results
+        to the coordinating node (50,100 rows sorted in memory just to discard 50,080!). Elasticsearch hard-caps
+        <code>index.max_result_window</code> at <code>10,000</code> to stop OOM crashes.
+      </p>
+      <div class="success-box">
+        <strong>Production Deep Pagination Pattern: <code>search_after</code> + Point-in-Time (PIT):</strong>
+        Sort deterministically by <code>["_score", "created_at", "_shard_doc"]</code> (or a unique tie-breaker ID), pass the last
+        returned document's <code>sort</code> cursor array into <code>search_after</code> on the next page, and wrap the session in a
+        <strong>Point-in-Time (PIT)</strong> snapshot so live inserts/updates never cause skipped or duplicated rows across pages!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Query vs. Filter DSL Builder &amp; Performance Auditor</h3>
+        <span class="lab-tag">ES / OpenSearch DSL</span>
+      </div>
+      <div class="controls">
+        <label>Search Text (Query Context)
+          <input id="dslQuery" type="text" value="ergonomic split keyboard" />
+        </label>
+        <label>Tenant ID (Exact Filter)
+          <input id="dslTenant" type="text" value="acme_corp" />
+        </label>
+        <label>Max Price ($)
+          <input id="dslPrice" type="number" value="250" min="10" max="5000" />
+        </label>
+        <label>Filter Placement
+          <select id="dslMode">
+            <option value="filter" selected>Best Practice: bool.filter (Cached Bitset, 0 Scoring)</option>
+            <option value="must">Anti-Pattern: Put filters inside bool.must</option>
+          </select>
+        </label>
+        <label>Pagination Strategy
+          <select id="dslPage">
+            <option value="search_after" selected>Deep Safe: search_after + PIT cursor</option>
+            <option value="deep_from">Anti-Pattern: from=25000, size=20</option>
+          </select>
+        </label>
+        <label style="flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" id="dslAggs" checked /> Add Category Facet Agg</label>
+      </div>
+      <div class="output-box" id="dslOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="3.%20postgresNativeSearchTsvectorGinTrigramsVsDedicatedEngines.html">← Lesson 03: Postgres Native Search</a>
+      <a href="5.%20instantSearchEnginesMeilisearchTypesenseAndAlgolia.html">Lesson 05: Instant Search (Meilisearch, Typesense, Algolia) →</a>
+    </footer>
+  </main>
+
+  <script>
+    function buildDsl() {
+      const q = document.getElementById("dslQuery").value.trim() || "keyboard";
+      const tenant = document.getElementById("dslTenant").value.trim() || "acme_corp";
+      const price = parseInt(document.getElementById("dslPrice").value, 10) || 250;
+      const mode = document.getElementById("dslMode").value;
+      const page = document.getElementById("dslPage").value;
+      const includeAggs = document.getElementById("dslAggs").checked;
+
+      const textClause = {
+        multi_match: {
+          query: q,
+          fields: ["title^3", "description"],
+          fuzziness: "AUTO",
+          prefix_length: 1
+        }
+      };
+      const exactFilters = [
+        { term: { tenant_id: tenant } },
+        { term: { status: "active" } },
+        { range: { price_cents: { lte: price * 100 } } }
+      ];
+
+      const boolObj = mode === "filter"
+        ? { must: [textClause], filter: exactFilters }
+        : { must: [textClause, ...exactFilters] };
+
+      const body = { size: 20, query: { bool: boolObj } };
+
+      if (page === "search_after") {
+        body.pit = { id: "46ToAwMDaWR5...", keep_alive: "2m" };
+        body.sort = [{ _score: "desc" }, { id: "asc" }];
+        body.search_after = [12.482, "prod_90421"];
+      } else {
+        body.from = 25000;
+      }
+
+      if (includeAggs) {
+        body.aggs = {
+          categories: { terms: { field: "category.keyword", size: 10 } },
+          avg_price: { avg: { field: "price_cents" } }
+        };
+      }
+
+      const audit = [];
+      if (mode === "filter") {
+        audit.push("[PASS] Exact predicates (tenant_id, status, price_cents) live in bool.filter -> zero BM25 CPU + cached Roaring bitset!");
+      } else {
+        audit.push("[FAIL] Exact predicates placed in bool.must -> wastes CPU scoring boolean filters & bypasses the bitset filter cache!");
+      }
+      if (page === "search_after") {
+        audit.push("[PASS] search_after + PIT enables O(1)-cost deep pagination with snapshot consistency and deterministic tie-breaker sort.");
+      } else {
+        audit.push("[FAIL] from=25000 exceeds default index.max_result_window (10,000) and causes O(shards * 25,020) heap explosion!");
+      }
+      if (includeAggs) {
+        audit.push("[INFO] Terms aggregation targets category.keyword (doc_values enabled). Aggregating on a 'text' field would fail!");
+      }
+
+      document.getElementById("dslOut").textContent =
+        "=== PRODUCTION AUDIT ===\n" + audit.join("\n") +
+        "\n\n=== GENERATED POST /products/_search PAYLOAD ===\n" + JSON.stringify(body, null, 2);
+    }
+
+    ["dslQuery", "dslTenant", "dslPrice", "dslMode", "dslPage", "dslAggs"].forEach(id => {
+      document.getElementById(id).addEventListener("input", buildDsl);
+      document.getElementById(id).addEventListener("change", buildDsl);
+    });
+    buildDsl();
+  </script>
+</body>
+</html>

@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Audit Logging, Immutable WORM Trails, Hash Chains &amp; Anomaly Detection</title>
+  <link rel="stylesheet" href="data-security-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 12 — Data Security, Recovery &amp; Governance</span>
+      <span class="topbar-badge">Lesson 06 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="5.%20disasterRecoveryRpoRtoPitrCrossRegionAndRestoreDrills.html">← Lesson 05</a>
+      <a href="7.%20privacyComplianceGdprCryptoShreddingCcpaHipaaAndPciDss.html">Next: Privacy &amp; Compliance →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-data-security-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · Forensics, Tamper-Evident Ledgers &amp; Threat Detection</span>
+      <h1>Audit Logging, Immutable WORM Trails, Hash Chains &amp; Anomaly Detection</h1>
+      <p>
+        When a breach or insider abuse occurs, regulators and incident responders ask three questions:
+        <em>Who accessed what, when did it happen, and can you prove the logs weren't edited afterward?</em>
+        Combine surgical <code>pgaudit</code> telemetry, WORM object-locked log archives, cryptographic SHA-256 hash chains,
+        and behavioral exfiltration alerts without turning your logs into a second PII leak.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Immutable Tamper-Evident Audit Logs</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong> If an attacker deletes a row from a normal database table named
+        <code>audit_logs</code>, nobody notices. Now imagine every log entry computes a cryptographic fingerprint (<code>SHA-256</code>)
+        that includes the <em>previous entry's fingerprint</em> plus the current event payload — and ships copies in real time to an
+        append-only WORM vault (S3 Object Lock). Altering or deleting entry #42 breaks the math of entries #43 through #10,000 instantly!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. What to Audit with <code>pgaudit</code> — Without Logging Raw Secrets or PII</h2>
+      <p>
+        Turning on <code>log_statement = 'all'</code> on a high-throughput OLTP cluster explodes disk I/O, destroys latency, and
+        captures raw passwords, tokens, and customer PII inside plaintext log files. Instead, audit high-signal security events:
+      </p>
+      <table>
+        <thead>
+          <tr><th>Audit Category</th><th>Examples to Capture</th><th>Why It Matters</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>DDL &amp; Schema Changes</strong></td>
+            <td><code>CREATE/ALTER/DROP TABLE</code>, <code>ALTER POLICY</code>, disabling RLS or triggers</td>
+            <td>Detects unauthorized schema tampering, backdoor functions, or disabled security policies.</td>
+          </tr>
+          <tr>
+            <td><strong>Role &amp; Privilege Grants</strong></td>
+            <td><code>CREATE ROLE</code>, <code>GRANT</code>, <code>REVOKE</code>, <code>ALTER ROLE ... SUPERUSER</code></td>
+            <td>Catches privilege escalation and persistence mechanisms immediately.</td>
+          </tr>
+          <tr>
+            <td><strong>Auth &amp; Session Events</strong></td>
+            <td>Failed logins, connection spikes, break-glass admin sessions, unusual source IPs</td>
+            <td>Spots credential stuffing, lateral movement, and stolen IAM tokens.</td>
+          </tr>
+          <tr>
+            <td><strong>Sensitive Table Reads / Bulk Exports</strong></td>
+            <td><code>COPY ... TO</code>, <code>SELECT</code> on <code>pii_vault</code> or <code>medical_records</code> by non-service roles</td>
+            <td>Required by HIPAA/SOC 2/PCI-DSS to prove who viewed sensitive customer records.</td>
+          </tr>
+        </tbody>
+      </table>
+<pre><code># postgresql.conf — high-signal pgaudit configuration
+shared_preload_libraries = 'pgaudit,pg_stat_statements'
+pgaudit.log = 'ddl, role'           # Log all DDL and GRANT/REVOKE globally
+pgaudit.log_parameter = off         # CRITICAL: Keep bind parameters OFF to avoid logging raw PII/secrets!
+pgaudit.log_relation = on
+pgaudit.role = 'auditor'            # Object-level auditing for sensitive tables ONLY
+
+-- Enable object-level read/write audit on specific Restricted/PII tables via the 'auditor' role:
+CREATE ROLE auditor NOLOGIN;
+GRANT SELECT, INSERT, UPDATE, DELETE ON core.patient_records TO auditor;
+-- Now pgaudit logs every access to patient_records WITHOUT logging every noisy session ping!</code></pre>
+      <div class="warn-box">
+        <strong>Log Injection &amp; Secret Scrubbing:</strong> Never log <code>pgaudit.log_parameter = on</code> on tables carrying
+        OAuth tokens, SSNs, or passwords, and never accept raw unescaped newlines into structured log fields. Ship logs out-of-band
+        (Fluent Bit / Vector → dedicated Security SIEM AWS account with S3 Object Lock WORM retention).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. WORM Storage &amp; Cryptographic Tamper-Evident Hash Chains</h2>
+      <p>
+        For financial ledgers, compliance audit trails, and security events, enforce immutability at two independent layers:
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>External WORM Vault (S3 Object Lock)</h4>
+          <p>
+            Stream DB audit logs every 60 seconds to an isolated Security AWS Account bucket configured with
+            <strong>S3 Object Lock (Compliance Mode)</strong> for 1–7 years. Even a compromised DB superuser or prod root user cannot
+            erase history that already left the database host.
+          </p>
+        </div>
+        <div class="mini-card">
+          <h4>In-Database Cryptographic Hash Chain</h4>
+          <p>
+            Each audit row stores <code>prev_hash</code> and <code>row_hash = SHA-256(prev_hash || seq_no || timestamp || actor || action || resource_id)</code>.
+            Revoke <code>UPDATE</code> and <code>DELETE</code> on <code>audit_events</code> from all roles, and anchor the daily head hash
+            externally (KMS digital signature or WORM S3 bucket) so an attacker cannot rewrite the entire chain from row 1!
+          </p>
+        </div>
+      </div>
+<pre><code>CREATE TABLE security_audit_chain (
+  seq_no       BIGSERIAL PRIMARY KEY,
+  occurred_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  actor_id     TEXT NOT NULL,
+  action       TEXT NOT NULL,
+  resource_ref TEXT NOT NULL,
+  prev_hash    CHAR(64) NOT NULL,
+  row_hash     CHAR(64) NOT NULL
+);
+
+-- Enforce append-only semantics at the database permission layer
+REVOKE UPDATE, DELETE, TRUNCATE ON security_audit_chain FROM PUBLIC, app_rw, migrator;
+GRANT INSERT, SELECT ON security_audit_chain TO app_rw;</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Detecting Anomalous Mass-Exfiltration Queries</h2>
+      <p>
+        Breaches rarely trigger syntax errors — attackers often use a legitimate stolen credential to dump 2 million rows at 3:00 AM.
+        Pair your audit stream with SIEM / database activity monitoring (DAM) rules:
+      </p>
+      <ul>
+        <li><strong>Row-Volume Spike Detection:</strong> Alert when an analyst or service account reads &gt; 10x its rolling 30-day p99 row count (e.g., <code>SELECT * FROM customers</code> without a <code>LIMIT</code>).</li>
+        <li><strong>Forbidden Bulk Export Verbs:</strong> Immediately page Security on any <code>COPY ... TO STDOUT</code>, <code>pg_dump</code> invocation from an unrecognized host, or <code>information_schema</code> enumeration burst.</li>
+        <li><strong>Off-Hours &amp; New-Principal Anomalies:</strong> Flag first-time break-glass role assumptions, DDL executed outside CI/CD deployment windows, or queries originating from non-standard application binaries (<code>application_name</code> mismatch).</li>
+      </ul>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Audit Log Hash-Chain Verifier</h3>
+        <span class="lab-tag">Tamper-Evidence Simulator</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Append real security audit events to the cryptographic chain, then try tampering with a historical entry to watch
+        the hash-chain verifier pinpoint the exact compromised sequence number!
+      </p>
+      <div class="controls">
+        <label>Actor
+          <input id="hcActor" type="text" value="svc_billing_rw" />
+        </label>
+        <label>Event Action
+          <select id="hcAction">
+            <option value="READ_PII_RECORD">READ_PII_RECORD (patient_id=8821)</option>
+            <option value="GRANT_ROLE">GRANT_ROLE (app_ro -> analyst_kim)</option>
+            <option value="CRYPTO_SHRED_DEK">CRYPTO_SHRED_DEK (user_id=4419)</option>
+            <option value="BULK_EXPORT_ALERT">BULK_EXPORT_ALERT (rows=250000)</option>
+          </select>
+        </label>
+        <button class="btn" id="hcAppend" type="button">Append Event</button>
+        <button class="btn btn-secondary" id="hcTamper" type="button">Tamper With Entry #2</button>
+        <button class="btn btn-secondary" id="hcVerify" type="button">Verify Full Chain</button>
+        <button class="btn btn-secondary" id="hcReset" type="button">Reset Chain</button>
+      </div>
+      <div class="output-box" id="hcOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20disasterRecoveryRpoRtoPitrCrossRegionAndRestoreDrills.html">← Lesson 05: Disaster Recovery &amp; PITR</a>
+      <a href="7.%20privacyComplianceGdprCryptoShreddingCcpaHipaaAndPciDss.html">Next: Lesson 07 — Privacy Compliance &amp; Crypto-Shredding →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const actorEl = document.getElementById("hcActor");
+      const actionEl = document.getElementById("hcAction");
+      const outEl = document.getElementById("hcOut");
+
+      function hash64(input) {
+        let h1 = 0xdeadbeef ^ input.length;
+        let h2 = 0x41c6ce57 ^ input.length;
+        for (let i = 0; i < input.length; i++) {
+          const ch = input.charCodeAt(i);
+          h1 = Math.imul(h1 ^ ch, 2654435761) >>> 0;
+          h2 = Math.imul(h2 ^ ch, 1597334677) >>> 0;
+        }
+        let hex = "";
+        for (let k = 0; k < 8; k++) {
+          h1 = Math.imul(h1 ^ (h2 >>> 13), 2246822507) >>> 0;
+          h2 = Math.imul(h2 ^ (h1 >>> 16), 3266489909) >>> 0;
+          hex += ((h1 ^ h2) >>> 0).toString(16).padStart(8, "0");
+        }
+        return hex;
+      }
+
+      const GENESIS = "0".repeat(64);
+      let chain = [];
+
+      function computeRowHash(entry) {
+        return hash64(entry.prevHash + "|" + entry.seq + "|" + entry.ts + "|" + entry.actor + "|" + entry.action);
+      }
+
+      function addEvent(actor, action) {
+        const seq = chain.length + 1;
+        const prevHash = chain.length === 0 ? GENESIS : chain[chain.length - 1].rowHash;
+        const ts = "2026-08-14T14:0" + seq + ":00Z";
+        const entry = { seq, ts, actor, action, prevHash, rowHash: "" };
+        entry.rowHash = computeRowHash(entry);
+        chain.push(entry);
+      }
+
+      function renderChain(verifyNote) {
+        const lines = ["=== CRYPTOGRAPHIC AUDIT LOG HASH CHAIN ==="];
+        chain.forEach(e => {
+          lines.push(
+            "#" + e.seq + " [" + e.ts + "] actor=" + e.actor + " | action=" + e.action +
+            "\n    prev=" + e.prevHash.slice(0, 18) + "... -> hash=" + e.rowHash.slice(0, 18) + "..."
+          );
+        });
+        if (verifyNote) {
+          lines.push("", verifyNote);
+        }
+        outEl.textContent = lines.join("\n");
+      }
+
+      function verifyChain() {
+        let expectedPrev = GENESIS;
+        for (let i = 0; i < chain.length; i++) {
+          const e = chain[i];
+          if (e.prevHash !== expectedPrev) {
+            renderChain("[ALERT: BROKEN LINK] Entry #" + e.seq + " prev_hash does not match Entry #" + (e.seq - 1) + " row_hash!");
+            return;
+          }
+          const recomputed = computeRowHash(e);
+          if (recomputed !== e.rowHash) {
+            renderChain(
+              "[ALERT: TAMPERING DETECTED AT ENTRY #" + e.seq + "]\n" +
+              "  Stored row_hash    : " + e.rowHash.slice(0, 28) + "...\n" +
+              "  Recomputed hash    : " + recomputed.slice(0, 28) + "...\n" +
+              "  Conclusion: Historical payload was modified after write! Escalate to Incident Response."
+            );
+            return;
+          }
+          expectedPrev = e.rowHash;
+        }
+        renderChain("[VERIFIED OK] All " + chain.length + " entries form an unbroken SHA-256 chain anchored to GENESIS + external WORM head.");
+      }
+
+      function resetChain() {
+        chain = [];
+        addEvent("ci_migrator", "ALTER_TABLE_ENABLE_RLS (invoices)");
+        addEvent("admin_ops", "READ_PII_RECORD (customer_id=1042)");
+        addEvent("svc_api_rw", "UPDATE_CONSENT (user_id=1042)");
+        verifyChain();
+      }
+
+      document.getElementById("hcAppend").addEventListener("click", function () {
+        addEvent(actorEl.value.trim() || "svc_app", actionEl.value);
+        verifyChain();
+      });
+
+      document.getElementById("hcTamper").addEventListener("click", function () {
+        if (chain.length >= 2) {
+          chain[1].actor = "system_cron";
+          chain[1].action = "ROUTINE_HEALTHCHECK (forged!)";
+          verifyChain();
+        }
+      });
+
+      document.getElementById("hcVerify").addEventListener("click", verifyChain);
+      document.getElementById("hcReset").addEventListener("click", resetChain);
+      resetChain();
+    })();
+  </script>
+</body>
+</html>

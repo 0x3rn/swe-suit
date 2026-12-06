@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Data Governance: Classification, TTL Retention, Data Contracts, Lineage &amp; Catalogs</title>
+  <link rel="stylesheet" href="data-security-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 12 — Data Security, Recovery &amp; Governance</span>
+      <span class="topbar-badge">Lesson 08 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="7.%20privacyComplianceGdprCryptoShreddingCcpaHipaaAndPciDss.html">← Lesson 07</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-data-security-challenges.html">Next: Interactive Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Enterprise Data Classification, Lifecycle, Provenance &amp; Discovery</span>
+      <h1>Data Governance: Classification, TTL Retention, Data Contracts, Lineage &amp; Catalogs</h1>
+      <p>
+        You cannot secure, mask, delete, or audit data if you don't even know which tables and columns hold it!
+        Modern Data Governance moves beyond dusty spreadsheets into executable engineering controls: 4-tier Data Classification,
+        zero-bloat partition-drop TTL retention, enforceable Data Contracts, column-level Data Lineage, and automated Data Catalogs.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Data Classification, Lineage, and Lifecycle Governance</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Without governance, a growing company becomes a dark warehouse full of unlabeled crates — engineers duplicate PII into
+        analytics tables, break downstream dashboards by renaming columns, and keep sensitive logs forever.
+        <strong>Data Governance</strong> puts a barcode classification label on every column (<code>Restricted/PII</code> vs <code>Public</code>),
+        enforces contracts before schema changes ship, tracks every hop from OLTP → CDC → Warehouse → BI (<strong>Lineage</strong>),
+        and automatically shreds expired crates on schedule (<strong>TTL Retention</strong>).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. The 4-Tier Data Classification Standard</h2>
+      <table>
+        <thead>
+          <tr><th>Tier</th><th>Examples</th><th>Required Technical Controls</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Tier 1: Public</strong></td>
+            <td>Marketing catalog, public docs, open pricing SKUs, blog posts</td>
+            <td>Integrity controls (prevent unauthorized edits); safe for CDN caching and dev laptops.</td>
+          </tr>
+          <tr>
+            <td><strong>Tier 2: Internal</strong></td>
+            <td>Internal feature flags, aggregate non-PII metrics, employee org charts</td>
+            <td>Authenticated access only, TLS in transit, standard volume encryption at rest.</td>
+          </tr>
+          <tr>
+            <td><strong>Tier 3: Confidential</strong></td>
+            <td>B2B contracts, unreleased financials, source code, non-public business telemetry</td>
+            <td>Strict RBAC/need-to-know, MFA, audit logging of bulk exports, explicit retention TTL.</td>
+          </tr>
+          <tr>
+            <td><strong>Tier 4: Restricted / PII / PHI / PCI</strong></td>
+            <td>SSNs, emails, addresses, health records, auth tokens, payment data</td>
+            <td>Envelope KMS encryption / tokenization, RLS tenant isolation, object-level <code>pgaudit</code>, masked in staging/BI, automated Crypto-Shredding &amp; strict TTL.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. Automated Retention &amp; TTL Purge Pipelines: Partition Drops vs <code>DELETE</code></h2>
+      <p>
+        Keeping sensitive logs or behavioral events "just in case" turns every old row into unpaid breach liability and slows down queries.
+        However, running <code>DELETE FROM audit_events WHERE created_at &lt; now() - interval '90 days';</code> on a 500-million-row table
+        causes massive WAL spikes, lock contention, table bloat, and hours of autovacuum thrashing!
+      </p>
+<pre><code>-- PRODUCTION PATTERN: Time-Range Partitioning + Instant Metadata Partition Drop!
+CREATE TABLE raw_click_events (
+  event_id     UUID NOT NULL,
+  user_id      UUID,
+  event_type   TEXT NOT NULL,
+  occurred_at  TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (occurred_at, event_id)
+) PARTITION BY RANGE (occurred_at);
+
+CREATE TABLE raw_click_events_2026_05 PARTITION OF raw_click_events
+  FOR VALUES FROM ('2026-05-01 00:00:00+00') TO ('2026-06-01 00:00:00+00');
+
+-- Automated TTL retention job (managed via pg_partman or scheduled workflow):
+-- Step 1: Detach concurrently (non-blocking in PostgreSQL 14+!)
+ALTER TABLE raw_click_events DETACH PARTITION raw_click_events_2026_05 CONCURRENTLY;
+-- Step 2: Drop old partition instantaneously (milliseconds, zero VACUUM bloat, immediate disk reclaim!)
+DROP TABLE raw_click_events_2026_05;</code></pre>
+      <div class="success-box">
+        <strong>Why Partition Drops Win:</strong> Dropping a detached monthly or daily partition takes milliseconds, generates almost zero WAL,
+        creates zero dead tuples, and immediately hands storage blocks back to the OS — unlike row-by-row <code>DELETE</code>!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Schema Registries, Data Contracts, Lineage &amp; Data Catalogs</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Schema Registries &amp; Data Contracts</h4>
+          <p>
+            A <strong>Data Contract</strong> (YAML/Protobuf/Avro in Confluent Schema Registry or CI checks) is a formal, versioned API
+            agreement between an OLTP producer team and downstream analytics/ML consumers specifying column types, nullability,
+            PII classification tags, freshness SLAs, and backward-compatibility rules. Breaking changes (dropping/renaming a column
+            or adding untagged PII) fail CI before reaching production!
+          </p>
+        </div>
+        <div class="mini-card">
+          <h4>Column-Level Data Lineage (OLTP → CDC → Warehouse → BI)</h4>
+          <p>
+            Tracks the exact journey of every column — e.g., <code>pg.customers.email</code> → Debezium CDC topic →
+            <code>raw.customers.email</code> → dbt masked model <code>mart.users.email_domain</code> → Looker dashboard.
+            Powered by <strong>OpenLineage</strong>, dbt manifests, and SQL AST parsers so you know instantly what breaks if a column
+            changes or where PII leaked downstream!
+          </p>
+        </div>
+      </div>
+      <h3>Modern Open-Source Data Catalogs (DataHub &amp; OpenMetadata)</h3>
+      <p>
+        Tools like <strong>DataHub</strong> (originally LinkedIn) and <strong>OpenMetadata</strong> automatically ingest schemas from
+        PostgreSQL, Snowflake, BigQuery, Kafka, Airflow, dbt, and Looker into a searchable unified graph. They attach:
+      </p>
+      <ul>
+        <li><strong>Automated PII Tagging &amp; Ownership:</strong> Assign an owning engineering team (<code>@team-payments</code>) and classification tag to every table/column.</li>
+        <li><strong>Impact Analysis Before Migrations:</strong> Before running <code>ALTER TABLE orders DROP COLUMN discount_code;</code>, inspect the lineage graph to see the 14 downstream dbt models and dashboards that depend on it.</li>
+        <li><strong>Policy-as-Code Integration:</strong> Automatically apply warehouse Dynamic Data Masking policies to any column tagged <code>tier:restricted_pii</code> in the catalog!</li>
+      </ul>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Data Classification &amp; Retention Matrix</h3>
+        <span class="lab-tag">Governance Policy Generator</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Inspect a table column profile below to auto-classify its Governance Tier, retention mechanism, warehouse masking rule,
+        and Data Contract YAML policy snippet.
+      </p>
+      <div class="controls">
+        <label>Dataset / Column Example
+          <select id="govCol">
+            <option value="ssn" selected>customers.tax_id_ssn (Tax ID / SSN)</option>
+            <option value="email">users.email (Account Login Email)</option>
+            <option value="clicks">raw_click_events.ip_address (Behavioral Log)</option>
+            <option value="invoice_amt">invoices.total_cents (Financial Ledger)</option>
+            <option value="sku_price">products.list_price_cents (Public Catalog)</option>
+          </select>
+        </label>
+        <label>Consumer Role Requesting Access
+          <select id="govRole">
+            <option value="svc_core">Core OLTP Service (app_rw)</option>
+            <option value="bi_analyst" selected>BI / Analytics Engineer (warehouse_ro)</option>
+            <option value="staging_dev">Staging / QA Developer</option>
+          </select>
+        </label>
+        <button class="btn" id="govBtn" type="button">Evaluate Governance Policy</button>
+      </div>
+      <div class="output-box" id="govOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20privacyComplianceGdprCryptoShreddingCcpaHipaaAndPciDss.html">← Lesson 07: Privacy &amp; Compliance</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-data-security-challenges.html">Launch Interactive Arcade →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const colEl = document.getElementById("govCol");
+      const roleEl = document.getElementById("govRole");
+      const outEl = document.getElementById("govOut");
+      const btn = document.getElementById("govBtn");
+
+      const policies = {
+        ssn: {
+          tier: "Tier 4 — Restricted / High-Sensitivity PII",
+          ttl: "Account lifecycle + mandatory Crypto-Shredding upon deletion",
+          purge: "Per-user DEK destruction (Crypto-Shredding) + Tombstone replay",
+          storage: "Envelope AES-256-GCM (KMS KEK + per-user DEK) + truncated blind index",
+          access: {
+            svc_core: "ALLOW (decrypt in RAM only when strictly required; log object-level pgaudit access)",
+            bi_analyst: "DENY — column excluded from CDC/Warehouse sync entirely!",
+            staging_dev: "SYNTHETIC — replaced with fake format 000-00-XXXX during clean-room sanitize"
+          }
+        },
+        email: {
+          tier: "Tier 4 — Restricted / Direct PII",
+          ttl: "Active account + 30-day post-deletion grace, then Crypto-Shred",
+          purge: "Destroy DEK & null email_blind_idx; propagate tombstone to warehouse",
+          storage: "Envelope AES-256-GCM + keyed HMAC-SHA256 blind index",
+          access: {
+            svc_core: "ALLOW (scoped by PostgreSQL RLS tenant_id)",
+            bi_analyst: "MASKED — warehouse exposes only email_domain (e.g. 'acme.com') or salted hash",
+            staging_dev: "MASKED — rewritten to deterministic synthetic 'user_<id>@example.test'"
+          }
+        },
+        clicks: {
+          tier: "Tier 3 / 4 — Confidential Behavioral Data (IP = PII under GDPR)",
+          ttl: "90 days raw -> aggregate daily counts -> purge raw partitions",
+          purge: "ALTER TABLE DETACH PARTITION ... CONCURRENTLY; DROP TABLE (zero VACUUM bloat!)",
+          storage: "Monthly/Daily time-range partitions; truncate IPv4 last octet (/24) at ingest",
+          access: {
+            svc_core: "ALLOW (append-only ingest role)",
+            bi_analyst: "ALLOW on truncated/pseudonymized aggregate mart tables",
+            staging_dev: "SYNTHETIC — generated load-test events only"
+          }
+        },
+        invoice_amt: {
+          tier: "Tier 3 — Confidential Financial Record (Non-PII column)",
+          ttl: "7 years statutory tax retention (exempt from GDPR erasure)",
+          purge: "Archive detached yearly partitions to cold WORM storage after 7 years",
+          storage: "Append-only ledger linked via opaque pseudonymized user_id",
+          access: {
+            svc_core: "ALLOW (INSERT + SELECT; no UPDATE/DELETE on finalized invoices)",
+            bi_analyst: "ALLOW (aggregated financial reporting & revenue marts)",
+            staging_dev: "SYNTHETIC — randomized monetary amounts"
+          }
+        },
+        sku_price: {
+          tier: "Tier 1 — Public",
+          ttl: "Indefinite / product catalog lifecycle",
+          purge: "Soft-archive deprecated SKUs",
+          storage: "Standard relational table + CDN/Redis read cache",
+          access: {
+            svc_core: "ALLOW (read/write via catalog service)",
+            bi_analyst: "ALLOW (unmasked)",
+            staging_dev: "ALLOW (safe to seed directly)"
+          }
+        }
+      };
+
+      function evaluate() {
+        const p = policies[colEl.value];
+        const r = roleEl.value;
+        outEl.textContent = [
+          "=== DATA GOVERNANCE & RETENTION MATRIX ===",
+          "Target Field        : " + colEl.options[colEl.selectedIndex].text,
+          "Classification Tier : " + p.tier,
+          "Storage Control     : " + p.storage,
+          "Retention / TTL     : " + p.ttl,
+          "Purge Mechanism     : " + p.purge,
+          "",
+          "ACCESS DECISION FOR [" + roleEl.options[roleEl.selectedIndex].text + "]:",
+          "  -> " + p.access[r],
+          "",
+          "DATA CONTRACT TAGS (DataHub / OpenMetadata):",
+          "  owner: @team-data-platform | classification: " + p.tier.split(" — ")[0] + " | lineage: tracked-via-openlineage"
+        ].join("\n");
+      }
+
+      btn.addEventListener("click", evaluate);
+      [colEl, roleEl].forEach(el => el.addEventListener("change", evaluate));
+      evaluate();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — Backup Strategies: Logical vs Physical, WAL Archiving &amp; the 3-2-1-1-0 Rule</title>
+  <link rel="stylesheet" href="data-security-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 12 — Data Security, Recovery &amp; Governance</span>
+      <span class="topbar-badge">Lesson 04 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="3.%20preventingBreachesSqlNoSqlInjectionTenantLeaksAndMasking.html">← Lesson 03</a>
+      <a href="5.%20disasterRecoveryRpoRtoPitrCrossRegionAndRestoreDrills.html">Next: Disaster Recovery &amp; PITR →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-data-security-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · Survivable Backups &amp; Ransomware Resilience</span>
+      <h1>Backup Strategies: Logical vs Physical, WAL Archiving &amp; the 3-2-1-1-0 Rule</h1>
+      <p>
+        Replication is NOT a backup: if an engineer runs <code>DELETE FROM users;</code> without a <code>WHERE</code> clause,
+        streaming replicas faithfully replicate the deletion in milliseconds! True data durability requires understanding
+        logical dumps, physical base backups with continuous WAL/binlog archiving, storage snapshots, and the ransomware-proof
+        <strong>3-2-1-1-0</strong> rule.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Logical Dumps vs. Physical Base Backups and WAL Archiving</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        A <strong>logical dump</strong> (<code>pg_dump</code>) rewrites every recipe and order into a clean text script — portable
+        across versions and great for small databases, but slow to rebuild from scratch when you have 5 TB of data.
+        A <strong>physical base backup + WAL archiving</strong> (<code>pgBackRest</code> / <code>Percona XtraBackup</code>) photocopies
+        the raw binary ledger pages once a night and continuously records every single pen stroke (WAL / binlog) to immutable cloud
+        object storage — letting you rewind to any exact second in history!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Logical vs Physical vs Disk Snapshot Backups Compared</h2>
+      <table>
+        <thead>
+          <tr><th>Method</th><th>Tools</th><th>Strengths</th><th>Limitations &amp; Pitfalls</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Logical Backup</strong></td>
+            <td><code>pg_dump</code>, <code>pg_restore</code>, <code>mysqldump</code>, <code>mydumper</code></td>
+            <td>Portable across major DB versions, OS architectures, and cloud vendors; supports single-table restores.</td>
+            <td>Slow backup &amp; painfully slow restore on multi-TB DBs (must rebuild all B-tree indexes from scratch); no continuous PITR!</td>
+          </tr>
+          <tr>
+            <td><strong>Physical Base Backup + Continuous WAL / Binlog</strong></td>
+            <td><code>pgBackRest</code>, <code>WAL-G</code>, <code>Barman</code>, Percona <code>XtraBackup</code></td>
+            <td>Fast binary copy, incremental/differential block backups, parallel compression, exact-second <strong>Point-in-Time Recovery (PITR)</strong>.</td>
+            <td>Tied to same major DB version &amp; CPU architecture; restores full cluster (not single table directly without temp restore).</td>
+          </tr>
+          <tr>
+            <td><strong>Cloud Block / EBS / ZFS Snapshots</strong></td>
+            <td>AWS EBS Snapshot, RDS Automated Snapshot, ZFS <code>zfs send</code></td>
+            <td>Near-instant copy-on-write creation regardless of TB size; fast volume restore (watch for lazy EBS cold-read latency!).</td>
+            <td>Must be crash-consistent (single volume or quiesced across data + WAL volumes); pair with WAL archive for fine-grained PITR.</td>
+          </tr>
+        </tbody>
+      </table>
+<pre><code># Production pgBackRest configuration (/etc/pgbackrest/pgbackrest.conf)
+# Streams encrypted, compressed physical backups &amp; WAL directly to cross-region S3 with Object Lock
+[global]
+repo1-type=s3
+repo1-s3-bucket=prod-db-backups-immutable
+repo1-s3-region=us-west-2
+repo1-path=/pgbackrest/orders-prod
+repo1-cipher-type=aes-256-cbc
+repo1-cipher-pass=&lt;fetched-from-kms-or-vault&gt;
+repo1-retention-full=4
+repo1-retention-diff=14
+process-max=4
+compress-type=zst
+start-fast=y
+
+[orders-prod]
+pg1-path=/var/lib/postgresql/16/main
+
+# postgresql.conf — continuously archive every 16 MB WAL segment as soon as it fills (or every 60s)
+archive_mode = on
+archive_timeout = 60s
+archive_command = 'pgbackrest --stanza=orders-prod archive-push %p'</code></pre>
+      <div class="warn-box">
+        <strong>EBS Snapshot Hydration Trap:</strong> Restoring a 4 TB AWS EBS snapshot finishes the API call in minutes,
+        but blocks load lazily from S3 on first read — causing 10x I/O latency until hydrated! Enable EBS Fast Snapshot Restore (FSR)
+        for mission-critical snapshots or pre-warm volumes during DR testing.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. The Modern 3-2-1-1-0 Backup Rule (Built for the Ransomware Era)</h2>
+      <p>
+        The classic 3-2-1 rule is no longer enough: modern ransomware attackers specifically hunt for AWS root/admin credentials
+        to delete both production databases AND their online S3 backups before demanding ransom. The industry standard is now
+        <strong>3-2-1-1-0</strong>:
+      </p>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>3 Copies of Data</h4>
+          <p>1 live production dataset + at least 2 independent backup copies so no single failure destroys your history.</p>
+        </div>
+        <div class="mini-card">
+          <h4>2 Different Storage Media</h4>
+          <p>Avoid correlated failure (e.g., live NVMe/EBS block storage + separate object storage like S3/GCS or tape/cold archive).</p>
+        </div>
+        <div class="mini-card">
+          <h4>1 Offsite / Cross-Region Copy</h4>
+          <p>Geographically isolated in another cloud region (e.g., <code>us-east-1</code> → <code>us-west-2</code>) to survive regional outages or natural disasters.</p>
+        </div>
+        <div class="mini-card">
+          <h4>1 Immutable / Air-Gapped Copy</h4>
+          <p>Stored in a <strong>separate AWS backup account</strong> with <strong>S3 Object Lock (Compliance Mode)</strong> so even a compromised root admin in prod CANNOT delete or shorten retention!</p>
+        </div>
+        <div class="mini-card">
+          <h4>0 Unverified Restore Errors</h4>
+          <p>Automated checksum verification (<code>pgBackRest verify</code>) plus scheduled automated restore drills proving backups actually boot and pass query checks.</p>
+        </div>
+      </div>
+      <div class="danger-box">
+        <strong>Why Same-Account Backups Fail Against Ransomware:</strong> If your production IAM administrator or Terraform pipeline
+        has <code>s3:DeleteObject</code> permissions on the backup bucket in the same cloud account, an attacker who compromises CI/CD
+        can wipe both the database and every backup in 30 seconds. Always push backups into a locked-down, append-only cross-account vault!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Backup Strategy &amp; Cost Modeler</h3>
+        <span class="lab-tag">Architecture &amp; Sizing Estimator</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Enter your database size, daily write churn, and retention policy to compare logical vs physical backup feasibility,
+        estimate compressed S3/WAL storage footprint, and verify 3-2-1-1-0 compliance.
+      </p>
+      <div class="controls">
+        <label>Database Size (GB)
+          <input id="bkSize" type="number" min="1" max="50000" value="800" />
+        </label>
+        <label>Daily Write / WAL Churn (%)
+          <input id="bkChurn" type="number" min="1" max="100" value="8" />
+        </label>
+        <label>Retention Window (Days)
+          <input id="bkDays" type="number" min="7" max="365" value="30" />
+        </label>
+        <label class="check-inline">
+          <input id="bkImm" type="checkbox" checked />
+          Cross-Account S3 Object Lock (Immutable)
+        </label>
+        <button class="btn" id="bkCalcBtn" type="button">Model Backup Architecture</button>
+      </div>
+      <div class="output-box" id="bkOutput"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="3.%20preventingBreachesSqlNoSqlInjectionTenantLeaksAndMasking.html">← Lesson 03: Preventing Breaches</a>
+      <a href="5.%20disasterRecoveryRpoRtoPitrCrossRegionAndRestoreDrills.html">Next: Lesson 05 — Disaster Recovery, RPO/RTO &amp; PITR →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const sizeEl = document.getElementById("bkSize");
+      const churnEl = document.getElementById("bkChurn");
+      const daysEl = document.getElementById("bkDays");
+      const immEl = document.getElementById("bkImm");
+      const outEl = document.getElementById("bkOutput");
+      const btn = document.getElementById("bkCalcBtn");
+
+      function model() {
+        const sizeGb = Math.max(1, Number(sizeEl.value) || 100);
+        const churnPct = Math.max(1, Math.min(100, Number(churnEl.value) || 5));
+        const days = Math.max(7, Number(daysEl.value) || 30);
+        const immutable = immEl.checked;
+
+        const compressRatio = 0.42; // zstd typical compression on relational data
+        const fullCopies = Math.max(2, Math.ceil(days / 7));
+        const fullCompressedGb = sizeGb * compressRatio;
+        const dailyWalGb = sizeGb * (churnPct / 100) * 0.55;
+        const totalCompressedGb = Math.round(fullCopies * fullCompressedGb + days * dailyWalGb);
+        const crossRegionGb = totalCompressedGb * 2;
+        const monthlyCostUsd = (crossRegionGb * 0.023).toFixed(2);
+
+        const logicalRestoreHrs = (sizeGb / 35).toFixed(1);
+        const physicalRestoreHrs = Math.max(0.15, sizeGb / 450).toFixed(2);
+
+        const rec = sizeGb <= 50
+          ? "Physical + WAL archiving (preferred for PITR) OR nightly compressed pg_dump + WAL if simple workload."
+          : "MANDATORY Physical Base Backups (pgBackRest / WAL-G / Managed Snapshots) + Continuous WAL Archiving. Avoid pg_dump as primary DR!";
+
+        const lines = [
+          "=== BACKUP STRATEGY & STORAGE COST MODEL ===",
+          "Live Dataset Size        : " + sizeGb + " GB  |  Daily WAL Churn: " + churnPct + "% (" + Math.round(dailyWalGb) + " GB/day compressed)",
+          "Recommended Engine       : " + rec,
+          "",
+          "RESTORE TIME COMPARISON (ESTIMATED):",
+          "  Logical pg_restore     : ~" + logicalRestoreHrs + " hours (index rebuild bottleneck)",
+          "  Physical + WAL replay  : ~" + physicalRestoreHrs + " hours (parallel zstd stream)",
+          "",
+          "STORAGE & COST ESTIMATE (" + days + "-DAY RETENTION, " + fullCopies + " WEEKLY FULLS):",
+          "  Primary Region Repo    : ~" + totalCompressedGb + " GB compressed",
+          "  With Cross-Region Copy : ~" + crossRegionGb + " GB total",
+          "  Est. S3 Standard Cost  : ~$" + monthlyCostUsd + " / month (even lower with Intelligent-Tiering/Glacier)",
+          "",
+          "3-2-1-1-0 COMPLIANCE CHECK:",
+          immutable
+            ? "  [PASS] 1 Immutable/Air-Gapped copy active via Cross-Account S3 Object Lock (Ransomware-resilient)."
+            : "  [RISK] Missing Immutable/Air-Gapped copy! Enable Cross-Account S3 Object Lock Compliance Mode immediately."
+        ];
+        outEl.textContent = lines.join("\n");
+      }
+
+      btn.addEventListener("click", model);
+      [sizeEl, churnEl, daysEl, immEl].forEach(el => el.addEventListener("change", model));
+      model();
+    })();
+  </script>
+</body>
+</html>

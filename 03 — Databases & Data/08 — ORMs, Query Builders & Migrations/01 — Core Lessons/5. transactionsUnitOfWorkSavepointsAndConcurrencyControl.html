@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Transactions, Unit of Work, Savepoints &amp; Concurrency Control</title>
+  <link rel="stylesheet" href="orms-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 08 — ORMs, Query Builders &amp; Migrations</span>
+      <span class="topbar-badge">Lesson 05 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="4.%20typeSafeQueryBuildersDrizzleAndKyselyDeepDive.html">← Lesson 04</a>
+      <a href="6.%20databaseMigrationEngineeringImperativeVsDeclarativeTools.html">Next: Migration Engineering →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-orms-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Transactional Correctness &amp; Concurrency</span>
+      <h1>Transactions, Unit of Work, Savepoints &amp; Concurrency Control</h1>
+      <p>
+        Correctness bugs in production databases almost always happen when two requests race on the same row or a
+        partial failure leaves half-written state behind. Master <strong>Unit of Work</strong> dirty tracking,
+        explicit <code>tx</code> propagation vs <code>AsyncLocalStorage</code>, nested <code>SAVEPOINT</code>s,
+        <strong>Optimistic Locking</strong> (<code>WHERE version = $1</code> + retry) vs <strong>Pessimistic
+        Locking</strong> (<code>SELECT ... FOR UPDATE</code>), and why you must NEVER hold open database
+        transactions across Stripe or HTTP calls!
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Transaction Scopes, Savepoints &amp; Concurrency Controls</h2>
+      <div class="analogy">
+        <strong>Atomic Persistence:</strong> A Unit of Work tracks identity and modified state across a request and flushes ordered inserts/updates inside a single transaction, whereas query builders expose explicit transaction blocks (<code>db.transaction</code>) for predictable atomicity and locking.
+      </div>
+
+      <h3>Explicit <code>tx</code> Passing vs Implicit <code>AsyncLocalStorage</code></h3>
+      <table>
+        <thead>
+          <tr><th>Propagation Approach</th><th>How It Works</th><th>Pros</th><th>Cons / Gotchas</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Explicit <code>tx</code> Parameter (Recommended)</strong></td>
+            <td>Service/Repo functions accept <code>db: DbOrTx</code> and pass <code>tx</code> down explicitly.</td>
+            <td>100% visible in function signatures; impossible to accidentally run a query outside the transaction; zero magic.</td>
+            <td>Requires threading a <code>tx</code> parameter through service calls.</td>
+          </tr>
+          <tr>
+            <td><strong>Implicit <code>AsyncLocalStorage</code> (Node) / ContextVar (Python)</strong></td>
+            <td>Stores active <code>tx</code> in async execution context; repos call <code>getCurrentDb()</code>.</td>
+            <td>Clean method signatures without extra <code>tx</code> arguments.</td>
+            <td>Subtle bugs when spawning <code>Promise.all</code> across one PG connection (which is single-threaded!) or firing background jobs that inherit a soon-closed <code>tx</code>!</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <pre><code>// CLEAN EXPLICIT TX PROPAGATION (Drizzle / Kysely / Prisma pattern)
+type DbOrTx = typeof db | Parameters&lt;Parameters&lt;typeof db.transaction&gt;[0]&gt;[0];
+
+async function debitWallet(tx: DbOrTx, accountId: string, amountCents: number) {
+  const updated = await tx
+    .update(wallets)
+    .set({ balanceCents: sql`${wallets.balanceCents} - ${amountCents}` })
+    .where(and(eq(wallets.accountId, accountId), gte(wallets.balanceCents, amountCents)))
+    .returning({ balanceCents: wallets.balanceCents });
+
+  if (updated.length === 0) throw new Error("INSUFFICIENT_FUNDS");
+  return updated[0];
+}
+
+// Caller composes multiple repository operations inside ONE atomic transaction:
+await db.transaction(async (tx) =&gt; {
+  await debitWallet(tx, fromId, 5000);
+  await creditWallet(tx, toId, 5000);
+  await insertLedgerEntry(tx, { fromId, toId, amountCents: 5000 });
+});</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Nested Transactions &amp; <code>SAVEPOINT</code>s</h2>
+      <p>
+        SQL databases do not support truly independent nested transactions; instead, ORMs emulate nested transactions using <code>SAVEPOINT sp_1</code>, <code>RELEASE SAVEPOINT sp_1</code>, and <code>ROLLBACK TO SAVEPOINT sp_1</code>.
+      </p>
+      <div class="warn-box">
+        <strong>PostgreSQL Aborted-Transaction Gotcha:</strong> In PostgreSQL, if ANY single query inside a transaction throws an error (such as a unique constraint violation), the ENTIRE transaction enters an <em>aborted state</em> and rejects every subsequent query — even if you caught the error in JavaScript <code>try / catch</code>! Wrapping a fallible sub-step in a <code>SAVEPOINT</code> lets you roll back just that sub-step and keep the outer transaction alive.
+      </div>
+      <div class="danger-box">
+        <strong>Beware Subtransaction Overload (PostgreSQL):</strong> Creating thousands of <code>SAVEPOINT</code>s inside a single high-concurrency loop overflows PostgreSQL's 64-entry per-backend SubXid cache and causes severe performance degradation. Prefer idempotent <code>INSERT ... ON CONFLICT DO NOTHING</code> instead of catch-and-rollback savepoints in loops!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Optimistic Locking vs Pessimistic Locking</h2>
+      <p>
+        Preventing <strong>Lost Updates</strong> (Worker A and Worker B both read balance = $100, subtract $20, and both write $80 — losing $20!) requires choosing the right concurrency control strategy:
+      </p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Optimistic Locking (<code>WHERE version = $1</code>)</h4>
+          <p>Assumes conflicts are rare. Every row has an integer <code>version</code> column. On update, assert the version has not changed and increment it. If <code>0 rows affected</code>, another worker won — retry or return HTTP <code>409 Conflict</code>.</p>
+          <pre><code>UPDATE documents
+SET body = $1, version = version + 1
+WHERE id = $2 AND version = $3
+RETURNING version;
+-- If 0 rows returned -&gt; OptimisticLockError!</code></pre>
+        </div>
+        <div class="mini-card">
+          <h4>Pessimistic Locking (<code>SELECT ... FOR UPDATE</code>)</h4>
+          <p>Assumes high contention (hot inventory SKU, wallet debit). Locks the row immediately inside a transaction so concurrent writers wait (or skip with <code>SKIP LOCKED</code> for job queues, or fail fast with <code>NOWAIT</code>).</p>
+          <pre><code>BEGIN;
+SELECT id, balance_cents
+FROM wallets
+WHERE id = $1
+FOR UPDATE; -- Blocks concurrent writers on this row
+UPDATE wallets SET balance_cents = balance_cents - $2
+WHERE id = $1;
+COMMIT;</code></pre>
+        </div>
+      </div>
+
+      <h3>Deadlock Prevention Rule</h3>
+      <p>
+        When locking multiple rows (e.g., transferring money from Account A to Account B while another request transfers from B to A), ALWAYS acquire row locks in a <strong>consistent canonical order</strong> (e.g., <code>ORDER BY id ASC</code>) so circular wait deadlocks are mathematically impossible!
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. The Golden Production Rule: NEVER Hold Open DB Transactions Across HTTP / Stripe Calls</h2>
+      <div class="danger-box">
+        <strong>How One Slow Stripe API Call Takes Down Your Entire App:</strong>
+        Suppose your connection pool has 20 PostgreSQL connections, and your checkout endpoint opens <code>BEGIN;</code>, locks the order row, and then calls <code>await stripe.paymentIntents.create(...)</code> (taking 800 ms, or 15 seconds during a Stripe latency spike!).
+        With just 20 concurrent checkouts, <strong>all 20 DB connections are pinned idle in transaction</strong>, every other endpoint (login, homepage, health check) times out, PostgreSQL autovacuum stalls, and the entire platform crashes!
+      </div>
+
+      <h3>The Production-Safe Pattern (Short TX + Idempotency Key + Outbox)</h3>
+      <pre><code>// STEP 1 (5 ms DB TX): Reserve order in 'pending_payment' with an idempotency key
+const order = await db.transaction(async (tx) =&gt; {
+  return createPendingOrderWithIdempotencyKey(tx, cartId, idempotencyKey);
+});
+
+// STEP 2 (Outside ANY DB TX!): Call Stripe with the deterministic idempotencyKey
+const charge = await stripe.paymentIntents.create(
+  { amount: order.totalCents, currency: "usd", confirm: true },
+  { idempotencyKey: order.idempotencyKey }
+);
+
+// STEP 3 (5 ms DB TX): Transition order 'pending_payment' -&gt; 'paid' (or rely on webhook)
+await db.transaction(async (tx) =&gt; {
+  await markOrderPaid(tx, order.id, charge.id);
+});</code></pre>
+      <div class="success-box">
+        <strong>Always Guard With Timeout Safety Nets:</strong> Configure PostgreSQL <code>idle_in_transaction_session_timeout = '10s'</code> so a crashed worker or accidental slow HTTP call inside a transaction can never pin a connection or hold row locks indefinitely.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Transaction Concurrency &amp; Lost-Update Simulator</h3>
+        <span class="lab-tag">Concurrency Lab</span>
+      </div>
+      <p>Simulate two concurrent API workers (Worker A and Worker B) attempting to withdraw from the SAME $100 wallet at the exact same millisecond under different concurrency controls.</p>
+      <div class="controls">
+        <label>Concurrency Strategy
+          <select id="txMode">
+            <option value="naive">1. Naive ORM Read-Modify-Write (NO Lock!)</option>
+            <option value="optimistic">2. Optimistic Locking (WHERE version = v)</option>
+            <option value="pessimistic">3. Pessimistic Locking (SELECT ... FOR UPDATE)</option>
+            <option value="atomic">4. Atomic Conditional SQL UPDATE (No Read Needed)</option>
+            <option value="stripe_bug">5. Anti-Pattern: Open TX Holding 3s Stripe Call</option>
+          </select>
+        </label>
+        <label>Worker A Withdrawal ($)
+          <input id="wdA" type="number" min="10" max="100" value="60" />
+        </label>
+        <label>Worker B Withdrawal ($)
+          <input id="wdB" type="number" min="10" max="100" value="70" />
+        </label>
+        <button class="btn" id="runTxBtn" type="button">Run Concurrent Trace</button>
+      </div>
+      <div class="output-box" id="txOutput"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20typeSafeQueryBuildersDrizzleAndKyselyDeepDive.html">← Lesson 04: Drizzle &amp; Kysely</a>
+      <a href="6.%20databaseMigrationEngineeringImperativeVsDeclarativeTools.html">Lesson 06: Database Migration Engineering →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runTxSim() {
+      var mode = document.getElementById("txMode").value;
+      var a = Math.max(1, parseInt(document.getElementById("wdA").value, 10) || 60);
+      var b = Math.max(1, parseInt(document.getElementById("wdB").value, 10) || 70);
+      var start = 100;
+      var lines = ["INITIAL WALLET STATE: balance = $" + start + ", version = 1", "========================================================================"];
+
+      if (mode === "naive") {
+        var balA = start - a;
+        var balB = start - b;
+        lines.push("t=0ms : Worker A reads balance=$" + start + " (OK, >= $" + a + ")");
+        lines.push("t=1ms : Worker B reads balance=$" + start + " (OK, >= $" + b + ")");
+        lines.push("t=4ms : Worker A writes UPDATE wallets SET balance = $" + balA);
+        lines.push("t=6ms : Worker B writes UPDATE wallets SET balance = $" + balB + " (OVERWRITES A!)");
+        lines.push("------------------------------------------------------------------------");
+        lines.push("FINAL BALANCE : $" + balB + " (DISASTER! $" + a + " + $" + b + " = $" + (a + b) + " dispensed from $" + start + "!)");
+        lines.push("VERDICT       : LOST UPDATE / DOUBLE-SPEND BUG!");
+      } else if (mode === "optimistic") {
+        var afterA = start - a;
+        lines.push("t=0ms : Worker A reads balance=$" + start + ", version=1");
+        lines.push("t=1ms : Worker B reads balance=$" + start + ", version=1");
+        lines.push("t=4ms : Worker A runs UPDATE ... SET balance=$" + afterA + ", version=2 WHERE version=1 -> 1 row updated (COMMIT!)");
+        lines.push("t=6ms : Worker B runs UPDATE ... SET balance=$" + (start - b) + ", version=2 WHERE version=1 -> 0 rows updated!");
+        lines.push("t=7ms : Worker B detects OptimisticLockError -> reloads (balance=$" + afterA + ", version=2)");
+        if (afterA >= b) {
+          lines.push("t=9ms : Worker B retries UPDATE ... SET balance=$" + (afterA - b) + ", version=3 WHERE version=2 -> 1 row updated!");
+          lines.push("FINAL BALANCE : $" + (afterA - b) + " (100% consistent after automatic retry!)");
+        } else {
+          lines.push("t=9ms : Worker B sees $" + afterA + " < $" + b + " -> safely rejects with INSUFFICIENT_FUNDS!");
+          lines.push("FINAL BALANCE : $" + afterA + " (Double-spend prevented!)");
+        }
+        lines.push("VERDICT       : SAFE - Best for low/moderate contention & web forms.");
+      } else if (mode === "pessimistic") {
+        var rem = start - a;
+        lines.push("t=0ms : Worker A runs BEGIN; SELECT balance FROM wallets WHERE id=1 FOR UPDATE; (ACQUIRES ROW LOCK)");
+        lines.push("t=1ms : Worker B runs BEGIN; SELECT balance FROM wallets WHERE id=1 FOR UPDATE; (BLOCKS WAITING FOR A)");
+        lines.push("t=5ms : Worker A updates balance=$" + rem + " and COMMITS (RELEASES ROW LOCK)");
+        lines.push("t=5ms : Worker B unblocks and sees fresh committed balance=$" + rem);
+        if (rem >= b) {
+          lines.push("t=8ms : Worker B updates balance=$" + (rem - b) + " and COMMITS!");
+          lines.push("FINAL BALANCE : $" + (rem - b) + " (Serialized cleanly without retries!)");
+        } else {
+          lines.push("t=8ms : Worker B sees $" + rem + " < $" + b + " -> ROLLBACK + INSUFFICIENT_FUNDS!");
+          lines.push("FINAL BALANCE : $" + rem + " (Double-spend prevented!)");
+        }
+        lines.push("VERDICT       : SAFE - Ideal for hot-row contention (wallets, inventory).");
+      } else if (mode === "atomic") {
+        var rem2 = start - a;
+        lines.push("t=0ms : Worker A runs UPDATE wallets SET balance = balance - " + a + " WHERE id=1 AND balance >= " + a + " RETURNING balance;");
+        lines.push("t=0ms : Worker B runs UPDATE wallets SET balance = balance - " + b + " WHERE id=1 AND balance >= " + b + " RETURNING balance;");
+        lines.push("t=3ms : PostgreSQL acquires row lock on A -> succeeds, balance=$" + rem2);
+        if (rem2 >= b) {
+          lines.push("t=4ms : PostgreSQL re-evaluates WHERE on fresh tuple for B -> succeeds, balance=$" + (rem2 - b));
+          lines.push("FINAL BALANCE : $" + (rem2 - b) + " (Single round-trip per worker, zero ORM hydration!)");
+        } else {
+          lines.push("t=4ms : PostgreSQL re-evaluates WHERE balance >= " + b + " against $" + rem2 + " -> 0 rows returned (REJECTED!)");
+          lines.push("FINAL BALANCE : $" + rem2 + " (Fastest & cleanest pattern for single-row counters/balances!)");
+        }
+        lines.push("VERDICT       : OPTIMAL - Atomic single-statement guard.");
+      } else {
+        lines.push("t=0ms    : Worker A opens BEGIN; locks row id=1 FOR UPDATE; calls Stripe HTTP API...");
+        lines.push("t=10ms   : Worker B blocks on row lock AND holds connection #2 of a 20-conn pool...");
+        lines.push("t=200ms  : 18 more requests arrive -> ALL 20 DB POOL CONNECTIONS EXHAUSTED!");
+        lines.push("t=3000ms : Stripe responds, but meanwhile /healthz and /login timed out -> K8s restarts pods!");
+        lines.push("------------------------------------------------------------------------");
+        lines.push("VERDICT  : PRODUCTION OUTAGE! Move external HTTP/Stripe calls OUTSIDE DB transactions");
+        lines.push("           using Pending State + Deterministic Idempotency Key + Outbox/Webhooks.");
+      }
+      document.getElementById("txOutput").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runTxBtn").addEventListener("click", runTxSim);
+    document.getElementById("txMode").addEventListener("change", runTxSim);
+    document.getElementById("wdA").addEventListener("input", runTxSim);
+    document.getElementById("wdB").addEventListener("input", runTxSim);
+    runTxSim();
+  </script>
+</body>
+</html>

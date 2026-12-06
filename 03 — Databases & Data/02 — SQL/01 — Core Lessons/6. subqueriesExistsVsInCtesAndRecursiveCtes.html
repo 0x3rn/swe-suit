@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Subqueries, EXISTS vs IN, CTEs &amp; Recursive CTEs</title>
+  <link rel="stylesheet" href="sql-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 02 — SQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 06 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="5.%20aggregationsGroupByHavingFilterRollupCubeGroupingSets.html">← Lesson 05</a>
+      <a href="7.%20windowFunctionsRankingLagLeadRunningTotalsAndFrames.html">Next: Window Functions →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-sql-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · Composable Queries, Trees &amp; Graph Traversals</span>
+      <h1>Subqueries, <code>EXISTS</code> vs <code>IN</code>, CTEs &amp; <code>WITH RECURSIVE</code></h1>
+      <p>
+        Complex business logic should never become an unreadable 150-line nested mess. Master scalar, row, table,
+        and correlated subqueries, understand <code>EXISTS</code> vs <code>IN</code> semantics and performance,
+        control CTE optimization with <code>MATERIALIZED</code> / <code>NOT MATERIALIZED</code>, and traverse
+        org charts, category trees, bills of materials, and date spines safely with cycle-protected
+        <code>WITH RECURSIVE</code>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Subqueries vs. Common Table Expressions (CTEs)</h2>
+      <div class="analogy">
+        <strong>Structural Readability:</strong> Common Table Expressions (<code>WITH</code> clauses) refactor deeply nested subqueries into sequential, named pipeline stages—making complex transformations transparent to inspect, maintain, and extend.
+      </div>
+      <table>
+        <thead>
+          <tr><th>Subquery Type</th><th>Returns</th><th>Example &amp; Caveat</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Scalar</strong></td><td>Exactly 1 row, 1 column</td><td><code>SELECT name, (SELECT MAX(amount) FROM orders) ...</code> — crashes at runtime if subquery returns &gt; 1 row!</td></tr>
+          <tr><td><strong>Row</strong></td><td>1 row, N columns</td><td><code>WHERE (country, currency) = (SELECT country, currency FROM orgs WHERE id = 1)</code></td></tr>
+          <tr><td><strong>Table (Derived)</strong></td><td>M rows, N columns</td><td><code>FROM (SELECT ...) AS sub</code> — must have an alias in standard SQL.</td></tr>
+          <tr><td><strong>Correlated</strong></td><td>References outer query column</td><td><code>WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)</code> — modern optimizers rewrite this into a fast hash/merge semi-join!</td></tr>
+        </tbody>
+      </table>
+
+      <h3><code>EXISTS</code> vs <code>IN</code>: Performance &amp; <code>NULL</code> Semantics</h3>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Positive Check: <code>EXISTS</code> vs <code>IN</code></h4>
+          <p>For positive membership, modern PostgreSQL/MySQL/SQL Server optimizers usually produce the <strong>exact same semi-join plan</strong> for both <code>EXISTS</code> and <code>IN</code>. <code>EXISTS</code> shines for multi-column predicates or early exit.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Negative Check: <code>NOT EXISTS</code> vs <code>NOT IN</code></h4>
+          <p><strong>ALWAYS prefer <code>NOT EXISTS</code>!</strong> <code>NOT IN</code> breaks silently if the subquery can ever return a single <code>NULL</code>, and nullable columns often prevent the planner from using an anti-join index strategy.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. CTEs: Readability &amp; <code>MATERIALIZED</code> vs <code>NOT MATERIALIZED</code></h2>
+      <p>
+        Before PostgreSQL 12, CTEs acted as strict optimization fences (always materialized into a temporary buffer).
+        In PostgreSQL 12+, non-recursive CTEs referenced once are <strong>inlined automatically</strong> so outer
+        <code>WHERE</code> filters can push down into indexes! You can explicitly override this when needed:
+      </p>
+<pre><code>-- Explicit CTE materialization control (PostgreSQL 12+)
+WITH recent_orders AS NOT MATERIALIZED (
+  -- Inlined: outer WHERE customer_id = 42 pushes down straight into orders' index!
+  SELECT id, customer_id, amount, created_at
+  FROM orders
+  WHERE created_at &gt;= CURRENT_DATE - INTERVAL '90 days'
+),
+heavy_score AS MATERIALIZED (
+  -- Computed ONCE and cached in memory/temp disk so expensive math is not repeated twice
+  SELECT customer_id, SUM(amount) AS total_90d
+  FROM recent_orders
+  GROUP BY customer_id
+)
+SELECT c.id, c.name, h.total_90d
+FROM customers c
+JOIN heavy_score h ON h.customer_id = c.id
+WHERE c.id = 42;</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. <code>WITH RECURSIVE</code>: Hierarchies, Bill of Materials, Date Series &amp; Cycle Detection</h2>
+      <p>
+        Every recursive CTE has exactly two parts glued together by <code>UNION ALL</code> (or <code>UNION</code> to
+        deduplicate visited nodes): (1) the <strong>Anchor Member</strong> (starting rows at depth 0) and (2) the
+        <strong>Recursive Member</strong> (joins the CTE to itself to discover the next wave of rows until 0 new
+        rows are produced).
+      </p>
+<pre><code>-- 1) Org Chart / Category Tree with Path Array Cycle Protection (works on Postgres &amp; SQL:2023 CYCLE)
+WITH RECURSIVE org_tree AS (
+  -- Anchor: root executive(s)
+  SELECT
+    id,
+    name,
+    manager_id,
+    0                     AS depth,
+    ARRAY[id]             AS visited_path,
+    FALSE                 AS is_cycle
+  FROM employees
+  WHERE manager_id IS NULL
+
+  UNION ALL
+
+  -- Recursive step: find direct reports, stopping if e.id is already in visited_path!
+  SELECT
+    e.id,
+    e.name,
+    e.manager_id,
+    t.depth + 1,
+    t.visited_path || e.id,
+    e.id = ANY(t.visited_path)
+  FROM employees e
+  INNER JOIN org_tree t ON e.manager_id = t.id
+  WHERE NOT t.is_cycle
+    AND t.depth &lt; 20  -- Defense-in-depth max depth guard!
+)
+SELECT id, name, depth, visited_path, is_cycle
+FROM org_tree
+ORDER BY visited_path;
+
+-- SQL:1999 / PostgreSQL 14+ native CYCLE clause shorthand:
+-- WITH RECURSIVE graph AS ( ... ) CYCLE id SET is_cycle USING path
+
+-- 2) Portable Recursive Date Spine (fills missing zero-sale calendar days for charts)
+WITH RECURSIVE calendar(day) AS (
+  SELECT DATE '2026-01-01'
+  UNION ALL
+  SELECT day + INTERVAL '1 day'
+  FROM calendar
+  WHERE day &lt; DATE '2026-01-07'
+)
+SELECT c.day, COALESCE(SUM(o.amount), 0) AS daily_revenue
+FROM calendar c
+LEFT JOIN orders o ON o.order_date = c.day
+GROUP BY c.day
+ORDER BY c.day;</code></pre>
+
+      <div class="danger-box">
+        <strong>Production Outage Alert — Unbounded Recursive Cycles:</strong>
+        If bad data sets Alice's manager to Bob and Bob's manager to Alice, a <code>WITH RECURSIVE ... UNION ALL</code>
+        query without a cycle guard loops forever until disk/RAM exhausts or <code>statement_timeout</code> kills it!
+        Always include BOTH a cycle check (<code>CYCLE</code> clause or <code>visited_path</code> array) AND a
+        sane depth cap (<code>depth &lt; 50</code>).
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Recursive Hierarchy &amp; Cycle Guard Simulator</h3>
+        <span class="lab-tag">WITH RECURSIVE Engine</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Traverse an engineering org chart or a Bill of Materials (BOM) tree using <code>WITH RECURSIVE</code>, and
+        toggle a corrupt circular manager pointer to watch the cycle guard catch and halt infinite recursion!
+      </p>
+      <div class="controls">
+        <label>Root Node
+          <select id="recRoot">
+            <option value="1" selected>1 — Maya (CEO)</option>
+            <option value="2">2 — Devon (VP Eng)</option>
+            <option value="3">3 — Priya (VP Product)</option>
+          </select>
+        </label>
+        <label>Inject Corrupt Cycle?
+          <select id="recCycle">
+            <option value="none" selected>Clean Tree (No Cycles)</option>
+            <option value="inject">Corrupt Data: Leo (id=6) manages Devon (id=2)!</option>
+          </select>
+        </label>
+        <label>Max Depth Cap
+          <input id="recMaxDepth" type="number" min="1" max="10" value="5" />
+        </label>
+        <button class="btn" id="runRec" type="button">Execute WITH RECURSIVE</button>
+      </div>
+      <div class="output-box" id="recOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20aggregationsGroupByHavingFilterRollupCubeGroupingSets.html">← Lesson 05: Aggregations &amp; OLAP Cubes</a>
+      <a href="7.%20windowFunctionsRankingLagLeadRunningTotalsAndFrames.html">Lesson 07: Window Functions &amp; Frames →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      function runRecursive() {
+        var rootId = Number(document.getElementById("recRoot").value);
+        var inject = document.getElementById("recCycle").value === "inject";
+        var maxDepth = Math.max(1, Math.min(10, Number(document.getElementById("recMaxDepth").value) || 5));
+
+        var nodes = [
+          { id: 1, name: "Maya (CEO)", manager_id: null },
+          { id: 2, name: "Devon (VP Eng)", manager_id: 1 },
+          { id: 3, name: "Priya (VP Product)", manager_id: 1 },
+          { id: 4, name: "Sam (Staff DB Eng)", manager_id: 2 },
+          { id: 5, name: "Nadia (Principal Infra)", manager_id: 2 },
+          { id: 6, name: "Leo (Senior Backend)", manager_id: 4 },
+          { id: 7, name: "Tariq (PM Core)", manager_id: 3 }
+        ];
+
+        // Simulate corrupt edge: Devon also appears as child of Leo
+        var edges = nodes.map(function (n) { return { id: n.id, name: n.name, manager_id: n.manager_id }; });
+        if (inject) {
+          edges.push({ id: 2, name: "Devon (VP Eng)", manager_id: 6 });
+        }
+
+        var rootNode = nodes.filter(function (n) { return n.id === rootId; })[0];
+        var working = [{ id: rootNode.id, name: rootNode.name, depth: 0, path: [rootNode.id], isCycle: false }];
+        var output = [];
+        var stepNum = 0;
+        var logs = [];
+
+        while (working.length > 0 && stepNum <= maxDepth) {
+          logs.push("Iteration " + stepNum + " (working table rows: " + working.length + ")");
+          var nextWave = [];
+          working.forEach(function (cur) {
+            output.push(cur);
+            if (cur.isCycle || cur.depth >= maxDepth) return;
+            edges.forEach(function (child) {
+              if (child.manager_id === cur.id) {
+                var seen = cur.path.indexOf(child.id) !== -1;
+                nextWave.push({
+                  id: child.id,
+                  name: child.name,
+                  depth: cur.depth + 1,
+                  path: cur.path.concat([child.id]),
+                  isCycle: seen
+                });
+              }
+            });
+          });
+          working = nextWave;
+          stepNum += 1;
+        }
+
+        var lines = output.map(function (r) {
+          var indent = "";
+          for (var i = 0; i < r.depth; i += 1) indent += "  ";
+          var flag = r.isCycle ? "  <-- CYCLE DETECTED & HALTED!" : "";
+          return "depth=" + r.depth + " | " + indent + r.name + "  [path: " + r.path.join(" -> ") + "]" + flag;
+        });
+
+        document.getElementById("recOut").textContent =
+          "Execution Trace:\n  " + logs.join("\n  ") + "\n\n" +
+          "Final org_tree Output (" + output.length + " rows):\n  " +
+          lines.join("\n  ");
+      }
+
+      document.getElementById("runRec").addEventListener("click", runRecursive);
+      document.getElementById("recRoot").addEventListener("change", runRecursive);
+      document.getElementById("recCycle").addEventListener("change", runRecursive);
+      runRecursive();
+    })();
+  </script>
+</body>
+</html>

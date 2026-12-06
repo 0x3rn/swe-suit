@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — Partitioning, Sharding, Consistent Hashing, Hot Spots &amp; Sagas</title>
+  <link rel="stylesheet" href="distributed-data-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 13 — Distributed Data &amp; Analytics</span>
+      <span class="topbar-badge">Lesson 03 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="2.%20replicationTopologiesSingleMultiLeaderLeaderlessQuorumsCrdts.html">← Lesson 02</a>
+      <a href="4.%20transactionalOutboxCdcDebeziumAndIdempotentConsumers.html">Next: Outbox &amp; CDC →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-distributed-data-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 03 · Horizontal Write Scaling &amp; Distributed Transactions</span>
+      <h1>Partitioning, Sharding, Consistent Hashing, Hot Spots &amp; The Saga Pattern</h1>
+      <p>
+        Replication copies the <em>same</em> data to multiple nodes; <strong>Partitioning (Sharding)</strong> splits a
+        massive dataset into disjoint slices across machines so writes and storage scale horizontally. Master range vs hash
+        sharding, consistent hashing with virtual nodes, hot-key salting, secondary index tradeoffs, why 2PC stalls, and
+        production <strong>Sagas</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Range vs Hash Partitioning &amp; Consistent Hashing</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        <strong>Key-Range Partitioning</strong> works like an encyclopedia (Volume 1: A–C, Volume 2: D–F) — scanning a range
+        is effortless, but if everyone asks for today's timestamp, the last volume melts!
+        <strong>Hash Partitioning</strong> hashes every key uniformly across buckets — destroying range scans, but spreading
+        writes evenly across all servers.
+      </div>
+      <table>
+        <thead>
+          <tr><th>Strategy</th><th>Range Queries</th><th>Hot-Spot Risk</th><th>Rebalancing Cost</th><th>Used By</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Key-Range</strong></td><td>Fast (contiguous sorted keys)</td><td>High on monotonic keys (<code>created_at</code>, auto-increment IDs)</td><td>Split/merge ranges dynamically</td><td>HBase, CockroachDB, Spanner, TiKV</td></tr>
+          <tr><td><strong>Modulo Hash (<code>hash(k) % N</code>)</strong></td><td>Scatter-gather across all shards</td><td>Low (except celebrity keys)</td><td><strong>Catastrophic!</strong> Adding 1 node remaps ~80%+ of all keys!</td><td>Legacy static shards (avoid!)</td></tr>
+          <tr><td><strong>Consistent Hashing + Virtual Nodes</strong></td><td>Scatter-gather</td><td>Very Low (vnodes smooth variance)</td><td><strong>Optimal:</strong> adding/removing 1 node moves only <code>~1/N</code> of keys!</td><td>Cassandra, Dynamo, Redis Cluster (hash slots)</td></tr>
+        </tbody>
+      </table>
+      <div class="success-box">
+        <strong>Why Virtual Nodes (VNodes) Matter:</strong>
+        With only 4 physical nodes placed once on a 0..2<sup>32</sup>-1 hash ring, random spacing creates wild imbalance (one node gets 45% of keys, another gets 10%). Giving each physical server <strong>64–256 virtual tokens</strong> around the ring flattens skew to &lt;5% AND lets heterogeneous hardware hold proportionally more vnodes!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Skewed Hot Keys (The Celebrity Problem) &amp; Key Salting</h2>
+      <p>
+        Even perfect hash partitioning cannot save you when 10 million users simultaneously like or reply to a single viral post
+        by a celebrity (<code>user_id = 'celeb_1'</code>). Every write hashes to the <em>exact same shard</em>, saturating one CPU/disk
+        while 99 other shards sit idle.
+      </p>
+      <pre><code>// Hot-Key Write Salting (Split 1 Hot Key Across K=16 Shards)
+const HOT_KEY_SALTS = 16;
+
+function writeCounterKey(entityId, isCelebrity) {
+  if (!isCelebrity) return entityId;
+  const salt = Math.floor(Math.random() * HOT_KEY_SALTS);
+  return entityId + "#salt_" + salt; // Spreads writes across 16 shards!
+}
+
+// Tradeoff: Reads for celebrity keys must fan-out and sum all 16 salted keys
+// (often cached asynchronously into a single rollup key every 500 ms).</code></pre>
+      <div class="warn-box">
+        <strong>Secondary Indexes Across Shards (Local vs Global):</strong>
+        A <strong>Local Secondary Index (Document-Partitioned)</strong> lives on the same shard as its rows — writes are fast (single-shard),
+        but querying by non-shard-key (e.g., <code>WHERE email = ?</code> when sharded by <code>tenant_id</code>) requires a
+        <strong>scatter-gather</strong> query to EVERY shard (tail-latency amplification!).
+        A <strong>Global Secondary Index (Term-Partitioned)</strong> partitions index entries by the indexed column — reads hit 1 shard,
+        but writes touch multiple shards (usually updated asynchronously in DynamoDB GSIs).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Why Cross-Shard Joins &amp; Two-Phase Commit (2PC) Hurt Availability</h2>
+      <p>
+        Joining two tables sharded by different keys forces massive network shuffles across nodes. Worse, coordinating atomic
+        multi-service or multi-shard writes with classic <strong>Two-Phase Commit (2PC / XA)</strong> introduces a dangerous
+        blocking window:
+      </p>
+      <ol>
+        <li><strong>Phase 1 (Prepare):</strong> Coordinator asks all participants (Order DB, Inventory DB, Payment DB) to acquire row locks, write undo/redo logs to disk, and promise "YES, I can commit."</li>
+        <li><strong>Phase 2 (Commit/Abort):</strong> Once all say YES, Coordinator writes COMMIT to its own WAL and notifies participants to release locks.</li>
+      </ol>
+      <div class="danger-box">
+        <strong>The 2PC Blocking Failure Mode:</strong>
+        If the Coordinator crashes <em>after</em> participants voted YES in Phase 1, participants are stuck <strong>in-doubt</strong> —
+        they MUST hold exclusive row locks indefinitely until the Coordinator recovers, freezing unrelated traffic across the cluster!
+        (Modern NewSQL systems like Spanner/CockroachDB mitigate this by making the Coordinator itself a replicated Raft/Paxos group.)
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. The Saga Pattern: Orchestration vs Choreography + Compensations</h2>
+      <p>
+        In microservice architectures where each service owns its own database, we replace blocking 2PC with a
+        <strong>Saga</strong>: a sequence of local ACID transactions where every forward step has an explicit
+        <strong>Compensating Transaction</strong> (semantic undo, e.g., <code>RefundPayment</code>, <code>ReleaseInventory</code>)
+        executed in reverse order if a downstream step fails.
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Choreography (Event-Driven)</h4>
+          <p>Services publish domain events (<code>OrderCreated</code> → Inventory reserves → publishes <code>StockReserved</code> → Payment charges). Great for 2–4 simple steps; becomes an untraceable "pinball machine" at 8+ steps with cyclic dependency risks.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Orchestration (Central State Machine)</h4>
+          <p>A durable orchestrator (e.g., <strong>Temporal</strong>, AWS Step Functions, or an explicit DB state machine) issues commands and tracks state transitions cleanly. Ideal for complex multi-step business workflows with timeouts and retries.</p>
+        </div>
+      </div>
+      <pre><code>// Durable Saga State Machine Table (PostgreSQL — Pivot Transaction Aware)
+CREATE TABLE checkout_sagas (
+  saga_id          UUID PRIMARY KEY,
+  order_id         UUID NOT NULL UNIQUE,
+  state            TEXT NOT NULL CHECK (state IN (
+                     'STARTED', 'INVENTORY_RESERVED', 'PAYMENT_CHARGED',
+                     'COMPLETED', 'COMPENSATING_INVENTORY', 'ABORTED'
+                   )),
+  idempotency_key  TEXT NOT NULL UNIQUE,
+  updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Note: Sagas provide ACD without Isolation ("Dirty Reads" are visible mid-saga!).
+-- Mitigate with Semantic Locks (status = 'PENDING_PAYMENT') &amp; Commutative Updates!</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Consistent Hashing &amp; Shard Rebalance Simulator</h3>
+        <span class="lab-tag">Ring Key Migration Lab</span>
+      </div>
+      <div class="controls">
+        <label>Initial Shards (N)
+          <input id="chStartN" type="number" min="2" max="12" value="4" />
+        </label>
+        <label>Target Shards (after scale-out)
+          <input id="chEndN" type="number" min="2" max="12" value="5" />
+        </label>
+        <label>Virtual Nodes per Shard
+          <select id="chVnodes">
+            <option value="1">1 (No VNodes — Skewed!)</option>
+            <option value="16">16 VNodes</option>
+            <option value="64" selected>64 VNodes (Balanced)</option>
+            <option value="128">128 VNodes (Production Smooth)</option>
+          </select>
+        </label>
+        <label>Simulated Keys
+          <select id="chKeys">
+            <option value="1000" selected>1,000 Keys</option>
+            <option value="5000">5,000 Keys</option>
+          </select>
+        </label>
+        <button class="btn" id="runChSim" type="button">Compare Modulo vs Consistent Hashing</button>
+      </div>
+      <div class="output-box" id="chOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="2.%20replicationTopologiesSingleMultiLeaderLeaderlessQuorumsCrdts.html">← Lesson 02: Replication, Quorums &amp; CRDTs</a>
+      <a href="4.%20transactionalOutboxCdcDebeziumAndIdempotentConsumers.html">Lesson 04: Transactional Outbox, CDC &amp; Debezium →</a>
+    </footer>
+  </main>
+
+  <script>
+    function fnv1a(str) {
+      let h = 0x811c9dc5;
+      for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+      }
+      return h >>> 0;
+    }
+
+    function buildRing(numShards, vnodes) {
+      const ring = [];
+      for (let s = 0; s < numShards; s++) {
+        for (let v = 0; v < vnodes; v++) {
+          ring.push({ hash: fnv1a("shard-" + s + "#vnode-" + v), shard: s });
+        }
+      }
+      ring.sort((a, b) => a.hash - b.hash);
+      return ring;
+    }
+
+    function lookupRing(ring, keyHash) {
+      let lo = 0, hi = ring.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (ring[mid].hash < keyHash) lo = mid + 1;
+        else hi = mid;
+      }
+      return ring[lo].hash >= keyHash ? ring[lo].shard : ring[0].shard;
+    }
+
+    function runConsistentHashLab() {
+      const startN = Math.max(2, Math.min(12, Number(document.getElementById("chStartN").value) || 4));
+      const endN = Math.max(2, Math.min(12, Number(document.getElementById("chEndN").value) || 5));
+      const vnodes = Number(document.getElementById("chVnodes").value);
+      const totalKeys = Number(document.getElementById("chKeys").value);
+
+      const ringA = buildRing(startN, vnodes);
+      const ringB = buildRing(endN, vnodes);
+
+      let modMoved = 0;
+      let chMoved = 0;
+      const distB = new Array(endN).fill(0);
+
+      for (let i = 0; i < totalKeys; i++) {
+        const k = "order:tenant_" + (i % 97) + ":item_" + i;
+        const h = fnv1a(k);
+        if ((h % startN) !== (h % endN)) modMoved++;
+        const sA = lookupRing(ringA, h);
+        const sB = lookupRing(ringB, h);
+        if (sA !== sB) chMoved++;
+        distB[sB]++;
+      }
+
+      const modPct = ((modMoved / totalKeys) * 100).toFixed(1);
+      const chPct = ((chMoved / totalKeys) * 100).toFixed(1);
+      const idealPerShard = totalKeys / endN;
+      const minLoad = Math.min.apply(null, distB);
+      const maxLoad = Math.max.apply(null, distB);
+      const skewPct = (((maxLoad - minLoad) / idealPerShard) * 100).toFixed(1);
+
+      const lines = [];
+      lines.push("=== SHARD REBALANCE SIMULATION (" + startN + " -> " + endN + " Shards | " + totalKeys + " Keys) ===");
+      lines.push("Naive Modulo (hash % N) Keys Moved:      " + modMoved + " / " + totalKeys + " (" + modPct + "%)");
+      lines.push("Consistent Hashing (" + vnodes + " vnodes) Moved: " + chMoved + " / " + totalKeys + " (" + chPct + "%)");
+      lines.push("");
+      lines.push("=== POST-SCALE LOAD DISTRIBUTION (Ideal: " + idealPerShard.toFixed(0) + " keys/shard) ===");
+      for (let s = 0; s < endN; s++) {
+        const pct = ((distB[s] / totalKeys) * 100).toFixed(1);
+        const bar = "#".repeat(Math.max(1, Math.round((distB[s] / totalKeys) * 40)));
+        lines.push("Shard " + s + ": " + String(distB[s]).padStart(5, " ") + " keys (" + pct.padStart(4, " ") + "%)  " + bar);
+      }
+      lines.push("");
+      lines.push("Max-Min Skew Spread: " + skewPct + "%  " + (vnodes === 1 ? "[!] Huge skew with 1 vnode! Increase vnodes to 64+." : "[OK] VNodes keep shard distribution balanced!"));
+
+      document.getElementById("chOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runChSim").addEventListener("click", runConsistentHashLab);
+    runConsistentHashLab();
+  </script>
+</body>
+</html>

@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 12 — Production Deployment, check --deploy &amp; Scaling</title>
+  <link rel="stylesheet" href="django-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html">07 — Django Hub <span class="topbar-badge">Lesson 12 / 12</span></a>
+    <nav class="topbar-nav">
+      <a href="11.%20testingArchitectureAndServiceLayerPatterns.html">← Prev</a>
+      <a href="../index.html">Dashboard</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-django-challenges.html">Open Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 12 · Hardening &amp; Going Live</span>
+      <h1>Production Deployment, <code>check --deploy</code> &amp; Scaling</h1>
+      <p>
+        Never deploy Django with <code>runserver</code> or <code>DEBUG = True</code>. Master Django's built-in
+        <code>manage.py check --deploy</code> security audit, Gunicorn/Uvicorn sizing, WhiteNoise static serving,
+        multi-stage Dockerfiles, and production observability.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Django's Built-In CI Security Gate: <code>manage.py check --deploy</code></h2>
+      <p>
+        Before every release, run Django's deployment auditor in CI so misconfigured production settings fail the build automatically:
+      </p>
+      <pre><code>python manage.py check --deploy --fail-level WARNING</code></pre>
+
+      <h3>Essential Production Settings (<code>config/settings.py</code>)</h3>
+      <pre><code>import os
+
+DEBUG = False
+SECRET_KEY = os.environ["DJANGO_SECRET_KEY"]  # Never commit to git!
+ALLOWED_HOSTS = os.environ["ALLOWED_HOSTS"].split(",")  # Explicit hosts; never ["*"]!
+
+# HTTPS &amp; Reverse Proxy Security (when TLS terminates at Nginx / Cloudflare / ALB)
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+SECURE_SSL_REDIRECT = True
+SESSION_COOKIE_SECURE = True
+CSRF_COOKIE_SECURE = True
+SECURE_HSTS_SECONDS = 31536000  # Start small (3600) first, then raise to 1 year
+SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+SECURE_HSTS_PRELOAD = True
+CSRF_TRUSTED_ORIGINS = ["https://app.example.com"]</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Application Server, Static Files &amp; Multi-Stage Docker</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>WSGI (Default for Standard Django)</h4>
+          <p><code>gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 4 --threads 2 --max-requests 1000 --max-requests-jitter 100</code></p>
+        </div>
+        <div class="mini-card">
+          <h4>ASGI (Async Views / Ninja / Channels)</h4>
+          <p><code>uvicorn config.asgi:application --host 0.0.0.0 --port 8000 --workers 4 --proxy-headers</code></p>
+        </div>
+      </div>
+
+      <pre><code># Lean Production Dockerfile with uv + collectstatic + non-root user
+FROM python:3.13-slim AS builder
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+WORKDIR /app
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+COPY . .
+
+FROM python:3.13-slim
+WORKDIR /app
+RUN useradd --create-home --shell /bin/false django
+COPY --from=builder /app/.venv /app/.venv
+COPY --from=builder /app /app
+ENV PATH="/app/.venv/bin:$PATH"
+# Collect hashed static assets for WhiteNoise at image build time!
+RUN DJANGO_SECRET_KEY=build-only python manage.py collectstatic --noinput
+USER django
+EXPOSE 8000
+CMD ["gunicorn", "config.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "2", "--threads", "4"]</code></pre>
+      <p>
+        <strong>Remember:</strong> Run <code>python manage.py migrate --noinput</code> once as a dedicated release job in CI/CD—NOT inside the container's <code>CMD</code> where multiple replicas would race!
+      </p>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Simulated <code>manage.py check --deploy</code> Auditor</h3>
+        <span class="lab-tag">Security Gate</span>
+      </div>
+      <div class="controls">
+        <label>DEBUG
+          <select id="dDebug"><option value="false">False</option><option value="true">True</option></select>
+        </label>
+        <label>ALLOWED_HOSTS
+          <select id="dHosts"><option value="explicit">["app.example.com"]</option><option value="wild">["*"]</option></select>
+        </label>
+        <label>HTTPS Cookies
+          <select id="dCookies"><option value="true">True (Secure)</option><option value="false">False</option></select>
+        </label>
+        <label>HSTS Seconds
+          <input id="dHsts" type="number" value="31536000" min="0" />
+        </label>
+        <button class="btn" onclick="runDeployCheck()">Run `check --deploy`</button>
+      </div>
+      <div id="deployOut" class="output-box"></div>
+    </section>
+
+    <nav class="lesson-footer">
+      <a href="11.%20testingArchitectureAndServiceLayerPatterns.html">← Lesson 11</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-django-challenges.html">Practice in Interactive Arcade →</a>
+    </nav>
+  </main>
+
+  <script>
+    function runDeployCheck() {
+      const issues = [];
+      if (document.getElementById("dDebug").value === "true") {
+        issues.push("?: (security.W018) You should not have DEBUG set to True in deployment! Exposes secrets & stack traces.");
+      }
+      if (document.getElementById("dHosts").value === "wild") {
+        issues.push("?: (security.W020) ALLOWED_HOSTS=['*'] allows HTTP Host header poisoning!");
+      }
+      if (document.getElementById("dCookies").value === "false") {
+        issues.push("?: (security.W012 / W016) SESSION_COOKIE_SECURE and CSRF_COOKIE_SECURE should be True over HTTPS.");
+      }
+      if ((Number(document.getElementById("dHsts").value) || 0) <= 0) {
+        issues.push("?: (security.W004) SECURE_HSTS_SECONDS is 0 — browsers may downgrade to plain HTTP.");
+      }
+      document.getElementById("deployOut").textContent = issues.length
+        ? `SystemCheckError: System check identified ${issues.length} security warning(s):\n\n` + issues.join("\n")
+        : "System check identified no issues (0 silenced).\n✅ Ready for production release!";
+    }
+    runDeployCheck();
+  </script>
+</body>
+</html>

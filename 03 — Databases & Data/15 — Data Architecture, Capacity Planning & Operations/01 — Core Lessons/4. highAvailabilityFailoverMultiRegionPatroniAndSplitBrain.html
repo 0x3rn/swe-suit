@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — High Availability, Failover, Multi-Region, Patroni &amp; Split-Brain Fencing</title>
+  <link rel="stylesheet" href="data-ops-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 15 — Data Architecture &amp; Ops Hub</span>
+      <span class="topbar-badge">Lesson 04 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="3.%20databaseObservabilityGoldenSignalsWaitEventsAndLockTrees.html">← Lesson 03</a>
+      <a href="5.%20zeroDowntimeMajorUpgradesAndCrossEngineMigrations.html">Next: Zero-Downtime Upgrades →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-data-ops-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · Fault Tolerance, Consensus &amp; Zero Split-Brain</span>
+      <h1>High Availability, Failover, Multi-Region, Patroni &amp; Split-Brain Prevention</h1>
+      <p>
+        An untested failover is not High Availability — it is a ticking data-corruption bomb. Master
+        <strong>Active-Passive vs. Active-Active</strong>, <strong>Patroni + etcd/Consul consensus leases</strong>,
+        <strong>AWS RDS Multi-AZ &amp; Aurora Global Database</strong>, <strong>DNS TTL vs. Proxy/VIP cutover</strong>,
+        and <strong>STONITH / kernel watchdog fencing</strong> so you never suffer a split-brain catastrophe.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Leader Election, Consensus, and Split-Brain Prevention</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Only ONE database node may accept writes in a primary-standby cluster. Think of leadership as a
+        <strong>time-limited electronic baton</strong> stored in an independent referee (<code>etcd</code> or <code>Consul</code>, running on an odd number of nodes: 3 or 5).
+        Every 10 seconds (<code>loop_wait</code>), the primary renews its 30-second lease (<code>ttl</code>).
+        If the primary crashes or loses network access to the quorum, it <strong>cannot renew the baton</strong>.
+        Crucially, before any standby claims the baton, the old primary's local <strong>kernel watchdog</strong> forces it to
+        self-demote or reboot — guaranteeing two primaries NEVER accept conflicting writes simultaneously!
+      </div>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Active-Passive (Primary + Hot Standbys)</h4>
+          <p>All writes flow to one primary; standbys replicate WAL and serve read-only traffic. Simple ACID semantics, zero write-write conflicts, predictable failover (15–60 seconds). The default choice for 95% of relational workloads.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Active-Active (Multi-Master / Spanner / CockroachDB)</h4>
+          <p>Writes accepted in multiple regions simultaneously. Either uses global Raft/Paxos consensus (high write latency across oceans, 60–150 ms) or async conflict resolution (CRDTs / Last-Write-Wins, risking silent lost updates). Use only when regulatory or global-write latency truly demands it.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Patroni + etcd/Consul Consensus &amp; Managed Cloud HA</h2>
+      <p>
+        Never build DIY bash-script failover with SSH + <code>pg_ctl promote</code> — network blips will promote a second primary within months.
+        Use a proven Distributed Consensus Store (DCS) architecture or managed cloud HA:
+      </p>
+      <table>
+        <thead>
+          <tr><th>HA Architecture</th><th>Replication &amp; Consensus Mechanism</th><th>Typical RPO</th><th>Typical RTO</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Patroni + etcd (3 or 5 nodes)</strong></td>
+            <td>Streaming WAL (async or <code>synchronous_commit = on</code>) + Raft leader lease in etcd + Linux <code>/dev/watchdog</code>.</td>
+            <td>0 sec (sync) / &lt;1 sec (async)</td>
+            <td>15–35 sec (with HAProxy/VIP)</td>
+          </tr>
+          <tr>
+            <td><strong>AWS RDS Multi-AZ (Single Standby)</strong></td>
+            <td>Synchronous block-level storage replication across AZs; automated DNS failover.</td>
+            <td>0 sec (committed writes)</td>
+            <td>60–120 sec (DNS propagation + recovery)</td>
+          </tr>
+          <tr>
+            <td><strong>AWS RDS Multi-AZ DB Cluster</strong></td>
+            <td>1 Writer + 2 Readable Standbys with semi-synchronous WAL replication; faster failover.</td>
+            <td>0 sec</td>
+            <td>~35 sec</td>
+          </tr>
+          <tr>
+            <td><strong>AWS Aurora Global Database</strong></td>
+            <td>Decoupled 6-way quorum storage in primary region + physical storage-level async replication to secondary region.</td>
+            <td>&lt;1 sec cross-region</td>
+            <td>&lt;1 min managed switchover / ~1–2 min unplanned DR failover</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <pre><code># Patroni Leader Lease &amp; Fencing Configuration (patroni.yml excerpt)
+bootstrap:
+  dcs:
+    ttl: 30                         # Leader lock expires after 30s without renewal
+    loop_wait: 10                   # Primary renews lease every 10s
+    retry_timeout: 10               # Max retry window before demoting self
+    maximum_lag_on_failover: 1048576 # Refuse promoting standby &gt;1 MB behind!
+    synchronous_mode: true          # Zero data loss (RPO = 0) across AZs
+    synchronous_mode_strict: false  # Allow writes to continue if all standbys vanish (or true for strict banking)
+watchdog:
+  mode: required                    # REFUSE to start as primary without kernel watchdog fencing!
+  device: /dev/watchdog
+  safety_margin: 5                  # Hard-reboot old primary 5s BEFORE ttl expires!</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. The Split-Brain Catastrophe &amp; STONITH Fencing</h2>
+      <div class="danger-box">
+        <strong>What Is Split-Brain?</strong>
+        Imagine Primary A suffers a 45-second network partition (or a JVM/OS pause). It is still alive and reachable by half of your app servers,
+        but unreachable by Standby B and etcd. Standby B wins the election and becomes Primary B. For 3 minutes, half of your customers write orders
+        to Primary A and the other half write orders to Primary B — generating colliding sequence IDs and divergent ledger balances!
+        Reconciling split-brain data afterward is a manual, multi-day nightmare.
+      </div>
+      <ul>
+        <li><strong>Quorum Majority Rule (2N + 1):</strong> Always run <strong>3 or 5</strong> DCS nodes (etcd/Consul) across 3 Availability Zones — NEVER 2 nodes! With 2 nodes, a network cut leaves both halves with 1 node (no majority possible).</li>
+        <li><strong>STONITH ("Shoot The Other Node In The Head"):</strong> Hardware power fencing (IPMI/cloud instance stop API) or kernel <code>softdog</code>/<code>/dev/watchdog</code> guarantees the isolated old primary kills itself strictly <em>before</em> the lease TTL expires on the new primary.</li>
+        <li><strong><code>pg_rewind</code>:</strong> After a safe failover, Patroni uses <code>pg_rewind</code> (requiring <code>wal_log_hints = on</code> or data checksums) to roll back any uncommitted divergent blocks on the old primary so it rejoins as a clean standby in seconds instead of a multi-hour <code>pg_basebackup</code>.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>4. DNS TTL vs. Proxy / VIP Cutover Latency &amp; GameDay Drills</h2>
+      <p>
+        Even if PostgreSQL promotes a new primary in <strong>12 seconds</strong>, your customers may experience a <strong>3-minute outage</strong>
+        if you rely on DNS failover! Why? Language runtimes (notably older JVM <code>networkaddress.cache.ttl</code>, Go/Node DNS resolvers, and OS stub caches)
+        frequently ignore 5-second DNS TTLs, AND existing pooled TCP connections keep talking to the stale IP until TCP keepalives time out.
+      </p>
+      <div class="success-box">
+        <strong>Sub-15-Second Cutover Pattern (HAProxy + Patroni REST API):</strong>
+        Point PgBouncer/apps at an internal <strong>HAProxy</strong> (or NLB) that polls Patroni's HTTP health check
+        (<code>GET /primary</code> returns <code>200 OK</code> ONLY on the current leader, <code>503</code> on standbys).
+        The millisecond leadership flips, HAProxy immediately severs stale TCP sockets (<code>on-marked-down shutdown-sessions</code>)
+        and routes fresh transactions to the new leader — zero DNS caching delay!
+      </div>
+      <div class="warn-box">
+        <strong>Rule of GameDays:</strong> Schedule quarterly staging (and eventually production-off-peak) <strong>controlled failover drills</strong>.
+        Measure real end-to-end app recovery time, verify read-only error handling (<code>cannot execute INSERT in a read-only transaction</code>),
+        and confirm connection pools reconnect with jitter instead of triggering a connection storm.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Failover RTO &amp; Split-Brain Risk Simulator</h3>
+        <span class="lab-tag">HA Architecture Evaluator</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Configure your High Availability topology to simulate realistic RPO, end-to-end RTO, and split-brain vulnerability under an Availability Zone blackout.
+      </p>
+      <div class="controls">
+        <label>DCS / Quorum Nodes
+          <select id="haQuorum">
+            <option value="3">3 Nodes across 3 AZs (Odd Majority)</option>
+            <option value="5">5 Nodes across 3 AZs (High Fault Tolerance)</option>
+            <option value="2">2 Nodes across 2 AZs (Anti-Pattern!)</option>
+            <option value="0">None (Custom Bash Script Failover)</option>
+          </select>
+        </label>
+        <label>Replication Mode
+          <select id="haRepl">
+            <option value="sync">Synchronous (synchronous_commit = on)</option>
+            <option value="async">Asynchronous Streaming WAL</option>
+          </select>
+        </label>
+        <label>Traffic Cutover Layer
+          <select id="haCutover">
+            <option value="proxy">HAProxy + Patroni /primary Health Check</option>
+            <option value="rdsproxy">AWS RDS Proxy / PgBouncer Reload</option>
+            <option value="dns">Route53 / Cloud DNS (60s TTL)</option>
+          </select>
+        </label>
+        <label>Fencing / Watchdog
+          <select id="haFence">
+            <option value="watchdog">Linux /dev/watchdog + safety_margin</option>
+            <option value="none">Disabled (Trust Graceful Demotion Only)</option>
+          </select>
+        </label>
+        <button class="btn" id="haSimBtn" type="button">Simulate AZ Blackout</button>
+      </div>
+      <div class="output-box" id="haOutput">Configure options and click "Simulate AZ Blackout".</div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="3.%20databaseObservabilityGoldenSignalsWaitEventsAndLockTrees.html">← Lesson 03: Observability &amp; Lock Trees</a>
+      <a href="5.%20zeroDowntimeMajorUpgradesAndCrossEngineMigrations.html">Lesson 05: Zero-Downtime Upgrades →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      function simulateHA() {
+        const quorum = Number(document.getElementById("haQuorum").value);
+        const repl = document.getElementById("haRepl").value;
+        const cutover = document.getElementById("haCutover").value;
+        const fence = document.getElementById("haFence").value;
+
+        let splitBrainRisk = "LOW (Fenced Quorum)";
+        let rtoSec = 15;
+        let rpoText = repl === "sync" ? "0 seconds (Zero committed data loss)" : "0.2 – 5 seconds (unshipped async WAL at crash)";
+        const findings = [];
+
+        if (quorum === 0) {
+          splitBrainRisk = "CRITICAL — Bash scripts have no consensus quorum; transient network glitches WILL cause dual-primary split-brain!";
+          rtoSec += 45;
+          findings.push("FAIL: Replace custom scripts with Patroni + 3-node etcd/Consul immediately.");
+        } else if (quorum === 2) {
+          splitBrainRisk = "HIGH — 2-node cluster has NO majority quorum when 1 AZ fails (requires 2/2). Cluster freezes or risks split-brain!";
+          rtoSec += 120;
+          findings.push("FAIL: Add a 3rd witness/arbiter DCS node in a 3rd AZ so majority = 2 of 3.");
+        } else {
+          findings.push("PASS: " + quorum + "-node Raft quorum tolerates " + Math.floor((quorum - 1) / 2) + " node failure(s) cleanly.");
+        }
+
+        if (fence === "none") {
+          splitBrainRisk = "HIGH — Without /dev/watchdog or STONITH fencing, a frozen/partitioned primary can still accept stale writes for seconds after standby promotion!";
+          findings.push("WARN: Enable Patroni watchdog (mode: required, safety_margin: 5) so isolated primary self-fences before lease TTL expires.");
+        } else {
+          findings.push("PASS: Kernel watchdog guarantees old primary halts strictly before new primary claims leader lease.");
+        }
+
+        if (cutover === "proxy") {
+          rtoSec += 8;
+          findings.push("PASS: HAProxy detects /primary 503 in ~3-6s and closes stale client sockets immediately.");
+        } else if (cutover === "rdsproxy") {
+          rtoSec += 15;
+          findings.push("PASS: Proxy absorbs client sockets and swaps backend target transparently in ~10-20s.");
+        } else {
+          rtoSec += 75;
+          findings.push("WARN: DNS 60s TTL + client/JVM DNS caching adds 60-120s of write errors after DB promotion!");
+        }
+
+        const lines = [
+          "=== AZ BLACKOUT FAILOVER SIMULATION ===",
+          "Estimated End-to-End App RTO:   ~" + rtoSec + " seconds",
+          "Estimated Data Loss (RPO):      " + rpoText,
+          "Split-Brain Risk Assessment:    " + splitBrainRisk,
+          "",
+          "=== ARCHITECTURE AUDIT ===",
+          ...findings.map((f, i) => (i + 1) + ". " + f),
+          "",
+          "NEXT STEP: Run a quarterly GameDay failover drill in staging and verify pg_rewind rejoins the old primary cleanly."
+        ];
+        document.getElementById("haOutput").textContent = lines.join("\n");
+      }
+
+      document.getElementById("haSimBtn").addEventListener("click", simulateHA);
+      simulateHA();
+    })();
+  </script>
+</body>
+</html>

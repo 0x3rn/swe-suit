@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Pipelining, Transactions, Lua Scripting &amp; Distributed Locks</title>
+  <link rel="stylesheet" href="redis-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 07 — Redis &amp; Valkey Hub</span>
+      <span class="topbar-badge">Lesson 06 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="5.%20pubSubVsRedisStreamsConsumerGroupsAndDeadLetters.html">← Lesson 05</a>
+      <a href="../index.html">Hub</a>
+      <a href="7.%20persistenceRdbAofHybridMemoryOptimizationAndBigKeyForensics.html">Next: Persistence &amp; Big-Keys →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-redis-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · Atomicity, Scripting &amp; Concurrency</span>
+      <h1>Pipelining, Transactions, Lua Scripting &amp; Distributed Locks</h1>
+      <p>
+        Master the exact differences between <strong>Pipelining</strong> (RTT batching, NOT atomic!),
+        <strong><code>MULTI</code>/<code>EXEC</code>/<code>WATCH</code></strong> (optimistic CAS, NOT SQL rollback!),
+        <strong>Lua Scripts &amp; Redis Functions</strong> (true server-side atomic branching), and the subtle engineering reality of
+        <strong>Distributed Locks</strong>, the <strong>Redlock controversy</strong>, and Martin Kleppmann's <strong>Fencing Tokens</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Pipelining vs MULTI/EXEC vs Lua</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        <strong>Pipelining</strong> is stuffing 50 postcards into one mailbag so the truck makes only 1 trip (huge speed win, but other customers' commands can interleave between your postcards).
+        <strong><code>MULTI</code>/<code>EXEC</code></strong> tapes your commands together so no one else interleaves while they execute — EXCEPT you cannot run <code>if/else</code> based on an intermediate result, and there is <strong>NO SQL rollback</strong> if command #3 fails at runtime!
+        <strong>Lua (<code>EVAL</code>/<code>EVALSHA</code>) &amp; Redis Functions</strong> send a tiny smart agent right inside the single-threaded Redis loop to read, branch, validate, and mutate atomically in one uninterruptible step!
+      </div>
+      <table>
+        <thead>
+          <tr><th>Mechanism</th><th>Atomic (No Interleaving)?</th><th>Conditional Branching?</th><th>Rollback on Runtime Error?</th><th>Primary Purpose</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Pipelining</strong></td>
+            <td><strong>NO</strong> (commands from other clients can interleave)</td>
+            <td>No</td>
+            <td>No</td>
+            <td>Slashing network RTTs (batch 50–500 independent commands into 1 TCP round-trip).</td>
+          </tr>
+          <tr>
+            <td><strong><code>MULTI</code> / <code>EXEC</code> / <code>WATCH</code></strong></td>
+            <td><strong>YES</strong> (queued commands execute consecutively)</td>
+            <td>No (must read BEFORE <code>MULTI</code> with <code>WATCH</code> CAS)</td>
+            <td><strong>NO!</strong> (Runtime errors like <code>INCR</code> on a string do NOT roll back prior commands!)</td>
+            <td>Optimistic Compare-And-Swap (CAS) updates when contention is low.</td>
+          </tr>
+          <tr>
+            <td><strong>Lua (<code>EVALSHA</code>) &amp; Redis Functions</strong></td>
+            <td><strong>YES</strong> (entire script runs atomically on main thread)</td>
+            <td><strong>YES</strong> (full <code>if/else</code>, loops, math)</td>
+            <td>No (design scripts to validate BEFORE mutating!)</td>
+            <td>Rate limiters, inventory decrement-if-enough, compare-and-delete lock release.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="danger-box">
+        <strong>Myth Buster — Redis <code>MULTI/EXEC</code> Does NOT Roll Back Like PostgreSQL</strong>
+        If you queue <code>SET a 1</code> followed by <code>INCR non_integer_key</code> inside <code>MULTI/EXEC</code>, Redis reports a runtime error on command #2 — and <strong>still commits <code>SET a 1</code></strong>! Only syntax/arity errors caught BEFORE <code>EXEC</code> discard the whole queue. Redis explicitly avoids rollback to stay fast and simple.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Optimistic Locking (<code>WATCH</code>) vs Server-Side Lua &amp; Redis Functions</h2>
+      <pre><code># A) Optimistic CAS with WATCH / MULTI / EXEC (aborts cleanly if another client modifies balance:u42)
+WATCH balance:u42
+GET balance:u42           # App sees 500, checks 500 &gt;= 120
+MULTI
+DECRBY balance:u42 120
+INCRBY balance:u99 120
+EXEC                      # Returns nil if balance:u42 changed since WATCH =&gt; app retries!
+
+# B) Server-Side Atomic Inventory Deduction via Lua (EVALSHA avoids resending script text!)
+# KEYS[1] = "stock:sku42", ARGV[1] = qty
+EVAL "local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
+      local qty = tonumber(ARGV[1])
+      if cur &lt; qty then return -1 end
+      return redis.call('DECRBY', KEYS[1], qty)" 1 stock:sku42 3
+
+# C) Modern Redis Functions (Redis 7+ / 8) — Durable, replicated, named libraries stored in Redis!
+FUNCTION LOAD "#!lua name=inventory\n
+  redis.register_function('reserve', function(keys, args)
+    local cur = tonumber(redis.call('GET', keys[1]) or '0')
+    local qty = tonumber(args[1])
+    if cur &lt; qty then return -1 end
+    return redis.call('DECRBY', keys[1], qty)
+  end)"
+FCALL reserve 1 stock:sku42 3</code></pre>
+      <div class="warn-box">
+        <strong>Lua Golden Rules for Production:</strong>
+        (1) Pass ALL accessed keys via <code>KEYS[]</code> (never build dynamic key names inside Lua — otherwise Redis Cluster routes the script to the wrong shard!).
+        (2) Keep Lua scripts under ~1 millisecond (a slow Lua loop blocks the ENTIRE Redis server!).
+        (3) Use <code>EVALSHA</code> (or Redis Functions <code>FCALL</code>) instead of sending full Lua source on every call.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Distributed Locks, Compare-and-Delete, Redlock &amp; Fencing Tokens</h2>
+      <p>
+        Building a distributed lock on Redis looks deceptively simple — and is one of the easiest places to introduce catastrophic split-brain corruption!
+      </p>
+      <pre><code># 1) ACQUIRE LOCK (Single atomic command — NEVER separate SETNX + EXPIRE!)
+#    Value MUST be a unique random owner token (UUID) so only the owner can unlock it!
+SET lock:invoice:882 "owner-uuid-9f3a8c" NX PX 30000
+
+# 2) RELEASE LOCK (MUST be atomic Lua Compare-and-Delete — NEVER bare DEL!)
+#    Why? If Worker-A stalled in GC for 35s, its lock expired at 30s and Worker-B acquired it!
+#    A bare DEL by Worker-A would delete Worker-B's active lock!
+EVAL "if redis.call('GET', KEYS[1]) == ARGV[1] then
+        return redis.call('DEL', KEYS[1])
+      else
+        return 0
+      end" 1 lock:invoice:882 "owner-uuid-9f3a8c"</code></pre>
+
+      <h3>The Redlock Controversy &amp; Martin Kleppmann's Fencing Tokens</h3>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Why Single-Master Async Replication Fails Lock Safety</h4>
+          <p>Client A acquires <code>SET lock:x tokA NX PX 30000</code> on the Primary. Before async replication reaches the Replica, the Primary crashes and Sentinel promotes the Replica! Now Client B acquires <code>lock:x</code> on the new Primary — <strong>TWO clients hold the lock simultaneously!</strong></p>
+        </div>
+        <div class="mini-card">
+          <h4>Redlock vs Fencing Tokens (Kleppmann's Critique)</h4>
+          <p><strong>Redlock</strong> acquires the lock across a quorum (e.g., 3 of 5) of independent Redis primaries. Distributed systems researcher <strong>Martin Kleppmann</strong> proved that even with Redlock, a long <strong>GC pause / clock jump / network delay</strong> lets a client wake up AFTER its TTL expired and overwrite a shared storage system! The true correctness fix is a monotonically increasing <strong>Fencing Token</strong> (e.g., <code>token=33</code> vs <code>token=34</code>) verified by the downstream storage/database so stale writers are rejected!</p>
+        </div>
+      </div>
+
+      <div class="success-box">
+        <strong>Principal Engineer Lock Policy:</strong>
+        Use Redis <code>SET NX PX</code> + Lua unlock for <strong>Efficiency Locks</strong> (avoiding duplicate cache rebuilds or duplicate email jobs where rare overlap is harmless). For <strong>Correctness-Critical Mutual Exclusion</strong> (ledger writes, double-spend prevention), ALWAYS pair locks with <strong>monotonic Fencing Tokens</strong> (or database unique constraints / ZooKeeper / etcd / Raft-backed leases)!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Distributed Lock Safety Checker</h3>
+        <span class="lab-tag">Concurrency Hazard Audit</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Toggle lock implementation choices below to inspect exact race conditions, GC-pause split-brain bugs, and whether your design is safe for Efficiency vs Correctness workloads.
+      </p>
+      <div class="controls">
+        <label>Acquire Command
+          <select id="lkAcquire">
+            <option value="setnx_expire">SETNX lock 1 + separate EXPIRE lock 30</option>
+            <option value="set_nx_px" selected>Atomic SET lock &lt;uuid&gt; NX PX 30000</option>
+          </select>
+        </label>
+        <label>Release Command
+          <select id="lkRelease">
+            <option value="bare_del" selected>Bare DEL lock</option>
+            <option value="get_then_del">App GET lock; if match then DEL lock</option>
+            <option value="lua_cas">Atomic Lua compare-and-delete (EVALSHA)</option>
+          </select>
+        </label>
+        <label>Downstream Storage Check
+          <select id="lkFence">
+            <option value="none" selected>None (relies solely on Redis lock)</option>
+            <option value="fencing">Storage validates monotonic Fencing Token / DB version</option>
+          </select>
+        </label>
+        <button class="btn" id="runLkAudit" type="button">Audit Lock Safety</button>
+      </div>
+      <div class="output-box" id="lkOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20pubSubVsRedisStreamsConsumerGroupsAndDeadLetters.html">← Lesson 05: Pub/Sub vs Redis Streams</a>
+      <a href="7.%20persistenceRdbAofHybridMemoryOptimizationAndBigKeyForensics.html">Lesson 07: Persistence &amp; Big-Key Forensics →</a>
+    </footer>
+  </main>
+
+  <script>
+    function auditLock() {
+      var acq = document.getElementById("lkAcquire").value;
+      var rel = document.getElementById("lkRelease").value;
+      var fence = document.getElementById("lkFence").value;
+
+      var bugs = [];
+      var score = 100;
+
+      if (acq === "setnx_expire") {
+        score -= 40;
+        bugs.push("[CRITICAL] Non-atomic Acquire: If the client crashes between SETNX and EXPIRE, the lock has NO TTL and deadlocks the resource forever! Fix: SET key uuid NX PX 30000.");
+      }
+      if (rel === "bare_del") {
+        score -= 35;
+        bugs.push("[CRITICAL] Bare DEL Unlock: If Worker-A pauses in GC past TTL, Worker-B acquires the lock, then Worker-A wakes up and deletes Worker-B's active lock!");
+      } else if (rel === "get_then_del") {
+        score -= 20;
+        bugs.push("[HIGH] Non-atomic GET+DEL Race: Lock can expire in the millisecond BETWEEN GET returning true and DEL executing — still risks deleting Worker-B's lock! Use atomic Lua.");
+      }
+      if (fence === "none") {
+        score -= 15;
+        bugs.push("[WARNING] No Fencing Token: Even with perfect Redis acquire/release, a long GC pause or async replication failover can let a stale lock holder write to PostgreSQL/S3 after expiry. Safe for EFFICIENCY locks, NOT strict financial correctness!");
+      }
+
+      var grade = score >= 95 ? "PRODUCTION-GRADE (Correctness + Efficiency Safe)" :
+                  (score >= 80 ? "SAFE FOR EFFICIENCY LOCKS (Add Fencing Token for Strict Correctness)" :
+                  "UNSAFE — SPLIT-BRAIN / DEADLOCK BUGS DETECTED");
+
+      var lines = [
+        "=== Distributed Lock Safety Audit ===",
+        "Safety Score : " + Math.max(0, score) + " / 100",
+        "Verdict      : " + grade,
+        "",
+        "Findings:"
+      ];
+      if (bugs.length === 0) {
+        lines.push("[PASS] Atomic SET NX PX with unique owner UUID prevents deadlocks.");
+        lines.push("[PASS] Atomic Lua compare-and-delete prevents deleting another worker's lock.");
+        lines.push("[PASS] Downstream monotonic Fencing Token / optimistic version check blocks zombie writes after GC pauses or failovers!");
+      } else {
+        for (var i = 0; i < bugs.length; i++) {
+          lines.push((i + 1) + ". " + bugs[i]);
+        }
+      }
+      document.getElementById("lkOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runLkAudit").addEventListener("click", auditLock);
+    document.getElementById("lkAcquire").addEventListener("change", auditLock);
+    document.getElementById("lkRelease").addEventListener("change", auditLock);
+    document.getElementById("lkFence").addEventListener("change", auditLock);
+    auditLock();
+  </script>
+</body>
+</html>

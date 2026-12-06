@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 4 — Processes, Threads, Scheduling &amp; Concurrency | OS Fundamentals</title>
+  <link rel="stylesheet" href="os-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Module 01 · Lesson 4/10</span>
+        <span>Computer &amp; OS Fundamentals</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a class="nav-pill" href="3.%20operatingSystemKernelUserSpaceAndSystemCalls.html">&larr; Prev: Kernel</a>
+        <a class="nav-pill" href="../index.html">Dashboard</a>
+        <a class="nav-pill primary" href="5.%20filesystemsInodesPermissionsAndStorageInternals.html">Next: Filesystems &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · Execution Units &amp; Synchronization</span>
+      <h1>Processes, Threads, CPU Scheduling &amp; Concurrency</h1>
+      <p>How can a laptop with 8 CPU cores run 350 programs smoothly at the same time? Through preemptive CPU scheduling, isolated processes, lightweight threads—and careful synchronization so two threads never corrupt shared data or freeze forever in a deadlock.</p>
+      <div class="hero-meta">
+        <span class="hero-chip">Heap vs Stack</span>
+        <span class="hero-chip">PCB &amp; Threads</span>
+        <span class="hero-chip">Preemptive Scheduling</span>
+        <span class="hero-chip">Mutex vs Semaphore</span>
+        <span class="hero-chip">Deadlocks</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>1. Process Memory Layout &amp; the Process Control Block (PCB)</h2>
+      <p>A <strong>Program</strong> is just a dead file sitting on disk (e.g., <code>/usr/bin/node</code>). The moment the OS loads it into RAM and starts executing it, it becomes a live <strong>Process</strong>—complete with its own PID, open files, environment variables, security credentials, and isolated virtual memory layout:</p>
+
+      <pre><code>High Memory Address (e.g., 0x7FFF...)
++---------------------------------------------------------------+
+|  STACK  (grows DOWNWARD v)                                    |
+|  Function call frames, local variables, return addresses      |
+|  - Automatic, ultra-fast push/pop (~8 MB default on Linux)    |
+|  - Deep infinite recursion -&gt; Stack Overflow!                 |
++---------------------------------------------------------------+
+|                     (Unallocated Virtual Space)               |
++---------------------------------------------------------------+
+|  SHARED LIBRARIES &amp; MMAP REGION  (libc.so, memory-mapped I/O) |
++---------------------------------------------------------------+
+|                     (Unallocated Virtual Space)               |
++---------------------------------------------------------------+
+|  HEAP   (grows UPWARD ^)                                      |
+|  Dynamic allocations: new Object(), malloc(), slices, buffers |
+|  - Managed by allocator / Garbage Collector                   |
+|  - Unfreed references -&gt; Memory Leak -&gt; OOM Kill              |
++---------------------------------------------------------------+
+|  DATA &amp; BSS  (Global &amp; static variables, initialized &amp; zero)  |
++---------------------------------------------------------------+
+|  TEXT / CODE (Read-only compiled machine instructions)        |
++---------------------------------------------------------------+
+Low Memory Address</code></pre>
+
+      <p>For every process, the kernel keeps a bookkeeping struct called the <strong>PCB (Process Control Block)</strong>—named <code>task_struct</code> in Linux. It records the PID, parent PID, process state, saved CPU registers, page table pointer, open file descriptor table, and scheduling priority.</p>
+    </section>
+
+    <section class="section-card">
+      <h2>2. Processes vs Threads</h2>
+      <div class="callout analogy">
+        <strong>Architectural Summary:</strong> A process owns an isolated virtual address space, file descriptors, and security context—preventing one crashed process from corrupting sibling processes. Threads execute within a single process and share its heap, global memory, and open file descriptors while maintaining separate call stacks, registers, and program counters.
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Property</th>
+              <th>Process</th>
+              <th>Thread (OS / Kernel Thread)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Memory Isolation</strong></td>
+              <td>Fully isolated virtual address space.</td>
+              <td>Shares Heap, Code, Globals, and File Descriptors with sibling threads.</td>
+            </tr>
+            <tr>
+              <td><strong>Private State</strong></td>
+              <td>Everything (memory, FDs, signals, PID).</td>
+              <td>Own Call Stack, Registers, Program Counter, Thread ID (TID).</td>
+            </tr>
+            <tr>
+              <td><strong>Creation &amp; Switch Cost</strong></td>
+              <td>Heavier (new page tables, TLB flush on switch).</td>
+              <td>Lighter (same page table, no TLB flush on switch between sibling threads).</td>
+            </tr>
+            <tr>
+              <td><strong>Crash Blast Radius</strong></td>
+              <td>Isolated to that single process.</td>
+              <td>One unhandled segfault crashes the <strong>entire process</strong> and all sibling threads!</td>
+            </tr>
+            <tr>
+              <td><strong>Communication</strong></td>
+              <td>Requires IPC (pipes, sockets, shared memory).</td>
+              <td>Direct shared memory—fast, but vulnerable to race conditions without locks.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>3. Process States &amp; Preemptive CPU Scheduling</h2>
+      <p>At any millisecond, a thread is in one of five lifecycle states:</p>
+      <pre><code>  [NEW] ---&gt; [READY] &lt;---(preempted / time slice expired)---+
+                |                                           |
+          (dispatched)                                      |
+                v                                           |
+            [RUNNING] --------------------------------------+
+             |      |
+    (wait on |      | (exit)
+     I/O/lock)      v
+             |  [TERMINATED]
+             v
+         [BLOCKED / SLEEPING] ---(I/O ready / lock freed)---&gt; [READY]</code></pre>
+
+      <p>Modern operating systems use <strong>Preemptive Scheduling</strong>: a hardware timer interrupts the CPU every few milliseconds so no greedy infinite loop (<code>while(true){}</code>) can freeze the machine. Key algorithms:</p>
+      <ul>
+        <li><strong>Round Robin (RR):</strong> Gives every ready thread an equal <strong>time quantum</strong> (e.g., 4 ms) in circular order. Too small a quantum = excessive context-switch overhead; too large = sluggish interactive responsiveness.</li>
+        <li><strong>Linux CFS (Completely Fair Scheduler) / EEVDF (Linux 6.6+):</strong> Tracks each task's <em>virtual runtime</em> (CPU time already received, weighted by <code>nice</code> priority) and always schedules the runnable task that has received the least fair share—prioritizing short interactive tasks with lower latency.</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>4. Race Conditions, Mutexes, Semaphores &amp; Deadlocks</h2>
+      <p>When two threads read and modify the same shared variable concurrently without coordination, the result depends on unpredictable OS scheduling timing—a <strong>Race Condition</strong>. Even a harmless-looking <code>balance += 1</code> is actually <strong>three separate CPU instructions</strong>: <code>LOAD</code>, <code>ADD</code>, <code>STORE</code>. If Thread A and Thread B both load <code>100</code> before either stores <code>101</code>, one increment is silently lost!</p>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Mutex (Mutual Exclusion)</h4>
+          <p>A single-owner lock around a <strong>critical section</strong>. Only the thread that locked the mutex can unlock it. Waiting threads go to sleep (Blocked state) so they waste zero CPU.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Semaphore</h4>
+          <p>A signaling counter allowing up to <code>N</code> concurrent holders (e.g., limiting a database connection pool to 10 active queries). Unlike a mutex, one thread can signal/release a semaphore waited on by another.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Spinlock</h4>
+          <p>Instead of sleeping, a waiting thread spins in a tight CPU loop checking the lock. Faster than a mutex <em>only</em> when held for nanoseconds on multi-core CPUs (used heavily inside OS kernels); terrible if held across I/O!</p>
+        </div>
+      </div>
+
+      <h3>Coffman's 4 Conditions for a Deadlock</h3>
+      <p>A <strong>Deadlock</strong> freezes two or more threads forever because each holds a lock the other needs. All four conditions must hold simultaneously—breaking <strong>any single one</strong> eliminates deadlocks:</p>
+      <ol>
+        <li><strong>Mutual Exclusion:</strong> Resources cannot be shared simultaneously.</li>
+        <li><strong>Hold and Wait:</strong> A thread holds Lock A while blocking to acquire Lock B.</li>
+        <li><strong>No Preemption:</strong> Locks cannot be forcibly stolen from a holding thread.</li>
+        <li><strong>Circular Wait:</strong> Thread 1 waits for Thread 2's lock, while Thread 2 waits for Thread 1's lock.</li>
+      </ol>
+
+      <div class="callout tip">
+        <span class="callout-title">Production Deadlock Prevention Rule: Global Lock Ordering</span>
+        The simplest, most rock-solid way to break <strong>Circular Wait</strong> in real code (and SQL transactions!) is to enforce a strict global acquisition order: if every thread always acquires <code>Lock A</code> before <code>Lock B</code> (e.g., locking bank accounts sorted by lowest <code>account_id</code> first), a circular cycle is mathematically impossible.
+      </div>
+    </section>
+
+    <!-- INTERACTIVE LAB -->
+    <section class="lab-panel" aria-labelledby="sched-lab-title">
+      <div class="lab-header">
+        <h2 id="sched-lab-title">Interactive Lab: Round-Robin Scheduler &amp; Deadlock Simulator</h2>
+        <span class="lab-tag">Interactive Exercise</span>
+      </div>
+      <p><strong>Part A:</strong> Adjust the OS time quantum for three processes (<code>API=6ms</code>, <code>DB=10ms</code>, <code>Auth=4ms</code>) to see how quantum size trades off responsiveness vs context-switch overhead.</p>
+
+      <div class="lab-controls">
+        <div class="lab-control-group">
+          <label for="inQuantum">Time Quantum: <span id="valQuantum">4</span> ms</label>
+          <input class="lab-input" type="range" id="inQuantum" min="1" max="10" step="1" value="4">
+        </div>
+      </div>
+
+      <div class="lab-grid">
+        <div class="metric-box">
+          <span class="metric-label">Context Switches</span>
+          <span class="metric-val" id="rrSwitches">0</span>
+          <span class="metric-sub">Preemptions + dispatches</span>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Avg Wait Time</span>
+          <span class="metric-val" id="rrWait">0 ms</span>
+          <span class="metric-sub">Time spent in READY queue</span>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Avg Turnaround</span>
+          <span class="metric-val" id="rrTurn">0 ms</span>
+          <span class="metric-sub">Total time arrival &rarr; finish</span>
+        </div>
+      </div>
+
+      <div class="lab-output" id="rrTimeline"></div>
+
+      <h3 style="color:#171614; margin-top:1.5rem; margin-bottom:0.5rem;">Part B: Live AB/BA Deadlock Detector &amp; Lock-Ordering Fix</h3>
+      <div class="lab-controls">
+        <button type="button" class="btn btn-danger" id="btnRunDeadlock">Simulate Opposite Order (T1: A&rarr;B, T2: B&rarr;A)</button>
+        <button type="button" class="btn btn-success" id="btnRunSafe">Simulate Lock Ordering Fix (T1: A&rarr;B, T2: A&rarr;B)</button>
+      </div>
+      <div class="lab-output" id="deadlockLog">Choose a locking strategy above to step through concurrent thread execution.</div>
+    </section>
+
+    <section class="section-card">
+      <h2>5. Practical Engineering Takeaways</h2>
+      <ul>
+        <li><strong>Minimize lock hold time:</strong> Never hold a mutex while making a network call or slow disk query—other threads will pile up and stall throughput.</li>
+        <li><strong>Beware thread explosion:</strong> Each OS thread allocates its own stack (often 1–8 MB virtual, tens of KB physical) and adds scheduler overhead. Use bounded thread pools or event-driven async I/O.</li>
+        <li><strong>Always lock in canonical order:</strong> When locking multiple rows in PostgreSQL or multiple mutexes in Go/Java/Rust, sort resource IDs first to guarantee zero deadlocks.</li>
+      </ul>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="footer-link" href="3.%20operatingSystemKernelUserSpaceAndSystemCalls.html">&larr; Lesson 3: Kernel &amp; System Calls</a>
+      <a class="footer-link next" href="5.%20filesystemsInodesPermissionsAndStorageInternals.html">Lesson 5: Filesystems &amp; Permissions &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      function runRoundRobin() {
+        var q = parseInt(document.getElementById('inQuantum').value, 10);
+        document.getElementById('valQuantum').textContent = String(q);
+
+        var jobs = [
+          { name: 'API ', burst: 6, rem: 6, finish: 0 },
+          { name: 'DB  ', burst: 10, rem: 10, finish: 0 },
+          { name: 'Auth', burst: 4, rem: 4, finish: 0 }
+        ];
+
+        var time = 0;
+        var switches = 0;
+        var lastJob = null;
+        var slices = [];
+        var queue = jobs.slice();
+
+        while (queue.length > 0) {
+          var job = queue.shift();
+          if (lastJob !== null && lastJob !== job.name) {
+            switches += 1;
+          }
+          lastJob = job.name;
+          var run = Math.min(q, job.rem);
+          slices.push('[' + time + 'ms-' + (time + run) + 'ms: ' + job.name.trim() + ']');
+          time += run;
+          job.rem -= run;
+          if (job.rem > 0) {
+            queue.push(job);
+          } else {
+            job.finish = time;
+          }
+        }
+
+        var totalTurn = 0;
+        var totalWait = 0;
+        jobs.forEach(function (j) {
+          totalTurn += j.finish;
+          totalWait += (j.finish - j.burst);
+        });
+
+        document.getElementById('rrSwitches').textContent = String(switches);
+        document.getElementById('rrWait').textContent = (totalWait / jobs.length).toFixed(1) + ' ms';
+        document.getElementById('rrTurn').textContent = (totalTurn / jobs.length).toFixed(1) + ' ms';
+
+        var note = q <= 2
+          ? 'Note: Tiny quantum gives snappy responsiveness, but ' + switches + ' context switches waste CPU cache!'
+          : q >= 8
+          ? 'Note: Large quantum minimizes switches (' + switches + '), but short Auth job waits longer before finishing.'
+          : 'Note: Balanced quantum (3-6 ms) keeps both responsiveness and context switches healthy.';
+
+        document.getElementById('rrTimeline').textContent =
+          'CPU Gantt Timeline (Total Burst = 20ms, Quantum = ' + q + 'ms):\n' +
+          slices.join(' -> ') + '\n\n' +
+          'Completion Times: API=' + jobs[0].finish + 'ms | DB=' + jobs[1].finish + 'ms | Auth=' + jobs[2].finish + 'ms\n' +
+          note;
+      }
+
+      document.getElementById('inQuantum').addEventListener('input', runRoundRobin);
+      runRoundRobin();
+
+      document.getElementById('btnRunDeadlock').addEventListener('click', function () {
+        document.getElementById('deadlockLog').textContent =
+          '[t=0ms] Thread 1 acquires Lock A (Account #101)  -> SUCCESS\n' +
+          '[t=1ms] Thread 2 acquires Lock B (Account #205)  -> SUCCESS\n' +
+          '[t=2ms] Thread 1 requests Lock B (Account #205)  -> BLOCKED (held by Thread 2)\n' +
+          '[t=3ms] Thread 2 requests Lock A (Account #101)  -> BLOCKED (held by Thread 1)\n\n' +
+          '!!! DEADLOCK DETECTED !!!\n' +
+          'Circular Wait: T1 -> waits for Lock B (held by T2) -> waits for Lock A (held by T1).\n' +
+          'Both threads freeze forever until an operator kills the process or a deadlock timeout fires.';
+      });
+
+      document.getElementById('btnRunSafe').addEventListener('click', function () {
+        document.getElementById('deadlockLog').textContent =
+          '[Rule Enforced: Always lock lowest resource ID first (Lock A before Lock B)]\n' +
+          '[t=0ms] Thread 1 acquires Lock A (Account #101)  -> SUCCESS\n' +
+          '[t=1ms] Thread 2 requests Lock A (Account #101)  -> BLOCKED (waits safely; holds NO locks!)\n' +
+          '[t=2ms] Thread 1 acquires Lock B (Account #205)  -> SUCCESS\n' +
+          '[t=4ms] Thread 1 transfers funds & releases Lock B, then Lock A\n' +
+          '[t=5ms] Thread 2 wakes up, acquires Lock A, acquires Lock B -> COMPLETES!\n\n' +
+          'SUCCESS: Circular Wait is broken. Zero deadlocks possible regardless of OS thread scheduling.';
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 01 — In-Memory Event Loop, RESP3 &amp; Redis 8 vs Valkey 8 Ecosystem</title>
+  <link rel="stylesheet" href="redis-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 07 — Redis &amp; Valkey Hub</span>
+      <span class="topbar-badge">Lesson 01 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="2.%20coreDataStructuresStringsHashesListsSetsZsetsBitmapsHllGeo.html">Next: Core Data Structures →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-redis-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 01 · Architecture, Protocol &amp; Ecosystem</span>
+      <h1>Why Redis Is Blazingly Fast: Event Loop, RESP3 &amp; Redis 8 vs Valkey 8</h1>
+      <p>
+        How can a database with a <strong>single-threaded command execution loop</strong> serve
+        <strong>100,000+ to 1,000,000+ operations per second</strong> at sub-millisecond latency?
+        Master in-memory RAM storage, <code>epoll</code>/<code>kqueue</code> I/O multiplexing,
+        threaded I/O, the <strong>RESP2/RESP3</strong> wire protocol, and the modern
+        <strong>Redis 8 (AGPLv3 + built-in engines)</strong> vs <strong>Linux Foundation Valkey 8</strong> landscape.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Why Single-Threaded Execution Wins</h2>
+      <div class="analogy">
+        <strong>Performance Architecture:</strong> Redis achieves sub-millisecond latency by executing commands against in-memory DRAM data structures on a single thread via <code>epoll</code>/<code>kqueue</code> I/O multiplexing—avoiding lock contention and context-switch overhead—while threaded network I/O handles socket parsing and flushing at scale.
+      </div>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>1. Pure In-Memory (RAM)</h4>
+          <p>DRAM access takes ~100 nanoseconds vs ~50–150 microseconds for NVMe SSD and ~5–10 ms for spinning disks. Zero B-tree page fetches from disk on the hot path.</p>
+        </div>
+        <div class="mini-card">
+          <h4>2. I/O Multiplexing (epoll / kqueue)</h4>
+          <p>One event loop monitors tens of thousands of non-blocking TCP sockets simultaneously using OS kernel readiness notifications — zero thread-per-connection overhead.</p>
+        </div>
+        <div class="mini-card">
+          <h4>3. Lock-Free Execution + Threaded I/O</h4>
+          <p>Command execution stays single-threaded (guaranteed atomicity per command, no mutexes). Multi-threaded I/O (<code>io-threads</code>) offloads socket reads, RESP parsing, TLS, and socket writes across CPU cores.</p>
+        </div>
+      </div>
+
+      <div class="warn-box">
+        <strong>Not Literally 1 Thread Total</strong> Even though command execution is single-threaded, a Redis/Valkey server spawns background threads for slow housekeeping: asynchronous <code>UNLINK</code> / lazy memory freeing, closing huge file descriptors, AOF <code>fsync</code>, and optional <code>io-threads</code> (network read/write) — plus OS <code>fork()</code> child processes for RDB snapshots and AOF rewrites.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Where Latency Actually Goes: RAM vs Network RTT</h2>
+      <p>
+        In production, Redis command execution is rarely your bottleneck — <strong>network round-trip time (RTT)</strong> and <strong>O(N) blocking commands</strong> are.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Operation</th><th>Typical Latency</th><th>Operational Implication</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>DRAM random access</strong></td><td>~100 ns (0.0001 ms)</td><td>Core dictionary/hash lookup is practically free.</td></tr>
+          <tr><td><strong>Redis <code>GET</code> execution on CPU</strong></td><td>~2–10 µs (0.002–0.01 ms)</td><td>A single core can execute 100k–300k simple ops/sec.</td></tr>
+          <tr><td><strong>Same-AZ VPC Network RTT</strong></td><td>~0.25–0.6 ms</td><td>Network RTT is 50x–200x slower than the Redis CPU work!</td></tr>
+          <tr><td><strong>Cross-AZ Network RTT</strong></td><td>~1.0–2.5 ms</td><td>100 sequential <code>GET</code> calls = 150 ms wasted waiting on sockets (use <code>MGET</code> or pipelining!).</td></tr>
+          <tr><td><strong>Blocking <code>KEYS *</code> on 5M keys</strong></td><td>1,000–5,000 ms</td><td>Stalls the ENTIRE single-threaded command loop for every connected client!</td></tr>
+        </tbody>
+      </table>
+      <pre><code># redis.conf — Modern Threaded I/O tuning (e.g., on an 8-vCPU host)
+# Leave 1 core for the main loop + background fork/OS work; 4 I/O threads is a common sweet spot
+io-threads 4
+io-threads-do-reads yes
+
+# Verify event loop &amp; latency health from redis-cli
+redis-cli --latency
+redis-cli --intrinsic-latency 10
+redis-cli SLOWLOG GET 10</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. The Wire Protocol: RESP2 vs RESP3</h2>
+      <p>
+        Redis speaks <strong>RESP (REdis Serialization Protocol)</strong> over TCP: human-readable, binary-safe, and trivial for clients and servers to parse with minimal CPU overhead. Every frame starts with a single prefix byte and ends with <code>\r\n</code>.
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>RESP2 (Classic Default)</h4>
+          <p>Only 5 wire types: Simple String (<code>+OK</code>), Error (<code>-ERR</code>), Integer (<code>:42</code>), Bulk String (<code>$5\r\nhello</code>), and Array (<code>*2\r\n...</code>). Because RESP2 lacked Maps, Sets, Booleans, and Doubles, clients had to guess whether an Array was a Hash map or a List!</p>
+        </div>
+        <div class="mini-card">
+          <h4>RESP3 (Modern Protocol via <code>HELLO 3</code>)</h4>
+          <p>Adds native semantic types: <strong>Map (<code>%</code>)</strong>, <strong>Set (<code>~</code>)</strong>, <strong>Null (<code>_</code>)</strong>, <strong>Boolean (<code>#t</code>/<code>#f</code>)</strong>, <strong>Double (<code>,</code>)</strong>, <strong>Big Number (<code>(</code>)</strong>, and <strong>Push (<code>&gt;</code>)</strong> frames — enabling server-assisted <strong>Client-Side Caching</strong> invalidation pushes on the exact same connection!</p>
+        </div>
+      </div>
+      <pre><code># Client upgrades connection from RESP2 to RESP3 + authenticates in one round-trip
+&gt; HELLO 3 AUTH app_worker s3cr3t SETNAME checkout-api-01
+
+# Example RESP3 Map reply for HGETALL user:42 (2 key-value pairs)
+%2\r\n
+$4\r\nname\r\n
+$5\r\nElena\r\n
+$4\r\nplan\r\n
+$3\r\npro\r\n
+
+# Example RESP3 Push frame (&gt;) for client-side cache invalidation
+&gt;2\r\n
+$10\r\ninvalidate\r\n
+*1\r\n
+$7\r\nuser:42\r\n</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. The Modern Ecosystem: Redis 8 vs Linux Foundation Valkey 8</h2>
+      <p>
+        Understanding the 2024–2026 licensing and ecosystem shift is mandatory for Staff/Principal architecture decisions and interviews:
+      </p>
+      <table>
+        <thead>
+          <tr><th>Dimension</th><th>Redis 8 (Redis Inc.)</th><th>Valkey 8 (Linux Foundation)</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Origin &amp; Governance</strong></td>
+            <td>Maintained by Redis Inc. After adopting source-available RSALv2/SSPLv1 in Redis 7.4 (2024), <strong>Redis 8 (2025) re-introduced open-source AGPLv3</strong> as a third licensing option alongside RSALv2 &amp; SSPLv1.</td>
+            <td>Community fork of open-source Redis 7.2.4 hosted under the <strong>Linux Foundation</strong>, backed by AWS, Google Cloud, Oracle, Ericsson, and Snap.</td>
+          </tr>
+          <tr>
+            <td><strong>License</strong></td>
+            <td>Tri-licensed: <strong>AGPLv3</strong>, RSALv2, SSPLv1 (check AGPLv3 copyleft obligations if modifying/offering as a hosted service).</td>
+            <td>Permissive <strong>BSD-3-Clause</strong> (no copyleft restrictions; default engine on AWS ElastiCache, GCP Memorystore, etc.).</td>
+          </tr>
+          <tr>
+            <td><strong>Built-in Data Engines</strong></td>
+            <td><strong>All-in-one out of the box</strong>: Redis Query Engine (secondary indexing + vector search), JSON, TimeSeries, Bloom/Cuckoo/CMS/Top-K/t-digest probabilistic structures, and Vector Sets built directly into Redis 8.</td>
+            <td>Lean, high-performance core data structures + modular extensions (<code>valkey-json</code>, <code>valkey-bloom</code>, <code>valkey-search</code>) loaded as modules.</td>
+          </tr>
+          <tr>
+            <td><strong>Performance Highlights</strong></td>
+            <td>30+ performance optimizations in Redis 8, async I/O threading improvements, faster replication, and up to 87% faster commands on many workloads.</td>
+            <td>Valkey 8.0+ introduced a major <strong>asynchronous multi-threaded I/O architecture</strong> (1M+ RPS per node), memory-efficient hashtable optimizations, and dual-channel replication.</td>
+          </tr>
+          <tr>
+            <td><strong>Client &amp; Wire Compatibility</strong></td>
+            <td>RESP2 / RESP3 native. Works with <code>ioredis</code>, <code>node-redis</code>, <code>redis-py</code>, <code>go-redis</code>, Lettuce, Jedis.</td>
+            <td>Drop-in RESP2 / RESP3 wire-compatible with Redis 7.2 clients plus dedicated Valkey GLIDE client SDKs.</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="success-box">
+        <strong>Architecture Rule of Thumb:</strong> Both Redis 8 and Valkey 8 share the exact same core commands, event-loop model, persistence mechanics, and cluster hash slots. Choose <strong>Redis 8</strong> when you want turnkey Query Engine / Vector / JSON / TimeSeries / Probabilistic modules bundled in one binary; choose <strong>Valkey 8</strong> when permissive BSD-3 governance, major cloud managed-service economics (AWS/GCP), or ultra-high single-node multi-threaded throughput is your top priority.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Latency &amp; Throughput Visualizer</h3>
+        <span class="lab-tag">Event Loop &amp; RTT Simulator</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Adjust network RTT, command cost, batching mode, and I/O threads to see why network RTT dominates sequential Redis calls and how pipelining/threaded I/O unlock massive throughput.
+      </p>
+      <div class="controls">
+        <label>Command Profile
+          <select id="cmdProfile">
+            <option value="get" selected>O(1) GET / HGET (~5 µs CPU)</option>
+            <option value="zadd">O(log N) ZADD Leaderboard (~18 µs CPU)</option>
+            <option value="lua">Atomic Lua Rate Limiter (~35 µs CPU)</option>
+            <option value="bigkey">Bad O(N) HGETALL 50k fields (~12,000 µs CPU!)</option>
+          </select>
+        </label>
+        <label>Network RTT (ms)
+          <input id="netRtt" type="number" min="0.1" max="20" step="0.1" value="0.5" />
+        </label>
+        <label>Execution Mode
+          <select id="execMode">
+            <option value="sequential" selected>100 Sequential Calls (1 cmd / RTT)</option>
+            <option value="pipeline">Pipelined Batch (100 cmds / 1 RTT)</option>
+            <option value="mget">Single MGET (100 keys / 1 RTT)</option>
+          </select>
+        </label>
+        <label>I/O Threads
+          <select id="ioThreads">
+            <option value="1">1 (Single-Threaded I/O)</option>
+            <option value="4" selected>4 (Threaded Network I/O)</option>
+            <option value="8">8 (High-Core Valkey 8 / Redis 8)</option>
+          </select>
+        </label>
+        <button class="btn" id="runLatencyLab" type="button">Calculate Latency &amp; RPS</button>
+      </div>
+      <div style="font-size:0.86rem;font-weight:700;color:var(--accent-dark);">CPU vs Network Wait Ratio (for 100 operations)</div>
+      <div class="bar-track"><div class="bar-fill" id="cpuBar" style="width:10%"></div></div>
+      <div class="output-box" id="latencyOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="../index.html">← Back to Redis Hub</a>
+      <a href="2.%20coreDataStructuresStringsHashesListsSetsZsetsBitmapsHllGeo.html">Lesson 02: Core Data Structures →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runLatencySim() {
+      var profile = document.getElementById("cmdProfile").value;
+      var rttMs = Math.max(0.1, parseFloat(document.getElementById("netRtt").value) || 0.5);
+      var mode = document.getElementById("execMode").value;
+      var ioThreads = parseInt(document.getElementById("ioThreads").value, 10) || 1;
+
+      var cpuUsMap = { get: 5, zadd: 18, lua: 35, bigkey: 12000 };
+      var cpuUsPerCmd = cpuUsMap[profile] || 5;
+      var batchSize = 100;
+
+      var totalCpuMs = (cpuUsPerCmd * batchSize) / 1000;
+      if (mode === "mget" && profile === "get") {
+        totalCpuMs = (cpuUsPerCmd * batchSize * 0.45) / 1000;
+      }
+      var rttCount = mode === "sequential" ? batchSize : 1;
+      var totalNetMs = rttCount * rttMs;
+      var totalWallMs = totalCpuMs + totalNetMs;
+
+      var ioMultiplier = ioThreads === 1 ? 1.0 : (ioThreads === 4 ? 2.1 : 3.2);
+      if (profile === "bigkey") {
+        ioMultiplier = 1.0;
+      }
+      var maxSingleNodeRps = Math.round((1000000 / cpuUsPerCmd) * ioMultiplier * 0.65);
+      var singleClientRps = Math.round((batchSize / totalWallMs) * 1000);
+      var cpuPct = Math.min(100, Math.max(2, Math.round((totalCpuMs / totalWallMs) * 100)));
+
+      document.getElementById("cpuBar").style.width = cpuPct + "%";
+
+      var verdict = "";
+      if (profile === "bigkey") {
+        verdict = "CRITICAL EVENT-LOOP STALL: Every single O(N) big-key command blocks ALL other clients for " + (cpuUsPerCmd / 1000).toFixed(1) + " ms! Threaded I/O cannot rescue a blocked command loop.";
+      } else if (mode === "sequential") {
+        verdict = "NETWORK-BOUND: " + (100 - cpuPct) + "% of wall-clock time is wasted waiting on TCP round-trips! Switch to Pipelining or MGET to slash latency by " + Math.round(totalWallMs / (totalCpuMs + rttMs)) + "x.";
+      } else {
+        verdict = "OPTIMIZED: 100 operations completed in " + totalWallMs.toFixed(2) + " ms (single RTT) with high CPU efficiency!";
+      }
+
+      var lines = [
+        "=== Redis / Valkey Event Loop Telemetry (100 Ops) ===",
+        "Command CPU Cost      : " + cpuUsPerCmd + " us/op  (" + totalCpuMs.toFixed(3) + " ms total CPU)",
+        "Network RTTs          : " + rttCount + " x " + rttMs.toFixed(2) + " ms = " + totalNetMs.toFixed(2) + " ms",
+        "Total Wall Latency    : " + totalWallMs.toFixed(2) + " ms  (CPU share: " + cpuPct + "% | Network share: " + (100 - cpuPct) + "%)",
+        "Single-Client Rate    : ~" + singleClientRps.toLocaleString() + " ops/sec",
+        "Node Ceiling (" + ioThreads + " I/O)  : ~" + maxSingleNodeRps.toLocaleString() + " ops/sec (across concurrent clients)",
+        "",
+        "Diagnosis: " + verdict
+      ];
+      document.getElementById("latencyOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runLatencyLab").addEventListener("click", runLatencySim);
+    document.getElementById("cmdProfile").addEventListener("change", runLatencySim);
+    document.getElementById("execMode").addEventListener("change", runLatencySim);
+    document.getElementById("ioThreads").addEventListener("change", runLatencySim);
+    runLatencySim();
+  </script>
+</body>
+</html>

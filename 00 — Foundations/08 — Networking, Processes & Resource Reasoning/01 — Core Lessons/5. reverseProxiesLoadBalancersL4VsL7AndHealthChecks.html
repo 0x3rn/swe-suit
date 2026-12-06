@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 5 — Reverse Proxies, Load Balancers, L4 vs L7 &amp; Health Checks</title>
+  <link rel="stylesheet" href="net-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Lesson 5 / 10</span>
+        <span>Reverse Proxies, Load Balancers, L4 vs L7 &amp; Health Checks</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a href="4.%20socketsPortsBindingLoopbackAndEphemeralPorts.html">&larr; Lesson 4</a>
+        <a href="../index.html">Hub Dashboard</a>
+        <a href="6.%20timeoutsRetriesBackoffJitterAndCircuitBreakers.html">Next: Lesson 6 &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-shell">
+    <section class="hero">
+      <span class="hero-kicker">Module 08 • Lesson 05</span>
+      <h1>Reverse Proxies, Load Balancers, L4 vs L7 &amp; Health Checks</h1>
+      <p>
+        In production, browsers almost never talk straight to your application process. Between the internet and your code sit reverse proxies and load balancers (Nginx, HAProxy, Envoy, AWS ALB/NLB, Cloudflare) that decrypt TLS, spread load across backends, and automatically evict sick servers.
+      </p>
+      <div class="hero-meta">
+        <span class="hero-pill">Forward vs Reverse Proxy</span>
+        <span class="hero-pill">L4 (TCP) vs L7 (HTTP)</span>
+        <span class="hero-pill">RR, Least Conn &amp; Consistent Hash</span>
+        <span class="hero-pill">TLS Termination &amp; Health Checks</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>1. Forward Proxy vs. Reverse Proxy</h2>
+      <div class="two-col">
+        <div class="mini-card">
+          <h4>Forward Proxy (Sits in Front of Clients)</h4>
+          <p>Acts on behalf of <strong>clients</strong> (e.g., corporate office proxy or privacy VPN). The destination website sees the proxy's IP, not the user's laptop IP. Used for outbound filtering, caching, and egress IP allowlisting.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Reverse Proxy (Sits in Front of Servers)</h4>
+          <p>Acts on behalf of <strong>servers</strong> (Nginx, HAProxy, Envoy, Cloudflare, AWS ALB). The client thinks it is talking directly to the server, while the proxy handles TLS termination, compression, rate limiting, buffering slow mobile clients, and routing to hidden internal backends.</p>
+        </div>
+      </div>
+      <div class="callout tip">
+        <strong class="callout-title">Why Put Nginx or Envoy in Front of Node/Python/Go Even on One Server?</strong>
+        Slow mobile clients trickle bytes in over hundreds of milliseconds. A reverse proxy buffers the slow client connection cheaply in C/Rust/Go, terminates TLS 1.3 once, reuses fast keep-alive connections to your app over localhost, and sets <code>X-Forwarded-For</code> / <code>Forwarded</code> headers so your app still knows the real client IP.
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>2. L4 (Transport) vs. L7 (Application) Load Balancing</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Dimension</th>
+              <th>L4 Load Balancer (TCP / UDP)</th>
+              <th>L7 Load Balancer (HTTP / gRPC)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>What It Inspects</strong></td>
+              <td>Only IP addresses and TCP/UDP ports (5-tuple). Cannot see URLs, headers, or cookies.</td>
+              <td>Decrypts TLS and parses full HTTP path, Host header, cookies, gRPC method, JWTs.</td>
+            </tr>
+            <tr>
+              <td><strong>Connection Model</strong></td>
+              <td>Forwards packets/segments per TCP connection (often NAT or Direct Server Return).</td>
+              <td>Terminates client TCP+TLS and opens separate pooled connections to backends.</td>
+            </tr>
+            <tr>
+              <td><strong>Routing Power</strong></td>
+              <td>One pool of servers per port.</td>
+              <td><code>/api/*</code> &rarr; API fleet, <code>/static/*</code> &rarr; CDN, canary 5% by header.</td>
+            </tr>
+            <tr>
+              <td><strong>Performance &amp; Use Cases</strong></td>
+              <td>Ultra-low latency, millions of packets/sec. Ideal for databases, MQTT, Redis, or fronting an L7 fleet (AWS NLB).</td>
+              <td>Smarter routing, retries, WAF, HTTP/2 multiplexing to HTTP/1.1 backends (AWS ALB, Envoy, Nginx).</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout warn">
+        <strong class="callout-title">Hidden L4 Gotcha: gRPC &amp; HTTP/2 Connection Pinning</strong>
+        Because HTTP/2 and gRPC multiplex thousands of requests onto a <em>single</em> long-lived TCP connection, an L4 load balancer sends <strong>all</strong> of those requests to whichever single backend won that TCP handshake! When you autoscale from 2 pods to 10 pods, the 8 new pods sit idle until you switch to an <strong>L7 load balancer</strong> (like Envoy) that balances individual HTTP/2 streams.
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>3. Balancing Algorithms, Sticky Sessions &amp; Health Checks</h2>
+      <ul>
+        <li><strong>Round Robin (and Weighted RR):</strong> Cycles through healthy servers 1 &rarr; 2 &rarr; 3. Simple, but ignores slow servers — if Server 2 takes 500 ms while Server 1 takes 10 ms, Round Robin keeps burying Server 2.</li>
+        <li><strong>Least Connections (and Power of Two Choices — P2C):</strong> Routes to the backend with the fewest active in-flight requests. Dramatically better when request costs vary widely.</li>
+        <li><strong>Consistent Hashing:</strong> Hashes a key (e.g., <code>user_id</code> or cache key) onto a ring so the same key lands on the same backend — maximizing local cache hit rates while only remapping <code>1/N</code> of keys when a server joins or dies.</li>
+        <li><strong>Sticky Sessions (Session Affinity):</strong> Pins a user to one backend via an LB cookie. Avoid when possible (store sessions in Redis instead), because sticky sessions create hot-spots and break zero-downtime deploys.</li>
+        <li><strong>Active vs. Passive Health Checks:</strong>
+          <ul>
+            <li><em>Active:</em> LB periodically polls <code>GET /healthz</code> every 5–10s and marks a server unhealthy after N consecutive failures.</li>
+            <li><em>Passive (Outlier Detection):</em> LB watches real live traffic; if Backend B throws 5 consecutive HTTP 502/503s or TCP timeouts, LB immediately ejects it without waiting for the next active probe!</li>
+          </ul>
+        </li>
+      </ul>
+    </section>
+
+    <section class="lab-panel" aria-label="Interactive L4 vs L7 Load Balancer Simulator">
+      <div class="lab-header">
+        <h2>Interactive Lab: L4 vs L7 Load Balancer Simulator</h2>
+        <span class="lab-tag">Live Traffic Simulator</span>
+      </div>
+      <p>Send requests through the load balancer, toggle between L4 and L7 modes, switch algorithms, or mark a backend unhealthy to observe how traffic redistributes in real time.</p>
+
+      <div class="lab-controls">
+        <div class="field-group">
+          <label for="lbMode">Load Balancer Layer</label>
+          <select id="lbMode">
+            <option value="L7">L7 HTTP/gRPC Proxy (per-request routing)</option>
+            <option value="L4">L4 TCP Balancer (pins HTTP/2 connection!)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="lbAlgo">Balancing Algorithm</label>
+          <select id="lbAlgo">
+            <option value="rr">Round Robin</option>
+            <option value="lc">Least Connections</option>
+            <option value="hash">Consistent Hash (by User Key)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="reqPath">Request Path &amp; Key</label>
+          <select id="reqPath">
+            <option value="/api/orders|user-42">GET /api/orders (user-42)</option>
+            <option value="/api/orders|user-99">GET /api/orders (user-99)</option>
+            <option value="/static/app.js|user-42">GET /static/app.js (CDN/Static)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="checkbox-row">
+        <label class="checkbox-pill"><input type="checkbox" id="srv1Up" checked> Backend A (fast, 15ms)</label>
+        <label class="checkbox-pill"><input type="checkbox" id="srv2Up" checked> Backend B (slow, 120ms)</label>
+        <label class="checkbox-pill"><input type="checkbox" id="srv3Up" checked> Backend C (fast, 20ms)</label>
+      </div>
+
+      <div class="btn-group">
+        <button class="btn btn-primary" id="sendOneReq" type="button">Send 1 Request</button>
+        <button class="btn btn-dark" id="sendBurstReq" type="button">Send Burst (12 Requests)</button>
+        <button class="btn btn-secondary btn-sm" id="resetLbBtn" type="button">Reset Counters</button>
+      </div>
+
+      <div id="lbBars" class="lab-result-card"></div>
+      <pre class="lab-output" id="lbLog" style="margin-top:0.85rem;"></pre>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="footer-link" href="4.%20socketsPortsBindingLoopbackAndEphemeralPorts.html">&larr; Lesson 4: Sockets &amp; Binding</a>
+      <a class="footer-link primary" href="6.%20timeoutsRetriesBackoffJitterAndCircuitBreakers.html">Lesson 6: Timeouts, Retries &amp; Circuit Breakers &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const modeEl = document.getElementById('lbMode');
+      const algoEl = document.getElementById('lbAlgo');
+      const pathEl = document.getElementById('reqPath');
+      const upEls = [
+        document.getElementById('srv1Up'),
+        document.getElementById('srv2Up'),
+        document.getElementById('srv3Up')
+      ];
+      const barsEl = document.getElementById('lbBars');
+      const logEl = document.getElementById('lbLog');
+
+      const backends = [
+        { id: 'Backend A', latencyMs: 15, active: 0, total: 0 },
+        { id: 'Backend B (Slow)', latencyMs: 120, active: 0, total: 0 },
+        { id: 'Backend C', latencyMs: 20, active: 0, total: 0 }
+      ];
+      let rrIdx = 0;
+      let l4PinnedIdx = null;
+      let staticCount = 0;
+      let reqCounter = 0;
+      const logLines = ['Ready. Click "Send 1 Request" or "Send Burst (12 Requests)".'];
+
+      function simpleHash(str) {
+        let h = 2166136261;
+        for (let i = 0; i < str.length; i++) {
+          h ^= str.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+        return h >>> 0;
+      }
+
+      function dispatchOne() {
+        reqCounter++;
+        const mode = modeEl.value;
+        const algo = algoEl.value;
+        const parts = pathEl.value.split('|');
+        const path = parts[0];
+        const userKey = parts[1];
+
+        // Decay simulated active connections proportional to backend speed
+        backends.forEach(function (b) {
+          if (b.active > 0) {
+            const finish = b.latencyMs < 50 ? 2 : 0.4;
+            b.active = Math.max(0, +(b.active - finish).toFixed(1));
+          }
+        });
+
+        if (mode === 'L7' && path.indexOf('/static/') === 0) {
+          staticCount++;
+          logLines.unshift('[#' + reqCounter + '] L7 PATH RULE: ' + path + ' -> Served directly by Edge Static Cache (0 backend hits!)');
+          return;
+        }
+
+        const healthy = [];
+        for (let i = 0; i < backends.length; i++) {
+          if (upEls[i].checked) healthy.push(i);
+        }
+        if (healthy.length === 0) {
+          logLines.unshift('[#' + reqCounter + '] HTTP 503 Service Unavailable — All backends failed health checks!');
+          return;
+        }
+
+        let chosenIdx = healthy[0];
+        if (mode === 'L4') {
+          if (l4PinnedIdx === null || !upEls[l4PinnedIdx].checked) {
+            l4PinnedIdx = healthy[rrIdx % healthy.length];
+            rrIdx++;
+          }
+          chosenIdx = l4PinnedIdx;
+        } else if (algo === 'rr') {
+          chosenIdx = healthy[rrIdx % healthy.length];
+          rrIdx++;
+        } else if (algo === 'lc') {
+          chosenIdx = healthy.reduce(function (best, idx) {
+            return backends[idx].active < backends[best].active ? idx : best;
+          }, healthy[0]);
+        } else {
+          chosenIdx = healthy[simpleHash(userKey) % healthy.length];
+        }
+
+        const target = backends[chosenIdx];
+        target.total++;
+        target.active = +(target.active + (target.latencyMs > 50 ? 2.5 : 1.0)).toFixed(1);
+        const note = mode === 'L4' ? ' (L4 pinned TCP connection!)' : (' (' + algo.toUpperCase() + ')');
+        logLines.unshift('[#' + reqCounter + '] ' + mode + ' ' + path + ' [' + userKey + '] -> ' + target.id + note);
+      }
+
+      function render() {
+        const maxHits = Math.max(1, staticCount, backends[0].total, backends[1].total, backends[2].total);
+        let html = '<h4 style="margin:0 0 0.7rem;color:#134e4a;">Traffic Distribution</h4>';
+        backends.forEach(function (b, i) {
+          const isUp = upEls[i].checked;
+          const pct = Math.round((b.total / maxHits) * 100);
+          const color = !isUp ? '#be123c' : (i === 1 ? '#b45309' : '#0d9488');
+          html +=
+            '<div class="bar-row">' +
+              '<div><strong>' + b.id + '</strong> ' + (isUp ? '<span class="badge badge-green">UP</span>' : '<span class="badge badge-red">DOWN</span>') + '</div>' +
+              '<div class="bar-track"><div class="bar-fill" style="width:' + pct + '%;background:' + color + ';"></div></div>' +
+              '<div style="font-family:var(--font-mono);font-size:0.8rem;">' + b.total + ' req</div>' +
+            '</div>';
+        });
+        html +=
+          '<div class="bar-row">' +
+            '<div><strong>L7 Static Cache</strong></div>' +
+            '<div class="bar-track"><div class="bar-fill" style="width:' + Math.round((staticCount / maxHits) * 100) + '%;background:#0891b2;"></div></div>' +
+            '<div style="font-family:var(--font-mono);font-size:0.8rem;">' + staticCount + ' req</div>' +
+          '</div>';
+        barsEl.innerHTML = html;
+        logEl.textContent = logLines.slice(0, 10).join('\n');
+      }
+
+      document.getElementById('sendOneReq').addEventListener('click', function () { dispatchOne(); render(); });
+      document.getElementById('sendBurstReq').addEventListener('click', function () {
+        for (let i = 0; i < 12; i++) dispatchOne();
+        render();
+      });
+      document.getElementById('resetLbBtn').addEventListener('click', function () {
+        backends.forEach(function (b) { b.active = 0; b.total = 0; });
+        staticCount = 0; reqCounter = 0; rrIdx = 0; l4PinnedIdx = null;
+        logLines.length = 0; logLines.push('Counters reset.');
+        render();
+      });
+      modeEl.addEventListener('change', function () { l4PinnedIdx = null; render(); });
+      render();
+    })();
+  </script>
+</body>
+</html>

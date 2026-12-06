@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 4 — Sockets, Ports, Binding, Loopback &amp; Ephemeral Ports</title>
+  <link rel="stylesheet" href="net-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Lesson 4 / 10</span>
+        <span>Sockets, Ports, Binding, Loopback &amp; Ephemeral Ports</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a href="3.%20tcpHandshakeCongestionControlTimeWaitAndUdp.html">&larr; Lesson 3</a>
+        <a href="../index.html">Hub Dashboard</a>
+        <a href="5.%20reverseProxiesLoadBalancersL4VsL7AndHealthChecks.html">Next: Lesson 5 &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-shell">
+    <section class="hero">
+      <span class="hero-kicker">Module 08 • Lesson 04</span>
+      <h1>Sockets, Ports, Binding, Loopback &amp; Ephemeral Ports</h1>
+      <p>
+        How can one web server on port 443 talk to 100,000 browsers at the exact same moment? Why does a Docker app listening on <code>127.0.0.1:3000</code> fail even when you pass <code>-p 3000:3000</code>? Everything clicks once you understand the 5-tuple, bind addresses, and kernel accept queues.
+      </p>
+      <div class="hero-meta">
+        <span class="hero-pill">The 5-Tuple</span>
+        <span class="hero-pill">0.0.0.0 vs 127.0.0.1</span>
+        <span class="hero-pill">SYN &amp; Accept Backlogs</span>
+        <span class="hero-pill">EADDRINUSE &amp; SO_REUSEADDR</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>1. The 5-Tuple: How One Port Handles 100,000 Clients</h2>
+      <p>
+        A common beginner myth is "a server on port 443 can only accept 65,535 connections because there are only 65,535 ports." <strong>False!</strong> The OS kernel does not identify a TCP connection by the server port alone — it identifies every connection by a unique <strong>5-tuple</strong>:
+      </p>
+      <div class="diagram-box">( protocol,   source_ip,      source_port,   dest_ip,        dest_port )
+(   TCP,    203.0.113.10,       54120,     198.51.100.5,        443    )  &lt;-- User Alice Tab 1
+(   TCP,    203.0.113.10,       54121,     198.51.100.5,        443    )  &lt;-- User Alice Tab 2
+(   TCP,    192.0.2.88,         54120,     198.51.100.5,        443    )  &lt;-- User Bob (same src port, diff IP!)</div>
+      <p>
+        Every one of those rows is a completely distinct connection in the kernel's socket hash table. A single server listening on <code>:443</code> can comfortably hold <strong>hundreds of thousands or millions</strong> of concurrent connections from different client IPs — limited by RAM and file descriptors (<code>ulimit -n</code>), not the 65,535 port limit!
+      </p>
+      <p>
+        <em>Where the 65,535 limit DOES apply:</em> An <strong>outbound client</strong> connecting from one local IP to <em>one specific</em> destination <code>IP:port</code> (like a load balancer talking to one backend server) can only pick from its OS <strong>ephemeral port range</strong> (Linux default: <code>32768–60999</code>, ~28,232 ports).
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>2. Bind Addresses: <code>0.0.0.0</code> vs. <code>127.0.0.1</code> (The Docker Trap!)</h2>
+      <p>
+        When a server calls <code>bind(ip, port)</code>, it tells the OS <em>which network interfaces</em> are allowed to receive traffic for that port.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Bind Address</th>
+              <th>Meaning</th>
+              <th>Who Can Connect?</th>
+              <th>Typical Use</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>127.0.0.1</code> (or <code>::1</code>)</td>
+              <td>Loopback interface only</td>
+              <td>ONLY processes inside the exact same OS / network namespace</td>
+              <td>Local dev tools, admin endpoints, sidecars in the same Pod</td>
+            </tr>
+            <tr>
+              <td><code>0.0.0.0</code> (or <code>::</code>)</td>
+              <td>All IPv4 (or dual-stack) interfaces on the host</td>
+              <td>Loopback, LAN/VPC private NIC, public NIC, Docker port forwards</td>
+              <td>Web servers, APIs, containers, reverse proxies</td>
+            </tr>
+            <tr>
+              <td><code>10.0.1.25</code></td>
+              <td>One specific private interface</td>
+              <td>Only traffic arriving on that exact private interface</td>
+              <td>Internal DBs/metrics bound strictly to private VPC NIC</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout danger">
+        <strong class="callout-title">Classic Production &amp; Docker Bug: Container Bound to <code>127.0.0.1</code></strong>
+        Every Docker container has its own isolated network namespace with its own <code>lo</code> (<code>127.0.0.1</code>) and virtual Ethernet interface (<code>eth0</code>, e.g., <code>172.17.0.2</code>). When you run <code>docker run -p 3000:3000 app</code>, Docker forwards traffic from your host machine into the container's <strong><code>eth0</code></strong> interface. If your dev server (Vite, Flask, Next.js, Django) binds to <code>127.0.0.1:3000</code> inside the container, it ignores <code>eth0</code> completely — causing immediate connection refused/reset from the host! Fix: bind to <code>0.0.0.0</code> inside the container.
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>3. Port Ranges, <code>listen()</code> Backlogs &amp; <code>EADDRINUSE</code></h2>
+      <ul>
+        <li><strong>Well-Known / Privileged Ports (0–1023):</strong> Reserved for standard services (22 SSH, 53 DNS, 80 HTTP, 443 HTTPS). On Linux, binding &lt;1024 traditionally requires <code>root</code> or <code>CAP_NET_BIND_SERVICE</code>.</li>
+        <li><strong>Registered Ports (1024–49151):</strong> Common app/DB ports (3000 Node, 5432 PostgreSQL, 6379 Redis, 8080 HTTP alt).</li>
+        <li><strong>Ephemeral / Dynamic Ports (32768–60999 Linux / 49152–65535 IANA):</strong> Automatically picked by the OS when a client opens an outbound connection.</li>
+      </ul>
+
+      <h3>The Two Kernel Queues Behind <code>listen(fd, backlog)</code></h3>
+      <div class="diagram-box">Incoming SYN ---> [ 1. SYN Queue (SYN_RCVD) ] --(final ACK)--> [ 2. Accept Queue (ESTABLISHED) ] --accept()--> Your App
+                  Size: net.ipv4.tcp_max_syn_backlog             Size: min(backlog, net.core.somaxconn)</div>
+      <p>
+        If your application is frozen in garbage collection or blocked on slow synchronous code and stops calling <code>accept()</code> fast enough, the <strong>Accept Queue fills up</strong>. Once full, Linux silently drops incoming ACKs or sends resets, causing clients to see mysterious connection timeouts even though the server looks "up"!
+      </p>
+
+      <h3><code>EADDRINUSE</code>, <code>SO_REUSEADDR</code> &amp; <code>SO_REUSEPORT</code></h3>
+      <ul>
+        <li><strong><code>EADDRINUSE</code>:</strong> Another process is already listening on that IP:port, <em>or</em> the previous server crashed/restarted while old sockets on that port are still sitting in <code>TIME_WAIT</code>.</li>
+        <li><strong><code>SO_REUSEADDR</code>:</strong> Allows a restarting server to immediately re-bind a port even if old connections are in <code>TIME_WAIT</code>. Almost every production server enables this by default.</li>
+        <li><strong><code>SO_REUSEPORT</code>:</strong> Allows <em>multiple</em> worker processes/threads to bind to the exact same IP:port simultaneously so the Linux kernel load-balances incoming connections across CPU cores without a single accept lock.</li>
+      </ul>
+    </section>
+
+    <section class="lab-panel" aria-label="Interactive Socket Binding and 5-Tuple Inspector">
+      <div class="lab-header">
+        <h2>Interactive Lab: Socket Binding &amp; 5-Tuple Inspector</h2>
+        <span class="lab-tag">Live Inspector</span>
+      </div>
+      <p>Test whether a client can reach your service based on where the server is running (Host vs Docker container), its bind address, port, and <code>SO_REUSEADDR</code> state — and inspect the resulting 5-tuple.</p>
+
+      <div class="lab-controls">
+        <div class="field-group">
+          <label for="bindEnv">Server Environment</label>
+          <select id="bindEnv">
+            <option value="docker">Inside Docker Container (eth0: 172.17.0.2)</option>
+            <option value="host">Linux Host / VM (eth0: 10.0.1.25)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="bindIp">Server Bind Address</label>
+          <select id="bindIp">
+            <option value="127.0.0.1">127.0.0.1 (Loopback only)</option>
+            <option value="0.0.0.0">0.0.0.0 (All interfaces)</option>
+            <option value="private">Private NIC only (10.0.1.25 / 172.17.0.2)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="clientOrigin">Client Location</label>
+          <select id="clientOrigin">
+            <option value="same-ns">Same Machine / Same Container (localhost)</option>
+            <option value="host-to-docker">Host Machine via -p 8080:8080</option>
+            <option value="lan">Another Server on VPC (10.0.1.99)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="dstPort">Server Port</label>
+          <input type="number" id="dstPort" value="8080" min="1" max="65535">
+        </div>
+      </div>
+
+      <div class="checkbox-row">
+        <label class="checkbox-pill"><input type="checkbox" id="timeWaitFlag"> Prior sockets in TIME_WAIT</label>
+        <label class="checkbox-pill"><input type="checkbox" id="reuseAddrFlag" checked> SO_REUSEADDR enabled</label>
+        <label class="checkbox-pill"><input type="checkbox" id="nonRootFlag" checked> Running as non-root user</label>
+      </div>
+
+      <div class="btn-group">
+        <button class="btn btn-primary" id="inspectSockBtn" type="button">Test Bind &amp; Connection</button>
+        <button class="btn btn-secondary btn-sm" id="presetDockerTrap" type="button">Preset: Classic Docker Trap</button>
+        <button class="btn btn-secondary btn-sm" id="presetPrivPort" type="button">Preset: Non-Root Port 80</button>
+        <button class="btn btn-secondary btn-sm" id="presetHealthy" type="button">Preset: Healthy Production Bind</button>
+      </div>
+
+      <div class="lab-result-card" id="sockVerdict"></div>
+      <pre class="lab-output" id="sockTrace" style="margin-top:0.85rem;"></pre>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="footer-link" href="3.%20tcpHandshakeCongestionControlTimeWaitAndUdp.html">&larr; Lesson 3: TCP &amp; UDP</a>
+      <a class="footer-link primary" href="5.%20reverseProxiesLoadBalancersL4VsL7AndHealthChecks.html">Lesson 5: Reverse Proxies &amp; Load Balancers &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const envEl = document.getElementById('bindEnv');
+      const bindIpEl = document.getElementById('bindIp');
+      const clientEl = document.getElementById('clientOrigin');
+      const portEl = document.getElementById('dstPort');
+      const twEl = document.getElementById('timeWaitFlag');
+      const reuseEl = document.getElementById('reuseAddrFlag');
+      const nonRootEl = document.getElementById('nonRootFlag');
+      const verdictEl = document.getElementById('sockVerdict');
+      const traceEl = document.getElementById('sockTrace');
+
+      function evaluate() {
+        const env = envEl.value;
+        const bindMode = bindIpEl.value;
+        const client = clientEl.value;
+        const port = Math.max(1, Math.min(65535, parseInt(portEl.value, 10) || 8080));
+        const hasTW = twEl.checked;
+        const hasReuse = reuseEl.checked;
+        const nonRoot = nonRootEl.checked;
+
+        const nicIp = env === 'docker' ? '172.17.0.2' : '10.0.1.25';
+        const actualBind = bindMode === 'private' ? nicIp : bindMode;
+
+        // Check bind phase first
+        if (nonRoot && port < 1024) {
+          verdictEl.innerHTML = '<span class="badge badge-red">BIND FAILED: EACCES</span> <strong style="color:#be123c;margin-left:0.4rem;">Permission denied binding privileged port ' + port + '</strong><p style="margin:0.5rem 0 0;font-size:0.9rem;">Ports 1–1023 require root or <code>CAP_NET_BIND_SERVICE</code>. Bind to a high port (like 8080) behind a reverse proxy, or grant the Linux capability.</p>';
+          traceEl.textContent = 'bind(fd, ' + actualBind + ':' + port + ') -> -1 EACCES (Permission denied)\nServer process exits before listen().';
+          return;
+        }
+
+        if (hasTW && !hasReuse) {
+          verdictEl.innerHTML = '<span class="badge badge-red">BIND FAILED: EADDRINUSE</span> <strong style="color:#be123c;margin-left:0.4rem;">Address already in use (TIME_WAIT without SO_REUSEADDR)</strong><p style="margin:0.5rem 0 0;font-size:0.9rem;">Old sockets from the previous process are still in <code>TIME_WAIT</code>. Enable <code>SO_REUSEADDR</code> so restarts bind immediately.</p>';
+          traceEl.textContent = 'bind(fd, ' + actualBind + ':' + port + ') -> -1 EADDRINUSE\nHint: setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, 1)';
+          return;
+        }
+
+        // Check reachability
+        let reachable = false;
+        let reason = '';
+        let srcIp = '127.0.0.1';
+        let dstIp = '127.0.0.1';
+        const ephPort = 49152 + ((port * 37) % 10000);
+
+        if (client === 'same-ns') {
+          srcIp = '127.0.0.1';
+          dstIp = actualBind === nicIp ? nicIp : '127.0.0.1';
+          if (actualBind === '127.0.0.1' || actualBind === '0.0.0.0') {
+            reachable = true;
+            reason = 'Loopback client reaches socket bound to ' + actualBind + '.';
+          } else {
+            reachable = false;
+            reason = 'Client connected to 127.0.0.1, but server only bound to ' + nicIp + ' (not loopback). Connect to ' + nicIp + ' or bind to 0.0.0.0.';
+          }
+        } else if (client === 'host-to-docker') {
+          srcIp = '172.17.0.1';
+          dstIp = nicIp;
+          if (env !== 'docker') {
+            reachable = (actualBind === '0.0.0.0' || actualBind === nicIp);
+            reason = reachable ? 'Traffic arrives on host NIC ' + nicIp + '.' : 'Server bound to 127.0.0.1 cannot receive external interface traffic.';
+          } else if (actualBind === '127.0.0.1') {
+            reachable = false;
+            reason = 'CLASSIC DOCKER TRAP! Docker port publishing (-p) forwards packets to container eth0 (' + nicIp + '), NOT container lo (127.0.0.1). Change your app bind address to 0.0.0.0!';
+          } else {
+            reachable = true;
+            reason = 'Docker bridge forwards host traffic to container eth0 (' + nicIp + '), which matches bind ' + actualBind + '.';
+          }
+        } else {
+          srcIp = '10.0.1.99';
+          dstIp = nicIp;
+          if (actualBind === '127.0.0.1') {
+            reachable = false;
+            reason = 'Remote VPC host sends packet to NIC ' + nicIp + ', but the server only listens on 127.0.0.1. Kernel replies RST (ECONNREFUSED).';
+          } else {
+            reachable = true;
+            reason = 'Remote VPC host reaches NIC ' + nicIp + ':' + port + ' cleanly.';
+          }
+        }
+
+        if (reachable) {
+          verdictEl.innerHTML = '<span class="badge badge-green">CONNECTED (ESTABLISHED)</span> <strong style="color:#047857;margin-left:0.4rem;">Traffic reaches listening socket</strong><p style="margin:0.5rem 0 0;font-size:0.9rem;">' + reason + '</p>';
+          traceEl.textContent =
+            'Socket Bind  : ' + actualBind + ':' + port + (hasReuse ? ' [SO_REUSEADDR=1]' : '') + '\n' +
+            'Active 5-Tuple:\n' +
+            '  ( TCP, ' + srcIp + ', ' + ephPort + ' [ephemeral], ' + dstIp + ', ' + port + ' )\n' +
+            'Kernel Action: SYN -> SYN Queue -> ACK -> Accept Queue -> accept() returns new client FD.';
+        } else {
+          verdictEl.innerHTML = '<span class="badge badge-red">UNREACHABLE (ECONNREFUSED / RESET)</span> <strong style="color:#be123c;margin-left:0.4rem;">Bind mismatch blocks connection</strong><p style="margin:0.5rem 0 0;font-size:0.9rem;">' + reason + '</p>';
+          traceEl.textContent =
+            'Socket Bind  : ' + actualBind + ':' + port + '\n' +
+            'Attempted    : ' + srcIp + ':' + ephPort + ' --> ' + dstIp + ':' + port + '\n' +
+            'Kernel Action: No listening socket matches ' + dstIp + ':' + port + ' -> replies TCP RST.';
+        }
+      }
+
+      document.getElementById('inspectSockBtn').addEventListener('click', evaluate);
+      [envEl, bindIpEl, clientEl, portEl, twEl, reuseEl, nonRootEl].forEach(function (el) {
+        el.addEventListener('change', evaluate);
+      });
+      document.getElementById('presetDockerTrap').addEventListener('click', function () {
+        envEl.value = 'docker'; bindIpEl.value = '127.0.0.1'; clientEl.value = 'host-to-docker'; portEl.value = 3000; twEl.checked = false; reuseEl.checked = true; nonRootEl.checked = true; evaluate();
+      });
+      document.getElementById('presetPrivPort').addEventListener('click', function () {
+        envEl.value = 'host'; bindIpEl.value = '0.0.0.0'; clientEl.value = 'lan'; portEl.value = 80; twEl.checked = false; reuseEl.checked = true; nonRootEl.checked = true; evaluate();
+      });
+      document.getElementById('presetHealthy').addEventListener('click', function () {
+        envEl.value = 'docker'; bindIpEl.value = '0.0.0.0'; clientEl.value = 'host-to-docker'; portEl.value = 8080; twEl.checked = true; reuseEl.checked = true; nonRootEl.checked = true; evaluate();
+      });
+      evaluate();
+    })();
+  </script>
+</body>
+</html>

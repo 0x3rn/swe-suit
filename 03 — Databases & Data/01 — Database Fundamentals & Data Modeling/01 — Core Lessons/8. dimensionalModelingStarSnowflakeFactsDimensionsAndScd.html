@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Dimensional Modeling: Star, Snowflake, Facts, Dimensions &amp; SCDs</title>
+  <link rel="stylesheet" href="modeling-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 01 — Database Fundamentals &amp; Data Modeling</span>
+      <span class="topbar-badge">Lesson 08 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="7.%20temporalAuditSoftDeleteMultiTenantAndLedgerPatterns.html">← Prev: Temporal, Multi-Tenant &amp; Ledgers</a>
+      <a href="../index.html">Hub</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-modeling-challenges.html">Next: Practice Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Kimball Dimensional Modeling &amp; Analytical Warehouses</span>
+      <h1>Dimensional Modeling: Star vs. Snowflake, Facts, Dimensions &amp; SCDs</h1>
+      <p>
+        Running 14-table normalized OLTP joins to answer "quarterly revenue by customer tier and region" crushes your
+        production database and confuses analysts. Learn Ralph Kimball's <strong>Dimensional Modeling</strong>:
+        grain definition, <strong>Star vs. Snowflake schemas</strong>, the 3 types of <strong>Fact tables</strong>,
+        and <strong>Slowly Changing Dimensions (SCD Types 0, 1, 2, 3, 4, and 6)</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: OLTP vs. OLAP &amp; Star vs. Snowflake</h2>
+      <div class="analogy">
+        <strong>OLTP vs. OLAP Modeling:</strong> Transactional OLTP schemas normalize entities to 3NF/BCNF to prevent update anomalies under concurrent writes, whereas analytical OLAP warehouses denormalize data into star/snowflake fact and dimension schemas for predictable multi-dimensional aggregations.
+      </div>
+      <table>
+        <thead>
+          <tr><th>Dimension</th><th>OLTP (Transactional)</th><th>OLAP (Analytical / Warehouse)</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Schema Style</strong></td><td>Normalized 3NF / BCNF</td><td>Dimensional (Star / Snowflake / One Big Table)</td></tr>
+          <tr><td><strong>Typical Query</strong></td><td>Point lookups &amp; small writes (1–50 rows in &lt;5ms)</td><td>Massive scans &amp; aggregations (millions of rows, <code>GROUP BY</code>, window functions)</td></tr>
+          <tr><td><strong>Storage Orientation</strong></td><td>Row-oriented (PostgreSQL, MySQL)</td><td>Columnar (Snowflake, BigQuery, Redshift, ClickHouse, DuckDB, Parquet)</td></tr>
+          <tr><td><strong>History Model</strong></td><td>Current operational state (+ audit/ledger logs)</td><td>Multi-year historical snapshots &amp; SCD Type 2 timelines</td></tr>
+        </tbody>
+      </table>
+
+      <h3>Star Schema vs. Snowflake Schema</h3>
+      <div class="diagram-box">          STAR SCHEMA (Denormalized Dimensions — Preferred!)
+                      [ dim_date ]
+                           |
+  [ dim_customer ] -- [ fact_sales ] -- [ dim_product ]  (contains category &amp; brand directly!)
+                           |
+                      [ dim_store ]
+
+          SNOWFLAKE SCHEMA (Normalized Dimension Sub-Tables)
+  [ dim_product ] --&gt; [ dim_subcategory ] --&gt; [ dim_category ] --&gt; [ dim_department ]
+  (Saves tiny dimension disk space, but forces extra joins &amp; complicates BI queries!)</div>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Why Star Schema Wins 95% of the Time</h4>
+          <p>A central <strong>Fact Table</strong> surrounded by flat, denormalized <strong>Dimension Tables</strong> (1-hop joins!). Analysts write simpler SQL, BI tools (Tableau, Looker, Power BI) generate cleaner queries, and modern columnar engines compress repeated dimension strings (like <code>category = 'Electronics'</code>) down to almost zero extra bytes!</p>
+        </div>
+        <div class="mini-card">
+          <h4>When Snowflake Schema Makes Sense</h4>
+          <p>When a huge multi-million-row dimension has shared sub-hierarchies referenced at different grains (e.g., budgeting facts join at <code>dim_department</code> level while sales facts join at <code>dim_product</code> level), or strict master-data reuse across marts.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Grain Definition, Fact Table Types &amp; Dimension Tables</h2>
+      <div class="warn-box">
+        <strong>Kimball's #1 Rule — Declare the Grain First</strong>
+        Before adding a single column to a fact table, write down in one exact sentence <strong>what one row represents</strong>
+        (e.g., <em>"One row per line item on a completed customer invoice"</em>). Mixing two grains in the same fact table
+        (such as storing order-level shipping fee on every line-item row!) causes catastrophic <strong>fan-out double counting</strong> when analysts run <code>SUM(shipping_fee)</code>!
+      </div>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>1. Transaction Fact Table</h4>
+          <p><strong>Grain:</strong> One row per discrete event in space and time (e.g., a POS scan, click, or payment). Highest detail, append-only, measures are fully <strong>additive</strong> (<code>revenue</code>, <code>quantity</code>).</p>
+        </div>
+        <div class="mini-card">
+          <h4>2. Periodic Snapshot Fact</h4>
+          <p><strong>Grain:</strong> One row per entity per regular time interval (e.g., daily end-of-day inventory per SKU/warehouse, or monthly account balance). Measures like <code>balance</code> are <strong>semi-additive</strong> (summable across accounts, NEVER summed across days — average or take latest!).</p>
+        </div>
+        <div class="mini-card">
+          <h4>3. Accumulating Snapshot Fact</h4>
+          <p><strong>Grain:</strong> One row per lifecycle pipeline instance (e.g., an order or mortgage application) with multiple date FKs (<code>ordered_date_sk</code>, <code>packed_date_sk</code>, <code>shipped_date_sk</code>, <code>delivered_date_sk</code>) updated as milestones complete!</p>
+        </div>
+      </div>
+
+      <h3>Fact Measure Additivity &amp; Dimension Surrogate Keys</h3>
+      <ul>
+        <li><strong>Additive measures:</strong> Can be summed across ALL dimensions (e.g., <code>quantity_sold</code>, <code>net_revenue_cents</code>).</li>
+        <li><strong>Semi-additive measures:</strong> Summable across some dimensions (e.g., stores) but NOT time (e.g., <code>inventory_on_hand</code>, <code>account_balance</code>).</li>
+        <li><strong>Non-additive measures:</strong> Cannot be summed at all (e.g., <code>unit_price</code>, <code>gross_margin_pct</code>) — always store the numerator and denominator (<code>gross_profit</code>, <code>revenue</code>) and compute ratios in the query!</li>
+        <li><strong>Warehouse Surrogate Keys (<code>customer_sk</code>):</strong> Dimensions ALWAYS use warehouse-generated surrogate integer keys (separate from OLTP <code>customer_id</code>) so multiple historical versions of the same customer can coexist cleanly (SCD Type 2) and multi-source IDs never collide!</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>3. Slowly Changing Dimensions (SCD Types 0, 1, 2, 3, 4 &amp; 6)</h2>
+      <p>
+        Suppose Customer #42 ("Acme Corp") lived in <strong>New York</strong> in 2025 and moved to <strong>Texas</strong> on
+        <strong>March 1, 2026</strong>. When an executive runs "2025 Revenue by State", should Acme's 2025 orders count under
+        New York (where they were at the time) or Texas (where they are today)? Your <strong>SCD strategy</strong> decides!
+      </p>
+      <table>
+        <thead>
+          <tr><th>SCD Type</th><th>How Dimension Handles Change</th><th>History Preserved?</th><th>When To Use</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Type 0</strong><br><small>Retain Original</small></td>
+            <td>Never updated after initial insert.</td>
+            <td>Original value only</td>
+            <td>Immutable attributes: <code>original_signup_channel</code>, <code>date_of_birth</code>, <code>first_purchase_date</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Type 1</strong><br><small>Overwrite</small></td>
+            <td>Overwrite old attribute value in-place.</td>
+            <td>None (latest only)</td>
+            <td>Fixing typos/misspellings, or attributes where history has zero analytical value.</td>
+          </tr>
+          <tr>
+            <td><strong>Type 2</strong><br><small>Add New Row</small></td>
+            <td>Expire old row (<code>valid_to</code>, <code>is_current = false</code>) and insert a brand-new row with a new surrogate key <code>customer_sk</code>!</td>
+            <td><strong>Full exact history!</strong></td>
+            <td><strong>Industry standard!</strong> Customer tier, territory, sales rep, pricing plan — historical facts automatically point to the exact version active when the fact occurred!</td>
+          </tr>
+          <tr>
+            <td><strong>Type 3</strong><br><small>Add New Column</small></td>
+            <td>Add a <code>previous_state</code> column alongside <code>current_state</code>.</td>
+            <td>Limited (1 prior state only)</td>
+            <td>One-time territory realignments where analysts want side-by-side "old vs new" reporting.</td>
+          </tr>
+          <tr>
+            <td><strong>Type 4</strong><br><small>Mini-Dimension / History Table</small></td>
+            <td>Split rapidly-changing attributes (e.g., credit score band, age bracket) into a separate mini-dimension or keep a separate <code>dim_customer_history</code> table.</td>
+            <td>Full history without bloating main dimension</td>
+            <td>Huge dimensions (50M customers) where a few columns change daily/monthly.</td>
+          </tr>
+          <tr>
+            <td><strong>Type 6</strong><br><small>Hybrid (1 + 2 + 3)</small></td>
+            <td>Type 2 row versioning PLUS a <code>current_state</code> column overwritten (Type 1) on ALL historical rows of that customer!</td>
+            <td>Full history AND instant "as-of-today" slicing!</td>
+            <td>Executive reports that need BOTH "as-was" (historical state) AND "as-is" (current state) without self-joins.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <pre><code>-- Production Star Schema: SCD Type 2 Dimension + Transaction Fact Table
+CREATE TABLE dim_customer (
+  customer_sk     BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, -- Warehouse surrogate key!
+  customer_nk     UUID NOT NULL,                                   -- Natural OLTP business key
+  company_name    TEXT NOT NULL,
+  state_code      CHAR(2) NOT NULL,
+  pricing_tier    TEXT NOT NULL,
+  valid_from      TIMESTAMPTZ NOT NULL,
+  valid_to        TIMESTAMPTZ NOT NULL DEFAULT '9999-12-31 00:00:00+00',
+  is_current      BOOLEAN NOT NULL DEFAULT true
+);
+CREATE UNIQUE INDEX uq_dim_customer_current ON dim_customer (customer_nk) WHERE is_current = true;
+
+CREATE TABLE fact_sales (
+  sale_id          BIGINT NOT NULL,
+  date_sk          INTEGER NOT NULL REFERENCES dim_date(date_sk),        -- e.g., 20260301
+  customer_sk      BIGINT NOT NULL REFERENCES dim_customer(customer_sk), -- Points to EXACT SCD2 version!
+  product_sk       BIGINT NOT NULL REFERENCES dim_product(product_sk),
+  quantity         INTEGER NOT NULL,
+  gross_cents      BIGINT NOT NULL,
+  discount_cents   BIGINT NOT NULL,
+  net_cents        BIGINT NOT NULL
+);</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Slowly Changing Dimension (SCD) Type Simulator</h3>
+        <span class="lab-tag">Warehouse Evolution Lab</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Customer <code>CUST-42</code> ("Acme Corp") placed a <strong>$10,000</strong> order in <strong>2025</strong> while in <code>NY</code> (Starter tier), then relocated to <code>TX</code> (Enterprise tier) on <strong>2026-03-01</strong> and placed a <strong>$25,000</strong> order. Select an SCD Type to inspect the resulting dimension table rows AND the SQL report output!
+      </p>
+      <div class="controls">
+        <label>Select SCD Strategy
+          <select id="scdType">
+            <option value="0">SCD Type 0 — Retain Original</option>
+            <option value="1">SCD Type 1 — Overwrite In-Place</option>
+            <option value="2" selected>SCD Type 2 — Add New Versioned Row (Gold Standard)</option>
+            <option value="3">SCD Type 3 — Add Previous-Value Column</option>
+            <option value="4">SCD Type 4 — Separate Mini-Dimension / History Table</option>
+            <option value="6">SCD Type 6 — Hybrid (Type 1 + Type 2 + Type 3)</option>
+          </select>
+        </label>
+        <button class="btn" id="runScdBtn" type="button">Simulate Customer Change</button>
+      </div>
+      <div class="output-box" id="scdOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20temporalAuditSoftDeleteMultiTenantAndLedgerPatterns.html">← Lesson 07: Temporal, Multi-Tenant &amp; Ledgers</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-modeling-challenges.html">Open Interactive Practice Arcade →</a>
+    </footer>
+  </main>
+
+  <script>
+    var SCD_SIM = {
+      "0": {
+        name: "SCD Type 0 (Retain Original)",
+        rows: [
+          "dim_customer:",
+          "  sk=101 | nk=CUST-42 | state=NY | tier=Starter   (NEVER UPDATED!)"
+        ].join("\n"),
+        factLinks: "2025 Order ($10k) -> sk=101 (NY) | 2026 Order ($25k) -> sk=101 (NY)",
+        report: "Revenue by State -> NY: $35,000 | TX: $0",
+        verdict: "Wrong for mutable address/tier! Use Type 0 strictly for immutable facts like original_acquisition_state."
+      },
+      "1": {
+        name: "SCD Type 1 (Overwrite In-Place)",
+        rows: [
+          "dim_customer:",
+          "  sk=101 | nk=CUST-42 | state=TX | tier=Enterprise  (NY/Starter ERASED!)"
+        ].join("\n"),
+        factLinks: "2025 Order ($10k) -> sk=101 (TX) | 2026 Order ($25k) -> sk=101 (TX)",
+        report: "Revenue by State -> NY: $0 | TX: $35,000  (2025 NY revenue was retroactively rewritten!)",
+        verdict: "Use ONLY when correcting data-entry typos or when historical attribute values do not matter."
+      },
+      "2": {
+        name: "SCD Type 2 (Add New Row with Surrogate Key)",
+        rows: [
+          "dim_customer:",
+          "  sk=101 | nk=CUST-42 | state=NY | tier=Starter    | valid=2025-01-01..2026-02-28 | is_current=false",
+          "  sk=205 | nk=CUST-42 | state=TX | tier=Enterprise | valid=2026-03-01..9999-12-31 | is_current=true"
+        ].join("\n"),
+        factLinks: "2025 Order ($10k) -> sk=101 (NY, Starter) | 2026 Order ($25k) -> sk=205 (TX, Enterprise)",
+        report: "Revenue by State -> NY: $10,000 | TX: $25,000  (100% historically accurate!)",
+        verdict: "Gold standard for data warehouses! Preserves full audit trail without touching historical fact rows."
+      },
+      "3": {
+        name: "SCD Type 3 (Previous Value Column)",
+        rows: [
+          "dim_customer:",
+          "  sk=101 | nk=CUST-42 | curr_state=TX | prev_state=NY | state_changed_at=2026-03-01"
+        ].join("\n"),
+        factLinks: "2025 Order ($10k) -> sk=101 | 2026 Order ($25k) -> sk=101",
+        report: "Analysts can group by curr_state (TX: $35k) OR prev_state (NY: $35k), but a 3rd move (TX -> CA) permanently loses NY!",
+        verdict: "Only useful for single planned re-orgs (e.g., comparing Old Territory Map vs New Territory Map)."
+      },
+      "4": {
+        name: "SCD Type 4 (Current Table + Separate History / Mini-Dimension)",
+        rows: [
+          "dim_customer (Current Only — compact & fast):",
+          "  sk=101 | nk=CUST-42 | state=TX | tier=Enterprise",
+          "dim_customer_history (or dim_tier_profile mini-dimension):",
+          "  nk=CUST-42 | state=NY | tier=Starter    | valid=2025-01-01..2026-02-28",
+          "  nk=CUST-42 | state=TX | tier=Enterprise | valid=2026-03-01..9999-12-31"
+        ].join("\n"),
+        factLinks: "Fact joins dim_customer for fast 'as-is' lookups, or joins mini-dimension SK for point-in-time tier/segment.",
+        report: "Fast current-state BI queries + full history isolated in history/mini-dimension tables.",
+        verdict: "Ideal when a massive dimension (10M+ customers) has rapidly changing attributes like credit band or activity tier."
+      },
+      "6": {
+        name: "SCD Type 6 (Hybrid 1 + 2 + 3)",
+        rows: [
+          "dim_customer:",
+          "  sk=101 | nk=CUST-42 | hist_state=NY | curr_state=TX | is_current=false | valid=2025-01-01..2026-02-28",
+          "  sk=205 | nk=CUST-42 | hist_state=TX | curr_state=TX | is_current=true  | valid=2026-03-01..9999-12-31"
+        ].join("\n"),
+        factLinks: "2025 Order ($10k) -> sk=101 | 2026 Order ($25k) -> sk=205",
+        report: "GROUP BY hist_state -> NY: $10k, TX: $25k  |  GROUP BY curr_state -> TX: $35k (ZERO self-joins!)",
+        verdict: "Best of both worlds when executives demand instant 'as-was' AND 'as-is' reporting — at the cost of updating curr_* on prior rows during ETL."
+      }
+    };
+
+    function runScd() {
+      var t = document.getElementById("scdType").value;
+      var s = SCD_SIM[t];
+      document.getElementById("scdOut").textContent =
+        "=== " + s.name + " ===\n\n" +
+        s.rows + "\n\n" +
+        "Fact Table FK Links : " + s.factLinks + "\n" +
+        "Analytical Output   : " + s.report + "\n\n" +
+        "Architect's Verdict : " + s.verdict;
+    }
+
+    document.getElementById("runScdBtn").addEventListener("click", runScd);
+    document.getElementById("scdType").addEventListener("change", runScd);
+    runScd();
+  </script>
+</body>
+</html>

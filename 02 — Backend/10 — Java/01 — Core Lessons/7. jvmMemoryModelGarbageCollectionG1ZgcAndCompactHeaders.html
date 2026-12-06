@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — JVM Memory, G1 (JEP 523), Generational ZGC &amp; Compact Headers (JEP 534)</title>
+  <link rel="stylesheet" href="java-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 10 — Modern Java Hub</span>
+      <span class="topbar-badge">Lesson 07 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="6.%20exceptionsTryWithResourcesNullSafetyAndDesignContracts.html">← Lesson 06</a>
+      <a href="../index.html">Hub</a>
+      <a href="8.%20concurrencyVirtualThreadsJep491ScopedValuesAndStructured.html">Next: Virtual Threads &amp; JMM →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · JVM Internals &amp; Production Memory Tuning</span>
+      <h1>JVM Memory Layout, G1 (JEP 523), Generational ZGC &amp; Compact Object Headers</h1>
+      <p>
+        Understanding where objects live and how modern Garbage Collectors reclaim them separates senior Java engineers
+        from people blindly copying StackOverflow <code>-XX:</code> flags from 2012. Here is how JVM memory truly
+        works in Java 21–27, including <strong>Java 27's Compact Object Headers by default (JEP 534)</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. The 4 Memory Regions Every Backend Engineer Must Know</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>1. Heap (Shared — GC Managed)</h4>
+          <p>Every <code>new</code> object and array lives here. Split into <strong>Young Generation</strong> (short-lived request DTOs, 95%+ die instantly) and <strong>Old Generation</strong> (long-lived caches, singletons).</p>
+        </div>
+        <div class="mini-card">
+          <h4>2. Thread Stacks (Per-Thread)</h4>
+          <p>Local primitive variables, object references, and call frames. Platform threads reserve ~1 MB off-heap each; Virtual Thread stacks live flexibly on the Heap and start at only a few hundred bytes!</p>
+        </div>
+        <div class="mini-card">
+          <h4>3. Metaspace (Off-Heap Native RAM)</h4>
+          <p>Loaded class metadata, method bytecode, and constant pools. Replaced legacy PermGen in Java 8. Grows in native memory unless capped with <code>-XX:MaxMetaspaceSize</code>.</p>
+        </div>
+        <div class="mini-card">
+          <h4>4. Direct Buffers &amp; Code Cache (Off-Heap)</h4>
+          <p>JIT-compiled native machine code (Code Cache) + Netty/NIO off-heap byte buffers. <strong>Crucial:</strong> Total Container RAM = Heap + Metaspace + Stacks + Code Cache + Direct Buffers!</p>
+        </div>
+      </div>
+      <div class="danger-box">
+        <strong>Why Kubernetes OOMKills Java Pods:</strong> If your container limit is 1 GB and you set <code>-Xmx1g</code>, you left 0 MB for Metaspace, JIT Code Cache, thread stacks, and OS buffers! Always use <code>-XX:MaxRAMPercentage=70.0</code> (or <code>75.0</code>) so the JVM leaves 25–30% headroom for non-heap memory.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Modern Garbage Collectors (Java 21–27)</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Most objects in an API server are like paper napkins (JSON request DTOs) — used for 10 milliseconds and thrown away. Generational GCs focus almost all their energy sweeping the Young Generation fast while rarely scanning long-lived furniture (Old Gen).
+      </div>
+      <table>
+        <thead>
+          <tr><th>Collector</th><th>Flag</th><th>Pause Times</th><th>Best Workload</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>G1 GC</strong></td>
+            <td><strong>Default everywhere in Java 27 (JEP 523)!</strong></td>
+            <td>Predictable ~10–200 ms target (<code>-XX:MaxGCPauseMillis=100</code>)</td>
+            <td><strong>Default for 90% of backend APIs &amp; microservices.</strong> Great balance of throughput, latency, and RAM. (In JDK 27, JEP 523 makes G1 the default even on small 1-CPU containers instead of Serial GC!)</td>
+          </tr>
+          <tr>
+            <td><strong>Generational ZGC</strong></td>
+            <td><code>-XX:+UseZGC</code> (Generational is the sole mode in JDK 24+)</td>
+            <td><strong>Sub-millisecond (&lt; 0.2 ms)</strong> regardless of heap size (even 1 TB heaps!)</td>
+            <td>Ultra-low-latency trading, real-time bidding, giant heaps, strict p99.9 SLAs (uses ~10–15% extra CPU/RAM headroom for concurrent barriers).</td>
+          </tr>
+          <tr>
+            <td><strong>Parallel GC</strong></td>
+            <td><code>-XX:+UseParallelGC</code></td>
+            <td>Longer stop-the-world pauses</td>
+            <td>Offline batch analytics/ETL jobs where raw throughput matters more than latency.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. Project Lilliput Breakthrough: Compact Object Headers (JEP 519 → JEP 534 Default in Java 27)</h2>
+      <p>
+        Every single object on the Java heap carries a hidden metadata header (lock state, GC age, hash code, class pointer). Historically, that header cost <strong>12 to 16 bytes</strong> per object. On microservices full of tiny <code>String</code>, <code>Integer</code>, and <code>record</code> objects, headers wasted 15–25% of total RAM!
+      </p>
+      <ul>
+        <li><strong>Java 25 LTS (JEP 519):</strong> Opt-in production feature via <code>-XX:+UseCompactObjectHeaders</code> — shrinks headers to <strong>64 bits (8 bytes)</strong>.</li>
+        <li><strong>Java 27 (JEP 534):</strong> <strong>Enabled by default!</strong> Benchmarks show <strong>10–22% smaller heap usage</strong>, ~8% less CPU time, and ~15% fewer GC cycles for free — zero code changes required.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>4. Classic Java Memory Leaks (Even With a Garbage Collector!)</h2>
+      <p>
+        GC only frees <em>unreachable</em> objects. A "Java memory leak" happens when your code accidentally keeps a live reference to objects you no longer need:
+      </p>
+      <ul>
+        <li>Unbounded static <code>Map</code>/<code>List</code> caches with no size cap or TTL (use <strong>Caffeine</strong> with <code>maximumSize</code> + <code>expireAfterWrite</code>).</li>
+        <li>Forgetting <code>ThreadLocal.remove()</code> on pooled platform threads (solved cleanly by <strong>Scoped Values</strong> in Lesson 08!).</li>
+        <li>Mutable keys modified after insertion into a <code>HashMap</code>.</li>
+        <li>Unclosed JDBC connections / streams (prevented by <code>try-with-resources</code>).</li>
+      </ul>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Container Heap Budget &amp; GC Picker</h3>
+        <span class="lab-tag">Production Sizer</span>
+      </div>
+      <div class="controls">
+        <label>Container RAM Limit (MB)
+          <input id="ramMb" type="number" min="256" max="65536" step="256" value="2048" />
+        </label>
+        <label>Latency SLA Priority
+          <select id="gcProfile">
+            <option value="balanced" selected>Balanced Web API (p99 &lt; 100 ms)</option>
+            <option value="ultralow">Ultra-Low Latency (p99.9 &lt; 5 ms)</option>
+            <option value="batch">Offline Batch Throughput (pauses OK)</option>
+          </select>
+        </label>
+        <label>Target JDK
+          <select id="gcJdk">
+            <option value="25" selected>Java 25 LTS</option>
+            <option value="27">Java 27</option>
+          </select>
+        </label>
+        <button class="btn" id="runGcCalc" type="button">Calculate JVM Flags</button>
+      </div>
+      <div class="output-box" id="gcOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20exceptionsTryWithResourcesNullSafetyAndDesignContracts.html">← Lesson 06: Exceptions &amp; Contracts</a>
+      <a href="8.%20concurrencyVirtualThreadsJep491ScopedValuesAndStructured.html">Lesson 08: Virtual Threads, JEP 491 &amp; Scoped Values →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runGcCalc() {
+      const ram = Math.max(256, parseInt(document.getElementById("ramMb").value, 10) || 2048);
+      const profile = document.getElementById("gcProfile").value;
+      const jdk = document.getElementById("gcJdk").value;
+
+      const heapPct = ram <= 512 ? 60 : ram <= 1024 ? 68 : 75;
+      const heapMb = Math.round((ram * heapPct) / 100);
+      const offHeapMb = ram - heapMb;
+
+      let gcFlag, gcName;
+      if (profile === "ultralow") {
+        gcFlag = "-XX:+UseZGC";
+        gcName = "Generational ZGC (sub-ms pauses)";
+      } else if (profile === "batch") {
+        gcFlag = "-XX:+UseParallelGC";
+        gcName = "Parallel GC (maximum batch throughput)";
+      } else {
+        gcFlag = "-XX:+UseG1GC -XX:MaxGCPauseMillis=100";
+        gcName = jdk === "27" ? "G1 GC (default everywhere via JEP 523)" : "G1 GC (balanced pause/throughput)";
+      }
+
+      const compactFlag = jdk === "27"
+        ? "# Compact Object Headers ON by default in Java 27 (JEP 534)"
+        : "-XX:+UseCompactObjectHeaders";
+
+      const flags = [
+        "java",
+        gcFlag,
+        jdk === "25" ? "-XX:+UseCompactObjectHeaders" : null,
+        "-XX:MaxRAMPercentage=" + heapPct + ".0",
+        "-XX:+ExitOnOutOfMemoryError",
+        "-XX:+HeapDumpOnOutOfMemoryError",
+        "-XX:HeapDumpPath=/tmp/heapdump.hprof",
+        "-jar app.jar"
+      ].filter(Boolean).join(" \\\n  ");
+
+      document.getElementById("gcOut").textContent =
+        "Container Limit   : " + ram + " MB\n" +
+        "JVM Max Heap (" + heapPct + "%): ~" + heapMb + " MB\n" +
+        "Off-Heap Reserve  : ~" + offHeapMb + " MB (Metaspace + Code Cache + Thread Stacks + NIO Buffers)\n" +
+        "Selected GC       : " + gcName + "\n" +
+        "Object Headers    : " + (jdk === "27" ? "64-bit Compact Headers ON by default (JEP 534)" : "64-bit Compact Headers enabled via JEP 519 flag") + "\n\n" +
+        "Recommended Production Command:\n" + flags + "\n" + (jdk === "27" ? compactFlag : "");
+    }
+
+    document.getElementById("runGcCalc").addEventListener("click", runGcCalc);
+    document.getElementById("gcProfile").addEventListener("change", runGcCalc);
+    document.getElementById("gcJdk").addEventListener("change", runGcCalc);
+    runGcCalc();
+  </script>
+</body>
+</html>

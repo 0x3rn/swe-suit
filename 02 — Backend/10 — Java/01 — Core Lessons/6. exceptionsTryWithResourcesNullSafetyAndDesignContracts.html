@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Exceptions, try-with-resources, Null Safety &amp; Sealed Result Contracts</title>
+  <link rel="stylesheet" href="java-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 10 — Modern Java Hub</span>
+      <span class="topbar-badge">Lesson 06 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="5.%20lambdasStreamsOptionalAndStreamGatherers.html">← Lesson 05</a>
+      <a href="../index.html">Hub</a>
+      <a href="7.%20jvmMemoryModelGarbageCollectionG1ZgcAndCompactHeaders.html">Next: JVM Memory &amp; GC →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · Failure Engineering &amp; Explicit Contracts</span>
+      <h1>Exceptions, try-with-resources, Null Safety &amp; Sealed Result Contracts</h1>
+      <p>
+        Great backend engineers design failure paths as carefully as happy paths. Learn Java's exact exception
+        hierarchy, why <code>try-with-resources</code> protects against leaked DB connections and hidden exceptions,
+        and when to model expected domain failures as a sealed <code>Result&lt;T, E&gt;</code> instead of throwing.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. The Java <code>Throwable</code> Hierarchy (What to Catch vs Never Catch)</h2>
+      <table>
+        <thead>
+          <tr><th>Branch</th><th>Checked by Compiler?</th><th>Examples</th><th>Engineering Rule</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>Error</code></td>
+            <td>Unchecked</td>
+            <td><code>OutOfMemoryError</code>, <code>StackOverflowError</code></td>
+            <td><strong>NEVER catch &amp; swallow.</strong> The JVM itself is in a fatal state; let it crash and restart cleanly.</td>
+          </tr>
+          <tr>
+            <td>Checked <code>Exception</code></td>
+            <td>YES (<code>throws</code> or <code>catch</code> required)</td>
+            <td><code>IOException</code>, <code>SQLException</code></td>
+            <td>Use for recoverable external I/O boundaries, or translate at the repository edge into domain/runtime exceptions.</td>
+          </tr>
+          <tr>
+            <td><code>RuntimeException</code></td>
+            <td>Unchecked</td>
+            <td><code>IllegalArgumentException</code>, <code>IllegalStateException</code>, <code>NullPointerException</code></td>
+            <td>Programming bugs, violated preconditions, or unrecoverable infrastructure errors handled by a global HTTP error mapper.</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="danger-box">
+        <strong>Two Deadly Production Anti-Patterns:</strong>
+        (1) <code>catch (Exception e) {}</code> — silently swallowing failures corrupts state and hides outages.
+        (2) <code>throw new RuntimeException(e.getMessage());</code> — drops the original stack trace! Always preserve the cause: <code>throw new OrderPersistenceException("Failed saving order " + id, e);</code>.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. <code>try-with-resources</code> &amp; Suppressed Exceptions</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Every database connection, file handle, and HTTP stream is an expensive OS resource. <code>try-with-resources</code> automatically closes every <code>AutoCloseable</code> in reverse order the instant execution leaves the block — even on exceptions or early <code>return</code>s.
+      </div>
+      <pre><code>// Automatic, leak-proof cleanup in reverse order (rs -&gt; ps -&gt; conn):
+try (var conn = dataSource.getConnection();
+     var ps = conn.prepareStatement("SELECT email FROM users WHERE id = ?")) {
+    ps.setLong(1, userId);
+    try (var rs = ps.executeQuery()) {
+        return rs.next() ? Optional.of(rs.getString(1)) : Optional.empty();
+    }
+}</code></pre>
+      <p>
+        <strong>Bonus superiority over old <code>try / finally</code>:</strong> If the <code>try</code> body throws an <code>SQLException</code> AND <code>close()</code> also throws an <code>IOException</code>, old <code>finally</code> blocks <em>overwrote and hid</em> the original root error! <code>try-with-resources</code> keeps the primary exception and attaches the close error via <code>primary.getSuppressed()</code>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. Modern Alternative: Sealed <code>Result&lt;T, E&gt;</code> for Expected Business Failures</h2>
+      <p>
+        Exceptions are expensive to construct (capturing a full stack trace) and act like invisible <code>goto</code>s for routine business outcomes like "insufficient funds" or "coupon expired." With Java 21–25 sealed interfaces + records, you can model explicit success/failure contracts cleanly:
+      </p>
+      <pre><code>public sealed interface Result&lt;T, E&gt; permits Result.Ok, Result.Err {
+    record Ok&lt;T, E&gt;(T value) implements Result&lt;T, E&gt; {}
+    record Err&lt;T, E&gt;(E error) implements Result&lt;T, E&gt; {}
+}
+
+public sealed interface TransferError permits InsufficientFunds, AccountFrozen, RateLimited {}
+public record InsufficientFunds(long balanceCents, long requestedCents) implements TransferError {}
+public record AccountFrozen(String reason) implements TransferError {}
+public record RateLimited(int retryAfterSeconds) implements TransferError {}
+
+// Caller MUST exhaustively handle every failure mode — zero hidden runtime surprises!
+int httpStatus = switch (transferService.execute(req)) {
+    case Result.Ok&lt;Receipt, TransferError&gt;(var receipt) -&gt; 200;
+    case Result.Err&lt;Receipt, TransferError&gt;(InsufficientFunds _) -&gt; 422;
+    case Result.Err&lt;Receipt, TransferError&gt;(AccountFrozen _) -&gt; 403;
+    case Result.Err&lt;Receipt, TransferError&gt;(RateLimited _) -&gt; 429;
+};</code></pre>
+      <div class="success-box">
+        <strong>Null Safety Discipline:</strong> Validate boundaries immediately with <code>Objects.requireNonNull(user, "user must not be null")</code>, prefer standard <strong>JSpecify</strong> nullness annotations (<code>@NullMarked</code>, <code>@Nullable</code>) over ad-hoc comments, and return empty collections (<code>List.of()</code>) instead of <code>null</code>.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Failure Strategy &amp; HTTP Status Contract Advisor</h3>
+        <span class="lab-tag">Design Classifier</span>
+      </div>
+      <div class="controls">
+        <label>Scenario to Classify
+          <select id="errScenario">
+            <option value="invalid_input">Caller passed negative quantity (-5) to internal method</option>
+            <option value="insufficient_funds">User tried to transfer $500 with only $120 in account</option>
+            <option value="db_timeout">PostgreSQL connection pool timed out under outage</option>
+            <option value="oom">JVM ran out of heap space (OutOfMemoryError)</option>
+            <option value="missing_user">GET /users/999 — user ID not found</option>
+          </select>
+        </label>
+        <button class="btn" id="runErrAdvisor" type="button">Classify Failure</button>
+      </div>
+      <div class="output-box" id="errOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20lambdasStreamsOptionalAndStreamGatherers.html">← Lesson 05: Streams &amp; Gatherers</a>
+      <a href="7.%20jvmMemoryModelGarbageCollectionG1ZgcAndCompactHeaders.html">Lesson 07: JVM Memory, G1, ZGC &amp; Compact Headers →</a>
+    </footer>
+  </main>
+
+  <script>
+    const errGuide = {
+      invalid_input: {
+        mechanism: "Throw unchecked IllegalArgumentException (precondition violation)",
+        retryable: "NO (400 Bad Request at API boundary)",
+        detail: "Fail fast inside compact constructors or service entry points. Never mask programming/validation errors."
+      },
+      insufficient_funds: {
+        mechanism: "Return sealed Result.Err(new InsufficientFunds(bal, req))",
+        retryable: "NO (422 Unprocessable Entity)",
+        detail: "This is a normal, expected business outcome — not an exceptional crash. Sealed Result avoids stack-trace overhead and enforces exhaustive handling."
+      },
+      db_timeout: {
+        mechanism: "Wrap SQLException with cause into DependencyUnavailableException (unchecked)",
+        retryable: "YES with exponential backoff + jitter (503 Service Unavailable)",
+        detail: "Always keep original cause (new DependencyUnavailableException(msg, sqlEx)), close resources via try-with-resources, and emit metrics/logs with correlation ID."
+      },
+      oom: {
+        mechanism: "DO NOT CATCH — let JVM terminate with -XX:+ExitOnOutOfMemoryError",
+        retryable: "Container orchestrator (Kubernetes) restarts pod",
+        detail: "Catching OutOfMemoryError leaves the JVM in a half-corrupted zombie state. Pair with -XX:+HeapDumpOnOutOfMemoryError for root-cause analysis."
+      },
+      missing_user: {
+        mechanism: "Return Optional.empty() from Repository; map to 404 Not Found at Controller",
+        retryable: "NO (404 Not Found)",
+        detail: "Repositories should return Optional<User>, keeping lookup semantics crystal clear without throwing exceptions for normal cache/DB misses."
+      }
+    };
+    function renderErr() {
+      const s = errGuide[document.getElementById("errScenario").value];
+      document.getElementById("errOut").textContent =
+        "Recommended Java Pattern : " + s.mechanism + "\n" +
+        "Retry / HTTP Mapping     : " + s.retryable + "\n" +
+        "Engineering Rationale    : " + s.detail;
+    }
+    document.getElementById("runErrAdvisor").addEventListener("click", renderErr);
+    document.getElementById("errScenario").addEventListener("change", renderErr);
+    renderErr();
+  </script>
+</body>
+</html>

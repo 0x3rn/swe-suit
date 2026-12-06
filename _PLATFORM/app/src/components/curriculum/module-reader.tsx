@@ -1,0 +1,769 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import Link from "next/link";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Bookmark,
+  CheckCircle2,
+  ChevronRight,
+  Clock,
+  ExternalLink,
+  Gamepad2,
+  HelpCircle,
+  LayoutList,
+  Menu,
+  Terminal,
+  X,
+} from "lucide-react";
+import type { ModuleEntry, TrackEntry } from "@/lib/content";
+import { READER_OVERRIDE_CSS } from "@/components/curriculum/reader-override-css";
+import {
+  EMPTY_PROGRESS,
+  readProgress,
+  recordLastVisited,
+  subscribeProgress,
+  toggleLessonBookmarked,
+  toggleLessonCompleted,
+} from "@/lib/progress";
+
+type ViewTarget =
+  | { kind: "syllabus" }
+  | { kind: "lesson"; index: number }
+  | { kind: "arcade" }
+  | { kind: "hub" };
+
+function getPlaygroundHref(modSlug: string): string {
+  if (modSlug === "04-typescript") return "/playground?tab=terminal&project=frontend-typescript-suite";
+  if (modSlug === "05-react") return "/playground?tab=terminal&project=frontend-react-suite";
+  if (modSlug === "06-next-js") return "/playground?tab=terminal&project=frontend-nextjs-suite";
+  if (modSlug === "07-tailwind-css") return "/playground?tab=terminal&project=frontend-tailwind-suite";
+  if (modSlug.startsWith("17-polyglot")) return "/playground?tab=terminal&project=backend-polyglot-capstone";
+  if (modSlug.startsWith("16-production-data")) return "/playground?tab=terminal&project=database-production-capstone";
+  if (modSlug.includes("postgresql")) return "/playground?tab=postgres";
+  if (modSlug.includes("sqlite")) return "/playground?tab=sqlite";
+  if (modSlug.includes("mongodb")) return "/playground?tab=mongodb";
+  return "/playground?tab=terminal";
+}
+
+function normalizePathForMatch(p: string): string {
+  try {
+    return decodeURIComponent(p).toLowerCase().replace(/\/+$/, "");
+  } catch {
+    return p.toLowerCase().replace(/\/+$/, "");
+  }
+}
+
+export function ModuleReader({
+  track,
+  mod,
+  initialLessonSlug,
+}: {
+  track: TrackEntry;
+  mod: ModuleEntry;
+  initialLessonSlug?: string;
+}) {
+  const initialIndex = initialLessonSlug
+    ? Math.max(
+        0,
+        mod.lessons.findIndex((l) => l.slug === initialLessonSlug)
+      )
+    : 0;
+
+  const [target, setTarget] = useState<ViewTarget>(() => {
+    if (mod.lessons.length > 0) return { kind: "lesson", index: initialIndex };
+    if (mod.hubUrl) return { kind: "hub" };
+    if (mod.arcade) return { kind: "arcade" };
+    return { kind: "syllabus" };
+  });
+
+  // Desktop lesson drawer starts open; mobile (< lg) uses a slide-over sheet closed by default
+  const [desktopDrawerOpen, setDesktopDrawerOpen] = useState(true);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [readingProgress, setReadingProgress] = useState(0);
+  const [iframeHeight, setIframeHeight] = useState<number>(820);
+
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const cleanupObserverRef = useRef<(() => void) | null>(null);
+
+  const progress = useSyncExternalStore(subscribeProgress, readProgress, () => EMPTY_PROGRESS);
+
+  const activeLesson = target.kind === "lesson" ? mod.lessons[target.index] : undefined;
+  const activeUrl =
+    target.kind === "arcade"
+      ? mod.arcade?.url
+      : target.kind === "hub"
+        ? mod.hubUrl
+        : target.kind === "lesson"
+          ? activeLesson?.url
+          : undefined;
+  const activeTitle =
+    target.kind === "arcade"
+      ? mod.arcade?.title || "Practice Arcade"
+      : target.kind === "hub"
+        ? `${mod.title} Overview`
+        : target.kind === "syllabus"
+          ? mod.title
+          : activeLesson?.title || mod.title;
+
+  const lessonKey = activeLesson ? `${track.slug}/${mod.slug}/${activeLesson.slug}` : null;
+  const isCompleted = lessonKey ? progress.completedLessons.includes(lessonKey) : false;
+  const isBookmarked = lessonKey ? progress.bookmarkedLessons.includes(lessonKey) : false;
+
+  const completedInModuleCount = mod.lessons.filter((l) =>
+    progress.completedLessons.includes(`${track.slug}/${mod.slug}/${l.slug}`)
+  ).length;
+  const moduleCompletionPct =
+    mod.lessons.length > 0 ? Math.round((completedInModuleCount / mod.lessons.length) * 100) : 0;
+
+  const navigateToTarget = useCallback(
+    (next: ViewTarget, shouldScroll = true) => {
+      setTarget(next);
+      setMobileDrawerOpen(false);
+      if (next.kind === "lesson" && mod.lessons[next.index]) {
+        const lesson = mod.lessons[next.index];
+        const nextUrl = `/curriculum/${track.slug}/${mod.slug}?lesson=${encodeURIComponent(lesson.slug)}`;
+        window.history.replaceState(null, "", nextUrl);
+      } else {
+        const nextUrl = `/curriculum/${track.slug}/${mod.slug}`;
+        window.history.replaceState(null, "", nextUrl);
+      }
+      if (shouldScroll) {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    },
+    [mod.lessons, mod.slug, track.slug]
+  );
+
+  useEffect(() => {
+    if (activeLesson) {
+      recordLastVisited(
+        `${mod.title}: ${activeLesson.title}`,
+        `/curriculum/${track.slug}/${mod.slug}?lesson=${encodeURIComponent(activeLesson.slug)}`
+      );
+    }
+  }, [activeLesson, mod.slug, mod.title, track.slug]);
+
+  useEffect(() => {
+    function onScroll() {
+      const scrollable = document.documentElement.scrollHeight - window.innerHeight;
+      if (scrollable <= 0) {
+        setReadingProgress(0);
+        return;
+      }
+      const pct = Math.min(100, Math.max(0, (window.scrollY / scrollable) * 100));
+      setReadingProgress(pct);
+    }
+    window.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
+    return () => window.removeEventListener("scroll", onScroll);
+  }, [activeUrl, target]);
+
+  useEffect(() => {
+    return () => {
+      cleanupObserverRef.current?.();
+      cleanupObserverRef.current = null;
+    };
+  }, []);
+
+  const handleFrameLoad = useCallback(() => {
+    const iframe = iframeRef.current;
+    if (!iframe) return;
+
+    cleanupObserverRef.current?.();
+    cleanupObserverRef.current = null;
+
+    try {
+      const win = iframe.contentWindow;
+      const doc = iframe.contentDocument;
+      if (!win || !doc) return;
+
+      // 1. Apply clean editorial reader styling synchronously via <style> (zero network/MIME risk)
+      doc.documentElement.classList.add("in-suite-reader");
+      if (!doc.getElementById("suite-reader-override")) {
+        const styleEl = doc.createElement("style");
+        styleEl.id = "suite-reader-override";
+        styleEl.textContent = READER_OVERRIDE_CSS;
+        (doc.head || doc.documentElement).appendChild(styleEl);
+      }
+
+      // 2. Sync inner iframe navigation back to React state + URL bar (fixes Lesson 2 desync)
+      const currentNorm = normalizePathForMatch(win.location.pathname);
+      const matchedLessonIdx = mod.lessons.findIndex((l) => normalizePathForMatch(l.url) === currentNorm);
+      if (matchedLessonIdx !== -1 && (target.kind !== "lesson" || target.index !== matchedLessonIdx)) {
+        navigateToTarget({ kind: "lesson", index: matchedLessonIdx }, true);
+      } else if (mod.arcade && normalizePathForMatch(mod.arcade.url) === currentNorm && target.kind !== "arcade") {
+        navigateToTarget({ kind: "arcade" }, true);
+      } else if (mod.hubUrl && normalizePathForMatch(mod.hubUrl) === currentNorm && target.kind !== "hub") {
+        navigateToTarget({ kind: "syllabus" }, true);
+      }
+
+      // 3. Measure content height continuously so there is no cramped internal scrollbar
+      const measure = () => {
+        if (!doc.body) return;
+        const nextHeight = Math.max(620, doc.documentElement.scrollHeight, doc.body.scrollHeight);
+        setIframeHeight(nextHeight);
+      };
+
+      measure();
+      const t1 = window.setTimeout(measure, 150);
+      const t2 = window.setTimeout(measure, 450);
+
+      let ro: ResizeObserver | null = null;
+      let rafId = 0;
+      if (typeof ResizeObserver !== "undefined" && doc.body) {
+        ro = new ResizeObserver(() => {
+          window.cancelAnimationFrame(rafId);
+          rafId = window.requestAnimationFrame(measure);
+        });
+        ro.observe(doc.body);
+      }
+
+      // Intercept clicks inside interactive lessons (e.g. "Index" or "Hub" links) to sync smoothly
+      const onInnerClick = (ev: MouseEvent) => {
+        const anchor = (ev.target as HTMLElement | null)?.closest("a");
+        if (!anchor) return;
+        const hrefAttr = anchor.getAttribute("href") || "";
+        if (!hrefAttr || hrefAttr.startsWith("#")) return;
+        try {
+          const resolved = new URL(anchor.href, win.location.href);
+          if (resolved.origin !== window.location.origin) return;
+          const destNorm = normalizePathForMatch(resolved.pathname);
+          if (mod.hubUrl && destNorm === normalizePathForMatch(mod.hubUrl)) {
+            ev.preventDefault();
+            navigateToTarget({ kind: "syllabus" }, true);
+          }
+        } catch {
+          // Ignore malformed relative href
+        }
+      };
+      doc.addEventListener("click", onInnerClick);
+
+      cleanupObserverRef.current = () => {
+        window.clearTimeout(t1);
+        window.clearTimeout(t2);
+        window.cancelAnimationFrame(rafId);
+        ro?.disconnect();
+        doc.removeEventListener("click", onInnerClick);
+      };
+    } catch {
+      setIframeHeight(920);
+    }
+  }, [mod.arcade, mod.hubUrl, mod.lessons, navigateToTarget, target]);
+
+  // Also attach native load + fallback timer after hydration/url swap so #suite-reader-override never misses
+  useEffect(() => {
+    const iframe = iframeRef.current;
+    if (!iframe) return;
+    if (iframe.contentDocument?.readyState === "complete") {
+      handleFrameLoad();
+    }
+    iframe.addEventListener("load", handleFrameLoad);
+    const ensureTimer = window.setTimeout(() => {
+      if (iframe.contentDocument?.readyState === "complete" && !iframe.contentDocument.getElementById("suite-reader-override")) {
+        handleFrameLoad();
+      }
+    }, 150);
+    return () => {
+      iframe.removeEventListener("load", handleFrameLoad);
+      window.clearTimeout(ensureTimer);
+    };
+  }, [activeUrl, handleFrameLoad]);
+
+  if (mod.status === "planned") {
+    return (
+      <div className="mx-auto max-w-2xl px-4 py-12 space-y-6">
+        <Link
+          href={`/curriculum/${track.slug}`}
+          className="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--neutral-600)] hover:text-[var(--neutral-900)]"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          <span>Back to {track.title}</span>
+        </Link>
+        <div className="rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-white p-7 sm:p-8 space-y-4">
+          <span className="inline-block text-xs font-semibold px-2.5 py-0.5 rounded bg-[var(--neutral-100)] text-[var(--neutral-700)] border border-[var(--neutral-200)]">
+            Coming soon
+          </span>
+          <h1 className="text-2xl sm:text-3xl font-medium">
+            {mod.number} — {mod.title}
+          </h1>
+          <p className="text-[var(--neutral-600)] leading-relaxed">
+            This module is part of the curriculum syllabus and is currently being prepared. While these lessons are
+            added, you can explore completed tracks or practice in Code Labs.
+          </p>
+          <div className="flex flex-wrap gap-3 pt-2">
+            <Link
+              href="/labs"
+              className="inline-flex min-h-[40px] px-4 items-center text-sm font-semibold text-white bg-[var(--accent-600)] hover:bg-[var(--accent-700)] rounded-[var(--radius-sm)]"
+            >
+              Open Code Labs
+            </Link>
+            <Link
+              href="/curriculum"
+              className="inline-flex min-h-[40px] px-4 items-center text-sm font-medium text-[var(--neutral-800)] border border-[var(--neutral-300)] rounded-[var(--radius-sm)] hover:bg-[var(--neutral-100)]"
+            >
+              Browse all tracks
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const playgroundHref = getPlaygroundHref(mod.slug);
+
+  const renderLessonDrawerContent = () => (
+    <div className="flex flex-col h-full">
+      <div className="p-4 border-b border-[var(--neutral-200)] space-y-3">
+        <div>
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
+            {track.title}
+          </p>
+          <h2 className="text-base font-semibold text-[var(--neutral-900)] mt-0.5 leading-snug">
+            {mod.number} — {mod.title}
+          </h2>
+        </div>
+
+        {/* Avenpath-style progress meter */}
+        {mod.lessons.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs font-medium text-[var(--neutral-700)] tabular-nums">
+              <span>{moduleCompletionPct}% complete</span>
+              <span>
+                {completedInModuleCount} / {mod.lessons.length}{" "}
+                {mod.lessons.length === 1 ? "lesson" : "lessons"}
+              </span>
+            </div>
+            <div className="w-full h-1.5 bg-[var(--neutral-200)] rounded-full overflow-hidden">
+              <div
+                className="h-full bg-[var(--accent-600)] rounded-full transition-all duration-200"
+                style={{ width: `${moduleCompletionPct}%` }}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-3 space-y-4">
+        <div>
+          <p className="px-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--neutral-400)] mb-1.5">
+            Lessons
+          </p>
+          <ul className="space-y-1 list-none p-0 m-0">
+            <li>
+              <button
+                type="button"
+                onClick={() => navigateToTarget({ kind: "syllabus" })}
+                className={`w-full text-left px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-sm transition-colors cursor-pointer ${
+                  target.kind === "syllabus"
+                    ? "bg-[var(--accent-100)] text-[var(--accent-600)] font-semibold"
+                    : "text-[var(--neutral-700)] hover:bg-[var(--neutral-100)]"
+                }`}
+              >
+                <LayoutList className="w-4 h-4 shrink-0" />
+                <span>Module overview</span>
+              </button>
+            </li>
+            {mod.lessons.map((lesson, idx) => {
+              const active = target.kind === "lesson" && target.index === idx;
+              const done = progress.completedLessons.includes(`${track.slug}/${mod.slug}/${lesson.slug}`);
+              return (
+                <li key={lesson.slug}>
+                  <button
+                    type="button"
+                    onClick={() => navigateToTarget({ kind: "lesson", index: idx })}
+                    className={`w-full text-left px-2.5 py-2 rounded-[var(--radius-sm)] flex items-start gap-2.5 text-sm transition-colors cursor-pointer ${
+                      active
+                        ? "bg-[var(--accent-100)] text-[var(--accent-600)] font-semibold"
+                        : "text-[var(--neutral-700)] hover:bg-[var(--neutral-100)]"
+                    }`}
+                  >
+                    <span className="shrink-0 mt-1">
+                      {done ? (
+                        <CheckCircle2 className="w-4 h-4 text-[var(--success-text)]" />
+                      ) : (
+                        <span
+                          className={`block w-2 h-2 rounded-full mt-1 ml-1 mr-1 ${
+                            active ? "bg-[var(--accent-600)]" : "bg-[var(--neutral-300)]"
+                          }`}
+                        />
+                      )}
+                    </span>
+                    <span className="flex-1 leading-snug">{lesson.title}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+
+        {(mod.arcade || mod.qaCount > 0) && (
+          <div className="pt-3 border-t border-[var(--neutral-200)] space-y-1">
+            <p className="px-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--neutral-400)] mb-1.5">
+              Practice
+            </p>
+            {mod.arcade && (
+              <button
+                type="button"
+                onClick={() => navigateToTarget({ kind: "arcade" })}
+                className={`w-full text-left px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-sm transition-colors cursor-pointer ${
+                  target.kind === "arcade"
+                    ? "bg-[var(--accent-100)] text-[var(--accent-600)] font-semibold"
+                    : "text-[var(--neutral-700)] hover:bg-[var(--neutral-100)]"
+                }`}
+              >
+                <Gamepad2 className="w-4 h-4 shrink-0" />
+                <span>Practice challenges</span>
+              </button>
+            )}
+            {mod.qaCount > 0 && (
+              <Link
+                href={`/practice?track=${encodeURIComponent(track.slug)}&module=${encodeURIComponent(mod.slug)}`}
+                className="w-full px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center justify-between text-sm text-[var(--neutral-700)] hover:bg-[var(--neutral-100)]"
+              >
+                <span className="inline-flex items-center gap-2.5">
+                  <HelpCircle className="w-4 h-4 shrink-0" />
+                  <span>Interview questions</span>
+                </span>
+                <span className="font-mono text-xs text-[var(--neutral-500)]">{mod.qaCount}</span>
+              </Link>
+            )}
+            <Link
+              href={playgroundHref}
+              className="w-full px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-sm text-[var(--neutral-700)] hover:bg-[var(--neutral-100)]"
+            >
+              <Terminal className="w-4 h-4 shrink-0" />
+              <span>Open Playground</span>
+            </Link>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="relative flex flex-col min-h-[calc(100vh-60px)] bg-[var(--neutral-50)]">
+      {/* Subtle 2px top reading progress bar (Avenpath LessonView pattern) */}
+      <div className="sticky top-[60px] z-30 h-[2px] w-full bg-[var(--neutral-200)]">
+        <div
+          className="h-full bg-[var(--accent-600)] transition-[width] duration-150"
+          style={{ width: `${target.kind === "lesson" ? readingProgress : 0}%` }}
+        />
+      </div>
+
+      {/* Single clean lesson reader bar */}
+      <div className="sticky top-[62px] z-20 border-b border-[var(--neutral-200)] bg-white px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2 min-w-0">
+          {/* Mobile lesson drawer button */}
+          <button
+            type="button"
+            onClick={() => setMobileDrawerOpen(true)}
+            aria-label="Open module lessons"
+            className="lg:hidden min-h-[36px] px-2.5 inline-flex items-center gap-1.5 text-xs font-semibold rounded-[var(--radius-sm)] border border-[var(--neutral-300)] bg-white text-[var(--neutral-800)] hover:bg-[var(--neutral-100)] shrink-0 cursor-pointer"
+          >
+            <Menu className="w-4 h-4" />
+            <span>Lessons</span>
+            {mod.lessons.length > 0 && target.kind === "lesson" && (
+              <span className="font-mono text-[11px] text-[var(--neutral-500)]">
+                {target.index + 1}/{mod.lessons.length}
+              </span>
+            )}
+          </button>
+
+          {/* Desktop drawer toggle */}
+          <button
+            type="button"
+            onClick={() => setDesktopDrawerOpen((v) => !v)}
+            aria-label={desktopDrawerOpen ? "Hide lesson list" : "Show lesson list"}
+            title={desktopDrawerOpen ? "Hide lesson list" : "Show lesson list"}
+            className="hidden lg:inline-flex min-h-[36px] px-2.5 items-center gap-1.5 text-xs font-semibold rounded-[var(--radius-sm)] border border-[var(--neutral-300)] bg-white text-[var(--neutral-800)] hover:bg-[var(--neutral-100)] shrink-0 cursor-pointer"
+          >
+            <Menu className="w-4 h-4" />
+            <span>Lessons</span>
+          </button>
+
+          {/* Calm single-line breadcrumb */}
+          <nav aria-label="Lesson breadcrumb" className="hidden sm:flex items-center gap-1.5 text-xs font-medium text-[var(--neutral-500)] min-w-0">
+            <Link href={`/curriculum/${track.slug}`} className="hover:text-[var(--neutral-900)] truncate max-w-[140px]">
+              {track.title}
+            </Link>
+            <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+            <button
+              type="button"
+              onClick={() => navigateToTarget({ kind: "syllabus" })}
+              className="hover:text-[var(--neutral-900)] truncate max-w-[160px] cursor-pointer text-left"
+            >
+              {mod.title}
+            </button>
+            <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+            <span className="text-[var(--neutral-900)] font-semibold truncate">{activeTitle}</span>
+          </nav>
+        </div>
+
+        {/* Focused reading actions */}
+        <div className="flex items-center gap-2 shrink-0">
+          {lessonKey && (
+            <>
+              <button
+                type="button"
+                onClick={() => toggleLessonBookmarked(lessonKey)}
+                aria-label={isBookmarked ? "Remove bookmark" : "Bookmark lesson"}
+                className={`min-h-[36px] px-2.5 sm:px-3 inline-flex items-center gap-1.5 text-xs font-semibold rounded-[var(--radius-sm)] border cursor-pointer transition-colors ${
+                  isBookmarked
+                    ? "bg-[var(--accent-100)] text-[var(--accent-600)] border-[var(--accent-600)]"
+                    : "bg-white text-[var(--neutral-700)] border-[var(--neutral-300)] hover:bg-[var(--neutral-100)]"
+                }`}
+              >
+                <Bookmark className={`w-3.5 h-3.5 ${isBookmarked ? "fill-current" : ""}`} />
+                <span className="hidden sm:inline">{isBookmarked ? "Saved" : "Bookmark"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => toggleLessonCompleted(lessonKey)}
+                className={`min-h-[36px] px-3 inline-flex items-center gap-1.5 text-xs font-semibold rounded-[var(--radius-sm)] border cursor-pointer transition-colors ${
+                  isCompleted
+                    ? "bg-[var(--success-bg)] text-[var(--success-text)] border-[var(--success-border)]"
+                    : "bg-[var(--accent-600)] text-white border-[var(--accent-600)] hover:bg-[var(--accent-700)]"
+                }`}
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>{isCompleted ? "Completed" : "Mark complete"}</span>
+              </button>
+            </>
+          )}
+          {activeUrl && (
+            <a
+              href={activeUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Open standalone page"
+              aria-label="Open standalone page"
+              className="hidden md:inline-flex min-h-[36px] px-2.5 items-center gap-1 text-xs font-medium text-[var(--neutral-600)] border border-[var(--neutral-300)] rounded-[var(--radius-sm)] hover:bg-[var(--neutral-100)]"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
+        </div>
+      </div>
+
+      {/* Main Content Area: Toggleable Lesson Drawer + Centered Reading Canvas */}
+      <div className="flex flex-1 w-full">
+        {desktopDrawerOpen && (
+          <aside className="hidden lg:block w-72 shrink-0 border-r border-[var(--neutral-200)] bg-white sticky top-[112px] h-[calc(100vh-112px)] overflow-y-auto">
+            {renderLessonDrawerContent()}
+          </aside>
+        )}
+
+        {/* Mobile Slide-Over Lesson Sheet */}
+        {mobileDrawerOpen && (
+          <div
+            className="fixed inset-0 z-50 lg:hidden flex bg-black/35"
+            onClick={() => setMobileDrawerOpen(false)}
+          >
+            <aside
+              className="w-80 max-w-[85vw] h-full bg-white border-r border-[var(--neutral-200)] flex flex-col"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-4 py-3 border-b border-[var(--neutral-200)] flex items-center justify-between">
+                <span className="text-sm font-semibold text-[var(--neutral-900)]">Module contents</span>
+                <button
+                  type="button"
+                  onClick={() => setMobileDrawerOpen(false)}
+                  aria-label="Close module contents"
+                  className="p-1.5 rounded-[var(--radius-sm)] text-[var(--neutral-600)] hover:bg-[var(--neutral-100)] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto">{renderLessonDrawerContent()}</div>
+            </aside>
+          </div>
+        )}
+
+        {/* Reading Canvas */}
+        <div className="flex-1 min-w-0 bg-white">
+          {target.kind === "syllabus" ? (
+            /* Avenpath TopicView-style Vertical Lesson Path */
+            <div className="mx-auto max-w-[780px] px-4 sm:px-8 py-10 sm:py-12 space-y-8">
+              <header className="space-y-3 border-b border-[var(--neutral-200)] pb-6">
+                <p className="text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
+                  {track.number} · {track.title}
+                </p>
+                <h1 className="text-3xl sm:text-4xl font-medium">
+                  {mod.number} — {mod.title}
+                </h1>
+                <div className="flex flex-wrap items-center gap-3 text-sm text-[var(--neutral-600)] tabular-nums">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Clock className="w-4 h-4" />
+                    {mod.lessons.length} lessons
+                  </span>
+                  {mod.qaCount > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{mod.qaCount} practice questions</span>
+                    </>
+                  )}
+                  <span aria-hidden="true">·</span>
+                  <span>{moduleCompletionPct}% complete</span>
+                </div>
+              </header>
+
+              <section className="space-y-4">
+                <h2 className="text-xl font-medium">Lesson sequence</h2>
+                <div className="divide-y divide-[var(--neutral-200)] border border-[var(--neutral-200)] rounded-[var(--radius-md)] bg-white overflow-hidden">
+                  {mod.lessons.map((lesson, idx) => {
+                    const done = progress.completedLessons.includes(`${track.slug}/${mod.slug}/${lesson.slug}`);
+                    return (
+                      <button
+                        key={lesson.slug}
+                        type="button"
+                        onClick={() => navigateToTarget({ kind: "lesson", index: idx })}
+                        className="w-full text-left px-5 py-4 flex items-center justify-between gap-4 hover:bg-[var(--neutral-50)] transition-colors cursor-pointer"
+                      >
+                        <div className="flex items-start gap-3.5 min-w-0">
+                          <span className="font-mono text-xs font-semibold text-[var(--neutral-400)] pt-1 tabular-nums">
+                            {String(idx + 1).padStart(2, "0")}
+                          </span>
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
+                              Lesson {idx + 1}
+                            </p>
+                            <p className="text-base font-medium text-[var(--neutral-900)] mt-0.5">{lesson.title}</p>
+                          </div>
+                        </div>
+                        <span className="shrink-0">
+                          {done ? (
+                            <CheckCircle2 className="w-5 h-5 text-[var(--success-text)]" />
+                          ) : (
+                            <ArrowRight className="w-4 h-4 text-[var(--neutral-400)]" />
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {mod.arcade && (
+                  <button
+                    type="button"
+                    onClick={() => navigateToTarget({ kind: "arcade" })}
+                    className="text-left p-5 rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-[var(--neutral-50)] hover:border-[var(--accent-600)] transition-colors space-y-2 cursor-pointer"
+                  >
+                    <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
+                      <Gamepad2 className="w-4 h-4" />
+                      Interactive challenges
+                    </div>
+                    <p className="text-base font-medium text-[var(--neutral-900)]">Practice Arcade</p>
+                    <p className="text-sm text-[var(--neutral-600)]">
+                      Test your understanding with interactive quizzes and debugging exercises.
+                    </p>
+                  </button>
+                )}
+
+                {mod.qaCount > 0 && (
+                  <Link
+                    href={`/practice?track=${encodeURIComponent(track.slug)}&module=${encodeURIComponent(mod.slug)}`}
+                    className="p-5 rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-[var(--neutral-50)] hover:border-[var(--accent-600)] transition-colors space-y-2"
+                  >
+                    <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
+                      <HelpCircle className="w-4 h-4" />
+                      Flashcards
+                    </div>
+                    <p className="text-base font-medium text-[var(--neutral-900)]">{mod.qaCount} Interview Questions</p>
+                    <p className="text-sm text-[var(--neutral-600)]">
+                      Study core and advanced questions for this topic with reveal-answer cards.
+                    </p>
+                  </Link>
+                )}
+              </section>
+            </div>
+          ) : activeUrl ? (
+            <div className="w-full">
+              <iframe
+                ref={iframeRef}
+                key={activeUrl}
+                src={activeUrl}
+                title={activeTitle}
+                onLoad={handleFrameLoad}
+                style={{ height: `${iframeHeight}px` }}
+                className="w-full min-h-[620px] border-0 bg-white block"
+              />
+            </div>
+          ) : (
+            <div className="mx-auto max-w-[780px] p-8 text-sm text-[var(--neutral-600)]">
+              No lesson file found for this selection.
+            </div>
+          )}
+
+          {/* Single clean Avenpath bottom navigation bar */}
+          {target.kind === "lesson" && mod.lessons.length > 0 && (
+            <div className="border-t border-[var(--neutral-200)] bg-[var(--neutral-50)] px-4 sm:px-8 pt-5 pb-24 lg:pb-5">
+              <div className="mx-auto max-w-[780px] flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+                {target.index > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => navigateToTarget({ kind: "lesson", index: target.index - 1 })}
+                    className="min-h-[44px] px-4 inline-flex items-center justify-center gap-2 text-sm font-medium rounded-[var(--radius-sm)] border border-[var(--neutral-300)] bg-white text-[var(--neutral-800)] hover:bg-[var(--neutral-100)] cursor-pointer"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    <span>Previous lesson</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => navigateToTarget({ kind: "syllabus" })}
+                    className="min-h-[44px] px-4 inline-flex items-center justify-center gap-2 text-sm font-medium rounded-[var(--radius-sm)] border border-[var(--neutral-300)] bg-white text-[var(--neutral-800)] hover:bg-[var(--neutral-100)] cursor-pointer"
+                  >
+                    <LayoutList className="w-4 h-4" />
+                    <span>Module overview</span>
+                  </button>
+                )}
+
+                <span className="text-center text-xs font-medium text-[var(--neutral-500)] tabular-nums">
+                  Lesson {target.index + 1} of {mod.lessons.length}
+                </span>
+
+                {target.index < mod.lessons.length - 1 ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (lessonKey && !isCompleted) {
+                        toggleLessonCompleted(lessonKey);
+                      }
+                      navigateToTarget({ kind: "lesson", index: target.index + 1 });
+                    }}
+                    className="min-h-[44px] px-5 inline-flex items-center justify-center gap-2 text-sm font-semibold rounded-[var(--radius-sm)] bg-[var(--accent-600)] hover:bg-[var(--accent-700)] text-white cursor-pointer"
+                  >
+                    <span>Complete &amp; continue</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (lessonKey && !isCompleted) {
+                        toggleLessonCompleted(lessonKey);
+                      }
+                      if (mod.arcade) {
+                        navigateToTarget({ kind: "arcade" });
+                      } else {
+                        navigateToTarget({ kind: "syllabus" });
+                      }
+                    }}
+                    className="min-h-[44px] px-5 inline-flex items-center justify-center gap-2 text-sm font-semibold rounded-[var(--radius-sm)] bg-[var(--accent-600)] hover:bg-[var(--accent-700)] text-white cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>{mod.arcade ? "Finish & try challenges" : "Complete module"}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

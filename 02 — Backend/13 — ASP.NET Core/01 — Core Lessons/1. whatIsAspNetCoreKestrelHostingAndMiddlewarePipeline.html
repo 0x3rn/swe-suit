@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 01 — Kestrel, Hosting &amp; The ASP.NET Core Middleware Pipeline</title>
+  <link rel="stylesheet" href="aspnet-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 13 — ASP.NET Core Hub</span>
+      <span class="topbar-badge">Lesson 01 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="2.%20dependencyInjectionLifetimesKeyedServicesAndOptions.html">Next: DI Lifetimes &amp; Options →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-aspnet-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 01 · Kestrel Internals &amp; Request Pipeline Mastery</span>
+      <h1>What Is ASP.NET Core? Kestrel, Hosting &amp; Exact Middleware Pipeline Order</h1>
+      <p>
+        ASP.NET Core is one of the fastest web frameworks on Earth (consistently near the top of TechEmpower
+        benchmarks) thanks to its zero-allocation <strong>Kestrel</strong> server and razor-thin, composable
+        <strong>Middleware Pipeline</strong>. Understanding exact middleware order prevents half of all production
+        security and routing bugs!
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Kestrel + Onion Middleware Pipeline</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Every incoming HTTP request enters Kestrel (which parses raw TCP/QUIC bytes into an <code>HttpContext</code> using <code>System.IO.Pipelines</code>) and travels inward through layers of <strong>Middleware</strong>: Exception Handler → Forwarded Headers → CORS → Rate Limiter → Authentication → Authorization → Output Cache → Your Endpoint — then travels right back outward so outer layers can add headers, log elapsed latency, or catch exceptions!
+      </div>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Kestrel Server</h4>
+          <p>Cross-platform, non-blocking HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) server built directly into ASP.NET Core — boosted further in .NET 11 for malformed-traffic resilience &amp; throughput.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>CreateBuilder(args)</code></h4>
+          <p>Standard full-featured builder (Kestrel, appsettings.json, env vars, logging, HTTPS, routing) for most JIT production apps.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>CreateSlimBuilder(args)</code></h4>
+          <p>Minimal trimmed builder designed for <strong>Native AOT</strong> Minimal APIs (omits startup extras like IIS/EventLog/HTTP3 unless opted in).</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. The Sacred Production Middleware Order (Order Matters!)</h2>
+      <p>
+        Middleware runs in the <strong>exact top-to-bottom order</strong> you register it in <code>Program.cs</code>. Swapping two lines can silently expose protected endpoints or break CORS!
+      </p>
+      <pre><code>var builder = WebApplication.CreateBuilder(args);
+// ... register DI services (AddProblemDetails, AddAuthentication, AddRateLimiter, etc.)
+var app = builder.Build();
+
+// 1. Outermost: catch ALL exceptions from every downstream middleware &amp; endpoint!
+app.UseExceptionHandler();
+
+// 2. If behind NGINX / Envoy / ALB, restore real Client IP &amp; HTTPS scheme FIRST:
+app.UseForwardedHeaders();
+if (!app.Environment.IsDevelopment()) app.UseHsts();
+
+// 3. Routing (implicit before Auth/Endpoints in modern Minimal Hosting)
+app.UseCors("FrontendPolicy");     // MUST run BEFORE Auth &amp; Response Caching!
+app.UseRateLimiter();              // Drop abusive floods early (or after Auth for per-user limits)
+app.UseAuthentication();           // WHO is calling? (populates HttpContext.User)
+app.UseAuthorization();            // ARE they allowed? (MUST come AFTER Authentication!)
+app.UseOutputCache();              // Serve cached responses after auth/CORS checks
+
+app.MapHealthChecks("/healthz");
+app.MapOrdersEndpoints();
+app.Run();</code></pre>
+      <div class="danger-box">
+        <strong>Two Classic Ordering Disasters:</strong>
+        (1) Putting <code>UseAuthorization()</code> <em>before</em> <code>UseAuthentication()</code> means <code>HttpContext.User</code> is always anonymous → every authorized endpoint returns 401/403!
+        (2) Putting <code>UseExceptionHandler()</code> <em>after</em> Auth/Endpoints means exceptions thrown earlier bypass your global RFC 9457 error handler!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Writing Clean Custom Middleware (<code>IMiddleware</code> vs Convention)</h2>
+      <pre><code>// Strongly-typed Scoped-safe IMiddleware (resolved per request via DI!):
+public sealed class CorrelationIdMiddleware : IMiddleware
+{
+    public async Task InvokeAsync(HttpContext ctx, RequestDelegate next)
+    {
+        var traceId = ctx.Request.Headers["X-Correlation-Id"].FirstOrDefault() ?? ctx.TraceIdentifier;
+        ctx.Response.OnStarting(() =&gt; {
+            ctx.Response.Headers["X-Correlation-Id"] = traceId;
+            return Task.CompletedTask;
+        });
+        await next(ctx); // Pass to next layer in the onion!
+    }
+}</code></pre>
+      <div class="warning-box">
+        <strong>Never Modify <code>ctx.Response.Headers</code> After <code>await next(ctx)</code> Has Started Streaming</strong> Once response bytes begin flushing to Kestrel, mutating headers throws <code>InvalidOperationException</code>. Always register a <code>ctx.Response.OnStarting(...)</code> callback instead!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: ASP.NET Core Middleware Order Bug Detector</h3>
+        <span class="lab-tag">Pipeline Validator</span>
+      </div>
+      <div class="controls">
+        <label>Select Pipeline Configuration to Audit
+          <select id="mwOrder">
+            <option value="correct" selected>ExceptionHandler -&gt; ForwardedHeaders -&gt; CORS -&gt; Authentication -&gt; Authorization -&gt; Endpoints</option>
+            <option value="auth_swapped">ExceptionHandler -&gt; Authorization -&gt; Authentication -&gt; Endpoints</option>
+            <option value="no_fwd">RateLimiter (by IP) -&gt; ForwardedHeaders -&gt; Endpoints (behind NGINX)</option>
+            <option value="late_ex">Authentication -&gt; Endpoints -&gt; ExceptionHandler</option>
+          </select>
+        </label>
+        <button class="btn" id="runMwLab" type="button">Audit Pipeline</button>
+      </div>
+      <div class="output-box" id="mwOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="../index.html">← Back to ASP.NET Core Hub</a>
+      <a href="2.%20dependencyInjectionLifetimesKeyedServicesAndOptions.html">Lesson 02: DI Lifetimes, Keyed Services &amp; Options →</a>
+    </footer>
+  </main>
+
+  <script>
+    const mwCases = {
+      correct: "PASS! Exact Microsoft-recommended order: ExceptionHandler wraps everything, ForwardedHeaders restores real IP/HTTPS, CORS handles preflight before Auth, Authentication runs before Authorization, then Endpoints execute.",
+      auth_swapped: "CRITICAL BUG: UseAuthorization() runs BEFORE UseAuthentication()! HttpContext.User is still empty/anonymous when policies run, causing valid JWT tokens to fail with 401/403!",
+      no_fwd: "PRODUCTION OUTAGE BUG: RateLimiter runs BEFORE ForwardedHeaders! Behind NGINX/ALB, EVERY user appears to have the exact same Load Balancer IP (10.0.0.5) -> one busy user triggers 429 for ALL customers!",
+      late_ex: "BUG: UseExceptionHandler() is placed AFTER Endpoints/Auth — unhandled exceptions will never reach your ProblemDetails handler!"
+    };
+    function renderMw() {
+      document.getElementById("mwOut").textContent = mwCases[document.getElementById("mwOrder").value];
+    }
+    document.getElementById("runMwLab").addEventListener("click", renderMw);
+    document.getElementById("mwOrder").addEventListener("change", renderMw);
+    renderMw();
+  </script>
+</body>
+</html>

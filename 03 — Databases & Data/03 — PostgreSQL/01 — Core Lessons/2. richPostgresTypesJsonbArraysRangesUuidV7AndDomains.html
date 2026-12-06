@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 02 — Rich Postgres Types: JSONB, Arrays, Ranges, UUIDv7 &amp; Domains</title>
+  <link rel="stylesheet" href="postgres-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 03 — PostgreSQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 02 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="1.%20postgresArchitectureProcessesSharedBuffersWalAndPg17Pg18.html">← Lesson 01</a>
+      <a href="../index.html">Hub</a>
+      <a href="3.%20postgresIndexingBTreePartialExpressionIncludeGinGistBrin.html">Next: Indexing →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-postgres-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 02 · Expressive Data Modeling &amp; Database-Enforced Invariants</span>
+      <h1>Rich PostgreSQL Types: <code>JSONB</code>, Arrays, Ranges, <code>UUIDv7</code> &amp; Domains</h1>
+      <p>
+        PostgreSQL is an object-relational powerhouse whose type system lets you prevent whole classes of
+        application bugs right inside the storage layer: binary-indexed <code>JSONB</code>, native typed arrays,
+        mathematical range types with GiST <strong>Exclusion Constraints</strong> that make double-booking physically
+        impossible, time-ordered <code>UUIDv7</code>, exact <code>NUMERIC</code> money, <code>TIMESTAMPTZ</code>,
+        <code>ENUM</code>, <code>DOMAIN</code>, and <code>CITEXT</code>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. PostgreSQL Type System: JSONB, Arrays, Ranges &amp; Domains</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Storing everything as <code>TEXT</code> or <code>FLOAT</code> is like throwing screws, receipts, and passports
+        into one cardboard box — your application code has to parse and validate every item on every read. Postgres's
+        rich type system gives every domain concept a custom-fitted drawer: <code>NUMERIC</code> never loses a penny,
+        <code>TIMESTAMPTZ</code> remembers absolute UTC moments, <code>tstzrange</code> knows when two bookings overlap,
+        and <code>JSONB</code> lets semi-structured attributes live alongside strict relational foreign keys.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. <code>JSONB</code> vs <code>JSON</code> &amp; Essential Operators</h2>
+      <p>
+        Always default to <strong><code>JSONB</code></strong> (Binary JSON) over <code>JSON</code> unless you have a
+        cryptographic or audit requirement to preserve exact raw whitespace and duplicate keys. <code>JSON</code> stores
+        raw text and re-parses it on every query; <code>JSONB</code> parses once on write into a decomposed binary tree
+        supporting fast key lookups and <strong>GIN indexing</strong>.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Operator / Function</th><th>Returns</th><th>Example</th><th>GIN Indexable?</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>-&gt;</code></td><td><code>jsonb</code></td><td><code>meta -&gt; 'shipping'</code></td><td>No (use expression B-Tree if needed)</td></tr>
+          <tr><td><code>-&gt;&gt;</code></td><td><code>text</code></td><td><code>meta -&gt;&gt; 'country' = 'US'</code></td><td>No (use expression B-Tree or rewrite with <code>@&gt;</code>)</td></tr>
+          <tr><td><code>#&gt;&gt;</code></td><td><code>text</code></td><td><code>meta #&gt;&gt; '{shipping,zip}'</code></td><td>No (expression B-Tree)</td></tr>
+          <tr><td><code>@&gt;</code> (contains)</td><td><code>boolean</code></td><td><code>meta @&gt; '{"tier":"pro"}'</code></td><td><strong>Yes!</strong> Both <code>jsonb_ops</code> &amp; <code>jsonb_path_ops</code></td></tr>
+          <tr><td><code>?</code>, <code>?|</code>, <code>?&amp;</code></td><td><code>boolean</code></td><td><code>meta ? 'coupon_code'</code></td><td><strong>Yes</strong> (<code>jsonb_ops</code> only)</td></tr>
+          <tr><td><code>jsonb_path_query()</code> / <code>@?</code></td><td><code>setof jsonb</code> / <code>bool</code></td><td><code>meta @? '$.items[*] ? (@.price &gt; 50)'</code></td><td><strong>Yes!</strong> <code>@?</code> &amp; <code>@@</code> use GIN</td></tr>
+        </tbody>
+      </table>
+      <pre><code>-- Prefer containment (@&gt;) over -&gt;&gt; when querying a GIN-indexed JSONB column!
+-- Uses GIN index directly:
+SELECT id, meta #&gt;&gt; '{customer,email}' AS email
+FROM events
+WHERE meta @&gt; '{"status": "paid", "currency": "USD"}';
+
+-- SQL/JSON JSONPath filtering (PG 12+, enhanced in PG 17 with JSON_TABLE)
+SELECT id, jsonb_path_query_array(payload, '$.items[*] ? (@.qty &gt;= 2).sku') AS bulk_skus
+FROM orders
+WHERE payload @? '$.items[*] ? (@.qty &gt;= 2)';</code></pre>
+      <div class="warn-box">
+        <strong>Do Not Turn Postgres into a Schemaless Dump:</strong>
+        Keep core relational columns (<code>id</code>, <code>tenant_id</code>, <code>status</code>, <code>created_at</code>,
+        foreign keys) as real typed columns. Use <code>JSONB</code> for truly dynamic metadata, webhook payloads,
+        feature flags, or per-category product specs — not for primary foreign-key relationships!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Native Typed Arrays (<code>TEXT[]</code>, <code>INT[]</code>)</h2>
+      <p>
+        PostgreSQL natively supports typed arrays with rich containment and overlap operators — great for compact tag
+        lists, permission scopes, or small ordered series without a join table (though use a join table when you need
+        foreign keys or per-tag metadata).
+      </p>
+      <pre><code>CREATE TABLE articles (
+  id   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  tags TEXT[] NOT NULL DEFAULT '{}'
+);
+
+-- Membership check: ANY()
+SELECT id FROM articles WHERE 'postgres' = ANY(tags);
+
+-- Containment (@&gt;: has ALL tags) and Overlap (&amp;&amp;: shares AT LEAST ONE tag) — GIN-indexable!
+SELECT id FROM articles WHERE tags @&gt; ARRAY['postgres', 'indexing'];
+SELECT id FROM articles WHERE tags &amp;&amp; ARRAY['mvcc', 'vacuum'];</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Range Types (<code>int4range</code>, <code>tstzrange</code>) &amp; Exclusion Constraints</h2>
+      <p>
+        Range types represent continuous intervals with explicit inclusivity bounds: <code>[</code> / <code>]</code>
+        means inclusive, <code>(</code> / <code>)</code> means exclusive. Canonical half-open ranges like
+        <code>[2026-05-01 10:00+00, 2026-05-01 11:00+00)</code> let back-to-back bookings touch cleanly without overlapping!
+      </p>
+      <pre><code>-- Enable btree_gist so GiST can combine equality (=) on room_id with overlap (&amp;&amp;) on tstzrange
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+CREATE TABLE room_bookings (
+  id         UUID PRIMARY KEY DEFAULT uuidv7(), -- PG 18 native (or gen_random_uuid() on PG 13-17)
+  room_id    INT NOT NULL,
+  booked_by  BIGINT NOT NULL,
+  stay       TSTZRANGE NOT NULL,
+  CHECK (NOT isempty(stay) AND lower_inc(stay) AND NOT upper_inc(stay)),
+  -- Physically prevents ANY concurrent transaction from double-booking the same room!
+  CONSTRAINT no_double_booking
+    EXCLUDE USING GIST (
+      room_id WITH =,
+      stay    WITH &amp;&amp;
+    )
+);
+
+-- Booking 1: 10:00 to 11:00 (succeeds)
+INSERT INTO room_bookings (room_id, booked_by, stay)
+VALUES (101, 7, tstzrange('2026-05-01 10:00Z', '2026-05-01 11:00Z', '[)'));
+
+-- Booking 2: 11:00 to 12:00 (succeeds! Adjacent half-open ranges do NOT overlap)
+INSERT INTO room_bookings (room_id, booked_by, stay)
+VALUES (101, 8, tstzrange('2026-05-01 11:00Z', '2026-05-01 12:00Z', '[)'));
+
+-- Booking 3: 10:30 to 11:30 (FAILS atomically with SQLSTATE 23P01 exclusion_violation!)
+INSERT INTO room_bookings (room_id, booked_by, stay)
+VALUES (101, 9, tstzrange('2026-05-01 10:30Z', '2026-05-01 11:30Z', '[)'));</code></pre>
+      <div class="success-box">
+        <strong>Why <code>EXCLUDE USING GIST</code> Beats Application-Level Checks:</strong>
+        Checking <code>SELECT count(*) ...</code> in application code before inserting suffers from race conditions
+        under Read Committed isolation. An Exclusion Constraint enforces non-overlap inside the GiST index atomically
+        across concurrent transactions with zero race window!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>5. Production Core Types: <code>UUIDv7</code>, <code>TIMESTAMPTZ</code>, <code>NUMERIC</code>, <code>ENUM</code>, <code>DOMAIN</code> &amp; <code>CITEXT</code></h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4><code>UUID</code> vs <code>UUIDv7</code> (Native PG 18)</h4>
+          <p>Random <code>UUIDv4</code> (<code>gen_random_uuid()</code>) scatters inserts across random B-Tree leaf pages, causing heavy write amplification and cache misses. <strong><code>uuidv7()</code></strong> (PG 18 built-in) prefixes a 48-bit Unix millisecond timestamp so inserts append sequentially to the rightmost B-Tree leaf just like <code>BIGINT</code> while staying globally unique!</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>TIMESTAMPTZ</code> (NEVER bare <code>TIMESTAMP</code>)</h4>
+          <p><code>TIMESTAMPTZ</code> stores an exact 8-byte UTC instant (microseconds since 2000-01-01) and converts to the session's <code>TimeZone</code> on display. Bare <code>TIMESTAMP</code> silently drops timezone context and breaks during DST transitions!</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>NUMERIC(p, s)</code> vs <code>FLOAT</code></h4>
+          <p>Never store money in <code>REAL</code> or <code>DOUBLE PRECISION</code> (binary floating-point rounding bugs). Use exact <code>NUMERIC(12, 2)</code> or integer minor units (<code>BIGINT</code> cents).</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>ENUM</code> vs Lookup Table + <code>CHECK</code></h4>
+          <p><code>CREATE TYPE status AS ENUM (...)</code> is compact (4 bytes) and ordered, but you cannot easily remove or rename values without DDL care. Prefer a <code>TEXT</code> + <code>CHECK</code> constraint or reference table if values change frequently.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>DOMAIN</code> (Reusable Validated Types)</h4>
+          <p>Wraps a base type with <code>NOT NULL</code> and <code>CHECK</code> rules once so every table reuses the same invariant: e.g., <code>CREATE DOMAIN pos_cents AS BIGINT CHECK (VALUE &gt;= 0);</code>.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>CITEXT</code> vs Nondeterministic Collation</h4>
+          <p><code>citext</code> extension provides case-insensitive text (internally calling <code>lower()</code>), though modern Postgres (PG 12+) also supports ICU nondeterministic case-insensitive collations or a unique expression index on <code>LOWER(email)</code>.</p>
+        </div>
+      </div>
+
+      <pre><code>CREATE EXTENSION IF NOT EXISTS citext;
+
+CREATE DOMAIN usd_cents AS BIGINT
+  CHECK (VALUE &gt;= 0);
+
+CREATE DOMAIN email_addr AS CITEXT
+  CHECK (VALUE ~* '^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$');
+
+CREATE TABLE customers (
+  id         UUID PRIMARY KEY DEFAULT uuidv7(),
+  email      email_addr NOT NULL UNIQUE,
+  balance    usd_cents  NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: JSONB &amp; Range Operator Explorer</h3>
+        <span class="lab-tag">Live Evaluator</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Test PostgreSQL <code>JSONB</code> operators against a sample order payload and test <code>int4range</code> /
+        <code>tstzrange</code> overlap, containment, and adjacency semantics.
+      </p>
+      <div class="controls">
+        <label>Explorer Mode
+          <select id="typeMode">
+            <option value="jsonb" selected>JSONB Operator Simulator</option>
+            <option value="range">Range Overlap &amp; Exclusion Simulator</option>
+          </select>
+        </label>
+        <label id="jsonOpWrap">JSONB Expression (on sample order)
+          <select id="jsonOp">
+            <option value="contains_true">payload @&gt; '{"tier":"pro","paid":true}'</option>
+            <option value="contains_false">payload @&gt; '{"tier":"enterprise"}'</option>
+            <option value="has_key">payload ? 'coupon'</option>
+            <option value="arrow_text">payload #&gt;&gt; '{shipping,country}'</option>
+            <option value="jsonpath">payload @? '$.items[*] ? (@.price &gt; 40)'</option>
+          </select>
+        </label>
+        <label id="rangeAWrap" style="display:none;">Booking A (Hour Start–End, [start, end))
+          <select id="rangeA">
+            <option value="10,12" selected>[10:00, 12:00)</option>
+            <option value="9,11">[09:00, 11:00)</option>
+            <option value="13,15">[13:00, 15:00)</option>
+          </select>
+        </label>
+        <label id="rangeBWrap" style="display:none;">Booking B (Hour Start–End, [start, end))
+          <select id="rangeB">
+            <option value="12,14" selected>[12:00, 14:00) — Adjacent</option>
+            <option value="11,13">[11:00, 13:00) — Partial Overlap</option>
+            <option value="10,11">[10:00, 11:00) — Nested Inside A</option>
+            <option value="15,17">[15:00, 17:00) — Disjoint</option>
+          </select>
+        </label>
+        <button class="btn" id="runTypeLab" type="button">Evaluate Expression</button>
+      </div>
+      <div class="output-box" id="typeLabOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="1.%20postgresArchitectureProcessesSharedBuffersWalAndPg17Pg18.html">← Lesson 01: Architecture &amp; PG 17/18</a>
+      <a href="3.%20postgresIndexingBTreePartialExpressionIncludeGinGistBrin.html">Lesson 03: Indexing (B-Tree, GIN, GiST, BRIN) →</a>
+    </footer>
+  </main>
+
+  <script>
+    var samplePayload = {
+      id: "ord_901",
+      tier: "pro",
+      paid: true,
+      coupon: null,
+      shipping: { country: "US", zip: "94107" },
+      items: [
+        { sku: "DB-BOOK", price: 49 },
+        { sku: "STICKER", price: 5 }
+      ]
+    };
+
+    function syncTypeControls() {
+      var mode = document.getElementById("typeMode").value;
+      document.getElementById("jsonOpWrap").style.display = mode === "jsonb" ? "flex" : "none";
+      document.getElementById("rangeAWrap").style.display = mode === "range" ? "flex" : "none";
+      document.getElementById("rangeBWrap").style.display = mode === "range" ? "flex" : "none";
+      runTypeExplorer();
+    }
+
+    function runTypeExplorer() {
+      var mode = document.getElementById("typeMode").value;
+      if (mode === "jsonb") {
+        var op = document.getElementById("jsonOp").value;
+        var sql = "";
+        var res = "";
+        var indexNote = "";
+        if (op === "contains_true") {
+          sql = "SELECT payload @> '{\"tier\":\"pro\",\"paid\":true}'::jsonb;";
+          res = "true (boolean)";
+          indexNote = "GIN indexable with BOTH default jsonb_ops AND smaller/faster jsonb_path_ops!";
+        } else if (op === "contains_false") {
+          sql = "SELECT payload @> '{\"tier\":\"enterprise\"}'::jsonb;";
+          res = "false (boolean)";
+          indexNote = "GIN index immediately eliminates this row without reading the full heap tuple.";
+        } else if (op === "has_key") {
+          sql = "SELECT payload ? 'coupon';";
+          res = "true (boolean)  -- Key exists even though its JSON value is null!";
+          indexNote = "GIN indexable with jsonb_ops ONLY (NOT jsonb_path_ops). Watch out: in SQL drivers using ? placeholders, use jsonb_exists(payload, 'coupon') or escape \\?!";
+        } else if (op === "arrow_text") {
+          sql = "SELECT payload #>> '{shipping,country}';";
+          res = "\"US\" (text — unquoted SQL TEXT, ready for = 'US')";
+          indexNote = "Not GIN-indexable directly; index with CREATE INDEX ON orders ((payload #>> '{shipping,country}')); or rewrite using @>!";
+        } else {
+          sql = "SELECT payload @? '$.items[*] ? (@.price > 40)';";
+          res = "true (boolean)  -- Matches item DB-BOOK (price: 49 > 40)";
+          indexNote = "GIN indexable with jsonb_path_ops or jsonb_ops on PG 12+!";
+        }
+        document.getElementById("typeLabOut").textContent =
+          "Sample JSONB payload:\n" + JSON.stringify(samplePayload, null, 2) +
+          "\n\nQuery:\n  " + sql +
+          "\nResult:\n  " + res +
+          "\nIndexing & Production Note:\n  " + indexNote;
+      } else {
+        var a = document.getElementById("rangeA").value.split(",").map(Number);
+        var b = document.getElementById("rangeB").value.split(",").map(Number);
+        var overlaps = Math.max(a[0], b[0]) < Math.min(a[1], b[1]);
+        var contains = a[0] <= b[0] && a[1] >= b[1];
+        var adjacent = a[1] === b[0] || b[1] === a[0];
+        var constraintStatus = overlaps
+          ? "BLOCKED! SQLSTATE 23P01 (exclusion_violation) — GiST EXCLUDE (room_id WITH =, stay WITH &&) rejects Booking B!"
+          : "ALLOWED! Ranges do not overlap — INSERT succeeds cleanly.";
+        document.getElementById("typeLabOut").textContent =
+          "Booking A (half-open): [" + a[0] + ":00, " + a[1] + ":00)\n" +
+          "Booking B (half-open): [" + b[0] + ":00, " + b[1] + ":00)\n\n" +
+          "A && B  (overlaps):    " + overlaps + "\n" +
+          "A @> B  (A contains B):" + " " + contains + "\n" +
+          "A -|- B (adjacent):    " + adjacent + "\n\n" +
+          "Exclusion Constraint Outcome:\n  " + constraintStatus;
+      }
+    }
+
+    document.getElementById("typeMode").addEventListener("change", syncTypeControls);
+    document.getElementById("runTypeLab").addEventListener("click", runTypeExplorer);
+    ["jsonOp", "rangeA", "rangeB"].forEach(function (id) {
+      document.getElementById(id).addEventListener("change", runTypeExplorer);
+    });
+    syncTypeControls();
+  </script>
+</body>
+</html>

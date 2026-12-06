@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 02 — Dynamic Type Affinity, STRICT Tables, rowid &amp; Generated Columns</title>
+  <link rel="stylesheet" href="sqlite-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 04 — SQLite Production Hub</span>
+      <span class="topbar-badge">Lesson 02 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="1.%20sqliteArchitectureSingleFileEngineAndUseCases.html">← Lesson 01</a>
+      <a href="../index.html">Hub</a>
+      <a href="3.%20concurrencyWalModeBusyTimeoutAndSingleWriterDesign.html">Next: WAL Mode &amp; Concurrency →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 02 · Storage Classes, STRICT Mode &amp; B-Tree Keys</span>
+      <h1>Dynamic Type Affinity, <code>STRICT</code> Tables, <code>rowid</code> &amp; Generated Columns</h1>
+      <p>
+        SQLite's default typing system surprises every engineer coming from PostgreSQL or MySQL: in a classic SQLite table,
+        a column declared as <code>INTEGER</code> will cheerfully accept the text <code>'hello'</code>! Master the 5 storage classes,
+        modern <code>STRICT</code> tables (SQLite 3.37+), <code>INTEGER PRIMARY KEY</code> vs <code>AUTOINCREMENT</code>,
+        <code>WITHOUT ROWID</code> clustered tables, and <code>GENERATED ALWAYS AS</code> columns.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Values Have Types, Not Classic Columns</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        In PostgreSQL, a column is a steel mold: try putting a string into an <code>INT</code> mold and the database rejects it immediately.
+        In a classic (non-STRICT) SQLite table, a column's type is only a <strong>polite shipping label ("affinity")</strong>.
+        If you pass <code>'42'</code> into an <code>INTEGER</code> column, SQLite helpfully converts it to integer <code>42</code>.
+        If you pass <code>'not-a-number'</code>, SQLite shrugs and stores it as <code>TEXT</code> anyway!
+        Adding the <code>STRICT</code> keyword at the end of <code>CREATE TABLE</code> turns those polite labels into real steel molds.
+      </div>
+
+      <h3>The 5 Fundamental Storage Classes</h3>
+      <table>
+        <thead>
+          <tr><th>Storage Class</th><th>Description</th><th>Common Domain Mappings</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>NULL</code></td><td>Missing or unknown value</td><td>Nullable fields</td></tr>
+          <tr><td><code>INTEGER</code></td><td>Signed integer stored compactly in 0, 1, 2, 3, 4, 6, or 8 bytes</td><td>IDs, counters, booleans (<code>0</code>/<code>1</code>), Unix timestamps, money in cents</td></tr>
+          <tr><td><code>REAL</code></td><td>8-byte IEEE-754 floating-point number</td><td>Measurements, coordinates (avoid for currency!)</td></tr>
+          <tr><td><code>TEXT</code></td><td>UTF-8 (or UTF-16) text string</td><td>Names, emails, ISO-8601 UTC dates (<code>2026-05-01T12:00:00Z</code>), UUIDs, JSON</td></tr>
+          <tr><td><code>BLOB</code></td><td>Raw binary bytes stored exactly as provided</td><td>16-byte binary UUIDs, cryptographic hashes, <code>JSONB</code>, thumbnails</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Notice there is <strong>no dedicated BOOLEAN, DATE, or DECIMAL storage class</strong>. Store booleans as
+        <code>INTEGER CHECK (is_active IN (0, 1))</code>, timestamps as ISO-8601 UTC <code>TEXT</code> or Unix epoch <code>INTEGER</code>,
+        and money as integer minor units (e.g., <code>amount_cents INTEGER</code>).
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>2. Classic Flexible Affinity vs. <code>STRICT</code> Tables (SQLite 3.37+)</h2>
+      <p>
+        In a classic table, SQLite maps declared type names using substring rules (for example, <code>VARCHAR(255)</code> contains <code>CHAR</code> so it gets <code>TEXT</code> affinity; <code>DATETIME</code> gets <code>NUMERIC</code> affinity; <code>STRING</code> actually gets <code>NUMERIC</code> affinity — a notorious trap!).
+      </p>
+      <pre><code>-- Classic table (DANGEROUS for strict domain contracts):
+CREATE TABLE legacy_users (
+  id INTEGER PRIMARY KEY,
+  age INTEGER,
+  balance NUMERIC
+);
+INSERT INTO legacy_users (age, balance) VALUES ('twenty', 'oops');
+-- SUCCEEDS! typeof(age) = 'text', typeof(balance) = 'text'!
+
+-- Modern STRICT table (SQLite 3.37+ — ALWAYS prefer for new schemas):
+CREATE TABLE users (
+  id         INTEGER PRIMARY KEY,
+  email      TEXT NOT NULL UNIQUE,
+  age        INTEGER NOT NULL CHECK (age &gt;= 0),
+  score      REAL NOT NULL DEFAULT 0.0,
+  avatar     BLOB,
+  extra_data ANY                    -- Explicit escape hatch allowed inside STRICT tables!
+) STRICT;
+
+INSERT INTO users (email, age) VALUES ('ada@example.com', 'twenty');
+-- ERROR: cannot store TEXT value in INT column users.age
+
+INSERT INTO users (email, age) VALUES ('ada@example.com', '42');
+-- SUCCEEDS: lossless text-to-integer coercion stores integer 42!</code></pre>
+
+      <div class="warn-box">
+        <strong>STRICT Table Rules You Must Know:</strong>
+        Inside a <code>STRICT</code> table, every column MUST declare one of exactly six exact type keywords:
+        <code>INT</code>, <code>INTEGER</code>, <code>REAL</code>, <code>TEXT</code>, <code>BLOB</code>, or <code>ANY</code>.
+        Types like <code>VARCHAR(255)</code>, <code>BOOLEAN</code>, or <code>TIMESTAMP</code> will be rejected at <code>CREATE TABLE</code> time.
+        Use <code>ANY</code> only when a column intentionally holds heterogeneous values (such as a generic key-value settings table).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. <code>INTEGER PRIMARY KEY</code> (<code>rowid</code>), Why <code>AUTOINCREMENT</code> Hurts, and <code>WITHOUT ROWID</code></h2>
+      <p>
+        By default, every SQLite table is stored as a B-Tree ordered by a hidden 64-bit signed integer called <code>rowid</code>.
+        When you declare a column as <strong>exactly <code>INTEGER PRIMARY KEY</code></strong> (not <code>INT PRIMARY KEY</code>!),
+        that column becomes a direct alias to the <code>rowid</code> itself — giving you the fastest possible clustered B-Tree lookup with zero extra index storage!
+      </p>
+
+      <div class="danger-box">
+        <strong>Why You Should Almost NEVER Write <code>AUTOINCREMENT</code> in SQLite:</strong>
+        Plain <code>INTEGER PRIMARY KEY</code> already auto-generates unique ascending IDs when you omit it or pass <code>NULL</code>!
+        Adding the <code>AUTOINCREMENT</code> keyword forces SQLite to maintain an extra hidden table (<code>sqlite_sequence</code>), adding extra CPU, RAM, and disk write overhead on every insert solely to prevent reusing previously deleted maximum IDs. Only use <code>AUTOINCREMENT</code> when a strict compliance rule forbids ever reusing a deleted row's ID.
+      </div>
+
+      <h3><code>WITHOUT ROWID</code> Clustered Tables</h3>
+      <p>
+        If your table already has a natural primary key (such as a composite join table <code>(org_id, user_id)</code> or a key-value table keyed by <code>TEXT</code>),
+        normal rowid tables build <strong>two</strong> B-Trees: one for the hidden <code>rowid</code> and a second B-Tree index for your <code>PRIMARY KEY</code>!
+        Adding <code>WITHOUT ROWID</code> stores rows directly inside a single clustered B-Tree ordered by your primary key — cutting disk space and lookup I/O roughly in half!
+      </p>
+      <pre><code>-- Ideal WITHOUT ROWID use case: compact composite join table or lookup dictionary
+CREATE TABLE workspace_members (
+  workspace_id TEXT NOT NULL,
+  user_id      TEXT NOT NULL,
+  role         TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member')),
+  joined_at    INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, user_id)
+) WITHOUT ROWID, STRICT;
+-- Note: You can combine BOTH "WITHOUT ROWID" and "STRICT"!</code></pre>
+      <p>
+        <strong>Rule of thumb:</strong> Use <code>WITHOUT ROWID</code> when the primary key is non-integer or composite AND average row size is small (&lt; ~200 bytes). Avoid it for tables with huge <code>TEXT</code>/<code>BLOB</code> columns because secondary indexes must store the full primary key bytes instead of a compact 8-byte <code>rowid</code>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Generated Columns: <code>VIRTUAL</code> vs. <code>STORED</code> (SQLite 3.31+)</h2>
+      <p>
+        Generated columns compute derived values automatically from other columns in the same row using deterministic expressions.
+      </p>
+      <pre><code>CREATE TABLE orders (
+  id            INTEGER PRIMARY KEY,
+  unit_cents    INTEGER NOT NULL,
+  quantity      INTEGER NOT NULL,
+  payload_json  TEXT NOT NULL,
+  -- VIRTUAL (default): computed on read, takes 0 bytes on disk, CAN be indexed!
+  total_cents   INTEGER GENERATED ALWAYS AS (unit_cents * quantity) VIRTUAL,
+  -- STORED: computed on write, persisted on disk (faster reads for heavy expressions)
+  customer_tier TEXT GENERATED ALWAYS AS (json_extract(payload_json, '$.tier')) STORED
+) STRICT;
+
+CREATE INDEX idx_orders_tier ON orders(customer_tier);</code></pre>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>VIRTUAL (Default)</h4>
+          <p>Takes 0 extra bytes in the table B-Tree. Recomputed on <code>SELECT</code>. Can still be indexed cleanly to make queries instant!</p>
+        </div>
+        <div class="mini-card">
+          <h4>STORED</h4>
+          <p>Computed on <code>INSERT</code>/<code>UPDATE</code> and stored directly in the row. Best when extraction is CPU-heavy (like parsing large JSON) and read far more often than written.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Type Affinity vs. STRICT Table Simulator</h3>
+        <span class="lab-tag">Type Engine Lab</span>
+      </div>
+      <p>Test how SQLite handles any incoming value across Classic Flexible Affinity vs. <code>STRICT</code> tables — including tricky cases like <code>STRING</code> affinity and lossless string-to-number coercion.</p>
+      <div class="controls">
+        <label>Table Mode
+          <select id="taMode">
+            <option value="classic">Classic Table (Flexible Affinity)</option>
+            <option value="strict" selected>STRICT Table (SQLite 3.37+)</option>
+          </select>
+        </label>
+        <label>Declared Column Type
+          <select id="taColType">
+            <option value="INTEGER" selected>INTEGER</option>
+            <option value="INT">INT</option>
+            <option value="REAL">REAL</option>
+            <option value="TEXT">TEXT</option>
+            <option value="BLOB">BLOB</option>
+            <option value="ANY">ANY</option>
+            <option value="VARCHAR(255)">VARCHAR(255)</option>
+            <option value="STRING">STRING (Classic Trap!)</option>
+          </select>
+        </label>
+        <label>Inserted Value
+          <select id="taVal">
+            <option value="int_42">42 (Integer literal)</option>
+            <option value="str_42">'42' (Numeric text string)</option>
+            <option value="str_abc" selected>'hello' (Non-numeric text)</option>
+            <option value="real_314">3.14 (Real float)</option>
+            <option value="str_314">'3.14' (Float text string)</option>
+            <option value="blob_bin">X'DEADBEEF' (BLOB bytes)</option>
+            <option value="null_val">NULL</option>
+          </select>
+        </label>
+        <button class="btn" id="runTaBtn" type="button">Simulate INSERT</button>
+      </div>
+      <div class="output-box" id="taOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="1.%20sqliteArchitectureSingleFileEngineAndUseCases.html">← Lesson 01: Architecture &amp; Use Cases</a>
+      <a href="3.%20concurrencyWalModeBusyTimeoutAndSingleWriterDesign.html">Lesson 03: WAL Mode &amp; Concurrency →</a>
+    </footer>
+  </main>
+
+  <script>
+    function simulateTypeAffinity() {
+      const mode = document.getElementById("taMode").value;
+      const col = document.getElementById("taColType").value;
+      const val = document.getElementById("taVal").value;
+
+      const strictAllowed = ["INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"];
+      let lines = [];
+
+      if (mode === "strict" && strictAllowed.indexOf(col) === -1) {
+        lines.push("CREATE TABLE RESULT : REJECTED AT SCHEMA TIME!");
+        lines.push("SQLite Error        : unknown datatype for col: \"" + col + "\"");
+        lines.push("Explanation         : STRICT tables only permit INT, INTEGER, REAL, TEXT, BLOB, or ANY.");
+        document.getElementById("taOut").textContent = lines.join("\n");
+        return;
+      }
+
+      if (val === "null_val") {
+        lines.push("INSERT RESULT       : SUCCEEDS (unless NOT NULL is declared)");
+        lines.push("Stored Class        : NULL (typeof(col) = 'null')");
+        lines.push("Explanation         : NULL is always stored as NULL in both Classic and STRICT tables.");
+        document.getElementById("taOut").textContent = lines.join("\n");
+        return;
+      }
+
+      if (mode === "strict") {
+        if (col === "ANY") {
+          const map = { int_42: "integer", str_42: "text", str_abc: "text", real_314: "real", str_314: "text", blob_bin: "blob" };
+          lines.push("INSERT RESULT       : SUCCEEDS");
+          lines.push("Stored Class        : " + map[val].toUpperCase() + " (preserved as-is)");
+          lines.push("Explanation         : ANY inside a STRICT table accepts any storage class without coercion.");
+        } else if (col === "INTEGER" || col === "INT") {
+          if (val === "int_42" || val === "str_42") {
+            lines.push("INSERT RESULT       : SUCCEEDS");
+            lines.push("Stored Class        : INTEGER (value = 42)");
+            lines.push("Explanation         : " + (val === "str_42" ? "STRICT mode permits lossless conversion of '42' -> INTEGER 42." : "Exact INTEGER match."));
+          } else {
+            lines.push("INSERT RESULT       : REJECTED (SQLITE_CONSTRAINT_DATATYPE)");
+            lines.push("SQLite Error        : cannot store value in " + col + " column");
+            lines.push("Explanation         : STRICT prevents silent type corruption when non-integer data is passed!");
+          }
+        } else if (col === "REAL") {
+          if (val === "real_314" || val === "str_314" || val === "int_42" || val === "str_42") {
+            lines.push("INSERT RESULT       : SUCCEEDS");
+            lines.push("Stored Class        : REAL (IEEE-754 8-byte float)");
+            lines.push("Explanation         : Numeric values and well-formed numeric strings coerce cleanly to REAL.");
+          } else {
+            lines.push("INSERT RESULT       : REJECTED (SQLITE_CONSTRAINT_DATATYPE)");
+            lines.push("SQLite Error        : cannot store non-numeric value in REAL column");
+          }
+        } else if (col === "TEXT") {
+          if (val === "blob_bin") {
+            lines.push("INSERT RESULT       : REJECTED (SQLITE_CONSTRAINT_DATATYPE)");
+            lines.push("Explanation         : STRICT TEXT columns reject BLOB values (numbers coerce to text strings).");
+          } else {
+            lines.push("INSERT RESULT       : SUCCEEDS");
+            lines.push("Stored Class        : TEXT (UTF-8 string)");
+            lines.push("Explanation         : Strings store directly; numbers coerce to their text representation in STRICT TEXT.");
+          }
+        } else if (col === "BLOB") {
+          if (val === "blob_bin") {
+            lines.push("INSERT RESULT       : SUCCEEDS");
+            lines.push("Stored Class        : BLOB (raw bytes)");
+          } else {
+            lines.push("INSERT RESULT       : REJECTED (SQLITE_CONSTRAINT_DATATYPE)");
+            lines.push("Explanation         : STRICT BLOB columns accept ONLY raw BLOB values.");
+          }
+        }
+      } else {
+        // Classic flexible affinity rules
+        let affinity = "NUMERIC";
+        if (col.indexOf("INT") !== -1) affinity = "INTEGER";
+        else if (col.indexOf("CHAR") !== -1 || col.indexOf("TEXT") !== -1) affinity = "TEXT";
+        else if (col.indexOf("BLOB") !== -1 || col === "ANY") affinity = "BLOB (NONE)";
+        else if (col.indexOf("REAL") !== -1) affinity = "REAL";
+
+        lines.push("Classic Affinity    : " + affinity + (col === "STRING" ? "  <-- TRAP! 'STRING' has NUMERIC affinity, NOT TEXT!" : ""));
+        lines.push("INSERT RESULT       : SUCCEEDS (Classic tables NEVER reject mismatched types!)");
+
+        let stored = "TEXT";
+        if (affinity === "INTEGER" || affinity === "NUMERIC") {
+          if (val === "int_42" || val === "str_42") stored = "INTEGER (42)";
+          else if (val === "real_314" || val === "str_314") stored = "REAL (3.14)";
+          else if (val === "blob_bin") stored = "BLOB (raw bytes)";
+          else stored = "TEXT ('hello') <-- SILENTLY STORED AS TEXT IN AN " + col + " COLUMN!";
+        } else if (affinity === "REAL") {
+          if (val === "int_42" || val === "str_42") stored = "REAL (42.0)";
+          else if (val === "real_314" || val === "str_314") stored = "REAL (3.14)";
+          else if (val === "blob_bin") stored = "BLOB (raw bytes)";
+          else stored = "TEXT ('hello') <-- SILENTLY STORED AS TEXT!";
+        } else if (affinity === "TEXT") {
+          if (val === "blob_bin") stored = "BLOB (raw bytes)";
+          else stored = "TEXT (numbers converted to text strings)";
+        } else {
+          const map = { int_42: "INTEGER", str_42: "TEXT", str_abc: "TEXT", real_314: "REAL", str_314: "TEXT", blob_bin: "BLOB" };
+          stored = map[val] + " (no conversion attempted)";
+        }
+        lines.push("Actual Stored Class : " + stored);
+        lines.push("Key Takeaway        : Always add STRICT to new tables unless you specifically need legacy dynamic typing.");
+      }
+
+      document.getElementById("taOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runTaBtn").addEventListener("click", simulateTypeAffinity);
+    ["taMode", "taColType", "taVal"].forEach(function (id) {
+      document.getElementById(id).addEventListener("change", simulateTypeAffinity);
+    });
+    simulateTypeAffinity();
+  </script>
+</body>
+</html>

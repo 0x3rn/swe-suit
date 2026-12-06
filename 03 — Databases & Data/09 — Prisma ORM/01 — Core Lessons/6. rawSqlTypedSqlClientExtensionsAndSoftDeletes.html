@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Raw SQL, TypedSQL, Client Extensions ($extends) &amp; Soft Deletes</title>
+  <link rel="stylesheet" href="prisma-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span>▲ 09 — Prisma ORM Hub</span>
+      <span class="topbar-badge">Lesson 06 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="5.%20prismaMigrateDevDeployStatusResolveShadowDbAndSeeding.html">← Prev</a>
+      <a href="7.%20performanceServerlessColdStartsRelationJoinsAndConnectionPools.html">Next: Performance &amp; Pooling →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-prisma-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · SQL Escape Hatches &amp; Composable Client Extensions</span>
+      <h1>Raw SQL, TypedSQL, <code>$extends</code> Client Extensions &amp; Soft Deletes</h1>
+      <p>
+        No ORM replaces full SQL for window functions, CTEs, or full-text search. Learn how to drop down to SQL safely
+        with tagged template <code>$queryRaw</code>, <code>Prisma.sql</code>/<code>Prisma.join</code>, and Prisma 6's
+        compile-time checked <strong>TypedSQL</strong> — plus how to build immutable, type-safe
+        <strong>Client Extensions (<code>$extends</code>)</strong> replacing deprecated <code>$use</code> middleware,
+        and how to avoid soft-delete data leaks!
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Safe Parameterized Raw SQL vs SQL Injection Hazards</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Tagged template <code>prisma.$queryRaw&#96;...&#96;</code> never glues user strings into SQL text. Instead, JavaScript
+        passes the static SQL template parts separately from the interpolated values, and Prisma binds each value as a
+        prepared statement parameter (<code>$1</code>, <code>$2</code>) so user input can NEVER alter SQL syntax!
+      </div>
+<pre><code>import { Prisma } from "./generated/prisma/client";
+
+// SAFE: Tagged template $queryRaw compiles to:
+//   SELECT id, email FROM customers WHERE status = $1 AND id IN ($2, $3)
+const ids = ["u_1", "u_2"];
+const rows = await prisma.$queryRaw&lt;Array&lt;{ id: string; email: string }&gt;&gt;&#96;
+  SELECT id, email
+  FROM customers
+  WHERE status = ${statusFilter}
+    AND id IN (${Prisma.join(ids)})
+&#96;;
+
+// SAFE DYNAMIC FRAGMENT: Build optional WHERE clauses using Prisma.sql + Prisma.empty
+const minFilter = minTotal != null
+  ? Prisma.sql&#96;AND total_amount &gt;= ${minTotal}&#96;
+  : Prisma.empty;
+
+const revenue = await prisma.$queryRaw&lt;Array&lt;{ day: Date; total: string }&gt;&gt;&#96;
+  SELECT date_trunc('day', created_at) AS day, SUM(total_amount) AS total
+  FROM orders
+  WHERE status = 'PAID' ${minFilter}
+  GROUP BY 1
+  ORDER BY 1 DESC
+&#96;;
+
+// SAFE WRITE: $executeRaw returns affected row count (number)
+const updatedCount = await prisma.$executeRaw&#96;
+  UPDATE sessions SET revoked_at = NOW() WHERE expires_at &lt; NOW()
+&#96;;</code></pre>
+      <div class="danger-box">
+        <strong>Why <code>$queryRawUnsafe</code> / <code>$executeRawUnsafe</code> Is a Critical SQLi Hazard:</strong>
+        Interpolating user input into <code>$queryRawUnsafe("SELECT * FROM users WHERE email = '" + email + "'")</code>
+        allows classic <code>' OR '1'='1</code> SQL injection! Even for dynamic <code>ORDER BY</code> column names
+        (which SQL cannot parameterize), NEVER use <code>Prisma.raw(userInput)</code> directly — map user input through a
+        strict static TypeScript allowlist (<code>const ALLOWED_SORTS = { created: Prisma.sql&#96;created_at&#96;, total: Prisma.sql&#96;total_amount&#96; }</code>)!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Prisma 6 TypedSQL: Real <code>.sql</code> Files with Full TypeScript Safety</h2>
+      <p>
+        With <code>$queryRaw</code>, you manually annotate the generic return type (which can drift if a column is renamed).
+        <strong>TypedSQL</strong> fixes this: write pure SQL files inside <code>prisma/sql/</code>, run
+        <code>npx prisma generate --sql</code>, and Prisma inspects your live dev database to generate strictly typed
+        TypeScript query functions!
+      </p>
+<pre><code>-- prisma/sql/monthlyCustomerRank.sql
+-- @param {DateTime} $1:sinceDate
+-- @param {Int} $2:topN
+SELECT
+  c.id,
+  c.email,
+  SUM(o.total_amount)::float8 AS lifetime_spend,
+  RANK() OVER (ORDER BY SUM(o.total_amount) DESC)::int AS spend_rank
+FROM customers c
+JOIN orders o ON o.customer_id = c.id
+WHERE o.status = 'PAID' AND o.created_at &gt;= $1
+GROUP BY c.id, c.email
+LIMIT $2;</code></pre>
+<pre><code>// TypeScript usage — BOTH input parameter types AND result column types are auto-generated!
+import { monthlyCustomerRank } from "./generated/prisma/sql";
+
+const leaderboard = await prisma.$queryRawTyped(
+  monthlyCustomerRank(new Date("2026-01-01T00:00:00Z"), 10)
+);
+// leaderboard[0].spend_rank is typed as number | null!</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Client Extensions (<code>$extends</code>) Replacing Deprecated <code>$use</code> Middleware</h2>
+      <p>
+        Legacy <code>prisma.$use(...)</code> middleware mutated the global client instance, broke TypeScript return types,
+        and was removed in Prisma 6. <strong><code>$extends</code></strong> creates a brand-new immutable, composable,
+        100% type-safe extended client across four pillars:
+      </p>
+      <table>
+        <thead>
+          <tr><th>Extension Pillar</th><th>Purpose</th><th>Production Example</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>result</code></td><td>Add computed virtual fields to returned records with explicit <code>needs</code>.</td><td><code>fullName</code> computed from <code>{ firstName: true, lastName: true }</code>.</td></tr>
+          <tr><td><code>model</code></td><td>Add custom domain methods onto models (<code>prisma.user.softDelete(id)</code>).</td><td><code>softDelete</code>, <code>findActiveByEmail</code>, <code>exists</code>.</td></tr>
+          <tr><td><code>query</code></td><td>Intercept any model/operation query with full arguments &amp; <code>query(args)</code> continuation.</td><td>Automatic soft-delete filtering, slow-query telemetry, RLS tenant scoping.</td></tr>
+          <tr><td><code>client</code></td><td>Add top-level methods onto the client (<code>prisma.$healthCheck()</code>).</td><td>Readiness probe, tenant transaction helper <code>prisma.$forTenant(id)</code>.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>Clean Soft-Delete &amp; Computed Field Extension</h3>
+<pre><code>export const db = prisma.$extends({
+  name: "softDeleteAndComputed",
+  result: {
+    customer: {
+      displayLabel: {
+        needs: { email: true, id: true },
+        compute(c) {
+          return c.email + " (" + c.id.slice(0, 8) + ")";
+        },
+      },
+    },
+  },
+  model: {
+    customer: {
+      async softDelete(id: string) {
+        return prisma.customer.update({
+          where: { id },
+          data: { deletedAt: new Date() },
+        });
+      },
+    },
+  },
+  query: {
+    customer: {
+      async findMany({ args, query }) {
+        args.where = { deletedAt: null, ...args.where };
+        return query(args);
+      },
+      async findFirst({ args, query }) {
+        args.where = { deletedAt: null, ...args.where };
+        return query(args);
+      },
+      async count({ args, query }) {
+        args.where = { deletedAt: null, ...args.where };
+        return query(args);
+      },
+    },
+  },
+});</code></pre>
+      <div class="warning-box">
+        <strong>Soft-Delete Extension Gotcha (Do NOT Miss Nested Relations &amp; <code>findUnique</code>):</strong>
+        A naive <code>query</code> extension that only intercepts top-level <code>findMany</code> still leaks soft-deleted rows via:
+        (1) <code>findUnique</code> (convert internally to <code>findFirst</code> with <code>deletedAt: null</code> or check afterward),
+        (2) nested <code>include: { customer: true }</code> on another model, and
+        (3) unique constraints on <code>email</code> (solve with a Postgres partial unique index <code>WHERE deleted_at IS NULL</code>!).
+        For high-compliance systems, consider an archive table or PostgreSQL RLS policy alongside soft deletes.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Raw SQL &amp; Extension Security Checker</h3>
+        <span class="lab-tag">Security Auditor</span>
+      </div>
+      <div class="controls">
+        <label>Inspect Code Pattern
+          <select id="sqlAuditCase">
+            <option value="unsafe_interp">$queryRawUnsafe("SELECT * FROM users WHERE email = '" + email + "'")</option>
+            <option value="raw_sort">$queryRaw&#96;SELECT * FROM orders ORDER BY ${Prisma.raw(req.query.sort)}&#96;</option>
+            <option value="safe_join">$queryRaw&#96;SELECT * FROM orders WHERE id IN (${Prisma.join(ids)})&#96;</option>
+            <option value="typed_sql">prisma.$queryRawTyped(monthlyCustomerRank(since, 10))</option>
+            <option value="soft_leak">query.customer.findMany adds deletedAt: null (without handling findUnique/nested)</option>
+          </select>
+        </label>
+        <button class="btn" id="runAuditBtn" type="button">Audit Pattern</button>
+      </div>
+      <div class="output-box" id="auditOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20prismaMigrateDevDeployStatusResolveShadowDbAndSeeding.html">← Lesson 05: Prisma Migrate &amp; Seeding</a>
+      <a href="7.%20performanceServerlessColdStartsRelationJoinsAndConnectionPools.html">Lesson 07: Performance, Joins &amp; Pooling →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runSqlAudit() {
+      const c = document.getElementById("sqlAuditCase").value;
+      const reports = {
+        unsafe_interp: [
+          "VERDICT: [CRITICAL VULNERABILITY — SQL INJECTION]",
+          "Issue:   String concatenation inside $queryRawUnsafe lets an attacker inject arbitrary SQL via 'email'.",
+          "Fix:     Replace with tagged template $queryRaw:",
+          "           await prisma.$queryRaw`SELECT * FROM users WHERE email = ${email}`;",
+          "         OR pass positional placeholders ($1) as separate arguments if $queryRawUnsafe is unavoidable."
+        ],
+        raw_sort: [
+          "VERDICT: [CRITICAL VULNERABILITY — SQL INJECTION VIA Prisma.raw]",
+          "Issue:   Prisma.raw() bypasses parameterization! Passing req.query.sort directly lets attackers inject arbitrary SQL after ORDER BY.",
+          "Fix:     Validate against a static allowlist of Prisma.sql fragments:",
+          "           const SORTS = { created: Prisma.sql`created_at DESC`, total: Prisma.sql`total_amount DESC` };",
+          "           const orderClause = SORTS[req.query.sort] ?? SORTS.created;",
+          "           await prisma.$queryRaw`SELECT * FROM orders ORDER BY ${orderClause}`;"
+        ],
+        safe_join: [
+          "VERDICT: [SAFE — PARAMETERIZED IN-LIST]",
+          "Why:     Prisma.join(ids) expands into bound placeholders ($1, $2, ...) cleanly.",
+          "Edge:    Guard against empty arrays! Prisma.join([]) throws an error in SQL (IN () is invalid SQL) — short-circuit and return [] if ids.length === 0."
+        ],
+        typed_sql: [
+          "VERDICT: [GOLD STANDARD — COMPILE-TIME CHECKED TYPEDSQL]",
+          "Why:     Parameters ($1, $2) are always strictly bound by Postgres, and TypeScript validates both argument types and every returned column name/type against your real schema."
+        ],
+        soft_leak: [
+          "VERDICT: [PARTIAL PROTECTION — LEAK VECTORS REMAIN]",
+          "Gaps:    1) prisma.customer.findUnique({ where: { id } }) still returns soft-deleted rows!",
+          "         2) prisma.order.findMany({ include: { customer: true } }) can still hydrate soft-deleted parents/children.",
+          "         3) Re-creating a customer with the same email fails unless you replace @unique with a Postgres partial unique index (WHERE deleted_at IS NULL)."
+        ]
+      };
+      document.getElementById("auditOut").textContent = reports[c].join("\n");
+    }
+
+    document.getElementById("runAuditBtn").addEventListener("click", runSqlAudit);
+    document.getElementById("sqlAuditCase").addEventListener("change", runSqlAudit);
+    runSqlAudit();
+  </script>
+</body>
+</html>

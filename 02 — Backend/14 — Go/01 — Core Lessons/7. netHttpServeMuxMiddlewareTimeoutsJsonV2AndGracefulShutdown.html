@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Production net/http, ServeMux, Go 1.27 encoding/json/v2 &amp; Graceful Shutdown</title>
+  <link rel="stylesheet" href="go-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 14 — Modern Go Hub</span>
+      <span class="topbar-badge">Lesson 07 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="6.%20syncMutexRWMutexAtomicOncePoolAndRaceDetector.html">← Lesson 06</a>
+      <a href="../index.html">Hub</a>
+      <a href="8.%20httpClientConnectionPoolingContextRetriesAndGrpc.html">Next: http.Client, SSRF &amp; gRPC →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Production HTTP APIs With Zero External Frameworks</span>
+      <h1><code>net/http</code>, <code>ServeMux</code>, Server Timeouts, Go 1.27 <code>encoding/json/v2</code> &amp; Graceful Shutdown</h1>
+      <p>
+        Go's standard library <code>net/http</code> is battle-tested at Google scale — you don't even need a heavy web
+        framework! Build hardened production APIs with Go 1.22+ <code>ServeMux</code> routing, mandatory Slowloris
+        timeouts, <strong>Go 1.27's stable <code>encoding/json/v2</code></strong>, and clean SIGTERM draining.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Modern <code>net/http.ServeMux</code> Routing + Mandatory <code>http.Server</code> Timeouts</h2>
+      <div class="danger-box">
+        <strong>NEVER Use <code>http.ListenAndServe(":8080", mux)</code> Directly in Production</strong>
+        The default server has <strong>ZERO timeouts</strong> — leaving your server wide open to Slowloris DoS attacks where 100 slow clients hold sockets open forever! Always construct an explicit <code>&amp;http.Server{...}</code> with <code>ReadHeaderTimeout</code>, <code>ReadTimeout</code>, <code>WriteTimeout</code>, and <code>IdleTimeout</code>!
+      </div>
+      <pre><code>mux := http.NewServeMux()
+// Go 1.22+ built-in method + path wildcard routing:
+mux.HandleFunc("GET /api/v1/orders/{id}", handleGetOrder)
+mux.HandleFunc("POST /api/v1/orders", handleCreateOrder)
+
+srv := &amp;http.Server{
+    Addr:              ":8080",
+    Handler:           withRecover(withLogging(mux)), // Composable middleware!
+    ReadHeaderTimeout: 5 * time.Second,  // Defeats Slowloris header attacks
+    ReadTimeout:       15 * time.Second,
+    WriteTimeout:      30 * time.Second,
+    IdleTimeout:       60 * time.Second,
+    MaxHeaderBytes:    1 &lt;&lt; 20,          // 1 MB header cap
+}</code></pre>
+      <p>
+        <strong>Always Cap Request Body Size:</strong> Wrap <code>r.Body = http.MaxBytesReader(w, r.Body, 1&lt;&lt;20)</code> before decoding JSON so a malicious 500 MB POST body cannot OOM your Go container!
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>2. Go 1.27 Breakthrough: Stable <code>encoding/json/v2</code> &amp; <code>jsontext</code></h2>
+      <p>
+        For the first time in Go's history, Go 1.27 stabilized a major v2 stdlib package: <strong><code>encoding/json/v2</code></strong> (backed by low-level <code>encoding/json/jsontext</code>):
+      </p>
+      <table>
+        <thead>
+          <tr><th>Behavior</th><th>Legacy <code>encoding/json</code> (v1)</th><th>Go 1.27 <code>encoding/json/v2</code></th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Invalid UTF-8</td><td>Silently replaces with <code>\uFFFD</code></td><td><strong>Rejects with error by default!</strong></td></tr>
+          <tr><td>Duplicate JSON keys</td><td>Last key silently wins (security risk!)</td><td><strong>Rejects duplicate keys by default!</strong></td></tr>
+          <tr><td>Performance</td><td>Baseline</td><td><strong>Multiple times faster unmarshaling</strong> + cleaner streaming via <code>jsontext</code></td></tr>
+          <tr><td><code>omitzero</code> tag</td><td>Added in Go 1.24</td><td>First-class clean zero-value omission (works on <code>time.Time</code> &amp; structs!)</td></tr>
+        </tbody>
+      </table>
+      <pre><code>import jsonv2 "encoding/json/v2"
+
+func handleCreateOrder(w http.ResponseWriter, r *http.Request) {
+    r.Body = http.MaxBytesReader(w, r.Body, 1&lt;&lt;20)
+    var req CreateOrderReq
+    if err := jsonv2.UnmarshalRead(r.Body, &amp;req); err != nil {
+        http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+        return
+    }
+    w.Header().Set("Content-Type", "application/json")
+    w.WriteHeader(http.StatusCreated)
+    _ = jsonv2.MarshalWrite(w, OrderResp{ID: r.PathValue("id"), Status: "created"})
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Zero-Downtime Graceful Shutdown (<code>signal.NotifyContext</code>)</h2>
+      <pre><code>ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+defer stop()
+
+go func() {
+    if err := srv.ListenAndServe(); err != nil &amp;&amp; !errors.Is(err, http.ErrServerClosed) {
+        slog.Error("server crashed", "error", err)
+        os.Exit(1)
+    }
+}()
+
+&lt;-ctx.Done() // Wait for Kubernetes SIGTERM
+shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+defer cancel()
+if err := srv.Shutdown(shutdownCtx); err != nil {
+    slog.Error("graceful shutdown timed out", "error", err)
+}</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Production Go <code>http.Server</code> &amp; <code>json/v2</code> Hardening Audit</h3>
+        <span class="lab-tag">HTTP Security Audit</span>
+      </div>
+      <div class="controls">
+        <label>Server Startup Pattern
+          <select id="hsMode">
+            <option value="default">http.ListenAndServe(":8080", mux)</option>
+            <option value="hardened" selected>Explicit http.Server (ReadHeader/Read/Write/Idle timeouts) + MaxBytesReader + Shutdown</option>
+          </select>
+        </label>
+        <label>JSON Payload Received
+          <select id="jsonPayload">
+            <option value="dup" selected>{"role":"user","role":"admin"} (Duplicate Key Attack!)</option>
+            <option value="bad_utf8">Invalid UTF-8 byte sequence 0xFF inside string</option>
+            <option value="valid">{"sku":"KB-42","qty":2}</option>
+          </select>
+        </label>
+        <button class="btn" id="runHsLab" type="button">Audit Server &amp; JSON</button>
+      </div>
+      <div class="output-box" id="hsOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20syncMutexRWMutexAtomicOncePoolAndRaceDetector.html">← Lesson 06: sync.Mutex, atomic &amp; -race</a>
+      <a href="8.%20httpClientConnectionPoolingContextRetriesAndGrpc.html">Lesson 08: http.Client Pooling, SSRF &amp; gRPC →</a>
+    </footer>
+  </main>
+
+  <script>
+    const jMap = {
+      dup: "Go 1.27 encoding/json/v2: REJECTED with error! (Prevents duplicate-key privilege escalation where proxy reads key #1 and backend reads key #2!)",
+      bad_utf8: "Go 1.27 encoding/json/v2: REJECTED with error! (Stops silent UTF-8 data corruption.)",
+      valid: "Go 1.27 encoding/json/v2: ACCEPTED & unmarshaled cleanly into typed Go struct!"
+    };
+    function renderHs() {
+      const srv = document.getElementById("hsMode").value === "hardened"
+        ? "PASS: Protected against Slowloris (ReadHeaderTimeout), memory bombs (MaxBytesReader), and dropped connections on deploy (srv.Shutdown)."
+        : "CRITICAL PRODUCTION RISK: http.ListenAndServe has NO timeouts and NO graceful shutdown — vulnerable to Slowloris DoS and 502 errors during deploys!";
+      document.getElementById("hsOut").textContent =
+        "=== 1. http.Server Audit ===\n  " + srv + "\n\n" +
+        "=== 2. Go 1.27 encoding/json/v2 Verdict ===\n  " + jMap[document.getElementById("jsonPayload").value];
+    }
+    document.getElementById("runHsLab").addEventListener("click", renderHs);
+    document.getElementById("hsMode").addEventListener("change", renderHs);
+    document.getElementById("jsonPayload").addEventListener("change", renderHs);
+    renderHs();
+  </script>
+</body>
+</html>

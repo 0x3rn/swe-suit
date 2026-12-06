@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — Vector Search &amp; Semantic Retrieval: Embeddings, HNSW, IVFFlat, Quantization &amp; pgvector</title>
+  <link rel="stylesheet" href="search-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 14 — Search &amp; Retrieval Hub</span>
+      <span class="topbar-badge">Lesson 06 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="5.%20instantSearchEnginesMeilisearchTypesenseAndAlgolia.html">← Lesson 05</a>
+      <a href="7.%20hybridSearchReciprocalRankFusionRerankingAndSearchEval.html">Next: Hybrid Search, RRF &amp; Eval →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-search-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · Semantic Retrieval &amp; ANN Indexing</span>
+      <h1>Vector Search &amp; Semantic Retrieval: Embeddings, HNSW, IVFFlat, Quantization &amp; <code>pgvector</code></h1>
+      <p>
+        Keyword indexes fail when a user searches <em>"how to cancel my monthly plan"</em> and your help doc says
+        <em>"terminating recurring subscriptions"</em> — zero overlapping words! Master <strong>dense embeddings</strong>,
+        distance metrics, <strong>HNSW vs. IVFFlat</strong>, <strong>Binary/Scalar/Product Quantization</strong>,
+        <code>pgvector</code> vs. Qdrant/Pinecone/Weaviate, and the <strong>pre-filter vs. post-filter trap</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Embeddings &amp; Distance Metrics</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        An <strong>embedding model</strong> (like OpenAI <code>text-embedding-3-small</code>, Voyage, Cohere Embed, or BGE-M3) maps
+        every piece of text into a point in a high-dimensional coordinate space (e.g., 1,536 floats). Texts with similar <em>meaning</em>
+        land in the same neighborhood on the map — even if they share zero literal words! Searching simply embeds the user's query into a
+        point on that same map and finds the <strong>K Nearest Neighbors (KNN)</strong>.
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>Distance Metric</th><th>Formula / Intuition</th><th><code>pgvector</code> Operator</th><th>When to Use</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Cosine Distance</strong><br><small>(<code>1 - cosine_sim</code>)</small></td>
+            <td>Measures only the <em>angle</em> between vectors (ignores length/magnitude). Range 0 (identical) to 2 (opposite).</td>
+            <td><code>&lt;=&gt;</code> (<code>vector_cosine_ops</code>)</td>
+            <td>Default choice for text embeddings when vectors are not guaranteed L2-normalized.</td>
+          </tr>
+          <tr>
+            <td><strong>Inner / Dot Product</strong></td>
+            <td><code>SUM(a_i * b_i)</code>. Identical ranking to Cosine if vectors are unit-normalized (<code>||v|| = 1</code>), with fewer CPU ops!</td>
+            <td><code>&lt;#&gt;</code> (negative IP, <code>vector_ip_ops</code>)</td>
+            <td>Fastest metric for normalized OpenAI / Cohere / BGE embeddings (saves square-root division!).</td>
+          </tr>
+          <tr>
+            <td><strong>L2 (Euclidean) Distance</strong></td>
+            <td>Straight-line geometric distance <code>sqrt(SUM((a_i - b_i)^2))</code>.</td>
+            <td><code>&lt;-&gt;</code> (<code>vector_l2_ops</code>)</td>
+            <td>Image/audio feature vectors or models explicitly trained with Euclidean loss.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Why Exact KNN Fails at Scale — HNSW vs. IVFFlat vs. Quantization</h2>
+      <p>
+        Exact KNN compares the query vector against <em>every single row</em> in O(N * d). On 10 million 1,536-dim float32 vectors,
+        each query must stream <strong>~61.4 GB</strong> through memory! Instead, vector databases use <strong>Approximate Nearest Neighbor (ANN)</strong>
+        indexes that trade 1–3% recall for a 100x–1,000x speedup:
+      </p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>HNSW (Hierarchical Navigable Small World)</h4>
+          <p>Think of a <strong>multi-layer skip list + highway network</strong>. Top layers make giant long-range hops across the vector space; lower layers refine locally.
+          <br><strong>Knobs:</strong> <code>m</code> (max edges/node, default 16 — higher = better recall &amp; more RAM), <code>ef_construction</code> (build search depth, default 64–200), <code>ef_search</code> (query-time beam width — raise at query time for higher recall!).
+          <br><strong>Trade-off:</strong> Highest recall (95–99%) &amp; blazing query speed, but heavy RAM (~1.5x–2x vector size) and slow index builds.</p>
+        </div>
+        <div class="mini-card">
+          <h4>IVFFlat (Inverted File Flat)</h4>
+          <p>Runs k-means clustering to partition the space into <code>lists</code> Voronoi cells (e.g., <code>sqrt(N)</code>). At query time, searches only the closest <code>probes</code> clusters.
+          <br><strong>Trade-off:</strong> 5x–10x faster build and far lower RAM than HNSW, <em>but</em> requires training data before building, suffers recall degradation if data distribution drifts, and trails HNSW in speed/recall curves.</p>
+        </div>
+      </div>
+
+      <h3>Cutting RAM Bills by 4x–32x with Vector Quantization</h3>
+      <table>
+        <thead>
+          <tr><th>Quantization Technique</th><th>Bits / Dim</th><th>RAM Compression</th><th>Recall Impact &amp; Best Practice</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>FP32 (Uncompressed)</strong></td>
+            <td>32 bits (4 bytes)</td>
+            <td>1x baseline (6.1 GB / 1M @ 1536d)</td>
+            <td>100% baseline accuracy. Expensive in RAM for HNSW at 10M+ vectors.</td>
+          </tr>
+          <tr>
+            <td><strong>Half-Precision (FP16 / <code>halfvec</code>)</strong></td>
+            <td>16 bits (2 bytes)</td>
+            <td><strong>2x smaller</strong></td>
+            <td>Virtually zero recall drop (&lt;0.2%). Easy first win in <code>pgvector</code> 0.7+!</td>
+          </tr>
+          <tr>
+            <td><strong>Scalar Quantization (INT8 / SQ8)</strong></td>
+            <td>8 bits (1 byte)</td>
+            <td><strong>4x smaller</strong></td>
+            <td>~98–99% of FP32 recall. Sweet spot for Qdrant/Elasticsearch/Weaviate in production.</td>
+          </tr>
+          <tr>
+            <td><strong>Binary Quantization (BQ / <code>bit</code>)</strong></td>
+            <td>1 bit (sign: &gt;0 -&gt; 1)</td>
+            <td><strong>32x smaller!</strong></td>
+            <td>CPU Hamming distance via SIMD <code>POPCNT</code>! Oversample top 100 binary candidates, then <strong>rescore</strong> with full FP32/FP16 vectors from disk to recover ~96–98% recall!</td>
+          </tr>
+          <tr>
+            <td><strong>Product Quantization (PQ)</strong></td>
+            <td>~1–2 bits effective</td>
+            <td><strong>16x–64x smaller</strong></td>
+            <td>Splits vector into subvectors mapped to centroid codebooks. Great for DiskANN / billion-scale corpora.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. <code>pgvector</code> vs. Dedicated Vector DBs &amp; The Pre-Filter vs. Post-Filter Trap</h2>
+      <pre><code>-- Production pgvector 0.8+ Schema: Halfvec HNSW + Iterative Filtered Scan
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE kb_chunks (
+  id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  tenant_id  UUID NOT NULL,
+  doc_id     BIGINT NOT NULL,
+  content    TEXT NOT NULL,
+  embedding  HALFVEC(1536) NOT NULL -- 50% RAM of float32 vector!
+);
+
+CREATE INDEX idx_kb_chunks_hnsw
+  ON kb_chunks USING hnsw (embedding halfvec_cosine_ops)
+  WITH (m = 16, ef_construction = 128);
+
+-- At query time: prevent post-filter starvation with pgvector 0.8 iterative_scan!
+BEGIN;
+SET LOCAL hnsw.ef_search = 100;
+SET LOCAL hnsw.iterative_scan = relaxed_order;
+
+SELECT id, doc_id, content, 1 - (embedding &lt;=&gt; $2::halfvec) AS cosine_sim
+FROM kb_chunks
+WHERE tenant_id = $1
+ORDER BY embedding &lt;=&gt; $2::halfvec
+LIMIT 10;
+COMMIT;</code></pre>
+
+      <div class="danger-box">
+        <strong>The Pre-Filtering vs. Post-Filtering Trap (Critical Multi-Tenant Bug):</strong>
+        Suppose Tenant A owns only 0.5% of chunks in a shared table.
+        <ul>
+          <li><strong>Naive Post-Filtering:</strong> HNSW fetches the global top-40 nearest vectors across ALL tenants, then filters <code>WHERE tenant_id = 'A'</code>. Result: <strong>0 results returned</strong> (recall collapse / starvation!) even though Tenant A has 5,000 relevant docs!</li>
+          <li><strong>Naive Pre-Filtering:</strong> Filtering before ANN either forces a slow brute-force scan or disconnects the HNSW navigation graph (dead-end hops).</li>
+          <li><strong>Modern Solutions:</strong> (1) <strong><code>pgvector</code> 0.8+ <code>hnsw.iterative_scan</code></strong> (keeps walking the HNSW graph until <code>LIMIT K</code> matching rows are collected!), (2) <strong>Filter-Aware Graph Indexes</strong> (Qdrant's payload-linked HNSW edges / ACORN), or (3) <strong>Postgres Partitioning by <code>tenant_id</code></strong> for large enterprise tenants.</li>
+        </ul>
+      </div>
+
+      <h3><code>pgvector</code> vs. Qdrant / Pinecone / Weaviate</h3>
+      <p>
+        Start with <strong><code>pgvector</code></strong> (+ <code>halfvec</code> / <code>pgvectorscale</code> DiskANN) whenever your vectors live alongside transactional relational data and scale under ~10M–50M vectors — you get ACID joins, zero sync drift, and PostgreSQL RLS! Move to a dedicated vector DB (<strong>Qdrant</strong> for Rust speed + payload-aware HNSW filtering, <strong>Pinecone</strong> for serverless zero-ops multi-tenant namespaces, <strong>Weaviate</strong> for built-in hybrid/reranker modules) when you hit 50M–1B+ vectors, ultra-high concurrent QPS, or complex multi-vector / ColBERT late-interaction retrieval.
+      </p>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Vector Similarity &amp; HNSW RAM / Recall Estimator</h3>
+        <span class="lab-tag">Embeddings + HNSW Lab</span>
+      </div>
+      <div class="controls">
+        <label>Vector A (comma-separated)
+          <input id="vecA" type="text" value="0.80, 0.55, 0.22, 0.10" />
+        </label>
+        <label>Vector B (comma-separated)
+          <input id="vecB" type="text" value="0.76, 0.60, 0.25, 0.05" />
+        </label>
+        <label>Corpus Vectors (Millions)
+          <input id="vecM" type="number" value="5" min="0.1" max="500" step="0.5" />
+        </label>
+        <label>Dimensions (d)
+          <select id="vecDim">
+            <option value="384">384 (MiniLM / Fast)</option>
+            <option value="768">768 (BGE-base / Matryoshka)</option>
+            <option value="1536" selected>1536 (OpenAI text-embedding-3-small)</option>
+            <option value="3072">3072 (text-embedding-3-large)</option>
+          </select>
+        </label>
+        <label>Quantization
+          <select id="vecQuant">
+            <option value="fp32">FP32 (4 bytes/dim)</option>
+            <option value="fp16" selected>FP16 / halfvec (2 bytes/dim)</option>
+            <option value="int8">Scalar INT8 (1 byte/dim)</option>
+            <option value="binary">Binary 1-bit (0.125 bytes/dim)</option>
+          </select>
+        </label>
+        <label>HNSW M (edges/node): <strong id="hnswMVal">16</strong>
+          <input id="hnswM" type="range" min="8" max="64" step="8" value="16" />
+        </label>
+        <label>HNSW ef_search: <strong id="hnswEfVal">64</strong>
+          <input id="hnswEf" type="range" min="16" max="256" step="16" value="64" />
+        </label>
+      </div>
+      <div class="output-box" id="vecOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="5.%20instantSearchEnginesMeilisearchTypesenseAndAlgolia.html">← Lesson 05: Instant Search Engines</a>
+      <a href="7.%20hybridSearchReciprocalRankFusionRerankingAndSearchEval.html">Lesson 07: Hybrid Search, RRF, Rerankers &amp; NDCG →</a>
+    </footer>
+  </main>
+
+  <script>
+    function parseVec(str) {
+      return str.split(",").map(s => parseFloat(s.trim())).filter(n => !Number.isNaN(n));
+    }
+
+    function updateVecLab() {
+      const a = parseVec(document.getElementById("vecA").value);
+      const b = parseVec(document.getElementById("vecB").value);
+      const millions = Math.max(0.1, parseFloat(document.getElementById("vecM").value) || 5);
+      const dim = parseInt(document.getElementById("vecDim").value, 10);
+      const quant = document.getElementById("vecQuant").value;
+      const m = parseInt(document.getElementById("hnswM").value, 10);
+      const ef = parseInt(document.getElementById("hnswEf").value, 10);
+
+      document.getElementById("hnswMVal").textContent = String(m);
+      document.getElementById("hnswEfVal").textContent = String(ef);
+
+      const len = Math.min(a.length, b.length);
+      let dot = 0, magA = 0, magB = 0, l2Sq = 0;
+      for (let i = 0; i < len; i++) {
+        dot += a[i] * b[i];
+        magA += a[i] * a[i];
+        magB += b[i] * b[i];
+        l2Sq += Math.pow(a[i] - b[i], 2);
+      }
+      const normA = Math.sqrt(magA) || 1;
+      const normB = Math.sqrt(magB) || 1;
+      const cosSim = dot / (normA * normB);
+      const cosDist = 1 - cosSim;
+      const l2 = Math.sqrt(l2Sq);
+
+      const bytesPerDim = quant === "fp32" ? 4 : (quant === "fp16" ? 2 : (quant === "int8" ? 1 : 0.125));
+      const numVecs = millions * 1e6;
+      const rawVecGB = (numVecs * dim * bytesPerDim) / (1024 ** 3);
+      // HNSW graph overhead roughly ~ (m * 2 * 4 bytes + metadata) per vector, ~1.25x safety overhead
+      const graphGB = (numVecs * (m * 8 + 32)) / (1024 ** 3);
+      const totalRamGB = (rawVecGB + graphGB) * 1.15;
+
+      const baseRecall = quant === "fp32" ? 0.99 : (quant === "fp16" ? 0.988 : (quant === "int8" ? 0.972 : 0.89));
+      const efFactor = Math.min(1, 0.86 + Math.log2(ef / 16) * 0.035);
+      const mFactor = Math.min(1, 0.95 + (m / 64) * 0.05);
+      const estRecall = Math.min(0.995, baseRecall * efFactor * mFactor) * 100;
+
+      const lines = [
+        "=== PAIRWISE VECTOR METRICS (" + len + " shared dims) ===",
+        "  Cosine Similarity:  " + cosSim.toFixed(5) + "  (pgvector <=> distance: " + cosDist.toFixed(5) + ")",
+        "  Dot Product:        " + dot.toFixed(5) + "  (pgvector <#> negative IP: " + (-dot).toFixed(5) + ")",
+        "  L2 Euclidean Dist:  " + l2.toFixed(5) + "  (pgvector <-> distance)",
+        "",
+        "=== HNSW CAPACITY & RECALL ESTIMATE (" + millions + "M vectors x " + dim + "d, " + quant.toUpperCase() + ") ===",
+        "  Vector Payload Size:   " + rawVecGB.toFixed(2) + " GB",
+        "  HNSW Graph Links (M=" + m + "): " + graphGB.toFixed(2) + " GB",
+        "  Est. Total RAM Needed: " + totalRamGB.toFixed(2) + " GB (includes ~15% allocator overhead)",
+        "  Est. Recall@10 (ef_search=" + ef + "): ~" + estRecall.toFixed(1) + "%" +
+          (quant === "binary" ? " (Oversample top-100 & rescore with FP16/FP32 to lift back to ~96%!)" : ""),
+        "",
+        "Architecture Tip:",
+        totalRamGB > 64
+          ? "  RAM exceeds 64 GB -> enable INT8/Binary quantization + rescoring, DiskANN, or shard across Qdrant/Pinecone nodes."
+          : "  Fits comfortably in a single 64 GB RAM server -> pgvector (halfvec + iterative_scan) or single-node Qdrant is ideal!"
+      ];
+      document.getElementById("vecOut").textContent = lines.join("\n");
+    }
+
+    ["vecA", "vecB", "vecM", "vecDim", "vecQuant", "hnswM", "hnswEf"].forEach(id => {
+      document.getElementById(id).addEventListener("input", updateVecLab);
+      document.getElementById(id).addEventListener("change", updateVecLab);
+    });
+    updateVecLab();
+  </script>
+</body>
+</html>

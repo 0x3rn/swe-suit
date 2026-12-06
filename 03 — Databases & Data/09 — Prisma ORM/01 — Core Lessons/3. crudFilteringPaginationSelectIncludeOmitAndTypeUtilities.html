@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — CRUD, Filtering, Pagination, Select/Include/Omit &amp; Type Utilities</title>
+  <link rel="stylesheet" href="prisma-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span>▲ 09 — Prisma ORM Hub</span>
+      <span class="topbar-badge">Lesson 03 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="2.%20dataModelingRelationsCompositeKeysEnumsAndMapping.html">← Prev</a>
+      <a href="4.%20transactionsBatchInteractiveIsolationAndOptimisticConcurrency.html">Next: Transactions &amp; Isolation →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-prisma-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 03 · Type-Safe Query Engineering</span>
+      <h1>CRUD, Relation Filters, Pagination, <code>select</code>/<code>include</code>/<code>omit</code> &amp; Type Utilities</h1>
+      <p>
+        Write expressive, over-fetching-free queries with Prisma Client: bulk writes via
+        <code>createManyAndReturn</code>, transactional nested writes, Prisma 6 global and query-level
+        <code>omit</code>, relation filters (<code>some</code>, <code>every</code>, <code>none</code>),
+        offset vs cursor pagination, and deriving exact TypeScript types with
+        <code>Prisma.UserGetPayload</code> and <code>Prisma.validator</code>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Field Selection, Pagination &amp; Generated Query Types</h2>
+      <div class="analogy">
+        <strong>Projection Hygiene:</strong> Using <code>include</code> fetches every scalar column on related rows (risking over-fetching or leaking sensitive fields), whereas <code>select</code> enforces an explicit column allowlist and Prisma 6 <code>omit</code> enforces global field exclusion.
+      </div>
+
+      <h3>Core Read &amp; Write Methods Compared</h3>
+      <table>
+        <thead>
+          <tr><th>Method</th><th>Behavior &amp; Guarantees</th><th>When to Prefer</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>findUnique</code> / <code>findUniqueOrThrow</code></td><td>Requires a <code>@id</code> or <code>@unique</code> field; automatically batched via DataLoader within the same tick!</td><td>Primary key / email lookups. Use <code>OrThrow</code> to reject with <code>P2025</code> cleanly instead of manual null checks.</td></tr>
+          <tr><td><code>findFirst</code> / <code>findFirstOrThrow</code></td><td>Accepts arbitrary non-unique filters and <code>orderBy</code>; adds <code>LIMIT 1</code>.</td><td>&quot;Latest paid invoice for customer X&quot;.</td></tr>
+          <tr><td><code>createMany</code> / <code>createManyAndReturn</code></td><td>Single multi-row <code>INSERT</code> statement. <code>createManyAndReturn</code> uses SQL <code>RETURNING</code> (Postgres/SQLite/CockroachDB).</td><td>Bulk imports and batch creation where you also need generated IDs back without a second round-trip!</td></tr>
+          <tr><td><code>upsert</code></td><td>Atomic update-if-exists else create on a <code>@unique</code> selector.</td><td>Idempotent webhook ingestion and seed scripts (note: under high race concurrency, still handle <code>P2002</code> or use Postgres <code>ON CONFLICT</code>).</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Transactional Nested Writes, <code>omit</code> &amp; Relation Filters</h2>
+      <p>
+        Every Prisma nested write (<code>create</code>, <code>connect</code>, <code>connectOrCreate</code> inside a parent write)
+        is automatically wrapped in a single database transaction — if creating a nested line item fails, the parent order rolls back cleanly.
+      </p>
+<pre><code>// 1. Global omit configured once in db.ts (Prisma 6+)
+export const prisma = new PrismaClient({
+  adapter,
+  omit: {
+    user: { passwordHash: true, mfaSecret: true },
+  },
+});
+
+// Later in auth login ONLY, explicitly re-include passwordHash:
+const authUser = await prisma.user.findUnique({
+  where: { email },
+  omit: { passwordHash: false }, // Opt-in override for password verification only!
+});
+
+// 2. Atomic Nested Write: creates Order + OrderTags in ONE transaction
+const order = await prisma.order.create({
+  data: {
+    customerId,
+    totalAmount: "149.50",
+    items: {
+      create: [
+        { assignedBy: "system", tag: { connectOrCreate: { where: { slug: "priority" }, create: { slug: "priority" } } } },
+      ],
+    },
+  },
+  select: {
+    id: true,
+    status: true,
+    totalAmount: true,
+    items: { select: { tag: { select: { slug: true } } } },
+  },
+});
+
+// 3. Relation Filters: some / every / none
+const vipCustomers = await prisma.customer.findMany({
+  where: {
+    orders: {
+      some: { status: "PAID", totalAmount: { gte: 500 } }, // At least one high-value paid order
+      none: { status: "CANCELLED" },                        // Zero cancelled orders
+    },
+  },
+});</code></pre>
+      <div class="warning-box">
+        <strong>Beware the Vacuous Truth Trap in <code>every</code>:</strong>
+        In SQL and Prisma, <code>orders: { every: { status: &quot;PAID&quot; } }</code> matches customers who have
+        <strong>zero orders</strong> (because no order violates the predicate)! Always combine <code>every</code> with
+        <code>some: {}</code> when you mean &quot;has at least one order and all of them are PAID&quot;.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Offset Pagination vs Cursor Pagination</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Offset Pagination (<code>skip</code> + <code>take</code>)</h4>
+          <p>Simple for small admin tables with jump-to-page UI. However, <code>OFFSET 100000</code> forces Postgres to scan and discard 100,000 rows on every request, and concurrent inserts shift rows between pages (duplicates or skipped items).</p>
+        </div>
+        <div class="mini-card">
+          <h4>Cursor Pagination (<code>cursor</code> + <code>take</code> + <code>skip: 1</code>)</h4>
+          <p>Uses an indexed unique cursor (like UUIDv7 <code>id</code> or <code>(createdAt, id)</code>) so Postgres jumps directly via B-Tree seek in O(log N) time — constant latency even on page 10,000, with stable infinite feeds.</p>
+        </div>
+      </div>
+<pre><code>// Cursor Pagination with deterministic ordering + "hasMore" peek (take: limit + 1)
+export async function listOrdersPage(customerId: string, cursorId?: string, limit = 20) {
+  const rows = await prisma.order.findMany({
+    where: { customerId },
+    take: limit + 1,
+    ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    select: { id: true, status: true, totalAmount: true, createdAt: true },
+  });
+
+  const hasMore = rows.length > limit;
+  const items = hasMore ? rows.slice(0, limit) : rows;
+  const nextCursor = hasMore ? items[items.length - 1].id : null;
+  return { items, nextCursor, hasMore };
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Deriving Exact Types: <code>GetPayload</code>, <code>satisfies</code> &amp; <code>Prisma.validator</code></h2>
+      <p>
+        Never hand-duplicate interfaces for queried Prisma objects — they drift the moment a column changes.
+        Use <code>satisfies Prisma.OrderDefaultArgs</code> (TypeScript 4.9+) or <code>Prisma.validator</code>
+        together with <code>Prisma.OrderGetPayload&lt;typeof query&gt;</code> so your helper functions accept the exact selected shape.
+      </p>
+<pre><code>import { Prisma } from "./generated/prisma/client";
+
+// Modern TypeScript satisfies pattern (recommended in Prisma 6+)
+export const orderSummaryArgs = {
+  select: {
+    id: true,
+    status: true,
+    totalAmount: true,
+    customer: { select: { id: true, email: true } },
+  },
+} satisfies Prisma.OrderDefaultArgs;
+
+// Derived compile-time type automatically updates whenever schema.prisma changes!
+export type OrderSummary = Prisma.OrderGetPayload&lt;typeof orderSummaryArgs&gt;;
+
+// Classic Prisma.validator equivalent (useful when typing reusable dynamic builders)
+const paidOrderSelect = Prisma.validator&lt;Prisma.OrderDefaultArgs&gt;()({
+  include: { customer: { omit: { passwordHash: true } } },
+});
+export type PaidOrderWithCustomer = Prisma.OrderGetPayload&lt;typeof paidOrderSelect&gt;;</code></pre>
+      <div class="success-box">
+        <strong>Pro Tip — Cannot Combine <code>select</code> and <code>include</code> at the Same Level:</strong>
+        Prisma forbids passing both <code>select</code> and <code>include</code> on the same model object (use nested <code>select</code> inside <code>select</code>).
+        However, you <strong>can</strong> combine <code>omit</code> and <code>include</code> together!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Prisma Query, Projection &amp; Pagination Generator</h3>
+        <span class="lab-tag">Query Builder</span>
+      </div>
+      <div class="controls">
+        <label>Projection Mode
+          <select id="projMode">
+            <option value="omit">Prisma 6 omit (safe denylist + include)</option>
+            <option value="select">Strict select (minimal payload allowlist)</option>
+          </select>
+        </label>
+        <label>Pagination Mode
+          <select id="pageMode">
+            <option value="cursor">Cursor Pagination (O(log N) stable feed)</option>
+            <option value="offset">Offset Pagination (skip / take pages)</option>
+          </select>
+        </label>
+        <label>Page Size
+          <input id="pageSize" type="number" min="5" max="100" value="25" />
+        </label>
+        <label>Relation Filter
+          <select id="relFilter">
+            <option value="some">orders: { some: { status: "PAID" } }</option>
+            <option value="every_safe">orders: { some: {}, every: { status: "PAID" } }</option>
+            <option value="none">orders: { none: { status: "CANCELLED" } }</option>
+          </select>
+        </label>
+        <button class="btn" id="genQueryBtn" type="button">Generate Type-Safe Query</button>
+      </div>
+      <div class="output-box" id="queryOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="2.%20dataModelingRelationsCompositeKeysEnumsAndMapping.html">← Lesson 02: Data Modeling &amp; Relations</a>
+      <a href="4.%20transactionsBatchInteractiveIsolationAndOptimisticConcurrency.html">Lesson 04: Transactions, Isolation &amp; OCC →</a>
+    </footer>
+  </main>
+
+  <script>
+    function buildPrismaQuery() {
+      const proj = document.getElementById("projMode").value;
+      const page = document.getElementById("pageMode").value;
+      const limit = Math.max(1, Math.min(100, Number(document.getElementById("pageSize").value) || 25));
+      const filter = document.getElementById("relFilter").value;
+
+      const whereClause = filter === "some"
+        ? 'orders: { some: { status: "PAID" } }'
+        : filter === "every_safe"
+          ? 'orders: { some: {}, every: { status: "PAID" } } // some: {} guards against vacuous truth!'
+          : 'orders: { none: { status: "CANCELLED" } }';
+
+      const projectionBlock = proj === "omit"
+        ? [
+            "  omit: { passwordHash: true },",
+            "  include: { profile: { select: { bio: true } } },"
+          ].join("\n")
+        : [
+            "  select: {",
+            "    id: true,",
+            "    email: true,",
+            "    createdAt: true,",
+            "    profile: { select: { bio: true } },",
+            "  },"
+          ].join("\n");
+
+      const pageBlock = page === "cursor"
+        ? [
+            "  take: " + (limit + 1) + ", // Fetch limit + 1 to compute hasMore cleanly",
+            "  ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),",
+            '  orderBy: [{ createdAt: "desc" }, { id: "desc" }],'
+          ].join("\n")
+        : [
+            "  skip: (pageNumber - 1) * " + limit + ",",
+            "  take: " + limit + ",",
+            '  orderBy: [{ createdAt: "desc" }, { id: "desc" }],'
+          ].join("\n");
+
+      const note = page === "cursor"
+        ? "// Performance: Uses B-Tree seek on indexed cursor. Constant latency at deep pages!"
+        : "// Caution: Large skip values scan & discard rows in Postgres; switch to cursor pagination for feeds > 1,000 rows.";
+
+      const code = [
+        "const customerQueryArgs = {",
+        projectionBlock,
+        "} satisfies Prisma.CustomerDefaultArgs;",
+        "",
+        "type CustomerDTO = Prisma.CustomerGetPayload<typeof customerQueryArgs>;",
+        "",
+        "const rows: CustomerDTO[] = await prisma.customer.findMany({",
+        "  where: {",
+        "    " + whereClause,
+        "  },",
+        pageBlock,
+        "  ...customerQueryArgs,",
+        "});",
+        "",
+        note
+      ].join("\n");
+
+      document.getElementById("queryOut").textContent = code;
+    }
+
+    document.getElementById("genQueryBtn").addEventListener("click", buildPrismaQuery);
+    document.getElementById("projMode").addEventListener("change", buildPrismaQuery);
+    document.getElementById("pageMode").addEventListener("change", buildPrismaQuery);
+    document.getElementById("relFilter").addEventListener("change", buildPrismaQuery);
+    buildPrismaQuery();
+  </script>
+</body>
+</html>

@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — Concurrency, Idempotency Keys, Optimistic Locking &amp; Outbox</title>
+  <link rel="stylesheet" href="capstone-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 16 — Production Data Capstone</span>
+      <span class="topbar-badge">Lesson 04 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="3.%20indexingStrategyExplainPlansAndPerformanceBudgeting.html">← Lesson 03</a>
+      <a href="../index.html">Hub</a>
+      <a href="5.%20fullTextSearchProjectionCachingLayerAndReadModelSync.html">Lesson 05 →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-capstone-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Module 16 · Correctness Under Retries &amp; Contention</span>
+      <h1>Concurrency, Idempotency Keys, Optimistic Locking &amp; Transactional Outbox</h1>
+      <p>
+        Networks drop packets, mobile apps retry timeouts, two checkouts hit the same wallet in the same millisecond,
+        and event brokers deliver messages twice. Master the four interlocking patterns that keep Meridian 100%
+        consistent under real-world concurrency.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Idempotent Writes, Optimistic Locks, and Outbox Events</h2>
+      <div class="analogy">
+        <strong>Concurrency &amp; Messaging Invariant:</strong> Unique per-tenant <code>idempotency_keys</code> store response snapshots and payload hashes—replaying identical results cleanly while rejecting tampered payloads with <code>409 Conflict</code>—while atomic <code>outbox_events</code> inserts guarantee reliable downstream event publishing without dual-write races.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. The 9-Step Atomic Transfer Protocol</h2>
+      <p>
+        In <code>04 — Runnable Capstone/engine.mjs</code>, <code>postTransfer()</code> executes all nine steps inside
+        one <code>BEGIN IMMEDIATE</code> transaction (or in PostgreSQL, a transaction locking both account rows in
+        deterministic <code>account_id ASC</code> order via <code>SELECT ... FOR UPDATE</code> to eliminate deadlocks):
+      </p>
+      <pre><code>// Inside runInTransaction(() =&gt; { ... }) — BEGIN IMMEDIATE / COMMIT / ROLLBACK
+const requestHash = sha256Hex(
+  JSON.stringify({ tenantId, fromAccountId, toAccountId, amountCents, memo })
+);
+
+// Step 1: Check idempotency key under write lock
+const existing = stmtGetIdempotency.get(tenantId, idempotencyKey);
+if (existing) {
+  if (existing.request_hash !== requestHash) {
+    throw new DomainError("IDEMPOTENCY_CONFLICT", "Key reused with different payload", 409);
+  }
+  return { ...JSON.parse(existing.response_json), replayed: true };
+}
+
+// Step 2: Load accounts strictly scoped to tenantId
+const fromAcct = stmtGetAccount.get(tenantId, fromAccountId);
+const toAcct   = stmtGetAccount.get(tenantId, toAccountId);
+
+// Step 3 &amp; 4: Optimistic version check + sufficient funds check
+if (expectedFromVersion !== null &amp;&amp; fromAcct.version !== expectedFromVersion) {
+  throw new DomainError("VERSION_CONFLICT", "Stale account version", 409);
+}
+if (fromAcct.allow_overdraft === 0 &amp;&amp; fromAcct.balance_cents &lt; amountCents) {
+  throw new DomainError("INSUFFICIENT_FUNDS", "Insufficient funds", 422);
+}
+
+// Step 5 &amp; 6: Insert balanced double-entry journal + CAS update account versions
+stmtInsertTx.run(txId, tenantId, idempotencyKey, memo, now);
+stmtInsertEntry.run(tenantId, txId, fromAccountId, "DEBIT", -amountCents, now);
+stmtInsertEntry.run(tenantId, txId, toAccountId,   "CREDIT", amountCents, now);
+
+const r1 = stmtUpdateAccountBalance.run(-amountCents, tenantId, fromAccountId, fromAcct.version);
+const r2 = stmtUpdateAccountBalance.run( amountCents, tenantId, toAccountId,   toAcct.version);
+if (r1.changes !== 1 || r2.changes !== 1) throw new DomainError("VERSION_CONFLICT", "CAS failed", 409);
+
+// Step 7, 8, 9: Outbox event + SHA-256 audit row + idempotency snapshot in SAME transaction!
+stmtInsertOutbox.run(eventId, tenantId, "ledger_transaction", txId, "TransferPosted", json, now);
+appendAuditLog({ tenantId, actor, action: "TRANSFER_POSTED", entityId: txId, ... });
+stmtInsertIdempotency.run(tenantId, idempotencyKey, requestHash, 201, json, now);</code></pre>
+
+      <h3>Concurrency Control Comparison</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Mechanism</th>
+            <th>SQL Pattern</th>
+            <th>Protects Against</th>
+            <th>When to Prefer</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Idempotency Key + Payload Hash</strong></td>
+            <td><code>PRIMARY KEY (tenant_id, idempotency_key)</code></td>
+            <td>Client retries after network timeout; accidental key reuse with altered amount.</td>
+            <td>Every non-idempotent POST/payment mutation API.</td>
+          </tr>
+          <tr>
+            <td><strong>Optimistic Locking (CAS)</strong></td>
+            <td><code>UPDATE accounts SET version = version + 1 WHERE ... AND version = ?</code></td>
+            <td>Lost updates across read-modify-write user workflows.</td>
+            <td>Low-to-medium contention; web UIs passing ETags/versions.</td>
+          </tr>
+          <tr>
+            <td><strong>Deterministic Row Locking</strong></td>
+            <td><code>SELECT ... FROM accounts WHERE account_id IN ($1, $2) ORDER BY account_id ASC FOR UPDATE</code></td>
+            <td>AB-BA deadlocks when A→B and B→A transfer simultaneously.</td>
+            <td>High-contention hot accounts in PostgreSQL/MySQL.</td>
+          </tr>
+          <tr>
+            <td><strong>Transactional Outbox + Dedupe</strong></td>
+            <td><code>outbox_events</code> + <code>processed_events(consumer_name, event_id)</code></td>
+            <td>Dual-write data loss AND duplicate webhook/consumer side effects.</td>
+            <td>Every event published to Kafka, RabbitMQ, SQS, or webhooks.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. Preventing Deadlocks &amp; Duplicate Consumer Processing</h2>
+      <div class="danger-box">
+        <strong>Deadlock Trap (AB-BA Lock Ordering):</strong> If Transaction 1 locks <code>acct_A</code> then tries to
+        lock <code>acct_B</code> while Transaction 2 locks <code>acct_B</code> then tries to lock <code>acct_A</code>,
+        PostgreSQL detects a deadlock and aborts one transaction. Always sort locked account IDs lexicographically
+        (<code>ORDER BY account_id ASC</code>) before calling <code>FOR UPDATE</code> so every transaction acquires
+        locks in the exact same global order!
+      </div>
+      <div class="warn-box">
+        <strong>Why At-Least-Once Relay Requires Consumer Deduplication:</strong> Imagine the relay worker successfully
+        delivers <code>evt_123</code> to the billing webhook, then crashes 2 milliseconds before updating
+        <code>outbox_events.status = 'PUBLISHED'</code>. On restart, the relay will re-deliver <code>evt_123</code>.
+        Recording <code>PRIMARY KEY (consumer_name, event_id)</code> in <code>processed_events</code> inside the
+        consumer's transaction guarantees exact-once business effects over an at-least-once transport.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Interactive Lab: Idempotent Transfer, CAS &amp; Outbox Simulator</h2>
+      <div class="lab-panel">
+        <div class="lab-header">
+          <h3 class="lab-title">Simulate Network Retries, Payload Conflicts, Stale Versions &amp; Outbox Dedupe</h3>
+          <span class="lab-tag">Interactive Exercise</span>
+        </div>
+        <div class="controls">
+          <label>
+            Idempotency-Key
+            <input id="idemKey" type="text" value="pay-order-42" />
+          </label>
+          <label>
+            Amount (cents)
+            <input id="txAmt" type="number" value="2500" step="100" />
+          </label>
+          <label>
+            Expected Version (blank = ignore)
+            <input id="expVer" type="text" value="" placeholder="e.g. 1" />
+          </label>
+          <button class="btn" id="sendTxBtn" type="button">POST /transfers</button>
+          <button class="btn btn-gold" id="relayBtn" type="button">Relay Outbox</button>
+          <button class="btn btn-secondary" id="dupRelayBtn" type="button">Simulate Duplicate Delivery</button>
+          <button class="btn btn-secondary" id="resetSimBtn" type="button">Reset</button>
+        </div>
+        <div class="output-box" id="simOut"></div>
+      </div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="3.%20indexingStrategyExplainPlansAndPerformanceBudgeting.html">← Lesson 03: Indexing &amp; Plans</a>
+      <a href="5.%20fullTextSearchProjectionCachingLayerAndReadModelSync.html">Lesson 05: FTS5 Search &amp; Caching →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      let state = null;
+      const out = document.getElementById("simOut");
+      const keyEl = document.getElementById("idemKey");
+      const amtEl = document.getElementById("txAmt");
+      const verEl = document.getElementById("expVer");
+
+      function reset() {
+        state = {
+          checking: 10000,
+          merchant: 0,
+          version: 1,
+          idempotency: {},
+          outbox: [],
+          processed: new Set(),
+          webhookCalls: 0,
+          logs: ["[INIT] checking=$100.00 (v1), merchant=$0.00 | Outbox empty."]
+        };
+        render();
+      }
+
+      function render() {
+        const pending = state.outbox.filter((e) => e.status === "PENDING").length;
+        const header =
+          "ACCOUNTS : checking=" + state.checking + "c (v" + state.version + ") | merchant=" + state.merchant + "c\n" +
+          "OUTBOX   : total=" + state.outbox.length + " (pending=" + pending + ") | webhookCalls=" + state.webhookCalls + "\n" +
+          "---------------------------------------------------------------------\n";
+        out.textContent = header + state.logs.slice(-8).join("\n");
+      }
+
+      document.getElementById("sendTxBtn").addEventListener("click", () => {
+        const key = keyEl.value.trim();
+        const amt = Number(amtEl.value);
+        const expVerRaw = verEl.value.trim();
+        if (!key || !Number.isInteger(amt) || amt <= 0) {
+          state.logs.push("[400] Validation error: provide non-empty key and positive integer cents.");
+          return render();
+        }
+        const sig = "checking->merchant:" + amt;
+        if (state.idempotency[key]) {
+          if (state.idempotency[key].sig !== sig) {
+            state.logs.push("[409 IDEMPOTENCY_CONFLICT] Key '" + key + "' already bound to " + state.idempotency[key].sig + " (received " + sig + ").");
+            return render();
+          }
+          state.logs.push("[201 REPLAYED] Key '" + key + "' returned cached tx " + state.idempotency[key].txId + " — ZERO double-debit!");
+          return render();
+        }
+        if (expVerRaw !== "" && Number(expVerRaw) !== state.version) {
+          state.logs.push("[409 VERSION_CONFLICT] Expected v" + expVerRaw + " but checking is at v" + state.version + ".");
+          return render();
+        }
+        if (state.checking < amt) {
+          state.logs.push("[422 INSUFFICIENT_FUNDS] checking=" + state.checking + "c < " + amt + "c. Transaction rolled back.");
+          return render();
+        }
+        const txId = "tx_" + (state.outbox.length + 1);
+        const evtId = "evt_" + (state.outbox.length + 1);
+        state.checking -= amt;
+        state.merchant += amt;
+        state.version += 1;
+        state.idempotency[key] = { sig, txId };
+        state.outbox.push({ eventId: evtId, txId, status: "PENDING" });
+        state.logs.push("[201 COMMITTED] " + txId + " moved " + amt + "c (checking now v" + state.version + ") + queued " + evtId + " atomically.");
+        render();
+      });
+
+      document.getElementById("relayBtn").addEventListener("click", () => {
+        const pending = state.outbox.filter((e) => e.status === "PENDING");
+        if (pending.length === 0) {
+          state.logs.push("[RELAY] No PENDING outbox events.");
+          return render();
+        }
+        for (const e of pending) {
+          if (!state.processed.has(e.eventId)) {
+            state.processed.add(e.eventId);
+            state.webhookCalls += 1;
+          }
+          e.status = "PUBLISHED";
+        }
+        state.logs.push("[RELAY] Published " + pending.length + " event(s) to consumer; recorded in processed_events.");
+        render();
+      });
+
+      document.getElementById("dupRelayBtn").addEventListener("click", () => {
+        if (state.outbox.length === 0) {
+          state.logs.push("[CHAOS] Post a transfer first before simulating duplicate broker redelivery.");
+          return render();
+        }
+        const evt = state.outbox[state.outbox.length - 1];
+        if (state.processed.has(evt.eventId)) {
+          state.logs.push("[DEDUPE HIT] Broker redelivered " + evt.eventId + " -> found in processed_events -> SKIPPED (webhookCalls stayed " + state.webhookCalls + ").");
+        } else {
+          state.processed.add(evt.eventId);
+          state.webhookCalls += 1;
+          evt.status = "PUBLISHED";
+          state.logs.push("[DELIVERED] First delivery of " + evt.eventId + " succeeded.");
+        }
+        render();
+      });
+
+      document.getElementById("resetSimBtn").addEventListener("click", reset);
+      reset();
+    })();
+  </script>
+</body>
+</html>

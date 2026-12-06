@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — CRUD, Atomic Operators, arrayFilters &amp; $jsonSchema Validation</title>
+  <link rel="stylesheet" href="mongodb-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 06 — MongoDB Mastery Hub</span>
+      <span class="topbar-badge">Lesson 03 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="2.%20schemaDesignPatternsEmbeddingReferencingSubsetBucketOutlier.html">← Prev: Schema Design Patterns</a>
+      <a href="4.%20aggregationPipelineMasteryMatchGroupLookupFacetWindowFields.html">Next: Aggregation Pipeline →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-mongodb-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 03 · Safe Mutations, Array Surgery &amp; Schema Enforcement</span>
+      <h1>CRUD, Atomic Operators, <code>arrayFilters</code> &amp; <code>$jsonSchema</code> Validation</h1>
+      <p>
+        Every write to a single MongoDB document is <strong>100% atomic</strong> — no lost updates, no half-written
+        arrays. Learn how to replace racy read-modify-write loops with surgical update operators (<code>$inc</code>,
+        <code>$push</code>/<code>$slice</code>, <code>$addToSet</code>, <code>arrayFilters</code>), high-throughput
+        <code>bulkWrite</code>, and database-enforced <code>$jsonSchema</code> contracts.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Surgical Instructions vs Full Document Overwrites</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        If two servers read a user's balance (<code>100</code>), add <code>10</code> in Node.js memory, and both save
+        back <code>110</code>, you just lost <code>$10</code> (a classic race condition). Using MongoDB's atomic
+        update operators (<code>{ $inc: { balance: 10 } }</code>) is like handing the bank teller an explicit delta
+        instruction: WiredTiger applies each instruction atomically on the document itself so concurrent updates
+        <strong>never</strong> clobber each other.
+      </div>
+      <h3>Core CRUD Operations &amp; Projections</h3>
+      <pre><code>// 1. Inserts: insertOne &amp; unordered insertMany (continues past duplicate key errors)
+await db.collection("orders").insertOne({
+  orderNo: "ORD-901",
+  status: "pending",
+  totalCents: 4990,
+  createdAt: new Date()
+});
+
+await db.collection("events").insertMany(batchDocs, { ordered: false });
+
+// 2. Find with Projection (inclusion mode — return ONLY needed fields to save network &amp; RAM)
+// Rule: You CANNOT mix 1 (include) and 0 (exclude) in one projection EXCEPT for _id: 0!
+const cursor = db.collection("orders")
+  .find(
+    { status: "paid", totalCents: { $gte: 5000 } },
+    { projection: { _id: 0, orderNo: 1, totalCents: 1, "customer.name": 1 } }
+  )
+  .sort({ createdAt: -1 })
+  .limit(20);</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Atomic Update Operators, Positional <code>$</code> &amp; <code>arrayFilters</code></h2>
+      <table>
+        <thead>
+          <tr><th>Operator</th><th>Exact Behavior</th><th>Production Example</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>$set</code> / <code>$unset</code></td>
+            <td>Set specific nested fields (without overwriting siblings) or remove a field completely.</td>
+            <td><code>{ $set: { "shipping.carrier": "UPS" }, $unset: { tempToken: "" } }</code></td>
+          </tr>
+          <tr>
+            <td><code>$inc</code> / <code>$min</code> / <code>$max</code></td>
+            <td>Atomic numeric increment/decrement, or update only if new value is strictly lower/higher.</td>
+            <td><code>{ $inc: { stock: -1 }, $max: { peakPrice: 99 } }</code></td>
+          </tr>
+          <tr>
+            <td><code>$setOnInsert</code></td>
+            <td>Applied <strong>only</strong> when <code>upsert: true</code> creates a brand-new document.</td>
+            <td><code>{ $setOnInsert: { createdAt: new Date() }, $inc: { logins: 1 } }</code></td>
+          </tr>
+          <tr>
+            <td><code>$push</code> + <code>$each</code> + <code>$slice</code></td>
+            <td>Append items while atomically capping array length (prevents unbounded arrays!).</td>
+            <td><code>{ $push: { recentLogins: { $each: [now], $slice: -10 } } }</code></td>
+          </tr>
+          <tr>
+            <td><code>$addToSet</code> / <code>$pull</code></td>
+            <td>Insert into array only if value does not already exist; remove all elements matching filter.</td>
+            <td><code>{ $addToSet: { roles: "editor" } }</code> / <code>{ $pull: { tags: "beta" } }</code></td>
+          </tr>
+          <tr>
+            <td><code>$</code> / <code>$[]</code> / <code>$[elem]</code></td>
+            <td>Update first matched array element (<code>$</code>), all elements (<code>$[]</code>), or filtered subset (<code>arrayFilters</code>).</td>
+            <td><code>{ $set: { "items.$[i].shipped": true } }</code> with <code>arrayFilters</code></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Atomic State Transitions (<code>findOneAndUpdate</code>) &amp; <code>arrayFilters</code></h3>
+      <pre><code>// Atomic job/inventory claim: filter enforces invariant + mutation happens in ONE atomic op
+const claimed = await db.collection("inventory").findOneAndUpdate(
+  { sku: "SSD-2TB", stock: { $gte: 2 } },
+  { $inc: { stock: -2 }, $set: { updatedAt: new Date() } },
+  { returnDocument: "after" } // Returns the post-update document (or null if stock &lt; 2)
+);
+
+// Precision nested array update with arrayFilters (no read-modify-write!)
+await db.collection("orders").updateOne(
+  { _id: orderId },
+  {
+    $inc: { "items.$[line].qty": 1 },
+    $set: { "items.$[line].status": "backordered" }
+  },
+  {
+    arrayFilters: [
+      { "line.sku": "GPU-4090", "line.qty": { $lt: 5 } }
+    ]
+  }
+);
+
+// High-throughput bulkWrite: batches mixed inserts, updates, and deletes in 1 network round-trip
+await db.collection("products").bulkWrite(
+  [
+    { updateOne: { filter: { sku: "A1" }, update: { $inc: { views: 1 } } } },
+    { updateOne: { filter: { sku: "B2" }, update: { $set: { active: false } } } },
+    { deleteOne: { filter: { sku: "OBSOLETE-9" } } }
+  ],
+  { ordered: false } // Parallelizable on server; does not halt on first error
+);</code></pre>
+
+      <div class="warn-box">
+        <strong>Positional <code>$</code> Trap:</strong> The classic positional operator (<code>"items.$.qty"</code>)
+        updates <strong>only the first</strong> matching array element and requires the array field to appear in the
+        query filter. Whenever you need to update multiple matching elements or nested arrays inside arrays, always use
+        <code>$[identifier]</code> with <code>arrayFilters</code>!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Enforcing Data Contracts with <code>$jsonSchema</code> Validation</h2>
+      <p>
+        "Schemaless" does <strong>not</strong> mean "schema anarchy." Production MongoDB collections enforce strict
+        structural invariants right inside the database engine using <code>$jsonSchema</code> (Draft 4 + BSON-aware
+        <code>bsonType</code>) so buggy services or ad-hoc scripts cannot corrupt production data.
+      </p>
+      <pre><code>db.createCollection("invoices", {
+  validator: {
+    $jsonSchema: {
+      bsonType: "object",
+      required: ["invoiceNo", "customerId", "amount", "currency", "status", "issuedAt"],
+      additionalProperties: false,
+      properties: {
+        _id: { bsonType: "objectId" },
+        invoiceNo: { bsonType: "string", pattern: "^INV-[0-9]{6}$" },
+        customerId: { bsonType: "objectId" },
+        amount: { bsonType: "decimal", minimum: 0 },
+        currency: { enum: ["USD", "EUR", "GBP"] },
+        status: { enum: ["draft", "issued", "paid", "void"] },
+        issuedAt: { bsonType: "date" },
+        lineItems: {
+          bsonType: "array",
+          maxItems: 100, // Prevents unbounded array growth!
+          items: {
+            bsonType: "object",
+            required: ["sku", "qty"],
+            properties: {
+              sku: { bsonType: "string" },
+              qty: { bsonType: "int", minimum: 1 }
+            }
+          }
+        }
+      }
+    }
+  },
+  validationLevel: "strict",   // "strict" validates all inserts/updates; "moderate" ignores legacy invalid docs
+  validationAction: "error"    // "error" rejects bad writes; "warn" logs violation without blocking rollout
+});</code></pre>
+
+      <div class="success-box">
+        <strong>Safe Zero-Downtime Schema Rollout:</strong> When adding validation to an existing legacy collection,
+        first deploy with <code>validationLevel: "moderate"</code> and <code>validationAction: "warn"</code>. Monitor
+        the MongoDB logs for warnings, backfill bad legacy documents, then tighten to
+        <code>validationAction: "error"</code> and finally <code>validationLevel: "strict"</code>!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Atomic Update Operator Simulator</h3>
+        <span class="lab-tag">Live Document Sandbox</span>
+      </div>
+      <p>Apply real MongoDB atomic update operations to a live Order document and inspect both the exact MongoDB query and the resulting document state.</p>
+      <div class="controls">
+        <label>Select Atomic Operation
+          <select id="opSel">
+            <option value="inc">$inc — Increment item count &amp; totalCents atomically</option>
+            <option value="set_unset">$set + $unset — Mark shipped &amp; remove draftToken</option>
+            <option value="push_slice">$push + $each + $slice — Append audit event (capped at 3)</option>
+            <option value="addtoset">$addToSet — Add tag "priority" without duplicates</option>
+            <option value="pull">$pull — Remove tag "promo"</option>
+            <option value="arrayfilters">arrayFilters $[item] — Apply 10% discount to items with qty &gt;= 2</option>
+          </select>
+        </label>
+        <button class="btn" id="applyOpBtn" type="button">Execute Atomic Update</button>
+        <button class="btn btn-secondary" id="resetDocBtn" type="button">Reset Document</button>
+      </div>
+      <div class="output-box" id="opOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="2.%20schemaDesignPatternsEmbeddingReferencingSubsetBucketOutlier.html">← Lesson 02: Schema Design Patterns</a>
+      <a href="4.%20aggregationPipelineMasteryMatchGroupLookupFacetWindowFields.html">Lesson 04: Aggregation Pipeline →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      function makeInitialDoc() {
+        return {
+          _id: "ObjectId('67530a10b2c3d4e5f6000012')",
+          orderNo: "ORD-4021",
+          status: "pending",
+          draftToken: "tmp_98af",
+          totalCents: 8500,
+          tags: ["promo", "web"],
+          recentEvents: ["created", "validated"],
+          items: [
+            { sku: "KB-MECH", qty: 2, unitCents: 3000, discounted: false },
+            { sku: "MOUSE-WL", qty: 1, unitCents: 2500, discounted: false }
+          ]
+        };
+      }
+
+      let doc = makeInitialDoc();
+      let eventSeq = 1;
+
+      function renderState(queryStr, note) {
+        document.getElementById("opOut").textContent = [
+          "=== Executed MongoDB Command ===",
+          queryStr,
+          "",
+          "Note: " + note,
+          "",
+          "=== Resulting Live Document ===",
+          JSON.stringify(doc, null, 2)
+        ].join("\n");
+      }
+
+      document.getElementById("applyOpBtn").addEventListener("click", function () {
+        const op = document.getElementById("opSel").value;
+        if (op === "inc") {
+          doc.totalCents += 1500;
+          renderState(
+            'db.orders.updateOne({ orderNo: "ORD-4021" }, { $inc: { totalCents: 1500 } })',
+            "Atomic delta applied directly in WiredTiger — zero lost updates under concurrency."
+          );
+        } else if (op === "set_unset") {
+          doc.status = "shipped";
+          delete doc.draftToken;
+          renderState(
+            'db.orders.updateOne({ orderNo: "ORD-4021" }, { $set: { status: "shipped" }, $unset: { draftToken: "" } })',
+            "Mutated status and stripped temporary draftToken in one atomic operation."
+          );
+        } else if (op === "push_slice") {
+          const ev = "checkpoint_" + eventSeq++;
+          doc.recentEvents.push(ev);
+          if (doc.recentEvents.length > 3) {
+            doc.recentEvents = doc.recentEvents.slice(-3);
+          }
+          renderState(
+            'db.orders.updateOne({ orderNo: "ORD-4021" }, { $push: { recentEvents: { $each: ["' + ev + '"], $slice: -3 } } })',
+            "Appended new event and atomically trimmed array to last 3 items (Subset cap!)."
+          );
+        } else if (op === "addtoset") {
+          if (doc.tags.indexOf("priority") === -1) {
+            doc.tags.push("priority");
+          }
+          renderState(
+            'db.orders.updateOne({ orderNo: "ORD-4021" }, { $addToSet: { tags: "priority" } })',
+            "Idempotent set insert — clicking multiple times never adds duplicate 'priority' entries."
+          );
+        } else if (op === "pull") {
+          doc.tags = doc.tags.filter(function (t) { return t !== "promo"; });
+          renderState(
+            'db.orders.updateOne({ orderNo: "ORD-4021" }, { $pull: { tags: "promo" } })',
+            "Removed every matching 'promo' element cleanly without index shifting bugs."
+          );
+        } else if (op === "arrayfilters") {
+          doc.items.forEach(function (it) {
+            if (it.qty >= 2) {
+              it.unitCents = Math.round(it.unitCents * 0.9);
+              it.discounted = true;
+            }
+          });
+          renderState(
+            'db.orders.updateOne(\n  { orderNo: "ORD-4021" },\n  { $mul: { "items.$[item].unitCents": 0.9 }, $set: { "items.$[item].discounted": true } },\n  { arrayFilters: [{ "item.qty": { $gte: 2 } }] }\n)',
+            "Targeted ONLY array elements matching qty >= 2 (KB-MECH) while leaving MOUSE-WL untouched!"
+          );
+        }
+      });
+
+      document.getElementById("resetDocBtn").addEventListener("click", function () {
+        doc = makeInitialDoc();
+        eventSeq = 1;
+        renderState("// Document reset to initial state", "Pick an operator above and click Execute Atomic Update.");
+      });
+
+      renderState("// Ready — initial document loaded", "Pick an operator above and click Execute Atomic Update.");
+    })();
+  </script>
+</body>
+</html>

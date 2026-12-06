@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — JSON1, FTS5 Full-Text Search, R-Tree &amp; Virtual Tables</title>
+  <link rel="stylesheet" href="sqlite-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 04 — SQLite Production Hub</span>
+      <span class="topbar-badge">Lesson 05 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="4.%20productionPragmasForeignKeysCacheMmapAndOptimize.html">← Lesson 04</a>
+      <a href="../index.html">Hub</a>
+      <a href="6.%20queryPlanningExplainQueryPlanIndexesAndBulkWrites.html">Next: EXPLAIN &amp; Bulk Writes →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Built-In Superpowers &amp; Virtual Tables</span>
+      <h1>JSON1, FTS5 Full-Text Search, R-Tree, <code>UPSERT</code> &amp; <code>RETURNING</code></h1>
+      <p>
+        Modern SQLite ships with batteries included: native <strong>JSON1</strong> operators and binary <code>JSONB</code>,
+        a blazing-fast <strong>FTS5</strong> full-text search engine with BM25 relevance ranking, <strong>R-Tree</strong>
+        2D/3D spatial bounding-box indexes, atomic <code>UPSERT</code>, and PostgreSQL-style <code>RETURNING</code> clauses —
+        often eliminating the need to operate separate Elasticsearch or document stores for small-to-medium apps.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Virtual Tables &amp; Extension Engines</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Standard SQLite tables are organized by rows in a B-Tree — amazing for exact IDs and sorted ranges, terrible for searching
+        <code>WHERE body LIKE '%kubernetes%'</code> across 500,000 articles or finding map pins inside a bounding box.
+        SQLite's <strong>Virtual Table</strong> interface lets specialized index structures (like an <strong>FTS5 inverted word index</strong>
+        or an <strong>R-Tree spatial grid</strong>) pretend to be normal SQL tables so you can join, filter, and sort them right inside standard SQL!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Built-In JSON1: <code>json_extract</code>, <code>-&gt;</code> vs. <code>-&gt;&gt;</code>, <code>json_each</code> &amp; Indexes</h2>
+      <p>
+        Since SQLite 3.38, JSON1 is compiled into SQLite by default. Since SQLite 3.45, SQLite also supports binary <code>jsonb()</code>
+        stored in <code>BLOB</code> columns for 2×–3× faster repeated parsing!
+      </p>
+      <table>
+        <thead>
+          <tr><th>Operator / Function</th><th>Return Type</th><th>Example &amp; Subtle Trap</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>col -&gt; '$.name'</code></td><td>Always <strong>JSON text</strong></td><td>Returns <code>'"Ada"'</code> (WITH JSON quotes!). Best for chaining nested JSON lookups.</td></tr>
+          <tr><td><code>col -&gt;&gt; '$.name'</code></td><td><strong>SQL scalar</strong> (TEXT/INT/REAL/NULL)</td><td>Returns <code>'Ada'</code> (unquoted SQL text) or integer <code>42</code>! Use in <code>WHERE</code> and <code>SELECT</code> comparisons.</td></tr>
+          <tr><td><code>json_extract(col, '$.a')</code></td><td>SQL scalar (or JSON for object/array)</td><td>Classic equivalent of <code>-&gt;&gt;</code>; required for older SQLite (&lt; 3.38) and multi-path extraction.</td></tr>
+          <tr><td><code>json_each(col, '$.tags')</code></td><td>Table-valued function (1 level)</td><td>Expands a JSON array/object into rows so you can <code>JOIN</code>, <code>GROUP BY</code>, or filter tags cleanly.</td></tr>
+          <tr><td><code>json_tree(col)</code></td><td>Recursive table-valued function</td><td>Walks every nested key/value in an entire JSON document tree.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>CREATE TABLE events (
+  id      INTEGER PRIMARY KEY,
+  payload TEXT NOT NULL CHECK (json_valid(payload))
+) STRICT;
+
+-- Index a hot JSON attribute using an expression index (zero table scan!):
+CREATE INDEX idx_events_org ON events (payload -&gt;&gt; '$.org_id');
+
+-- Query using the exact same expression so SQLite uses the index:
+SELECT id, payload -&gt;&gt; '$.action' AS action
+FROM events
+WHERE (payload -&gt;&gt; '$.org_id') = 'org_42';
+
+-- Unnest a JSON array with json_each:
+SELECT e.id, tag.value AS tag_name
+FROM events e, json_each(e.payload, '$.tags') AS tag
+WHERE tag.value = 'security';</code></pre>
+      <div class="warn-box">
+        <strong>Classic JSON1 Trap:</strong> Writing <code>WHERE payload -&gt; '$.status' = 'paid'</code> returns <strong>0 rows</strong>,
+        because <code>-&gt;</code> returns <code>'"paid"'</code> (with literal double quotes)! Always use <code>-&gt;&gt;</code> (or <code>json_extract</code>) for SQL value comparisons.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. FTS5 Full-Text Search: BM25 Ranking, <code>highlight()</code>, <code>snippet()</code> &amp; Sync Triggers</h2>
+      <p>
+        SQLite's <strong>FTS5</strong> engine builds a true inverted word index supporting phrase search, prefix matching (<code>sql*</code>),
+        boolean queries (<code>sqlite AND (wal OR checkpoint)</code>), column filters (<code>title:fts5</code>), and built-in
+        <strong>BM25 relevance scoring</strong> — where <strong>more negative scores mean a better match</strong> so <code>ORDER BY bm25(...) ASC</code> puts the best results first!
+      </p>
+      <pre><code>-- 1. Main source-of-truth content table
+CREATE TABLE articles (
+  id    INTEGER PRIMARY KEY,
+  title TEXT NOT NULL,
+  body  TEXT NOT NULL
+) STRICT;
+
+-- 2. External-content FTS5 virtual table (stores ONLY the search index, NOT duplicate text!)
+CREATE VIRTUAL TABLE articles_fts USING fts5(
+  title,
+  body,
+  content='articles',
+  content_rowid='id',
+  tokenize='porter unicode61'
+);
+
+-- 3. Keep FTS5 automatically synchronized with triggers
+CREATE TRIGGER articles_ai AFTER INSERT ON articles BEGIN
+  INSERT INTO articles_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
+END;
+CREATE TRIGGER articles_ad AFTER DELETE ON articles BEGIN
+  INSERT INTO articles_fts(articles_fts, rowid, title, body)
+  VALUES ('delete', old.id, old.title, old.body);
+END;
+CREATE TRIGGER articles_au AFTER UPDATE ON articles BEGIN
+  INSERT INTO articles_fts(articles_fts, rowid, title, body)
+  VALUES ('delete', old.id, old.title, old.body);
+  INSERT INTO articles_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
+END;
+
+-- 4. Search with BM25 column weighting (title 5x more important than body) + highlighted snippet!
+SELECT
+  a.id,
+  highlight(articles_fts, 0, '&lt;mark&gt;', '&lt;/mark&gt;') AS title_hl,
+  snippet(articles_fts, 1, '&lt;mark&gt;', '&lt;/mark&gt;', '...', 18) AS excerpt,
+  bm25(articles_fts, 5.0, 1.0) AS rank_score
+FROM articles_fts
+JOIN articles a ON a.id = articles_fts.rowid
+WHERE articles_fts MATCH 'sqlite AND wal*'
+ORDER BY rank_score ASC
+LIMIT 20;</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. R-Tree Spatial Indexes, <code>UPSERT</code> &amp; <code>RETURNING</code></h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>R-Tree Spatial Bounding-Box Index</h4>
+          <p>Standard B-Trees cannot efficiently filter two independent range columns (<code>lat BETWEEN ... AND lon BETWEEN ...</code>). An <strong>R-Tree</strong> virtual table indexes 2D–5D rectangles natively.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>UPSERT</code> + <code>RETURNING</code> (SQLite 3.35+)</h4>
+          <p>Perform atomic insert-or-update AND return generated IDs, timestamps, or computed columns in a single round-trip statement.</p>
+        </div>
+      </div>
+      <pre><code>-- R-Tree spatial bounding box lookup (e.g., stores visible inside a map viewport)
+CREATE VIRTUAL TABLE places_rtree USING rtree(
+  id,              -- Matches places.id
+  min_lat, max_lat,
+  min_lon, max_lon
+);
+
+SELECT p.id, p.name
+FROM places_rtree r
+JOIN places p ON p.id = r.id
+WHERE r.min_lat &gt;= 37.70 AND r.max_lat &lt;= 37.82
+  AND r.min_lon &gt;= -122.52 AND r.max_lon &lt;= -122.35;
+
+-- Atomic UPSERT with RETURNING (no second SELECT needed!)
+INSERT INTO api_quotas (org_id, day, request_count)
+VALUES (:org_id, :day, 1)
+ON CONFLICT (org_id, day) DO UPDATE SET
+  request_count = api_quotas.request_count + 1
+RETURNING org_id, day, request_count;</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: FTS5 &amp; JSON1 Query Builder</h3>
+        <span class="lab-tag">SQL Generator</span>
+      </div>
+      <p>Build production-ready SQLite queries for FTS5 BM25 search, JSON1 extraction/indexing, or R-Tree bounding boxes and inspect the exact SQL and performance notes.</p>
+      <div class="controls">
+        <label>Engine Feature
+          <select id="qFeature">
+            <option value="fts5" selected>FTS5 Full-Text Search (BM25 + snippet)</option>
+            <option value="json_filter">JSON1 Filter + Expression Index (-&gt;&gt;)</option>
+            <option value="json_each">JSON1 Array Unnest (json_each)</option>
+            <option value="rtree">R-Tree 2D Map Viewport Lookup</option>
+          </select>
+        </label>
+        <label>Table Name
+          <input id="qTable" type="text" value="docs" style="width:120px;" />
+        </label>
+        <label>Search Term / JSON Path / Filter
+          <input id="qTerm" type="text" value="wal checkpoint" style="width:190px;" />
+        </label>
+        <label class="check-label">
+          <input id="qPrefix" type="checkbox" checked /> Prefix / Index Helper
+        </label>
+        <button class="btn" id="buildQBtn" type="button">Build SQLite Query</button>
+      </div>
+      <div class="output-box" id="qBuildOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20productionPragmasForeignKeysCacheMmapAndOptimize.html">← Lesson 04: Production PRAGMAs</a>
+      <a href="6.%20queryPlanningExplainQueryPlanIndexesAndBulkWrites.html">Lesson 06: EXPLAIN &amp; Bulk Writes →</a>
+    </footer>
+  </main>
+
+  <script>
+    function buildSqliteQuery() {
+      const feat = document.getElementById("qFeature").value;
+      const tblRaw = (document.getElementById("qTable").value || "docs").replace(/[^a-zA-Z0-9_]/g, "");
+      const tbl = tblRaw || "docs";
+      const term = (document.getElementById("qTerm").value || "sqlite").trim();
+      const helper = document.getElementById("qPrefix").checked;
+
+      let sql = "";
+      if (feat === "fts5") {
+        const tokens = term.split(/\s+/).filter(Boolean).map(function (w) {
+          const clean = w.replace(/["']/g, "");
+          return helper ? '"' + clean + '"*' : '"' + clean + '"';
+        });
+        const matchExpr = tokens.join(" AND ") || '"sqlite"';
+        sql = "-- Parameterize :q in application code (never interpolate untrusted user input directly!)\n" +
+          "SELECT\n" +
+          "  d.id,\n" +
+          "  highlight(" + tbl + "_fts, 0, '<mark>', '</mark>') AS title_match,\n" +
+          "  snippet(" + tbl + "_fts, 1, '<mark>', '</mark>', '...', 16) AS body_snippet,\n" +
+          "  bm25(" + tbl + "_fts, 4.0, 1.0) AS score\n" +
+          "FROM " + tbl + "_fts\n" +
+          "JOIN " + tbl + " d ON d.id = " + tbl + "_fts.rowid\n" +
+          "WHERE " + tbl + "_fts MATCH :q   -- Bind value: " + matchExpr + "\n" +
+          "ORDER BY score ASC\n" +
+          "LIMIT 20;\n\n" +
+          "-- Note: bm25() returns negative scores; ORDER BY ASC ranks best matches first!";
+      } else if (feat === "json_filter") {
+        const path = term.startsWith("$.") ? term : "$." + term.replace(/\s+/g, "_");
+        sql = (helper
+          ? "-- Create expression index so SQLite avoids full table scans:\n" +
+            "CREATE INDEX idx_" + tbl + "_json_key ON " + tbl + " (payload ->> '" + path + "');\n\n"
+          : "") +
+          "-- Query using ->> (returns SQL scalar, NOT JSON-quoted string!):\n" +
+          "SELECT id, payload ->> '" + path + "' AS extracted_value\n" +
+          "FROM " + tbl + "\n" +
+          "WHERE (payload ->> '" + path + "') = :target_value;\n\n" +
+          "-- Tip: Use json_valid(payload) in a CHECK constraint or store binary jsonb(payload) in SQLite 3.45+.";
+      } else if (feat === "json_each") {
+        const arrPath = term.startsWith("$.") ? term : "$.tags";
+        sql = "-- Expand JSON array elements into virtual rows with json_each():\n" +
+          "SELECT t.id, item.key AS idx, item.value AS element\n" +
+          "FROM " + tbl + " t, json_each(t.payload, '" + arrPath + "') AS item\n" +
+          "WHERE item.value = :wanted\n" +
+          "ORDER BY t.id DESC\n" +
+          "LIMIT 50;\n\n" +
+          "-- Note: For recursive traversal of nested JSON objects, swap json_each() for json_tree().";
+      } else {
+        sql = "-- 2D Geospatial Viewport Query via R-Tree Virtual Table:\n" +
+          "SELECT p.id, p.name, r.min_lat, r.min_lon\n" +
+          "FROM " + tbl + "_rtree r\n" +
+          "JOIN " + tbl + " p ON p.id = r.id\n" +
+          "WHERE r.min_lat >= :south AND r.max_lat <= :north\n" +
+          "  AND r.min_lon >= :west  AND r.max_lon <= :east\n" +
+          "LIMIT 100;\n\n" +
+          "-- Performance: R-Tree narrows millions of coordinates to a bounding box in < 0.5 ms!";
+      }
+
+      document.getElementById("qBuildOut").textContent = sql;
+    }
+
+    document.getElementById("buildQBtn").addEventListener("click", buildSqliteQuery);
+    ["qFeature", "qTable", "qTerm", "qPrefix"].forEach(function (id) {
+      document.getElementById(id).addEventListener("change", buildSqliteQuery);
+    });
+    buildSqliteQuery();
+  </script>
+</body>
+</html>

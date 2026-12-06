@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 6 — Database Performance: Indexes, Query Plans, Pagination &amp; Pools</title>
+  <link rel="stylesheet" href="perf-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Module 12</span>
+        <span>Lesson 6 of 10 &mdash; Database Indexes, Plans &amp; Pools</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson Navigation">
+        <a href="5.%20cachingHierarchiesHitRatesEvictionAndStampedes.html">&larr; Prev</a>
+        <a href="../index.html">Dashboard</a>
+        <a href="7.%20scalingLawsAmdahlsLawUniversalScalabilityAndHorizontalScale.html">Next: Scaling Laws &rarr;</a>
+        <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-perf-challenges.html">Arcade</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-shell">
+    <section class="hero">
+      <span class="hero-kicker">Lesson 06 &bull; Where Most Latency Lives</span>
+      <h1>Database Performance: Indexes, Query Plans, Pagination &amp; Pools</h1>
+      <p>
+        In 80% of slow web applications, the database is the true bottleneck. Adding one right index can turn a 6-second outage into a 2-millisecond query&mdash;while adding the wrong index or sizing connection pools blindly can silently choke throughput. In this lesson you will master B-tree indexes, the composite leftmost-prefix rule, covering indexes, <code>EXPLAIN ANALYZE</code>, cursor pagination, and connection pool math.
+      </p>
+      <div class="hero-meta">
+        <span class="hero-pill">Full Scan vs B-Tree</span>
+        <span class="hero-pill">Composite Leftmost-Prefix</span>
+        <span class="hero-pill">Covering Indexes</span>
+        <span class="hero-pill">EXPLAIN ANALYZE</span>
+        <span class="hero-pill">Offset vs Cursor Pagination</span>
+        <span class="hero-pill">Connection Pool Sizing</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>1. Full Table Scan <code>O(N)</code> vs. B-Tree Index <code>O(log N)</code></h2>
+      <p>
+        Without an index on <code>email</code>, running <code>SELECT * FROM users WHERE email = 'ada@example.com'</code> forces the database to perform a <strong>Sequential (Full Table) Scan</strong>: reading every single 8 KB data page of the table from disk/RAM and checking every row one by one.
+      </p>
+      <p>
+        A <strong>B-Tree (or B+Tree) Index</strong> stores sorted keys in a shallow, high-fan-out tree (each 8 KB node holds ~200&ndash;500 keys!). Even for <strong>100,000,000 rows</strong>, a B-tree is only <strong>3 to 4 levels deep</strong>&mdash;meaning the database finds the exact row in <strong>4 page reads instead of 1,000,000 page reads</strong>!
+      </p>
+
+      <div class="diagram-box">B+Tree Index (Branching Factor ~ 300 keys per 8 KB page)
+Level 1 (Root, always in RAM):    [ ... | "ada@..." | ... | "sam@..." | ... ]
+                                             |
+Level 2 (Internal, usually RAM):  [ "aaa" | "ada@example.com" | "amy" ]
+                                             |
+Level 3 (Leaf Page):              [ "ada@example.com" -&gt; Heap Row Pointer (Page 412, Slot 7) ]
+
+100 Million Rows -&gt; log_300(100,000,000) ~= 3.2 -&gt; Only 4 page lookups!</div>
+
+      <div class="callout warn">
+        <strong class="callout-title">Indexes Are Not Free!</strong>
+        Every index speeds up matching <code>SELECT</code> queries, but slows down <code>INSERT</code>, <code>UPDATE</code>, and <code>DELETE</code> (because every index must be updated and write-ahead logged) and consumes disk + buffer pool RAM. Index selectively based on actual query patterns.
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>2. Composite Indexes (Leftmost-Prefix Rule) &amp; Covering Indexes</h2>
+      <p>
+        Suppose you create a composite index on <code>(tenant_id, status, created_at)</code>. Think of it like a phone book sorted first by <code>LastName</code>, then by <code>FirstName</code>, then by <code>City</code>:
+      </p>
+      <ul>
+        <li><strong>Can use the index:</strong> <code>WHERE tenant_id = 42</code>, or <code>WHERE tenant_id = 42 AND status = 'paid'</code>, or <code>WHERE tenant_id = 42 AND status = 'paid' ORDER BY created_at DESC</code>.</li>
+        <li><strong>Cannot use the index efficiently:</strong> <code>WHERE status = 'paid'</code> alone or <code>WHERE created_at &gt; '2026-01-01'</code> alone&mdash;because skipping the leftmost column (<code>tenant_id</code>) is like searching a phone book by first name without knowing the last name!</li>
+        <li><strong>Equality before Range rule:</strong> Put equality columns (<code>tenant_id = ?</code>, <code>status = ?</code>) <em>before</em> range/sort columns (<code>created_at &gt; ?</code>).</li>
+        <li><strong>Covering Index (Index-Only Scan):</strong> If the index itself contains every column requested by the query (e.g., via <code>INCLUDE (total_cents)</code> in PostgreSQL), the database answers straight from the index without ever touching the main table heap!</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>3. Reading <code>EXPLAIN ANALYZE</code> Like a Pro</h2>
+      <p>
+        Never guess why a query is slow&mdash;run <code>EXPLAIN (ANALYZE, BUFFERS)</code> (Postgres) or <code>EXPLAIN ANALYZE</code> (MySQL 8+). Look for four red flags:
+      </p>
+      <pre><code>-- Example PostgreSQL output
+Seq Scan on orders  (cost=0.00..48210.00 rows=120 width=96)
+                    (actual time=412.8..891.4 rows=85 loops=1)
+  Filter: (user_id = 90210 AND status = 'open')
+  Rows Removed by Filter: 1999915     &lt;-- RED FLAG! Scanned 2M rows to return 85!
+  Buffers: shared hit=1200 read=21400 &lt;-- RED FLAG! 21,400 disk page reads (~171 MB)!</code></pre>
+      <ul>
+        <li><strong><code>Seq Scan</code> on large tables</strong> with high <code>Rows Removed by Filter</code> &rarr; missing index or non-sargable predicate (like <code>WHERE LOWER(email) = ...</code> without a functional index).</li>
+        <li><strong>Estimated vs. Actual row mismatch</strong> (e.g., planner estimated 10 rows, actual was 500,000) &rarr; stale statistics (run <code>ANALYZE</code>) causing bad join strategy choices (Nested Loop instead of Hash Join).</li>
+        <li><strong><code>External Merge Disk</code> sort</strong> &rarr; sorting spilled to disk because result wasn&rsquo;t pre-sorted by an index or exceeded <code>work_mem</code>.</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>4. Offset vs. Cursor (Keyset) Pagination &amp; Connection Pool Sizing</h2>
+      <div class="two-col">
+        <div class="mini-card">
+          <h4>Why <code>OFFSET 100000 LIMIT 20</code> Dies at Scale</h4>
+          <p>To serve page 5,000, the database must still fetch and throw away the first <strong>100,000 rows</strong> (<code>O(offset)</code> cost)! Worse, if a new row is inserted while a user paginates, rows duplicate or disappear across pages.<br><br>
+          <strong>Fix &mdash; Cursor (Keyset) Pagination:</strong> Pass the last seen key: <code>WHERE (created_at, id) &lt; ($last_ts, $last_id) ORDER BY created_at DESC, id DESC LIMIT 20</code>. Always <strong><code>O(log N)</code></strong> whether on page 1 or page 50,000!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Connection Pool Sizing Myth</h4>
+          <p>Opening a fresh DB connection costs TCP + TLS + auth + ~5&ndash;10 MB of server RAM per backend process. A common mistake is setting pool size to <strong>500 connections</strong> on an 8-core DB.<br><br>
+          <strong>Reality (HikariCP / PostgreSQL rule):</strong> Too many active connections cause brutal OS context switching and lock thrashing! Optimal active pool size is often surprisingly small: roughly <strong><code>(2 &times; CPU cores) + effective_spindle_count</code></strong> (~16&ndash;32 active connections on an 8-core SSD box), using a connection pooler like <strong>PgBouncer</strong> in transaction mode to multiplex thousands of app clients onto a small, fast set of DB backends.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="lab-panel" aria-labelledby="lab6-title">
+      <div class="lab-header">
+        <h2 id="lab6-title">Interactive Lab: Index Scan vs. Full Table Scan Cost Calculator</h2>
+        <span class="lab-tag">Interactive Exercise</span>
+      </div>
+      <p>
+        Compare how many 8 KB pages and how much time a database needs for a Full Table Scan, a B-Tree Index Lookup, and deep <code>OFFSET</code> pagination as table size grows from 10,000 to 100,000,000 rows.
+      </p>
+
+      <div class="lab-controls">
+        <div class="field-group">
+          <label for="db-rows">Table Row Count (N):</label>
+          <select id="db-rows">
+            <option value="10000">10,000 rows (Tiny dev DB)</option>
+            <option value="100000">100,000 rows</option>
+            <option value="1000000" selected>1,000,000 rows (1M)</option>
+            <option value="10000000">10,000,000 rows (10M)</option>
+            <option value="100000000">100,000,000 rows (100M)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="row-bytes">Avg Row Size (bytes):</label>
+          <input type="number" id="row-bytes" min="64" max="4096" value="256">
+        </div>
+        <div class="field-group">
+          <label for="page-num">Requested Page # (20 rows/page):</label>
+          <input type="number" id="page-num" min="1" max="50000" value="5000">
+        </div>
+        <div class="field-group">
+          <label for="db-cores">DB CPU Cores (for Pool Sizing):</label>
+          <input type="number" id="db-cores" min="2" max="128" value="8">
+        </div>
+      </div>
+
+      <div class="metric-grid" id="lab6-metrics"></div>
+      <div class="lab-output" id="lab6-output"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="footer-link" href="5.%20cachingHierarchiesHitRatesEvictionAndStampedes.html">&larr; Prev: Lesson 5</a>
+      <a class="footer-link primary" href="7.%20scalingLawsAmdahlsLawUniversalScalabilityAndHorizontalScale.html">Next: Lesson 7 &mdash; Scaling Laws &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const rowsSel = document.getElementById("db-rows");
+      const rowBytesIn = document.getElementById("row-bytes");
+      const pageNumIn = document.getElementById("page-num");
+      const coresIn = document.getElementById("db-cores");
+      const metricsEl = document.getElementById("lab6-metrics");
+      const outEl = document.getElementById("lab6-output");
+
+      function render() {
+        const n = parseInt(rowsSel.value, 10) || 1000000;
+        const rowBytes = Math.max(64, parseInt(rowBytesIn.value, 10) || 256);
+        const pageNum = Math.max(1, parseInt(pageNumIn.value, 10) || 5000);
+        const cores = Math.max(2, parseInt(coresIn.value, 10) || 8);
+
+        const pageSize = 8192;
+        const rowsPerPage = Math.max(1, Math.floor((pageSize * 0.9) / rowBytes));
+        const totalPages = Math.ceil(n / rowsPerPage);
+        const tableMB = (totalPages * pageSize) / (1024 * 1024);
+
+        // Full scan reads all pages sequentially (~1500 MB/s NVMe or RAM cached)
+        const seqScanMs = (tableMB / 1200) * 1000 + (n / 2000000) * 80;
+        // B-tree depth with fan-out ~300 + 1 heap fetch
+        const btreeLevels = Math.max(2, Math.ceil(Math.log(n) / Math.log(300)));
+        const btreePages = btreeLevels + 1;
+        // Assume root+internal in RAM (~0.01 ms), leaf+heap NVMe (~0.1 ms each)
+        const btreeMs = btreeLevels * 0.02 + 0.2;
+
+        const offsetRowsDiscarded = Math.min(n, (pageNum - 1) * 20);
+        const offsetCostMs = (offsetRowsDiscarded / 250000) * 18 + 0.5;
+        const cursorCostMs = btreeMs + 0.3;
+
+        const recPool = cores * 2 + 2;
+        const speedup = seqScanMs / btreeMs;
+
+        metricsEl.innerHTML =
+          '<div class="metric-tile"><span class="metric-tile-val">' + totalPages.toLocaleString() + '</span><span class="metric-tile-label">Full Scan 8 KB Pages (' + tableMB.toFixed(1) + ' MB)</span></div>' +
+          '<div class="metric-tile"><span class="metric-tile-val">' + btreePages + ' pages</span><span class="metric-tile-label">B-Tree Lookup (Depth ' + btreeLevels + ')</span></div>' +
+          '<div class="metric-tile"><span class="metric-tile-val">' + speedup.toLocaleString(undefined, { maximumFractionDigits: 0 }) + 'x</span><span class="metric-tile-label">Index Speedup Over Seq Scan</span></div>' +
+          '<div class="metric-tile"><span class="metric-tile-val">~' + recPool + ' conns</span><span class="metric-tile-label">Target Active Pool (' + cores + ' Cores)</span></div>';
+
+        outEl.textContent =
+          "=== Point Lookup Cost (N = " + n.toLocaleString() + " rows, " + rowBytes + " B/row) ===\n" +
+          "Full Table Scan : reads " + totalPages.toLocaleString() + " pages (" + tableMB.toFixed(1) + " MB) -> ~" + seqScanMs.toFixed(1) + " ms\n" +
+          "B-Tree Index    : traverses " + btreeLevels + " tree levels + 1 heap page = " + btreePages + " pages -> ~" + btreeMs.toFixed(2) + " ms\n\n" +
+          "=== Pagination Comparison at Page #" + pageNum.toLocaleString() + " (20 rows/page) ===\n" +
+          "OFFSET " + offsetRowsDiscarded.toLocaleString() + " LIMIT 20 : must scan & discard " + offsetRowsDiscarded.toLocaleString() + " rows -> ~" + offsetCostMs.toFixed(1) + " ms\n" +
+          "Keyset / Cursor Pagination : seeks straight to cursor via B-tree -> ~" + cursorCostMs.toFixed(2) + " ms (constant at ANY depth!)\n\n" +
+          "=== Connection Pool Guidance ===\n" +
+          "For a " + cores + "-core SSD database, keep active server-side connections around " + recPool + " (not 500!).\n" +
+          "If you have 40 app pods needing 20 connections each (800 client sockets), place PgBouncer in front in transaction pooling mode.";
+      }
+
+      [rowsSel, rowBytesIn, pageNumIn, coresIn].forEach(function (el) { el.addEventListener("input", render); el.addEventListener("change", render); });
+      render();
+    })();
+  </script>
+</body>
+</html>

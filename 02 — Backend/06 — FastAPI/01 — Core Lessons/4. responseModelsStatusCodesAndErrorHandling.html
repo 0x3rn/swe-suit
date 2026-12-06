@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — Response Models, Status Codes, Errors &amp; Payload Limits</title>
+  <link rel="stylesheet" href="fastapi-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html">06 — FastAPI Hub <span class="topbar-badge">Lesson 04 / 12</span></a>
+    <nav class="topbar-nav">
+      <a href="3.%20pydanticV2ValidationSerializationAndErrors.html">← Prev</a>
+      <a href="../index.html">Dashboard</a>
+      <a href="5.%20dependencyInjectionYieldAndScopes.html">Next: Dependencies →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · Output Contracts &amp; Error Handling</span>
+      <h1>Response Models, Status Codes, Errors &amp; Payload Limits</h1>
+      <p>
+        Stop sensitive database columns from leaking into API responses, design consistent error envelopes,
+        pick the right HTTP status codes, and enforce FastAPI's modern request body and form size limits.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Return Type Annotation vs <code>response_model</code> (Preventing Secret Leaks)</h2>
+      <p>
+        Never return a raw database model directly if it contains fields like <code>hashed_password</code>,
+        <code>stripe_secret_id</code>, or <code>internal_notes</code>. FastAPI uses your return schema as a
+        <strong>security filter</strong>: any field not listed in the output model is automatically stripped out before JSON leaves your server!
+      </p>
+      <pre><code>from fastapi import FastAPI, status
+from pydantic import BaseModel, EmailStr
+
+app = FastAPI()
+
+class UserBase(BaseModel):
+    email: EmailStr
+    full_name: str
+
+class UserCreate(UserBase):
+    password: str  # Input ONLY
+
+class UserInDB(UserBase):
+    id: int
+    hashed_password: str  # NEVER expose to clients
+
+class UserPublic(UserBase):
+    id: int  # Output ONLY
+
+# Option A (Preferred when return matches exact type): Python return type annotation
+@app.post("/users", status_code=status.HTTP_201_CREATED)
+async def create_user(payload: UserCreate) -&gt; UserPublic:
+    db_user = UserInDB(id=1, email=payload.email, full_name=payload.full_name, hashed_password="argon2$secret")
+    # FastAPI filters out hashed_password automatically!
+    return db_user  # Note: mypy prefers response_model=UserPublic when returning UserInDB
+
+# Option B (Required for advanced filtering or when returning a different type than mypy expects):
+@app.get("/users/{user_id}", response_model=UserPublic, response_model_exclude_none=True)
+async def read_user(user_id: int) -&gt; UserInDB:
+    return UserInDB(id=user_id, email="ada@example.com", full_name="Ada", hashed_password="argon2$secret")</code></pre>
+
+      <div class="analogy">
+        <strong>Priority Rule:</strong> If you specify <em>both</em> a return annotation (<code>-&gt; UserInDB</code>) and
+        <code>response_model=UserPublic</code>, <strong><code>response_model</code> always wins</strong> at runtime and in OpenAPI docs—letting static type checkers verify your internal object while FastAPI strips private fields on the wire.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. <code>HTTPException</code> &amp; Consistent Custom Error Envelopes</h2>
+      <p>
+        Raise <code>HTTPException</code> for expected client errors (<code>400</code>, <code>401</code>, <code>403</code>, <code>404</code>, <code>409</code>).
+        For domain exceptions (like <code>InsufficientFundsError</code> raised deep in your service layer), register a custom exception handler so your business logic stays completely decoupled from HTTP!
+      </p>
+      <pre><code>from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.responses import JSONResponse
+
+app = FastAPI()
+
+class DomainError(Exception):
+    def __init__(self, code: str, message: str, http_status: int = 400):
+        self.code = code
+        self.message = message
+        self.http_status = http_status
+
+@app.exception_handler(DomainError)
+async def domain_error_handler(request: Request, exc: DomainError) -&gt; JSONResponse:
+    return JSONResponse(
+        status_code=exc.http_status,
+        content={
+            "error": {
+                "code": exc.code,
+                "message": exc.message,
+                "path": request.url.path,
+            }
+        },
+    )</code></pre>
+
+      <div class="warning-box">
+        <strong>Never leak stack traces or SQL errors</strong>
+        Unhandled exceptions return <code>500 Internal Server Error</code> with a generic body. Log the real traceback server-side with a request ID, and return only the safe error code + request ID to the caller.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. FastAPI 0.164–0.165+ Request Body &amp; Form Size Limits</h2>
+      <p>
+        Attackers can exhaust RAM by sending 500 MB JSON bodies or 100,000 tiny multipart form fields.
+        Recent FastAPI releases (<code>0.164.0</code>–<code>0.165.0</code>) introduced built-in configurable limits:
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Oversized Request Body → <code>413 Content Too Large</code></h4>
+          <p>Rejects payloads exceeding your configured byte cap before Pydantic parses huge JSON trees into memory.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Excessive Form Fields / Files → <code>400 Bad Request</code></h4>
+          <p>Caps multipart form field count, file count, and per-part size to stop hash-flooding and disk-fill attacks.</p>
+        </div>
+      </div>
+
+      <h3>Choosing the Right Response Class</h3>
+      <table>
+        <thead>
+          <tr><th>Response Class</th><th>When to Use</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Default <code>JSONResponse</code> / <code>ORJSONResponse</code></td><td>Standard REST JSON APIs (<code>ORJSONResponse</code> is Rust-backed &amp; faster for big arrays)</td></tr>
+          <tr><td><code>Response(status_code=204)</code></td><td><code>DELETE</code> or updates with no body (never return JSON with <code>204</code>!)</td></tr>
+          <tr><td><code>FileResponse</code></td><td>Serving a local file from disk with automatic <code>ETag</code>, <code>Last-Modified</code>, and range headers</td></tr>
+          <tr><td><code>StreamingResponse</code> / <code>EventSourceResponse</code></td><td>Large CSV exports, binary streams, or real-time Server-Sent Events</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Response Filter &amp; Payload Guard Simulator</h3>
+        <span class="lab-tag">Interactive Exercise</span>
+      </div>
+      <div class="controls">
+        <label>Response Mode
+          <select id="respMode">
+            <option value="public">response_model=UserPublic (Safe Filter)</option>
+            <option value="raw">No response_model (DANGEROUS Leak!)</option>
+            <option value="huge">Body Size 12 MB &gt; 1 MB Limit (413)</option>
+            <option value="domain">DomainError: INSUFFICIENT_FUNDS (409)</option>
+          </select>
+        </label>
+        <button class="btn" onclick="runRespLab()">Inspect Wire Response</button>
+      </div>
+      <div id="respOut" class="output-box"></div>
+    </section>
+
+    <nav class="lesson-footer">
+      <a href="3.%20pydanticV2ValidationSerializationAndErrors.html">← Lesson 03</a>
+      <a href="5.%20dependencyInjectionYieldAndScopes.html">Next: Lesson 05 — Dependency Injection &amp; Scopes →</a>
+    </nav>
+  </main>
+
+  <script>
+    function runRespLab() {
+      const mode = document.getElementById("respMode").value;
+      const out = document.getElementById("respOut");
+      const dbRow = {
+        id: 7,
+        email: "ada@example.com",
+        full_name: "Ada Lovelace",
+        hashed_password: "$argon2id$v=19$m=65536,t=3,p=4$SECRET_HASH",
+        internal_risk_score: 0.02
+      };
+
+      if (mode === "public") {
+        const filtered = { id: dbRow.id, email: dbRow.email, full_name: dbRow.full_name };
+        out.textContent = "HTTP 200 OK (SAFE — sensitive fields stripped by UserPublic)\n" + JSON.stringify(filtered, null, 2);
+      } else if (mode === "raw") {
+        out.textContent = "HTTP 200 OK (CRITICAL SECURITY LEAK! hashed_password & internal_risk_score exposed!)\n" + JSON.stringify(dbRow, null, 2);
+      } else if (mode === "huge") {
+        out.textContent = "HTTP 413 Content Too Large\n" + JSON.stringify({
+          detail: "Request body exceeds configured maximum limit (1,048,576 bytes). Rejected before JSON parsing."
+        }, null, 2);
+      } else {
+        out.textContent = "HTTP 409 Conflict (Handled cleanly by @app.exception_handler(DomainError))\n" + JSON.stringify({
+          error: { code: "INSUFFICIENT_FUNDS", message: "Account balance is below transfer amount.", path: "/transfers" }
+        }, null, 2);
+      }
+    }
+    runRespLab();
+  </script>
+</body>
+</html>

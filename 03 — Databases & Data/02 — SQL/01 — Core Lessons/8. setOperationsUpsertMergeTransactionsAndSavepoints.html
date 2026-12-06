@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Set Operations, Upsert, MERGE, Transactions &amp; Savepoints</title>
+  <link rel="stylesheet" href="sql-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 02 — SQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 08 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="7.%20windowFunctionsRankingLagLeadRunningTotalsAndFrames.html">← Lesson 07</a>
+      <a href="9.%20viewsMaterializedViewsQueryPlansAndSargableSql.html">Next: Views, Plans &amp; SARGable SQL →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-sql-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Combining Result Sets &amp; Idempotent Atomic Mutations</span>
+      <h1>Set Operations, Upsert, SQL <code>MERGE</code>, <code>RETURNING</code> &amp; Transactions</h1>
+      <p>
+        Reading data is only half the story. Production systems must reconcile datasets vertically with
+        <code>UNION ALL</code>, <code>INTERSECT</code>, and <code>EXCEPT</code>, ingest retried webhooks safely
+        using atomic upserts (<code>ON CONFLICT</code> / <code>ON DUPLICATE KEY</code> / <code>MERGE</code>),
+        return generated IDs via <code>RETURNING</code>, and guarantee all-or-nothing durability with
+        <code>BEGIN</code>, <code>COMMIT</code>, <code>ROLLBACK</code>, and <code>SAVEPOINT</code>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Set Operations: <code>UNION ALL</code> vs <code>UNION</code>, <code>INTERSECT</code> &amp; <code>EXCEPT</code></h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Joins glue tables <em>horizontally</em> (more columns). Set operations stack two queries with matching column
+        counts and compatible types <em>vertically</em> (more or fewer rows). Default to <code>UNION ALL</code>
+        whenever you know sets cannot overlap (or duplicates are valid), because plain <code>UNION</code> triggers a
+        hidden sort/hash deduplication pass across every row!
+      </div>
+      <table>
+        <thead>
+          <tr><th>Operator</th><th>Duplicates?</th><th>Performance &amp; Use Case</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>UNION ALL</code></td><td>Keeps ALL rows</td><td><strong>Fastest (O(n), zero sort/hash)!</strong> Stack partitioned/archived tables or disjoint event streams.</td></tr>
+          <tr><td><code>UNION</code></td><td>Deduplicates</td><td>Slower (extra sort/hash aggregate). Use only when duplicate removal is genuinely required.</td></tr>
+          <tr><td><code>INTERSECT</code></td><td>Deduplicates (or <code>INTERSECT ALL</code>)</td><td>Rows present in BOTH Query A and Query B (e.g., users active in both Jan and Feb).</td></tr>
+          <tr><td><code>EXCEPT</code> (Oracle: <code>MINUS</code>)</td><td>Deduplicates (or <code>EXCEPT ALL</code>)</td><td>Rows in Query A that are NOT in Query B (e.g., schema diff or reconciliation audit).</td></tr>
+        </tbody>
+      </table>
+      <div class="warn-box">
+        <strong>Column Naming &amp; <code>ORDER BY</code> Rule in Set Operations:</strong>
+        The final column names come strictly from the <strong>first</strong> <code>SELECT</code>. An <code>ORDER BY</code>
+        at the end sorts the <em>combined</em> output; wrap individual branches in parentheses if you need per-branch
+        <code>LIMIT</code> before combining.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Atomic Upserts: <code>ON CONFLICT</code>, <code>ON DUPLICATE KEY</code> &amp; SQL <code>MERGE</code></h2>
+      <p>
+        Never write "<code>SELECT</code> first, then <code>INSERT</code> or <code>UPDATE</code>" in application code —
+        under concurrent traffic, two requests both see zero rows and collide with a duplicate-key error (TOCTOU race
+        condition)! Use database-native atomic upserts backed by a <code>UNIQUE</code> constraint.
+      </p>
+<pre><code>-- 1) PostgreSQL / SQLite: INSERT ... ON CONFLICT ... RETURNING (Idempotent Webhook / Inventory Sync)
+INSERT INTO inventory (sku, qty, updated_at)
+VALUES
+  ('PRO-SEAT', 50, CURRENT_TIMESTAMP),
+  ('API-PACK', 20, CURRENT_TIMESTAMP)
+ON CONFLICT (sku) DO UPDATE
+SET
+  qty        = inventory.qty + EXCLUDED.qty,
+  updated_at = EXCLUDED.updated_at
+WHERE inventory.qty + EXCLUDED.qty &gt;= 0
+RETURNING sku, qty, (xmax = 0) AS was_inserted;
+
+-- Idempotent "insert if absent, ignore duplicate retry" (e.g., payment webhook event_id):
+INSERT INTO processed_webhooks (event_id, payload)
+VALUES (:event_id, :payload)
+ON CONFLICT (event_id) DO NOTHING
+RETURNING event_id;
+
+-- 2) MySQL equivalent: INSERT ... ON DUPLICATE KEY UPDATE (MySQL 8.0.20+ alias syntax)
+-- INSERT INTO inventory (sku, qty) VALUES ('PRO-SEAT', 50) AS new_row
+-- ON DUPLICATE KEY UPDATE qty = inventory.qty + new_row.qty;
+
+-- 3) SQL:2003+ MERGE (PostgreSQL 15+, SQL Server, Oracle, Snowflake, BigQuery):
+-- Handles INSERT, UPDATE, and DELETE in one atomic batch statement!
+MERGE INTO target_accounts AS t
+USING staging_accounts AS s
+   ON t.account_id = s.account_id
+WHEN MATCHED AND s.is_deleted THEN
+  DELETE
+WHEN MATCHED THEN
+  UPDATE SET balance = s.balance, updated_at = CURRENT_TIMESTAMP
+WHEN NOT MATCHED AND NOT s.is_deleted THEN
+  INSERT (account_id, balance) VALUES (s.account_id, s.balance);</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Transactions (<code>BEGIN</code>/<code>COMMIT</code>/<code>ROLLBACK</code>) &amp; <code>SAVEPOINT</code></h2>
+      <p>
+        Transactions group multiple DML changes into a single atomic unit so partial failures never corrupt
+        balances or inventory. Inside a long batch transaction, a <code>SAVEPOINT</code> creates a nested checkpoint
+        you can roll back to without aborting earlier valid work!
+      </p>
+<pre><code>BEGIN;
+
+  -- Step 1: Debit sender (guarded by CHECK balance &gt;= 0)
+  UPDATE accounts SET balance = balance - 250.00 WHERE id = 10;
+
+  -- Step 2: Credit receiver
+  UPDATE accounts SET balance = balance + 250.00 WHERE id = 20;
+
+  -- Step 3: Optional bonus step guarded by a SAVEPOINT
+  SAVEPOINT sp_audit_note;
+    INSERT INTO optional_notes (account_id, note) VALUES (20, 'Transfer received');
+    -- If this optional insert fails, recover cleanly without aborting the money transfer:
+    -- ROLLBACK TO SAVEPOINT sp_audit_note;
+  RELEASE SAVEPOINT sp_audit_note;
+
+COMMIT; -- Both debit &amp; credit become durable together; or ROLLBACK undoes both!</code></pre>
+      <div class="danger-box">
+        <strong>Concurrency Note on <code>MERGE</code> vs <code>ON CONFLICT</code>:</strong>
+        In PostgreSQL, <code>INSERT ... ON CONFLICT</code> has built-in speculative insertion locking that guarantees
+        no unique-violation race under high concurrent inserts on the same key. Standard <code>MERGE</code> is ideal
+        for batch ETL / warehouse syncs, whereas high-concurrency OLTP single-row upserts in PostgreSQL should still
+        prefer <code>INSERT ... ON CONFLICT</code> (and retry on serialization failure if using <code>SERIALIZABLE</code>).
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Set Operation &amp; Atomic Upsert Simulator</h3>
+        <span class="lab-tag">Live Set &amp; Upsert Lab</span>
+      </div>
+      <div class="controls">
+        <label>Lab Mode
+          <select id="setMode">
+            <option value="union_all">Set Op: A UNION ALL B (keeps duplicates, fastest)</option>
+            <option value="union">Set Op: A UNION B (deduplicates)</option>
+            <option value="intersect">Set Op: A INTERSECT B (in both sets)</option>
+            <option value="except">Set Op: A EXCEPT B (in A only, not in B)</option>
+            <option value="upsert_update">Upsert: ON CONFLICT (sku) DO UPDATE (accumulate qty)</option>
+            <option value="upsert_nothing">Upsert: ON CONFLICT (sku) DO NOTHING (idempotent ignore)</option>
+            <option value="merge_sync">MERGE: Update existing, Insert new, Delete qty=0</option>
+          </select>
+        </label>
+        <button class="btn" id="runSet" type="button">Execute Statement</button>
+      </div>
+      <div class="output-box" id="setOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20windowFunctionsRankingLagLeadRunningTotalsAndFrames.html">← Lesson 07: Window Functions &amp; Frames</a>
+      <a href="9.%20viewsMaterializedViewsQueryPlansAndSargableSql.html">Lesson 09: Views, Query Plans &amp; SARGable SQL →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var setA = ["ada@acme.io", "linus@acme.io", "grace@acme.io", "ada@acme.io"];
+      var setB = ["grace@acme.io", "ken@acme.io", "linus@acme.io"];
+
+      var targetInv = [
+        { sku: "PRO-SEAT", qty: 10 },
+        { sku: "LEGACY-1", qty: 5 }
+      ];
+      var incomingBatch = [
+        { sku: "PRO-SEAT", qty: 25 },
+        { sku: "LEGACY-1", qty: 0 },
+        { sku: "AI-ADDON", qty: 12 }
+      ];
+
+      function uniq(arr) {
+        var seen = {};
+        var out = [];
+        arr.forEach(function (x) {
+          if (!seen[x]) { seen[x] = true; out.push(x); }
+        });
+        return out;
+      }
+
+      function runSetLab() {
+        var mode = document.getElementById("setMode").value;
+        var out = "";
+
+        if (mode === "union_all" || mode === "union" || mode === "intersect" || mode === "except") {
+          var res = [];
+          var note = "";
+          if (mode === "union_all") {
+            res = setA.concat(setB);
+            note = "No deduplication or sort performed — preserves all 7 rows including duplicate ada@acme.io.";
+          } else if (mode === "union") {
+            res = uniq(setA.concat(setB));
+            note = "Deduplicates across both inputs -> 4 unique emails.";
+          } else if (mode === "intersect") {
+            res = uniq(setA.filter(function (x) { return setB.indexOf(x) !== -1; }));
+            note = "Returns only emails appearing in BOTH Set A and Set B.";
+          } else {
+            res = uniq(setA.filter(function (x) { return setB.indexOf(x) === -1; }));
+            note = "Returns emails in Set A that do NOT appear in Set B (ada@acme.io).";
+          }
+          out =
+            "Set A: [" + setA.join(", ") + "]\n" +
+            "Set B: [" + setB.join(", ") + "]\n" +
+            "--------------------------------------------------------------------\n" +
+            "Operation: " + mode.toUpperCase().replace("_", " ") + "\n" +
+            "Result (" + res.length + " rows): [" + res.join(", ") + "]\n" +
+            "Note: " + note;
+        } else {
+          var state = {};
+          targetInv.forEach(function (r) { state[r.sku] = r.qty; });
+          var log = [];
+
+          incomingBatch.forEach(function (inc) {
+            var exists = Object.prototype.hasOwnProperty.call(state, inc.sku);
+            if (mode === "upsert_update") {
+              if (exists) {
+                state[inc.sku] = state[inc.sku] + inc.qty;
+                log.push("CONFLICT on " + inc.sku + " -> UPDATED qty to " + state[inc.sku]);
+              } else {
+                state[inc.sku] = inc.qty;
+                log.push("NO CONFLICT on " + inc.sku + " -> INSERTED qty=" + inc.qty);
+              }
+            } else if (mode === "upsert_nothing") {
+              if (exists) {
+                log.push("CONFLICT on " + inc.sku + " -> DO NOTHING (kept existing qty=" + state[inc.sku] + ")");
+              } else {
+                state[inc.sku] = inc.qty;
+                log.push("NO CONFLICT on " + inc.sku + " -> INSERTED qty=" + inc.qty);
+              }
+            } else if (mode === "merge_sync") {
+              if (exists && inc.qty === 0) {
+                delete state[inc.sku];
+                log.push("WHEN MATCHED AND qty=0 -> DELETED " + inc.sku);
+              } else if (exists) {
+                state[inc.sku] = inc.qty;
+                log.push("WHEN MATCHED -> UPDATED " + inc.sku + " qty=" + inc.qty);
+              } else if (inc.qty > 0) {
+                state[inc.sku] = inc.qty;
+                log.push("WHEN NOT MATCHED -> INSERTED " + inc.sku + " qty=" + inc.qty);
+              }
+            }
+          });
+
+          var finalRows = Object.keys(state).map(function (k) { return k + " => qty=" + state[k]; });
+          out =
+            "Initial target_inv: PRO-SEAT(10), LEGACY-1(5)\n" +
+            "Incoming batch    : PRO-SEAT(25), LEGACY-1(0), AI-ADDON(12)\n" +
+            "--------------------------------------------------------------------\n" +
+            "Execution Log:\n  " + log.join("\n  ") + "\n\n" +
+            "Final Table State (Atomic Commit):\n  " + finalRows.join("\n  ");
+        }
+
+        document.getElementById("setOut").textContent = out;
+      }
+
+      document.getElementById("runSet").addEventListener("click", runSetLab);
+      document.getElementById("setMode").addEventListener("change", runSetLab);
+      runSetLab();
+    })();
+  </script>
+</body>
+</html>

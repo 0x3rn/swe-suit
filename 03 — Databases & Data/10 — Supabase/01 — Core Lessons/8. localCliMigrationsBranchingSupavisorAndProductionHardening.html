@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Local CLI, Migrations, Branching, Supavisor &amp; Production Hardening</title>
+  <link rel="stylesheet" href="supabase-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 10 — Supabase Hub</span>
+      <span class="topbar-badge">Lesson 08 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="7.%20edgeFunctionsDatabaseWebhooksPgCronPgmqAndPgvector.html">← Lesson 07</a>
+      <a href="../index.html">Hub</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-supabase-challenges.html">Practice Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Engineering Workflow, Connection Pooling &amp; Day-2 Operations</span>
+      <h1>Local CLI, Migrations, Git Branching, Supavisor Pooling &amp; Production Hardening</h1>
+      <p>
+        Clicking around in the production Dashboard Table Editor is fine for weekend prototypes — never for production teams!
+        Master the local Docker CLI workflow, version-controlled SQL migrations, Git PR preview branches,
+        <strong>Supavisor Transaction (6543) vs Session (5432) vs Direct IPv6</strong> connection pooling, and the
+        Security &amp; Performance Advisor launch checklist.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Local Docker CLI Workflow &amp; Version-Controlled Migrations</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        <code>supabase start</code> spins up the entire Supabase stack (Postgres, PostgREST, GoTrue Auth, Realtime, Storage,
+        Studio UI, Inbucket email catcher) right on your laptop via Docker. You build schema migrations, test RLS policies,
+        reset cleanly from scratch, and commit SQL files to Git — so production deploys are boring, repeatable CI/CD runs!
+      </div>
+
+      <pre><code># 1. Bootstrap supabase/ folder (config.toml, migrations/, seed.sql)
+npx supabase init
+
+# 2. Boot the full local stack in Docker (prints local URLs &amp; keys)
+npx supabase start
+
+# 3. Create an explicit SQL migration (preferred by senior teams!)
+npx supabase migration new add_org_members_and_rls
+
+# 4. Or diff changes you prototyped in Local Studio into a migration file
+npx supabase db diff -f add_invoices_table
+
+# 5. Apply all migrations from scratch + run supabase/seed.sql to prove repeatability!
+npx supabase db reset
+
+# 6. Apply only newly added pending migrations locally
+npx supabase migration up
+
+# 7. Regenerate strict TypeScript types after schema changes
+npx supabase gen types typescript --local &gt; src/lib/database.types.ts
+
+# 8. In CI/CD (GitHub Actions): push tested migrations to staging/production
+npx supabase db push</code></pre>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Git Branching Previews</h4>
+          <p>Connect Supabase Branching to GitHub so every Pull Request automatically spins up an isolated preview database branch running your exact <code>supabase/migrations/*</code> and <code>seed.sql</code> — testing schema + RLS changes before merging to <code>main</code>!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Golden Rule: Never Edit Prod Manually</h4>
+          <p>Treat production schema as <strong>read-only via Dashboard</strong>. Every table, index, trigger, and RLS policy must live in <code>supabase/migrations/*.sql</code> so staging, previews, and production never drift.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Supavisor Connection Pooling: Transaction (6543) vs Session (5432) vs Direct</h2>
+      <p>
+        PostgreSQL spawns a dedicated OS process for every direct client connection (consuming RAM per connection).
+        A serverless app (Vercel, AWS Lambda, Edge Functions) can easily open 2,000 concurrent connections during a traffic spike
+        and crash Postgres with <code>too many clients already</code>. <strong>Supavisor</strong> solves this by multiplexing
+        thousands of app connections over a compact pool of Postgres backends:
+      </p>
+
+      <table>
+        <thead>
+          <tr><th>Connection Mode</th><th>Port &amp; Host</th><th>IPv4 Ready?</th><th>Prepared Statements &amp; Session State?</th><th>Best Workload</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Supavisor Transaction Mode</strong></td>
+            <td><code>6543</code> (<code>*.pooler.supabase.com</code>)</td>
+            <td><strong>YES (IPv4 + IPv6)</strong></td>
+            <td><strong>NO!</strong> (Disable prepared statements: <code>prepare: false</code> / <code>?pgbouncer=true</code>; no <code>LISTEN/NOTIFY</code> or session <code>SET</code>)</td>
+            <td><strong>Serverless &amp; Edge</strong> (Vercel, Next.js API routes, Cloudflare Workers, Lambda, Prisma/Drizzle runtime queries).</td>
+          </tr>
+          <tr>
+            <td><strong>Supavisor Session Mode</strong></td>
+            <td><code>5432</code> (<code>*.pooler.supabase.com</code>)</td>
+            <td><strong>YES (IPv4 + IPv6)</strong></td>
+            <td><strong>YES</strong> (holds 1 backend per client until disconnect; bounded by <code>pool_size</code>!)</td>
+            <td>Persistent servers (Node/Go/Rails containers) on IPv4-only networks that need prepared statements or session vars.</td>
+          </tr>
+          <tr>
+            <td><strong>Direct Postgres Connection</strong></td>
+            <td><code>5432</code> (<code>db.&lt;ref&gt;.supabase.co</code>)</td>
+            <td><strong>IPv6 only</strong> (unless IPv4 add-on purchased)</td>
+            <td><strong>YES (Full native Postgres)</strong></td>
+            <td><strong>Schema migrations</strong> (<code>DIRECT_URL</code>), <code>pg_dump</code>, logical replication, long-running dedicated servers on IPv6.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>ORM Configuration (Prisma &amp; Drizzle with Supavisor)</h3>
+      <pre><code>// .env — Pair Transaction Pooler for runtime with Direct/Session for migrations!
+DATABASE_URL="postgresql://postgres.&lt;ref&gt;:&lt;pass&gt;@aws-0-us-east-1.pooler.supabase.com:6543/postgres?pgbouncer=true&amp;connection_limit=1"
+DIRECT_URL="postgresql://postgres.&lt;ref&gt;:&lt;pass&gt;@aws-0-us-east-1.pooler.supabase.com:5432/postgres"
+
+// Drizzle + postgres.js with Transaction Mode (port 6543)
+import postgres from "postgres";
+import { drizzle } from "drizzle-orm/postgres-js";
+
+// CRITICAL: prepare: false prevents "prepared statement s0 already exists" errors on port 6543!
+const client = postgres(process.env.DATABASE_URL!, { prepare: false });
+export const db = drizzle(client);</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Production Hardening: Security Advisor &amp; Performance Advisor Checklist</h2>
+      <p>
+        Before launching to real customers, run both Supabase's built-in <strong>Security Advisor</strong> and
+        <strong>Performance Advisor</strong> (and check every item below):
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Security Advisor Must-Pass</h4>
+          <p>
+            • RLS enabled on <strong>100% of tables in <code>public</code></strong>.<br />
+            • Zero <code>service_role</code> / <code>sb_secret_</code> keys in client bundles.<br />
+            • All views use <code>WITH (security_invoker = true)</code>.<br />
+            • All <code>SECURITY DEFINER</code> functions pin <code>SET search_path = ''</code>.<br />
+            • Revoke <code>anon</code>/<code>authenticated</code> access on Materialized Views and internal schemas.<br />
+            • Enable Leaked Password Protection &amp; MFA for admin accounts; configure custom SMTP (default Auth SMTP is severely rate-limited!).
+          </p>
+        </div>
+        <div class="mini-card">
+          <h4>Performance &amp; Ops Must-Pass</h4>
+          <p>
+            • Wrap <code>(select auth.uid())</code> / <code>(select auth.jwt())</code> in every RLS policy.<br />
+            • Index every foreign key AND every column used in RLS predicates.<br />
+            • Inspect <code>pg_stat_statements</code> + Index Advisor weekly for missing indexes &amp; slow queries.<br />
+            • Enable <strong>Point-in-Time Recovery (PITR)</strong> on production databases (daily snapshots lose up to 24h of data!).<br />
+            • Set Disk Auto-Scaling &amp; monitor Disk IO Budget / connection saturation alerts.<br />
+            • Store third-party keys in <strong>Supabase Vault</strong> or Edge Function secrets, never plain tables.
+          </p>
+        </div>
+      </div>
+
+      <div class="danger-box">
+        <strong>Do Not Ship Default Auth Email SMTP to Production:</strong>
+        Supabase's built-in email sender is strictly rate-limited (just a handful of emails/hour) and intended only for development! Configure a custom SMTP provider (Resend, Postmark, AWS SES) in Auth settings before launch so password resets and magic links never silently throttle!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Supavisor Connection Mode &amp; ORM Advisor</h3>
+        <span class="lab-tag">Supavisor Advisor</span>
+      </div>
+      <p>Select your runtime environment and database client to generate the exact Supavisor port, connection string flags, and pooling warnings.</p>
+      <div class="controls">
+        <label>Application Runtime
+          <select id="supaRuntime">
+            <option value="serverless" selected>Vercel / Next.js Serverless / AWS Lambda</option>
+            <option value="edge">Supabase Edge Function (Deno)</option>
+            <option value="container_ipv4">Long-Running Node/Rails/Go Container (IPv4 Network)</option>
+            <option value="migrations">Prisma / Drizzle / CLI Schema Migrations &amp; pg_dump</option>
+            <option value="listen">Background Worker Using LISTEN / NOTIFY</option>
+          </select>
+        </label>
+        <label>Client / Driver
+          <select id="supaDriver">
+            <option value="prisma" selected>Prisma ORM</option>
+            <option value="drizzle">Drizzle + postgres.js</option>
+            <option value="sdk">@supabase/supabase-js (PostgREST HTTP)</option>
+          </select>
+        </label>
+        <button class="btn" id="runSupaPool" type="button">Get Pooling Configuration</button>
+      </div>
+      <div class="output-box" id="supaPoolOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20edgeFunctionsDatabaseWebhooksPgCronPgmqAndPgvector.html">← Lesson 07: Edge Functions &amp; Extensions</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-supabase-challenges.html">Next: Open Interactive Supabase Arcade →</a>
+    </footer>
+  </main>
+
+  <script>
+    function renderSupaPool() {
+      var rt = document.getElementById("supaRuntime").value;
+      var drv = document.getElementById("supaDriver").value;
+
+      if (drv === "sdk" && rt !== "migrations" && rt !== "listen") {
+        document.getElementById("supaPoolOut").textContent =
+          "Driver          : @supabase/supabase-js (HTTPS -> PostgREST)\n" +
+          "Pooling Needed? : Handled AUTOMATICALLY by PostgREST + Supavisor!\n" +
+          "Connection      : HTTPS https://<project_ref>.supabase.co (No Postgres port needed!)\n" +
+          "Best Practice   : Ideal for serverless & Edge Functions — zero TCP handshake overhead and automatic RLS enforcement.";
+        return;
+      }
+
+      var mode, port, host, flags, note;
+      if (rt === "serverless" || rt === "edge") {
+        mode = "Supavisor TRANSACTION Mode";
+        port = "6543";
+        host = "aws-0-<region>.pooler.supabase.com";
+        flags = (drv === "prisma")
+          ? "?pgbouncer=true&connection_limit=1 (plus DIRECT_URL on port 5432 for prisma migrate!)"
+          : "postgres(DATABASE_URL, { prepare: false }) — MUST disable prepared statements!";
+        note = "Multiplexes thousands of ephemeral serverless invocations safely over a compact backend pool.";
+      } else if (rt === "container_ipv4") {
+        mode = "Supavisor SESSION Mode (or Transaction Mode if high concurrency)";
+        port = "5432";
+        host = "aws-0-<region>.pooler.supabase.com";
+        flags = "Standard pool size (e.g., max: 5–10 per container instance); prepared statements supported!";
+        note = "IPv4 compatible! Ensure (container_count * max_pool) stays safely below Supavisor pool_size.";
+      } else if (rt === "migrations") {
+        mode = "Direct Postgres (IPv6) OR Supavisor Session Mode (IPv4)";
+        port = "5432";
+        host = "db.<project_ref>.supabase.co (IPv6) OR aws-0-<region>.pooler.supabase.com (IPv4)";
+        flags = "No pgbouncer=true flag needed — DDL locks & advisory locks require a dedicated session!";
+        note = "NEVER run schema migrations or pg_dump through Transaction Mode (port 6543)!";
+      } else {
+        mode = "Direct Postgres (IPv6) OR Supavisor Session Mode (5432)";
+        port = "5432";
+        host = "db.<project_ref>.supabase.co (or Session Pooler 5432)";
+        flags = "Persistent session connection required (LISTEN/NOTIFY breaks on Transaction Mode 6543!).";
+        note = "Consider Supabase Realtime Broadcast or pgmq if you want scalable pub/sub without holding dedicated Postgres backends.";
+      }
+
+      document.getElementById("supaPoolOut").textContent =
+        "Recommended Mode : " + mode + "\n" +
+        "Endpoint         : postgresql://postgres.<ref>:<pass>@" + host + ":" + port + "/postgres\n" +
+        "Driver Config    : " + flags + "\n" +
+        "Engineering Note : " + note;
+    }
+
+    document.getElementById("runSupaPool").addEventListener("click", renderSupaPool);
+    document.getElementById("supaRuntime").addEventListener("change", renderSupaPool);
+    document.getElementById("supaDriver").addEventListener("change", renderSupaPool);
+    renderSupaPool();
+  </script>
+</body>
+</html>

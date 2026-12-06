@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 09 — Connection Pooling (PgBouncer), Replication, PITR &amp; Observability</title>
+  <link rel="stylesheet" href="postgres-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 03 — PostgreSQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 09 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="8.%20rowLevelSecurityRolesFunctionsTriggersAndListenNotify.html">← Lesson 08</a>
+      <a href="../index.html">Hub</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-postgres-challenges.html">Next: Interactive Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 09 · Production Reliability, High Availability &amp; Live Diagnostics</span>
+      <h1>Connection Pooling (PgBouncer), Replication, PITR &amp; Observability</h1>
+      <p>
+        Writing great SQL is only half of running PostgreSQL in production. The other half is surviving traffic spikes,
+        node failures, accidental <code>DROP TABLE</code> mistakes, and zero-downtime major upgrades — using
+        <strong>PgBouncer</strong>, <strong>Physical &amp; Logical Replication</strong>, <strong><code>pgBackRest</code> PITR</strong>,
+        and live forensics with <code>pg_stat_statements</code>, <code>pg_stat_activity</code>, and <code>pg_locks</code>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Why 5,000 Direct Connections Crush Postgres</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        If your database server has 8 CPU cores, at most ~8–32 queries can truly execute on CPU simultaneously.
+        Opening 5,000 direct Postgres connections spawns <strong>5,000 OS processes</strong> (~30–50 GB of baseline RAM!),
+        triggers constant Linux scheduler context-switching, and causes heavy contention on the internal
+        <code>ProcArray</code> snapshot lock — throughput actually <strong>collapses</strong> as connections grow!
+        Putting <strong>PgBouncer</strong> in front acts like a smart traffic dispatcher: 5,000 serverless/app clients
+        stay cheaply connected to PgBouncer (using ~2 KB RAM each!) while PgBouncer multiplexes their active
+        transactions over just <strong>40–100</strong> crisp PostgreSQL backend processes!
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>PgBouncer Mode</th><th>How Server Connection Is Assigned</th><th>Throughput Scaling</th><th>Caveats &amp; Feature Rules</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Transaction Mode</strong><br>(Recommended!)</td>
+            <td>Assigned ONLY for the duration of a single transaction (<code>BEGIN ... COMMIT</code>), then immediately returned to the pool!</td>
+            <td><strong>10x–50x</strong> client-to-backend multiplexing (e.g., 5,000 clients → 60 Postgres backends).</td>
+            <td>Do NOT use session-level <code>SET</code> (use <code>SET LOCAL</code>!), session advisory locks (use <code>pg_advisory_xact_lock</code>!), <code>LISTEN/NOTIFY</code>, or <code>TEMP</code> tables. <strong>Prepared Statements:</strong> Supported since <strong>PgBouncer 1.21+</strong> via <code>max_prepared_statements &gt; 0</code> (otherwise disable protocol-level prepared statements in older poolers!).</td>
+          </tr>
+          <tr>
+            <td><strong>Session Mode</strong></td>
+            <td>Pinned to one client for its entire TCP session lifetime.</td>
+            <td>Low (basically 1:1 with idle clients); only saves TCP/TLS/fork handshake overhead.</td>
+            <td>Supports all PostgreSQL session features (<code>LISTEN</code>, temp tables, session <code>SET</code>). Use a dedicated separate pool endpoint for workers needing <code>LISTEN</code>!</td>
+          </tr>
+          <tr>
+            <td><strong>Statement Mode</strong></td>
+            <td>Returned after every single SQL statement.</td>
+            <td>Highest, but breaks multi-statement transactions!</td>
+            <td>Rarely used in web apps; disallow multi-statement <code>BEGIN ... COMMIT</code> blocks.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Physical Streaming Replication vs Logical Replication</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Physical Streaming Replication (Byte-for-Byte WAL)</h4>
+          <p><code>walsender</code> streams raw WAL bytes to standby's <code>walreceiver</code>. Replicates the <strong>entire cluster</strong> identically (DDL, indexes, roles, databases). Supports read-only replicas and HA failover (Patroni). Same major PG version &amp; CPU architecture required.</p>
+          <p style="margin-top:8px;"><strong>Async (default):</strong> Zero commit latency hit, tiny RPO risk on sudden primary loss.<br>
+          <strong>Sync (<code>synchronous_commit = on | remote_apply</code>):</strong> Zero data loss (RPO = 0), adds 1 network RTT to every write commit!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Logical Replication (<code>PUBLICATION</code> / <code>SUBSCRIPTION</code>)</h4>
+          <p>Decodes WAL into row-level logical changes (<code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code>) per table! Enables <strong>zero-downtime major version upgrades</strong> (e.g., PG 15 → PG 18), selective cross-region table syncing, and <strong>CDC</strong> (Debezium → Kafka/warehouse). Note: DDL is not auto-replicated; tables need a PK or <code>REPLICA IDENTITY FULL</code>!</p>
+        </div>
+      </div>
+
+      <div class="danger-box">
+        <strong>The Abandoned Replication Slot Disk-Full Outage</strong>
+        Replication slots (<code>pg_replication_slots</code>) tell the primary: "Do NOT delete any WAL segments until this
+        replica/CDC consumer reads them." If a replica dies or a Debezium connector crashes for 12 hours, WAL piles up
+        until the primary's disk hits <strong>100% full and crashes</strong>! ALWAYS set
+        <strong><code>max_slot_wal_keep_size = '50GB'</code></strong> (PG 13+) so Postgres invalidates an abandoned
+        slot before it kills your primary!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Point-in-Time Recovery (PITR) with <code>pgBackRest</code></h2>
+      <p>
+        <code>pg_dump</code> is NOT a real production disaster recovery strategy for large databases — it only captures
+        a single midnight snapshot and takes hours to restore. Real production Postgres uses <strong>PITR</strong>:
+      </p>
+      <p>
+        <strong>PITR Formula = Periodic Physical Base Backup (Full / Differential / Incremental) + Continuous WAL Archive (S3 / GCS)</strong>.
+        If a bug drops a table at <code>14:32:10 UTC</code>, you restore the last base backup and instruct Postgres to
+        replay archived WAL up to <code>recovery_target_time = '2026-05-12 14:32:05+00'</code> — recovering to the exact
+        second right before the mistake!
+      </p>
+      <pre><code># pgBackRest production workflow (supports parallel compression, S3, and PG 17 incremental backups!)
+pgbackrest --stanza=prod --type=full backup
+pgbackrest --stanza=prod --type=incr backup
+
+# Restore to the exact second before an accidental DELETE/DROP:
+pgbackrest --stanza=prod \
+  --type=time \
+  --target="2026-05-12 14:32:05+00" \
+  --target-action=promote \
+  restore</code></pre>
+      <div class="success-box">
+        <strong>Untested Backups Are Not Backups:</strong>
+        Automate weekly restore drills into an isolated staging environment and run <code>pg_checksums</code> / row-count
+        assertions. Verify your <strong>RPO</strong> (how many seconds of WAL could be lost) and <strong>RTO</strong>
+        (how many minutes a full restore takes)!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Production Observability: The Essential Diagnostic Queries</h2>
+      <pre><code>-- 1. Top 10 slowest queries by TOTAL database time (enable pg_stat_statements in shared_preload_libraries!)
+SELECT calls,
+       ROUND(total_exec_time::numeric, 1) AS total_ms,
+       ROUND(mean_exec_time::numeric, 2)  AS mean_ms,
+       rows,
+       shared_blks_hit,
+       shared_blks_read,
+       LEFT(query, 90) AS query_preview
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 10;
+
+-- 2. Live stuck, long-running, or idle-in-transaction sessions
+SELECT pid, usename, state, wait_event_type, wait_event,
+       now() - xact_start AS xact_age,
+       now() - query_start AS query_age,
+       LEFT(query, 80) AS query
+FROM pg_stat_activity
+WHERE state &lt;&gt; 'idle' AND pid &lt;&gt; pg_backend_pid()
+ORDER BY xact_age DESC NULLS LAST;
+
+-- 3. Who is blocking whom right now? (Combines pg_stat_activity + pg_locks / pg_blocking_pids)
+SELECT blocked.pid AS blocked_pid,
+       blocked.query AS blocked_query,
+       blocker.pid AS blocker_pid,
+       blocker.state AS blocker_state,
+       blocker.query AS blocker_query
+FROM pg_stat_activity blocked
+JOIN LATERAL unnest(pg_blocking_pids(blocked.pid)) AS blocker_id ON true
+JOIN pg_stat_activity blocker ON blocker.pid = blocker_id;
+
+-- 4. Guardrails in postgresql.conf to auto-kill abandoned idle transactions!
+-- idle_in_transaction_session_timeout = '30s'
+-- statement_timeout = '15s'</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: PgBouncer &amp; Postgres Connection Pool Sizer</h3>
+        <span class="lab-tag">Pool Calculator</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Model your application fleet (containers / serverless workers) vs your Postgres CPU cores to size
+        PgBouncer's <code>default_pool_size</code>, <code>max_client_conn</code>, and Postgres's <code>max_connections</code>!
+      </p>
+      <div class="controls">
+        <label>App Instances / Serverless Workers
+          <input id="appWorkers" type="number" min="1" max="5000" value="120" />
+        </label>
+        <label>App Local Pool Size per Worker
+          <input id="appLocalPool" type="number" min="1" max="100" value="10" />
+        </label>
+        <label>Postgres Server vCPUs
+          <input id="dbCpus" type="number" min="1" max="128" value="8" />
+        </label>
+        <label>Pooling Architecture
+          <select id="poolMode">
+            <option value="pgb_tx" selected>PgBouncer — Transaction Mode (Best Practice)</option>
+            <option value="pgb_sess">PgBouncer — Session Mode</option>
+            <option value="direct">No Pooler — Direct Connections to Postgres</option>
+          </select>
+        </label>
+        <button class="btn" id="calcPoolBtn" type="button">Calculate Pool Architecture</button>
+      </div>
+      <div class="output-box" id="poolOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="8.%20rowLevelSecurityRolesFunctionsTriggersAndListenNotify.html">← Lesson 08: RLS, Roles &amp; Triggers</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-postgres-challenges.html">Practice Arcade: Quiz, Bug Hunt &amp; SQL Generator →</a>
+    </footer>
+  </main>
+
+  <script>
+    function calculatePoolSizing() {
+      var workers = Math.max(1, parseInt(document.getElementById("appWorkers").value, 10) || 120);
+      var localPool = Math.max(1, parseInt(document.getElementById("appLocalPool").value, 10) || 10);
+      var cpus = Math.max(1, parseInt(document.getElementById("dbCpus").value, 10) || 8);
+      var mode = document.getElementById("poolMode").value;
+
+      var totalClientConns = workers * localPool;
+      var idealActiveBackends = Math.min(200, Math.max(20, cpus * 4));
+      var reserveSuperuser = 15;
+      var out = "";
+
+      if (mode === "direct") {
+        var estRamGb = ((totalClientConns * 10) / 1024).toFixed(1);
+        var ratio = (totalClientConns / cpus).toFixed(1);
+        out =
+          "[DANGER — DIRECT CONNECTIONS WITHOUT PGBOUNCER]\n" +
+          "Total Direct Postgres Backends Needed: " + totalClientConns + " (" + ratio + " backends per vCPU!)\n" +
+          "Estimated Baseline Backend RAM (idle): ~" + estRamGb + " GB (before work_mem!)\n\n" +
+          "Verdict:\n" +
+          (totalClientConns > cpus * 15
+            ? "SEVERE CONTENTION RISK! " + totalClientConns + " direct processes on " + cpus + " vCPUs will thrash CPU context switches and ProcArray locks. Put PgBouncer (transaction mode) in front immediately!"
+            : "Manageable at tiny scale, but adding horizontal app autoscaling will quickly exhaust max_connections. Add PgBouncer before scaling out.");
+      } else if (mode === "pgb_tx") {
+        var pgbMaxClient = Math.ceil(totalClientConns * 1.25);
+        var pgMaxConn = idealActiveBackends + reserveSuperuser + 25;
+        var multiplex = (totalClientConns / idealActiveBackends).toFixed(1);
+        var pgbRamMb = Math.max(5, Math.ceil((pgbMaxClient * 2) / 1024));
+        out =
+          "[RECOMMENDED — PGBOUNCER TRANSACTION MODE]\n" +
+          "Client Connections Handled by PgBouncer: " + totalClientConns + " (Multiplexing Ratio: " + multiplex + "x)\n" +
+          "PgBouncer RAM Footprint:                 ~" + pgbRamMb + " MB (ultra-lightweight!)\n" +
+          "Actual Active Postgres Backends:         " + idealActiveBackends + " (~4x " + cpus + " vCPUs)\n\n" +
+          "Recommended pgbouncer.ini:\n" +
+          "  pool_mode = transaction\n" +
+          "  max_client_conn = " + pgbMaxClient + "\n" +
+          "  default_pool_size = " + idealActiveBackends + "\n" +
+          "  reserve_pool_size = " + Math.max(5, Math.floor(idealActiveBackends * 0.2)) + "\n" +
+          "  max_prepared_statements = 200   # Requires PgBouncer 1.21+!\n\n" +
+          "Recommended postgresql.conf:\n" +
+          "  max_connections = " + pgMaxConn + "  # Leaves headroom for migrations, admin & replicas\n" +
+          "  idle_in_transaction_session_timeout = '30s'";
+      } else {
+        var pgNeeded = totalClientConns + reserveSuperuser;
+        out =
+          "[CAUTION — PGBOUNCER SESSION MODE]\n" +
+          "Client Connections: " + totalClientConns + "\n" +
+          "Postgres Backends STILL Required: ~" + pgNeeded + " (1:1 pinned while client stays connected!)\n\n" +
+          "Verdict:\n" +
+          "Session mode avoids TCP/fork handshake latency and supports LISTEN/NOTIFY + TEMP tables, " +
+          "but it does NOT reduce concurrent Postgres backend count for persistent app pools! " +
+          "Switch web APIs to Transaction Mode and route ONLY LISTEN/NOTIFY workers to a small dedicated Session pool.";
+      }
+
+      document.getElementById("poolOut").textContent = out;
+    }
+
+    document.getElementById("calcPoolBtn").addEventListener("click", calculatePoolSizing);
+    ["appWorkers", "appLocalPool", "dbCpus", "poolMode"].forEach(function (id) {
+      document.getElementById(id).addEventListener("change", calculatePoolSizing);
+    });
+    calculatePoolSizing();
+  </script>
+</body>
+</html>

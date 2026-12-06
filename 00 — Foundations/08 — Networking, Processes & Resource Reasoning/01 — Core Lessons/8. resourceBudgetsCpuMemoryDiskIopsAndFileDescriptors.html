@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 8 — Resource Budgets: CPU, Memory, Disk IOPS &amp; File Descriptors</title>
+  <link rel="stylesheet" href="net-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Lesson 8 / 10</span>
+        <span>Resource Budgets: CPU, Memory, Disk IOPS &amp; File Descriptors</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a href="7.%20processModelsConnectionPoolsAndConcurrencyLimits.html">&larr; Lesson 7</a>
+        <a href="../index.html">Hub Dashboard</a>
+        <a href="9.%20firewallsVpcsSecurityGroupsVpnAndZeroTrustNetworking.html">Next: Lesson 9 &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-shell">
+    <section class="hero">
+      <span class="hero-kicker">Module 08 • Lesson 08</span>
+      <h1>Resource Budgets: CPU, Memory, Disk IOPS &amp; File Descriptors</h1>
+      <p>
+        Every server outage eventually hits a hard physical or OS kernel wall: CPU cores, RAM, disk IOPS, network latency, or file descriptors. Learn how to read the four CPU metrics, distinguish RSS from Linux page cache, understand <code>EMFILE</code> socket caps, and drain connections cleanly during deploys.
+      </p>
+      <div class="hero-meta">
+        <span class="hero-pill">CPU: user / sys / iowait / steal</span>
+        <span class="hero-pill">RAM: Heap, Page Cache &amp; OOM</span>
+        <span class="hero-pill">Disk IOPS vs Throughput</span>
+        <span class="hero-pill">ulimit -n, EMFILE &amp; Draining</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>1. Reading CPU Time Like a Systems Engineer</h2>
+      <p>
+        Saying "CPU is at 90%" is not enough — <em>which bucket</em> is consuming CPU tells you completely different root causes (seen in <code>top</code>, <code>htop</code>, or <code>mpstat</code>):
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>CPU Bucket</th>
+              <th>What It Means clearly</th>
+              <th>Typical Culprit When High</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>%us</code> (<strong>User</strong>)</td><td>CPU running your application code (JSON parsing, crypto, loops, GC).</td><td>Hot code path, regex backtracking, unindexed in-memory scan, heavy GC.</td></tr>
+            <tr><td><code>%sy</code> (<strong>System / Kernel</strong>)</td><td>CPU inside Linux kernel syscalls (context switches, socket reads, locks, iptables).</td><td>Too many threads thrashing, tiny unbuffered read/write syscalls, fork storms.</td></tr>
+            <tr><td><code>%wa</code> (<strong>I/O Wait</strong>)</td><td>CPU is idle specifically because it is waiting for slow disk or NFS I/O to finish.</td><td>Saturated EBS/SSD IOPS, missing DB index causing full table scans, heavy swap.</td></tr>
+            <tr><td><code>%st</code> (<strong>Steal</strong>)</td><td>Your cloud VM wanted CPU, but the host hypervisor gave it to a noisy neighbor VM.</td><td>Oversubscribed cloud host or exhausted burstable CPU credits (e.g., AWS <code>t3</code>).</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>2. Memory (RAM): Heap, Page Cache, RSS &amp; the OOM Killer</h2>
+      <p>
+        Many engineers panic when <code>free -h</code> shows "only 200 MB free" on a 32 GB Linux server. <strong>Unused RAM is wasted RAM!</strong> Linux automatically puts free RAM into the <strong>Page Cache</strong> to keep recently read disk files and database pages blazingly fast in memory — and instantly reclaims page cache whenever an app needs RAM. Always look at <strong><code>available</code></strong> memory, not <code>free</code>!
+      </p>
+      <ul>
+        <li><strong>RSS (Resident Set Size):</strong> Physical RAM currently occupied by your process (code + stack + language heap + native C buffers).</li>
+        <li><strong>OOM Killer (Exit Code 137 = 128 + SIGKILL 9):</strong> When a container exceeds its cgroup memory limit (or host runs out of memory + swap), the Linux kernel immediately kills the highest-scoring memory hog with <code>SIGKILL</code> — no graceful shutdown, no stack trace!</li>
+        <li><strong>Swap Death Spiral:</strong> Letting a latency-sensitive database or JVM swap heap pages to disk makes garbage collection pause for tens of seconds, causing health checks to fail.</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>3. Disk IOPS vs. Sequential Throughput &amp; Bandwidth vs. RTT</h2>
+      <div class="two-col">
+        <div class="mini-card">
+          <h4>Disk: IOPS vs. Throughput (MB/s)</h4>
+          <p><strong>IOPS</strong> = random small operations/sec (e.g., 4 KB database row lookups). <strong>Throughput</strong> = big sequential streams (e.g., video files or backups). An AWS gp3 volume defaults to 3,000 IOPS — a random-read heavy database can completely saturate 3,000 IOPS while using only 12 MB/s of its 125 MB/s bandwidth!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Network: Bandwidth vs. Latency (RTT)</h4>
+          <p><strong>Bandwidth</strong> is how wide the highway is (10 Gbps). <strong>Latency (RTT)</strong> is the speed limit (80 ms cross-continent). Making 50 sequential 1-KB DB queries over an 80 ms link takes <strong>4 full seconds</strong> regardless of whether you have 100 Mbps or 100 Gbps! Fix with batching, pipelining, and colocation.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>4. File Descriptors (<code>ulimit -n</code> / <code>EMFILE</code>) &amp; Graceful Connection Draining</h2>
+      <p>
+        In Unix/Linux, <strong>everything is a file</strong> — every open file, pipe, database connection, and incoming TCP client socket consumes one integer <strong>File Descriptor (FD)</strong>. Many Linux distros default to a tiny soft limit of <code>1024</code> FDs per process (<code>ulimit -n</code>).
+      </p>
+      <div class="callout danger">
+        <strong class="callout-title">The <code>EMFILE: Too Many Open Files</code> Outage</strong>
+        When your server reaches <code>1024</code> open sockets + log files, <code>accept()</code> fails with <code>EMFILE</code>. The process is alive, CPU is 5%, RAM is 10%, yet it rejects every new user! Production proxies and API servers raise <code>LimitNOFILE=65536</code> (or higher) in systemd/Docker and monitor open FD count via <code>/proc/&lt;pid&gt;/fd</code>.
+      </div>
+      <h3>Zero-Downtime Deploys: Connection Draining</h3>
+      <p>
+        When Kubernetes or a deploy script replaces a pod, it sends <code>SIGTERM</code>. If your process exits immediately, every in-flight HTTP request breaks with <code>502 Bad Gateway</code>. Proper <strong>connection draining</strong> works in four steps:
+      </p>
+      <ol>
+        <li>Stop passing readiness health checks (and wait a brief propagation delay, e.g., 5s, so the load balancer stops sending new traffic).</li>
+        <li>Close the listening socket (stop calling <code>accept()</code>) and send <code>Connection: close</code> on HTTP/1.1 or HTTP/2 <code>GOAWAY</code>.</li>
+        <li>Wait for currently in-flight requests to finish cleanly (up to a grace deadline like 30s).</li>
+        <li>Close DB/Redis pools cleanly and exit with status <code>0</code>.</li>
+      </ol>
+    </section>
+
+    <section class="lab-panel" aria-label="Interactive Resource Bottleneck Identifier">
+      <div class="lab-header">
+        <h2>Interactive Lab: Resource Bottleneck Identifier</h2>
+        <span class="lab-tag">Telemetry Triage</span>
+      </div>
+      <p>Adjust live server telemetry counters (or load a real production incident preset) to immediately diagnose which hardware or kernel budget is bottlenecking your system and what action fixes it.</p>
+
+      <div class="lab-controls">
+        <div class="field-group">
+          <label for="mUser">CPU %user: <span id="vUser">25%</span></label>
+          <input type="range" id="mUser" min="0" max="100" value="25">
+        </div>
+        <div class="field-group">
+          <label for="mSys">CPU %sys: <span id="vSys">8%</span></label>
+          <input type="range" id="mSys" min="0" max="100" value="8">
+        </div>
+        <div class="field-group">
+          <label for="mIowait">CPU %iowait: <span id="vIowait">5%</span></label>
+          <input type="range" id="mIowait" min="0" max="100" value="5">
+        </div>
+        <div class="field-group">
+          <label for="mSteal">CPU %steal: <span id="vSteal">1%</span></label>
+          <input type="range" id="mSteal" min="0" max="100" value="1">
+        </div>
+      </div>
+
+      <div class="lab-controls">
+        <div class="field-group">
+          <label for="mRss">Container RSS / Limit (%): <span id="vRss">45%</span></label>
+          <input type="range" id="mRss" min="0" max="100" value="45">
+        </div>
+        <div class="field-group">
+          <label for="mIops">Disk IOPS Used (% of cap): <span id="vIops">30%</span></label>
+          <input type="range" id="mIops" min="0" max="100" value="30">
+        </div>
+        <div class="field-group">
+          <label for="mFds">Open FDs / ulimit -n (%): <span id="vFds">22%</span></label>
+          <input type="range" id="mFds" min="0" max="100" value="22">
+        </div>
+        <div class="field-group">
+          <label for="mRtt">DB Network RTT (ms): <span id="vRtt">2 ms</span></label>
+          <input type="range" id="mRtt" min="1" max="150" value="2">
+        </div>
+      </div>
+
+      <div class="btn-group">
+        <button class="btn btn-secondary btn-sm" id="incEmfile" type="button">Incident: EMFILE Wall</button>
+        <button class="btn btn-secondary btn-sm" id="incIops" type="button">Incident: EBS IOPS Ceiling</button>
+        <button class="btn btn-secondary btn-sm" id="incOom" type="button">Incident: Imminent OOMKill 137</button>
+        <button class="btn btn-secondary btn-sm" id="incSteal" type="button">Incident: Noisy Neighbor / t3 Credits</button>
+        <button class="btn btn-secondary btn-sm" id="incRtt" type="button">Incident: Cross-Region N+1 RTT</button>
+      </div>
+
+      <div class="lab-result-card" id="diagBox"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="footer-link" href="7.%20processModelsConnectionPoolsAndConcurrencyLimits.html">&larr; Lesson 7: Process Models &amp; Pools</a>
+      <a class="footer-link primary" href="9.%20firewallsVpcsSecurityGroupsVpnAndZeroTrustNetworking.html">Lesson 9: Firewalls, VPCs &amp; Zero Trust &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const sliders = {
+        user: document.getElementById('mUser'),
+        sys: document.getElementById('mSys'),
+        iowait: document.getElementById('mIowait'),
+        steal: document.getElementById('mSteal'),
+        rss: document.getElementById('mRss'),
+        iops: document.getElementById('mIops'),
+        fds: document.getElementById('mFds'),
+        rtt: document.getElementById('mRtt')
+      };
+      const labels = {
+        user: document.getElementById('vUser'),
+        sys: document.getElementById('vSys'),
+        iowait: document.getElementById('vIowait'),
+        steal: document.getElementById('vSteal'),
+        rss: document.getElementById('vRss'),
+        iops: document.getElementById('vIops'),
+        fds: document.getElementById('vFds'),
+        rtt: document.getElementById('vRtt')
+      };
+      const diagBox = document.getElementById('diagBox');
+
+      function analyze() {
+        const v = {};
+        Object.keys(sliders).forEach(function (k) {
+          v[k] = parseInt(sliders[k].value, 10);
+          labels[k].textContent = k === 'rtt' ? (v[k] + ' ms') : (v[k] + '%');
+        });
+
+        const findings = [];
+        if (v.fds >= 90) {
+          findings.push({ sev: 'CRITICAL', title: 'File Descriptor Exhaustion (EMFILE)', detail: 'Open FDs are at ' + v.fds + '% of ulimit -n. New sockets/files will fail with EMFILE even though CPU/RAM look fine. Raise LimitNOFILE (e.g., 65536+) and check for unclosed sockets.' });
+        }
+        if (v.rss >= 90) {
+          findings.push({ sev: 'CRITICAL', title: 'Imminent Linux OOM Killer (Exit Code 137)', detail: 'Container RSS is at ' + v.rss + '% of cgroup limit. The kernel will SIGKILL this process without graceful cleanup. Capture a heap profile for leaks or raise memory limits.' });
+        }
+        if (v.iops >= 85 || v.iowait >= 35) {
+          findings.push({ sev: 'HIGH', title: 'Disk IOPS / Storage Bottleneck', detail: 'Disk IOPS at ' + v.iops + '% and CPU %iowait at ' + v.iowait + '%. CPUs are sitting idle waiting on random disk reads/writes. Add indexes, increase DB buffer cache, or provision higher IOPS storage.' });
+        }
+        if (v.steal >= 15) {
+          findings.push({ sev: 'HIGH', title: 'Hypervisor CPU Steal / Credit Exhaustion', detail: 'CPU %steal is ' + v.steal + '%. Your VM is throttled by the cloud hypervisor (noisy neighbor or depleted burstable t3 credits). Move to dedicated/non-burstable instances.' });
+        }
+        if (v.user >= 80) {
+          findings.push({ sev: 'HIGH', title: 'User-Space CPU Saturation', detail: 'Application code is burning ' + v.user + '% user CPU. Profile with a flamegraph to spot hot loops, JSON/TLS overhead, or heavy garbage collection.' });
+        }
+        if (v.sys >= 35) {
+          findings.push({ sev: 'MEDIUM', title: 'Kernel Overhead (%sys High)', detail: 'Kernel %sys is ' + v.sys + '%. Common causes: excessive thread context switching, unbuffered 1-byte syscalls, or heavy iptables/packet processing.' });
+        }
+        if (v.rtt >= 40) {
+          findings.push({ sev: 'MEDIUM', title: 'Latency / RTT Bound (Chatty Network Calls)', detail: 'DB RTT is ' + v.rtt + ' ms. A page doing 25 sequential queries spends ' + (25 * v.rtt) + ' ms just waiting on light-speed travel! Colocate app & DB in the same region and eliminate N+1 queries.' });
+        }
+
+        if (findings.length === 0) {
+          diagBox.innerHTML = '<span class="badge badge-green">ALL BUDGETS HEALTHY</span> <strong style="margin-left:0.4rem;color:#047857;">No active resource bottleneck detected</strong><p style="margin:0.5rem 0 0;font-size:0.9rem;color:#334155;">CPU, memory, disk IOPS, file descriptors, and RTT all sit comfortably within safe operating budgets.</p>';
+          return;
+        }
+
+        let html = '<h4 style="margin:0 0 0.65rem;color:#134e4a;">Detected Bottlenecks (' + findings.length + ')</h4>';
+        findings.forEach(function (f) {
+          const cls = f.sev === 'CRITICAL' ? 'badge-red' : (f.sev === 'HIGH' ? 'badge-amber' : 'badge-cyan');
+          html += '<div style="margin-bottom:0.75rem;padding-bottom:0.65rem;border-bottom:1px solid #e2e8f0;">' +
+            '<span class="badge ' + cls + '">' + f.sev + '</span> <strong style="margin-left:0.35rem;color:#0f172a;">' + f.title + '</strong>' +
+            '<p style="margin:0.35rem 0 0;font-size:0.89rem;color:#334155;">' + f.detail + '</p></div>';
+        });
+        diagBox.innerHTML = html;
+      }
+
+      Object.keys(sliders).forEach(function (k) { sliders[k].addEventListener('input', analyze); });
+
+      function setPreset(p) {
+        Object.keys(p).forEach(function (k) { sliders[k].value = p[k]; });
+        analyze();
+      }
+      document.getElementById('incEmfile').addEventListener('click', function () {
+        setPreset({ user: 12, sys: 6, iowait: 2, steal: 0, rss: 30, iops: 15, fds: 98, rtt: 2 });
+      });
+      document.getElementById('incIops').addEventListener('click', function () {
+        setPreset({ user: 18, sys: 10, iowait: 58, steal: 1, rss: 60, iops: 99, fds: 35, rtt: 3 });
+      });
+      document.getElementById('incOom').addEventListener('click', function () {
+        setPreset({ user: 65, sys: 12, iowait: 4, steal: 0, rss: 96, iops: 20, fds: 40, rtt: 2 });
+      });
+      document.getElementById('incSteal').addEventListener('click', function () {
+        setPreset({ user: 30, sys: 5, iowait: 3, steal: 42, rss: 40, iops: 20, fds: 25, rtt: 3 });
+      });
+      document.getElementById('incRtt').addEventListener('click', function () {
+        setPreset({ user: 8, sys: 3, iowait: 2, steal: 0, rss: 35, iops: 10, fds: 20, rtt: 85 });
+      });
+      analyze();
+    })();
+  </script>
+</body>
+</html>

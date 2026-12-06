@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Transactions, Locking, Callbacks &amp; Service Objects</title>
+  <link rel="stylesheet" href="rails-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 16 — Ruby on Rails</span>
+      <span class="topbar-badge">Lesson 05 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="4.%20activeRecordAssociationsNPlusOneStrictLoadingAndQueryMastery.html">← Prev</a>
+      <a href="../index.html">Hub</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-rails-challenges.html">Arcade</a>
+      <a href="6.%20authenticationGeneratorArgon2SessionsPunditAndAuthorization.html">Next →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Data Integrity, Concurrency &amp; Domain Design</span>
+      <h1>Transactions, Optimistic &amp; Pessimistic Locking, Callbacks &amp; Service Objects</h1>
+      <p>
+        Prevent double-charges and lost updates in production: understand ACID transactions, why
+        <code>after_save</code> breaks background jobs (and how Rails 8.2
+        <code>enqueue_after_transaction_commit = true</code> fixes it), optimistic vs pessimistic row locking, and
+        keeping business logic clean with Concerns &amp; Service Objects.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. ACID Transactions &amp; The Nested Transaction Trap</h2>
+      <p>
+        Whenever two database writes must either <strong>both succeed or both fail</strong> (like debiting Account A and
+        crediting Account B), wrap them in <code>ActiveRecord::Base.transaction</code>. Inside the block, use bang
+        methods (<code>save!</code>, <code>update!</code>, <code>create!</code>) so failures raise an exception and
+        trigger an automatic SQL <code>ROLLBACK</code>.
+      </p>
+      <pre><code># Safe atomic transfer using pessimistic row locks ordered by ID (prevents deadlocks!):
+def transfer!(from_id:, to_id:, amount_cents:)
+  raise ArgumentError, "Must be positive" unless amount_cents.positive?
+
+  Account.transaction do
+    # Lock rows in deterministic primary-key order so two concurrent transfers never deadlock!
+    accounts = Account.where(id: [from_id, to_id]).order(:id).lock.index_by(&:id)
+    sender = accounts.fetch(from_id)
+    receiver = accounts.fetch(to_id)
+
+    raise InsufficientFundsError if sender.balance_cents &lt; amount_cents
+
+    sender.update!(balance_cents: sender.balance_cents - amount_cents)
+    receiver.update!(balance_cents: receiver.balance_cents + amount_cents)
+    Transfer.create!(from_account: sender, to_account: receiver, amount_cents: amount_cents)
+  end
+end</code></pre>
+      <div class="danger-box">
+        <strong>Two Classic Transaction Bugs:</strong>
+        1) Calling <code>sender.update(...)</code> (no bang!) returns <code>false</code> without raising, so the
+        transaction <strong>commits partial changes</strong>! Always use bang methods inside transactions.
+        2) Rescuing <code>ActiveRecord::RecordInvalid</code> inside a transaction block hides the error from Rails so no
+        rollback happens (unless you re-raise or raise <code>ActiveRecord::Rollback</code>). Also pass
+        <code>requires_new: true</code> if you genuinely need a SQL <code>SAVEPOINT</code> in nested transactions.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Optimistic Locking vs Pessimistic Locking</h2>
+      <table>
+        <thead>
+          <tr><th>Strategy</th><th>How It Works</th><th>Best Use Case</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Optimistic Locking</strong> (<code>lock_version</code> integer column)</td>
+            <td>Reads row freely; <code>UPDATE ... WHERE id = 5 AND lock_version = 3</code>. If another user saved first, Rails raises <code>ActiveRecord::StaleObjectError</code>.</td>
+            <td>Web forms &amp; wiki/document edits where conflicts are rare and you cannot hold a DB lock while a human thinks for 5 minutes.</td>
+          </tr>
+          <tr>
+            <td><strong>Pessimistic Locking</strong> (<code>account.with_lock</code> / <code>.lock</code>)</td>
+            <td>Issues SQL <code>SELECT ... FOR UPDATE</code> inside a transaction so competing writers wait until you commit.</td>
+            <td>Wallet balances, inventory stock decrements, ticket seat reservations where contention is high and operations take milliseconds.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. Callback Discipline &amp; Rails 8.2 <code>enqueue_after_transaction_commit</code></h2>
+      <p>
+        Callbacks (<code>before_save</code>, <code>after_save</code>, <code>after_create</code>) run <strong>inside</strong>
+        the open database transaction. That creates two huge dangers:
+      </p>
+      <ul>
+        <li><strong>External HTTP calls inside <code>after_save</code>:</strong> Calling Stripe or SendGrid inside an open transaction holds your database connection hostage for seconds and cannot be rolled back if the DB fails afterward!</li>
+        <li><strong>Race condition with background workers:</strong> If <code>after_create</code> enqueues <code>SendWelcomeJob.perform_later(id)</code>, a fast Solid Queue worker can pick up the job <em>before</em> Postgres finishes committing the row — crashing with <code>ActiveRecord::RecordNotFound</code>!</li>
+      </ul>
+      <div class="success-box">
+        <strong>Modern Rails 8.2 Solution:</strong>
+        1) Use <code>after_create_commit</code> / <code>after_commit</code> for side effects, never <code>after_save</code>.
+        2) In <strong>Rails 8.2</strong>, <code>config.active_job.enqueue_after_transaction_commit = true</code> is enabled
+        by default for new apps — Rails automatically buffers <code>perform_later</code> calls inside transactions and
+        only dispatches them once the outer transaction commits!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Keeping Fat Models Clean: Concerns vs Service / Form Objects</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        <strong>Concerns</strong> (<code>app/models/concerns/archivable.rb</code>) are cohesive traits shared by
+        models (like "can be archived" or "has comments"). <strong>Service / Workflow Objects</strong>
+        (<code>app/models/checkout.rb</code> or <code>app/services/orders/refund_service.rb</code>) coordinate
+        multi-model business workflows (validate inventory + charge Stripe + create ledger entry + send receipt) without
+        bloating <code>Order</code> with 40 unrelated callbacks.
+      </div>
+      <pre><code># Explicit, easily testable Plain Old Ruby Object (PORO) service:
+class Orders::Cancel
+  Result = Data.define(:ok?, :order, :error)
+
+  def self.call(order:, actor:, reason:)
+    new(order:, actor:, reason:).call
+  end
+
+  def initialize(order:, actor:, reason:)
+    @order, @actor, @reason = order, actor, reason
+  end
+
+  def call
+    @order.with_lock do
+      return Result.new(ok?: false, order: @order, error: "Already shipped") if @order.shipped?
+
+      @order.update!(status: :cancelled, cancelled_by: @actor, cancel_reason: @reason)
+      RefundOrderJob.perform_later(@order.id) # Safely enqueued after commit in Rails 8.2!
+    end
+    Result.new(ok?: true, order: @order, error: nil)
+  end
+end</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Race Condition &amp; Locking Simulator</h3>
+        <span class="lab-tag">Concurrency Lab</span>
+      </div>
+      <p>
+        Two concurrent requests try to withdraw $80 each at the exact same millisecond from an account with a
+        <strong>$100</strong> balance. Compare No Lock vs Optimistic Locking vs Pessimistic <code>with_lock</code>.
+      </p>
+      <div class="controls">
+        <label>
+          Locking Strategy
+          <select id="lockMode">
+            <option value="none">No Locking (Naive read -> check -> update)</option>
+            <option value="optimistic">Optimistic Locking (lock_version column)</option>
+            <option value="pessimistic" selected>Pessimistic Locking (account.with_lock -> SELECT FOR UPDATE)</option>
+          </select>
+        </label>
+        <button class="btn" id="runRaceBtn" type="button">Run Concurrent $80 + $80 Withdrawals</button>
+      </div>
+      <div class="output-box" id="raceOutput"></div>
+    </section>
+
+    <div class="lesson-footer">
+      <a href="4.%20activeRecordAssociationsNPlusOneStrictLoadingAndQueryMastery.html">← Lesson 04: Associations &amp; N+1 Defense</a>
+      <a href="6.%20authenticationGeneratorArgon2SessionsPunditAndAuthorization.html">Lesson 06: Auth Generator, Argon2 &amp; Authorization →</a>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      const modeEl = document.getElementById("lockMode");
+      const outEl = document.getElementById("raceOutput");
+
+      function runRace() {
+        const mode = modeEl.value;
+        if (mode === "none") {
+          outEl.textContent = [
+            "Initial Balance: $100",
+            "t=0ms  Req A reads balance = $100 (>= $80 -> OK)",
+            "t=1ms  Req B reads balance = $100 (>= $80 -> OK)  <-- STALE READ!",
+            "t=4ms  Req A runs UPDATE accounts SET balance = 20",
+            "t=5ms  Req B runs UPDATE accounts SET balance = 20  <-- OVERWRITES A!",
+            "",
+            "FINAL BALANCE: $20  |  MONEY DISPENSED: $160  (CRITICAL $60 DOUBLE-SPEND BUG!)"
+          ].join("\n");
+        } else if (mode === "optimistic") {
+          outEl.textContent = [
+            "Initial Balance: $100 (lock_version = 1)",
+            "t=0ms  Req A reads balance = $100, lock_version = 1",
+            "t=1ms  Req B reads balance = $100, lock_version = 1",
+            "t=4ms  Req A runs UPDATE ... SET balance = 20, lock_version = 2 WHERE id = 1 AND lock_version = 1 -> 1 row updated!",
+            "t=5ms  Req B runs UPDATE ... SET balance = 20, lock_version = 2 WHERE id = 1 AND lock_version = 1 -> 0 rows updated!",
+            "t=5ms  Rails raises ActiveRecord::StaleObjectError on Req B -> safe retry or 409 Conflict.",
+            "",
+            "FINAL BALANCE: $20  |  MONEY DISPENSED: $80  (DATA PROTECTED — Req B cleanly rejected!)"
+          ].join("\n");
+        } else {
+          outEl.textContent = [
+            "Initial Balance: $100",
+            "t=0ms  Req A enters account.with_lock -> SELECT * FROM accounts WHERE id = 1 FOR UPDATE (acquires row lock)",
+            "t=1ms  Req B enters account.with_lock -> WAITS on database row lock...",
+            "t=4ms  Req A deducts $80 -> UPDATE balance = $20 -> COMMIT (releases row lock)",
+            "t=4ms  Req B acquires lock, reloads FRESH balance = $20 (< $80 -> raises InsufficientFundsError -> ROLLBACK)",
+            "",
+            "FINAL BALANCE: $20  |  MONEY DISPENSED: $80  (100% ATOMIC & SERIALIZED!)"
+          ].join("\n");
+        }
+      }
+
+      document.getElementById("runRaceBtn").addEventListener("click", runRace);
+      modeEl.addEventListener("change", runRace);
+      runRace();
+    })();
+  </script>
+</body>
+</html>

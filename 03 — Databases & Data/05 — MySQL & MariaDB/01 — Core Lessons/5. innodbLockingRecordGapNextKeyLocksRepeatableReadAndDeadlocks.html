@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — InnoDB Locking: Record, Gap, Next-Key Locks, REPEATABLE READ &amp; Deadlocks</title>
+  <link rel="stylesheet" href="mysql-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 05 — MySQL &amp; MariaDB Hub</span>
+      <span class="topbar-badge">Lesson 05 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="4.%20indexingCompositePrefixFunctionalInvisibleAndExplainAnalyze.html">← Lesson 04</a>
+      <a href="../index.html">Hub</a>
+      <a href="6.%20replicationBinlogGtidsSemiSyncGroupReplicationAndGalera.html">Next: Replication &amp; GTIDs →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Concurrency Control &amp; Isolation Internals</span>
+      <h1>InnoDB Locking: Record, Gap &amp; Next-Key Locks, <code>REPEATABLE READ</code> &amp; Deadlocks</h1>
+      <p>
+        Developers coming from PostgreSQL are often stunned when two MySQL transactions modifying <em>completely different rows</em>
+        block or deadlock each other. The culprit is almost always <strong>InnoDB Gap Locks &amp; Next-Key Locks</strong>
+        under MySQL's default <code>REPEATABLE READ</code> isolation level. Master MVCC read views, locking reads,
+        <code>SKIP LOCKED</code>, and dissecting <code>SHOW ENGINE INNODB STATUS</code> deadlock logs.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Why Is <code>REPEATABLE READ</code> MySQL's Default (Unlike PostgreSQL's <code>READ COMMITTED</code>)?</h2>
+      <div class="analogy">
+        <strong>The Historical Statement-Replication Reason:</strong>
+        Years ago, MySQL defaulted to <strong>Statement-Based Replication (SBR)</strong>, which replayed raw SQL strings on
+        replicas. Under <code>READ COMMITTED</code>, two overlapping statements could commit in one order on the primary and
+        execute in a different order on the replica, causing silent data drift! By defaulting to <strong><code>REPEATABLE READ</code></strong>
+        with <strong>Next-Key Locks</strong>, InnoDB prevented phantom rows from slipping into ranges — preserving SBR safety.
+        Even though modern MySQL uses <strong>Row-Based Replication (<code>binlog_format=ROW</code>)</strong>,
+        <code>REPEATABLE READ</code> remains the default (and many high-concurrency OLTP teams explicitly switch to
+        <code>READ COMMITTED</code> with <code>binlog_format=ROW</code> to eliminate Gap Locks!).
+      </div>
+      <table>
+        <thead>
+          <tr><th>Isolation Level</th><th>MVCC Read View Created</th><th>Gap / Next-Key Locks?</th><th>Best For</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong><code>REPEATABLE READ</code></strong><br>(MySQL Default)</td>
+            <td>Once at the <strong>first consistent <code>SELECT</code></strong> in the transaction.</td>
+            <td><strong>YES</strong> (on range/non-unique locking reads &amp; DML — prevents phantoms!).</td>
+            <td>Consistent multi-query reports inside one transaction; legacy SBR compatibility.</td>
+          </tr>
+          <tr>
+            <td><strong><code>READ COMMITTED</code></strong><br>(Postgres / Oracle Default)</td>
+            <td>Fresh Read View at the <strong>start of every single statement</strong>.</td>
+            <td><strong>NO Gap Locks</strong> (except FK checks and duplicate-key checks).</td>
+            <td>High-concurrency OLTP write workloads wanting fewer deadlocks (requires <code>binlog_format=ROW</code>).</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. MVCC Consistent Reads vs Locking Reads</h2>
+      <p>
+        Plain <code>SELECT</code> statements in InnoDB NEVER acquire row locks — they walk the <strong>Undo Log version chain</strong>
+        using the transaction's MVCC Read View so readers never block writers and writers never block readers.
+        When you must read the <strong>latest committed row</strong> and prevent concurrent mutation before updating it, use a
+        <strong>Locking Read</strong>:
+      </p>
+      <pre><code>-- 1. Exclusive locking read (prevents other transactions from updating or locking)
+SELECT balance_cents FROM accounts WHERE account_id = 42 FOR UPDATE;
+
+-- 2. Shared locking read (allows other FOR SHARE readers, blocks writers)
+SELECT rate FROM exchange_rates WHERE pair = 'USD-EUR' FOR SHARE;
+
+-- 3. High-throughput Job Queue pattern: FOR UPDATE SKIP LOCKED (MySQL 8.0/8.4 &amp; MariaDB 10.6+)
+START TRANSACTION;
+SELECT job_id, payload
+FROM background_jobs
+WHERE status = 'queued'
+ORDER BY scheduled_at ASC
+LIMIT 1
+FOR UPDATE SKIP LOCKED;   -- Workers immediately skip rows locked by sibling workers!
+-- Update job status to 'processing' and COMMIT</code></pre>
+      <div class="success-box">
+        <strong><code>NOWAIT</code> vs <code>SKIP LOCKED</code>:</strong>
+        <code>FOR UPDATE NOWAIT</code> fails immediately with error 3572 (<code>ER_LOCK_NOWAIT</code>) instead of waiting up to
+        <code>innodb_lock_wait_timeout</code> (default 50 seconds) — great for interactive UIs!
+        <code>FOR UPDATE SKIP LOCKED</code> silently skips locked rows — the gold standard for concurrent queue workers.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. The Four InnoDB Lock Types Every Engineer Must Know</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>1. Record Lock (<code>LOCK_REC_NOT_GAP</code>)</h4>
+          <p>Locks a single exact index record (e.g., <code>WHERE id = 10</code> on a Primary Key or Unique Index). Narrowest, cleanest lock possible.</p>
+        </div>
+        <div class="mini-card">
+          <h4>2. Gap Lock (<code>LOCK_GAP</code>)</h4>
+          <p>Locks the empty <strong>space between two index records</strong> (e.g., <code>(10, 20)</code>) to stop other transactions from inserting a phantom row into that gap. Note: Gap Locks are <strong>purely inhibitive</strong> — two transactions CAN hold Gap Locks on the same gap simultaneously!</p>
+        </div>
+        <div class="mini-card">
+          <h4>3. Next-Key Lock (Record + Preceding Gap)</h4>
+          <p>Default lock in <code>REPEATABLE READ</code>: locks the record itself PLUS the gap immediately before it — e.g., <code>(10, 20]</code>. Prevents both modification of 20 and insertion of 15.</p>
+        </div>
+        <div class="mini-card">
+          <h4>4. Insert Intention Lock (<code>LOCK_INSERT_INTENTION</code>)</h4>
+          <p>A special gap lock acquired prior to <code>INSERT</code>. Multiple transactions inserting <em>different</em> keys into the same gap do NOT block each other — UNLESS another transaction already holds a standard Gap Lock on that gap!</p>
+        </div>
+      </div>
+      <div class="danger-box">
+        <strong>Classic Gap-Lock Deadlock Pattern:</strong>
+        Suppose rows <code>id=10</code> and <code>id=20</code> exist (no row 15).
+        <br>• Tx A runs <code>DELETE FROM items WHERE id = 15</code> → acquires a <strong>Gap Lock</strong> on <code>(10, 20)</code>.
+        <br>• Tx B runs <code>DELETE FROM items WHERE id = 16</code> → ALSO acquires a <strong>Gap Lock</strong> on <code>(10, 20)</code> (Gap Locks coexist!).
+        <br>• Tx A runs <code>INSERT INTO items (id) VALUES (15)</code> → waits for Insert Intention Lock blocked by Tx B's Gap Lock.
+        <br>• Tx B runs <code>INSERT INTO items (id) VALUES (16)</code> → waits on Tx A's Gap Lock → <strong>Instant Deadlock (Error 1213)!</strong>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Reading <code>SHOW ENGINE INNODB STATUS</code> Deadlock Logs</h2>
+      <p>
+        When InnoDB's deadlock detector finds a cycle, it rolls back the smaller transaction (fewest undo log records) with
+        <code>ERROR 1213 (40001): Deadlock found when trying to get lock; try restarting transaction</code>.
+        Enable <code>innodb_print_all_deadlocks = ON</code> in production so every deadlock is captured in the error log, or inspect
+        the latest one via <code>SHOW ENGINE INNODB STATUS\G</code> and <code>performance_schema.data_locks</code>:
+      </p>
+      <pre><code>------------------------
+LATEST DETECTED DEADLOCK
+------------------------
+*** (1) TRANSACTION:
+TRANSACTION 482911, ACTIVE 2 sec inserting
+INSERT INTO orders (id, user_id) VALUES (15, 7)
+*** (1) HOLDS THE LOCK(S):
+RECORD LOCKS space id 42 page no 4 n bits 72 index PRIMARY of table app.orders
+lock_mode X locks gap before rec                 -- Tx 1 holds Gap Lock on (10, 20)
+*** (1) WAITING FOR THIS LOCK TO BE GRANTED:
+lock_mode X locks gap before rec insert intention waiting  -- Waiting to INSERT!
+
+*** (2) TRANSACTION:
+TRANSACTION 482912, ACTIVE 1 sec inserting
+INSERT INTO orders (id, user_id) VALUES (16, 9)
+*** (2) HOLDS THE LOCK(S):
+lock_mode X locks gap before rec                 -- Tx 2 ALSO holds Gap Lock on (10, 20)
+*** (2) WAITING FOR THIS LOCK TO BE GRANTED:
+lock_mode X locks gap before rec insert intention waiting
+*** WE ROLL BACK TRANSACTION (2)</code></pre>
+      <div class="warn-box">
+        <strong>How to Fix Deadlocks Systematically:</strong>
+        (1) Always lock/update rows in a <strong>consistent canonical order</strong> (e.g., ascending <code>id</code>).
+        (2) Ensure every <code>UPDATE</code> / <code>DELETE</code> uses an index — an unindexed <code>UPDATE</code> in
+        <code>REPEATABLE READ</code> locks <strong>every single row and gap in the entire table</strong>!
+        (3) Keep transactions tiny (never hold a DB transaction open across an HTTP/Stripe API call).
+        (4) Consider <code>READ COMMITTED</code> + <code>binlog_format=ROW</code> when Gap Locks cause chronic contention.
+        (5) Always build idempotent application retry loops for Error 1213.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: InnoDB Lock Scope Simulator</h3>
+        <span class="lab-tag">Locking &amp; Gap Visualizer</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Assume table <code>orders</code> currently holds sorted index values: <code>[10, 20, 30, 40]</code>.
+        Choose an isolation level, index type, and locking statement to see the exact locks InnoDB acquires!
+      </p>
+      <div class="controls">
+        <label>Isolation Level
+          <select id="lkIso">
+            <option value="RR" selected>REPEATABLE READ (Default)</option>
+            <option value="RC">READ COMMITTED</option>
+          </select>
+        </label>
+        <label>Column Index Type
+          <select id="lkIdx">
+            <option value="unique" selected>PRIMARY KEY / UNIQUE Index</option>
+            <option value="nonunique">Non-Unique Secondary Index</option>
+            <option value="none">NO Index (Full Table Scan!)</option>
+          </select>
+        </label>
+        <label>Locking Statement (on [10, 20, 30, 40])
+          <select id="lkQuery">
+            <option value="eq_hit" selected>SELECT ... WHERE k = 20 FOR UPDATE (row exists)</option>
+            <option value="eq_miss">SELECT ... WHERE k = 25 FOR UPDATE (row missing)</option>
+            <option value="range">SELECT ... WHERE k &gt;= 20 AND k &lt;= 30 FOR UPDATE</option>
+            <option value="plain">Plain SELECT ... WHERE k = 20 (no FOR UPDATE)</option>
+          </select>
+        </label>
+        <button class="btn" id="runLockSim" type="button">Simulate InnoDB Locks</button>
+      </div>
+      <div class="output-box" id="lockSimOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20indexingCompositePrefixFunctionalInvisibleAndExplainAnalyze.html">← Lesson 04: Indexing &amp; EXPLAIN ANALYZE</a>
+      <a href="6.%20replicationBinlogGtidsSemiSyncGroupReplicationAndGalera.html">Lesson 06: Replication &amp; GTIDs →</a>
+    </footer>
+  </main>
+
+  <script>
+    function simulateLockScope() {
+      var iso = document.getElementById("lkIso").value;
+      var idx = document.getElementById("lkIdx").value;
+      var q = document.getElementById("lkQuery").value;
+      var locks, blocked, insight;
+
+      if (q === "plain") {
+        locks = "NONE (0 row locks, 0 gap locks!)";
+        blocked = "Nothing — pure MVCC snapshot read via Undo Log Read View.";
+        insight = iso === "RR"
+          ? "Uses the transaction's first-SELECT Read View for consistent repeatable reads without blocking writers."
+          : "Creates a fresh Read View for this statement so it sees the latest committed rows.";
+      } else if (idx === "none") {
+        if (iso === "RR") {
+          locks = "EVERY RECORD + EVERY GAP in the Clustered PK: (-inf, 10], (10, 20], (20, 30], (30, 40], (40, +inf)!";
+          blocked = "ALL concurrent INSERTs, UPDATEs, and DELETEs on the ENTIRE table are blocked!";
+          insight = "CATASTROPHE: Never run an unindexed UPDATE/DELETE/FOR UPDATE in REPEATABLE READ — add an index immediately.";
+        } else {
+          locks = "Scans every record (temporarily X-locks each), then RELEASES locks on non-matching rows; keeps Record Lock only on matching rows. NO gap locks.";
+          blocked = "Brief scan contention, then only matching rows stay locked; concurrent INSERTs proceed.";
+          insight = "READ COMMITTED avoids table-wide gap freezing, though adding an index is still essential for CPU/I/O.";
+        }
+      } else if (idx === "unique") {
+        if (q === "eq_hit") {
+          locks = "Record Lock (LOCK_REC_NOT_GAP) ONLY on k = 20.";
+          blocked = "Only updates/deletes on k = 20. Inserts of 15 or 25 are completely UNBLOCKED!";
+          insight = "InnoDB degrades a Next-Key Lock to a pure Record Lock when an exact equality predicate hits a UNIQUE/PK row.";
+        } else if (q === "eq_miss") {
+          if (iso === "RR") {
+            locks = "Gap Lock (LOCK_GAP) on open interval (20, 30).";
+            blocked = "Any concurrent INSERT of k in 21..29 is BLOCKED! Updates to existing rows 20 and 30 remain allowed.";
+            insight = "Classic cause of unexpected gap-lock deadlocks when doing 'check-then-insert' on missing keys in REPEATABLE READ.";
+          } else {
+            locks = "NONE (row does not exist and READ COMMITTED disables Gap Locks).";
+            blocked = "Nothing blocked — concurrent INSERT of 25 succeeds immediately.";
+            insight = "Under READ COMMITTED, use INSERT ... ON DUPLICATE KEY UPDATE or UNIQUE constraint to guard uniqueness.";
+          }
+        } else {
+          if (iso === "RR") {
+            locks = "Record Lock on 20 + Next-Key Lock (20, 30] + Gap Lock (30, 40) (or Next-Key on 40 depending on upper bound scan).";
+            blocked = "Updates on 20 & 30 AND any INSERT between 20 and 40 are blocked to stop phantom rows.";
+            insight = "Range locking reads in REPEATABLE READ lock neighboring gaps aggressively.";
+          } else {
+            locks = "Record Locks ONLY on k = 20 and k = 30. NO Gap Locks.";
+            blocked = "Only updates/deletes on 20 and 30; INSERTs of 25 or 35 are allowed.";
+            insight = "Much higher write concurrency under READ COMMITTED.";
+          }
+        }
+      } else {
+        // non-unique secondary index
+        if (q === "eq_hit") {
+          if (iso === "RR") {
+            locks = "Next-Key Lock (10, 20] + Gap Lock (20, 30) on secondary index + Record Lock on Clustered PK for k=20.";
+            blocked = "Cannot modify k=20 AND cannot INSERT new rows with k in (10..30) (including another duplicate k=20)!";
+            insight = "Non-unique indexes ALWAYS take Gap Locks on both sides of the matched key in REPEATABLE READ to prevent duplicate phantoms.";
+          } else {
+            locks = "Record Lock on secondary index entry k=20 + Record Lock on Clustered PK. NO Gap Locks.";
+            blocked = "Only updates/deletes on the existing k=20 row; inserting a second row with k=20 is allowed.";
+            insight = "Switching to READ COMMITTED eliminates secondary-index gap locks completely.";
+          }
+        } else if (q === "eq_miss") {
+          if (iso === "RR") {
+            locks = "Gap Lock (20, 30) on the non-unique secondary index.";
+            blocked = "INSERTs with k in 21..29 are blocked.";
+            insight = "Even a 0-row locking read locks the surrounding gap in REPEATABLE READ.";
+          } else {
+            locks = "NONE (0 rows matched, no Gap Locks in READ COMMITTED).";
+            blocked = "Nothing blocked.";
+            insight = "Clean zero-lock miss in READ COMMITTED.";
+          }
+        } else {
+          if (iso === "RR") {
+            locks = "Next-Key Locks (10, 20], (20, 30] + Gap Lock (30, 40) + Clustered PK Record Locks on 20 & 30.";
+            blocked = "Rows 20 & 30 plus every INSERT anywhere in (10, 40) are blocked!";
+            insight = "Wide non-unique ranges in REPEATABLE READ create broad insert stalls.";
+          } else {
+            locks = "Record Locks ONLY on matching rows 20 and 30 (secondary + Clustered PK). NO Gap Locks.";
+            blocked = "Only rows 20 and 30.";
+            insight = "Minimal lock surface under READ COMMITTED.";
+          }
+        }
+      }
+
+      document.getElementById("lockSimOut").textContent =
+        "ISOLATION / INDEX : " + iso + " / " + idx.toUpperCase() + "\n" +
+        "LOCKS ACQUIRED    : " + locks + "\n" +
+        "WHAT GETS BLOCKED : " + blocked + "\n" +
+        "ARCHITECT INSIGHT : " + insight;
+    }
+    document.getElementById("runLockSim").addEventListener("click", simulateLockScope);
+    simulateLockScope();
+  </script>
+</body>
+</html>

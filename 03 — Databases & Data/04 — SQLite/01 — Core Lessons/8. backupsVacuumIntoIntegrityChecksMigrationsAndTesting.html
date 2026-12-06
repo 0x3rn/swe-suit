@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Safe Backups (VACUUM INTO), Integrity Checks, Migrations &amp; Fast Testing</title>
+  <link rel="stylesheet" href="sqlite-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 04 — SQLite Production Hub</span>
+      <span class="topbar-badge">Lesson 08 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="7.%20modernProductionSqliteLitestreamLitefsTursoD1AndWasm.html">← Lesson 07</a>
+      <a href="../index.html">Hub</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-sqlite-challenges.html">Next: Interactive Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Operations, Disaster Recovery, Migrations &amp; Testing</span>
+      <h1>Safe Backups (<code>VACUUM INTO</code>), Integrity, Migrations &amp; Testing</h1>
+      <p>
+        Because SQLite looks like an ordinary file, one of the most common disasters in production is running
+        <code>cp app.db backup.db</code> or <code>tar</code> while the app is live — silently creating a
+        <strong>corrupt, unrecoverable backup</strong>! Master safe online backups (<code>VACUUM INTO</code> and the Online Backup API),
+        <code>PRAGMA integrity_check</code>, lightweight <code>user_version</code> migrations, the 12-step table-rebuild pattern,
+        and blazing-fast <code>:memory:</code> unit tests.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Why <code>cp app.db backup.db</code> Corrupts Live Databases</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Imagine photocopying a 500-page accounting book one page at a time while an accountant is actively editing pages 12 and 410
+        AND scribbling the newest entries onto sticky notes (<code>app.db-wal</code>).
+        Your photocopy captures the old page 12, the new page 410, and misses the sticky notes completely!
+        When you later try to restore that copy, B-Tree pointers point to nonexistent pages and rows vanish — <code>SQLITE_CORRUPT</code>!
+      </div>
+
+      <div class="danger-box">
+        <strong>NEVER Backup a Live SQLite Database with <code>cp</code>, <code>rsync</code>, <code>tar</code>, or <code>aws s3 cp</code></strong>
+        In WAL mode, live transactions span BOTH <code>app.db</code> and <code>app.db-wal</code>. Copying just <code>app.db</code>
+        loses all un-checkpointed commits, and copying both files non-atomically captures torn, mismatched snapshots.
+      </div>
+
+      <h3>The Two Safe Online Backup Methods</h3>
+      <table>
+        <thead>
+          <tr><th>Method</th><th>How It Works</th><th>Pros &amp; Trade-Offs</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong><code>VACUUM INTO 'backup.db'</code></strong><br /><small>(SQLite 3.27+)</small></td><td>Reads a consistent transactional snapshot and writes a brand-new, defragmented, compacted single-file database cleanly.</td><td><strong>Gold standard for small–medium DBs!</strong> Produces smaller, compacted backup with no separate <code>-wal</code> needed; holds a read transaction during copy.</td></tr>
+          <tr><td><strong>Online Backup API</strong><br /><small>(<code>sqlite3 .backup</code> / <code>db.backup()</code>)</small></td><td>Copies pages incrementally in chunks (e.g., 100 pages at a time), yielding locks between chunks so live writers keep running!</td><td>Best for large multi-GB databases where you want minimal pause on live traffic; automatically restarts if a writer modifies already-copied pages.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>-- Method 1: Atomic, compacted snapshot (fails if target file already exists!)
+VACUUM INTO '/backups/app-2026-05-01T0000Z.db';
+
+-- Method 2: CLI Online Backup API (safe while app is actively writing!)
+-- sqlite3 /data/app.db ".backup '/backups/app-online.db'"
+
+-- ALWAYS verify your restored backup file on a separate handle:
+PRAGMA integrity_check;     -- Full B-Tree + index + unique/NOT NULL verification (returns 'ok')
+PRAGMA quick_check;         -- Faster B-Tree check (skips cross-checking indexes against tables)
+PRAGMA foreign_key_check;   -- Lists any orphaned rows violating foreign key references (0 rows = clean!)</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Lightweight Schema Migrations with <code>PRAGMA user_version</code></h2>
+      <p>
+        SQLite reserves a dedicated 32-bit integer slot inside the 100-byte database header specifically for your application's schema version:
+        <strong><code>PRAGMA user_version</code></strong> (starts at <code>0</code>). You don't even need a migrations metadata table for clean, atomic embedded migrations!
+      </p>
+      <pre><code>// Atomic, transactional schema migration runner using PRAGMA user_version
+const migrations = [
+  // Version 1
+  `CREATE TABLE users (
+     id INTEGER PRIMARY KEY,
+     email TEXT NOT NULL UNIQUE,
+     created_at INTEGER NOT NULL
+   ) STRICT;`,
+  // Version 2
+  `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member';
+   CREATE INDEX idx_users_role ON users(role);`
+];
+
+export function migrate(db) {
+  let current = db.pragma("user_version", { simple: true });
+  for (let i = current; i &lt; migrations.length; i++) {
+    const nextVersion = i + 1;
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      db.exec(migrations[i]);
+      db.exec("PRAGMA user_version = " + nextVersion + ";");
+      db.exec("COMMIT;");
+    } catch (err) {
+      db.exec("ROLLBACK;");
+      throw err;
+    }
+  }
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. The Official 12-Step Table-Rebuild Pattern for Unsupported <code>ALTER TABLE</code> Changes</h2>
+      <p>
+        SQLite supports <code>ALTER TABLE RENAME TABLE</code>, <code>RENAME COLUMN</code>, <code>ADD COLUMN</code>, and
+        <code>DROP COLUMN</code> (SQLite 3.35+, provided the column isn't indexed, referenced by a FK, or in a trigger/view).
+        However, SQLite does <strong>not</strong> support <code>ALTER COLUMN TYPE</code>, adding a <code>CHECK</code> constraint, or adding a <code>FOREIGN KEY</code> in place.
+        To make those changes safely without breaking foreign keys, follow SQLite's official table-rebuild pattern:
+      </p>
+      <pre><code>-- Safe Table-Rebuild Pattern (when changing column types or constraints):
+PRAGMA foreign_keys = OFF;        -- Must be run OUTSIDE the transaction!
+BEGIN IMMEDIATE;
+
+CREATE TABLE users_new (
+  id    INTEGER PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  age   INTEGER NOT NULL CHECK (age &gt;= 13)
+) STRICT;
+
+INSERT INTO users_new (id, email, age)
+SELECT id, email, CAST(age AS INTEGER) FROM users;
+
+DROP TABLE users;
+ALTER TABLE users_new RENAME TO users;
+
+-- Recreate indexes, triggers, and views belonging to users here!
+CREATE UNIQUE INDEX idx_users_lower_email ON users (lower(email));
+
+PRAGMA foreign_key_check;         -- Verify 0 rows returned BEFORE committing!
+COMMIT;
+PRAGMA foreign_keys = ON;         -- Re-enable immediately after COMMIT!</code></pre>
+      <div class="warn-box">
+        <strong>Why <code>PRAGMA foreign_keys = OFF</code> Must Happen OUTSIDE the Transaction:</strong>
+        SQLite silently ignores <code>PRAGMA foreign_keys = OFF</code> (or <code>ON</code>) if executed inside an active
+        <code>BEGIN ... COMMIT</code> block! Always toggle it before <code>BEGIN IMMEDIATE</code>, run <code>PRAGMA foreign_key_check</code> before <code>COMMIT</code>, and turn it back <code>ON</code> immediately afterward.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Fast, Hermetic Unit &amp; Integration Testing with <code>:memory:</code> &amp; Temp Files</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4><code>:memory:</code> Databases</h4>
+          <p>Creates a private, zero-disk-I/O SQLite database inside RAM that vanishes automatically on <code>db.close()</code>. Booting schema + running 500 real SQL tests takes under <strong>100 milliseconds</strong> — zero mocking of your SQL queries needed!</p>
+        </div>
+        <div class="mini-card">
+          <h4>When to Use a Temp File Instead of <code>:memory:</code></h4>
+          <p><code>:memory:</code> does NOT support WAL mode (it always uses <code>MEMORY</code> journal mode) and cannot be opened by multiple independent connections easily. For testing <strong>WAL concurrency, Litestream, or multi-connection locks</strong>, create a fresh file in <code>os.tmpdir()</code> per test!</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Safe Backup &amp; Migration Ops Generator</h3>
+        <span class="lab-tag">Ops Checklist</span>
+      </div>
+      <p>Select your operational scenario to generate the exact safe SQLite commands, pre-flight checks, and rollback guardrails.</p>
+      <div class="controls">
+        <label>Operational Task
+          <select id="opsTask">
+            <option value="backup_vac" selected>Live Backup (&lt; 2 GB DB — VACUUM INTO)</option>
+            <option value="backup_api">Live Backup (Large Multi-GB DB — Online Backup API)</option>
+            <option value="migrate_add">Migration: Add Nullable Column / Index</option>
+            <option value="migrate_rebuild">Migration: Change Column Type / Add CHECK Constraint</option>
+            <option value="test_setup">Automated Test Suite Setup (:memory: vs Temp File)</option>
+          </select>
+        </label>
+        <label>Database Path
+          <input id="opsPath" type="text" value="/data/app.db" style="width:155px;" />
+        </label>
+        <label class="check-label">
+          <input id="opsVerify" type="checkbox" checked /> Include Integrity Verification
+        </label>
+        <button class="btn" id="runOpsBtn" type="button">Generate Safe Playbook</button>
+      </div>
+      <div class="output-box" id="opsOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20modernProductionSqliteLitestreamLitefsTursoD1AndWasm.html">← Lesson 07: Litestream, Turso, D1 &amp; WASM</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-sqlite-challenges.html">Open Interactive SQLite Arcade →</a>
+    </footer>
+  </main>
+
+  <script>
+    function buildOpsPlaybook() {
+      const task = document.getElementById("opsTask").value;
+      const dbPath = (document.getElementById("opsPath").value || "/data/app.db").trim();
+      const verify = document.getElementById("opsVerify").checked;
+
+      let out = [];
+      if (task === "backup_vac") {
+        out.push("-- SAFE LIVE SNAPSHOT VIA VACUUM INTO (Compacted, Atomic, WAL-Safe)");
+        out.push("-- Never run `cp " + dbPath + " backup.db` on a live database!");
+        out.push("sqlite3 \"" + dbPath + "\" \"VACUUM INTO '/backups/snapshot.db';\"");
+        if (verify) {
+          out.push("");
+          out.push("-- VERIFY BACKUP INTEGRITY BEFORE UPLOADING TO S3/R2:");
+          out.push("sqlite3 '/backups/snapshot.db' \"PRAGMA integrity_check; PRAGMA foreign_key_check;\"");
+          out.push("-- Expected: 'ok' and 0 foreign key violation rows.");
+        }
+      } else if (task === "backup_api") {
+        out.push("-- SAFE LARGE-DB LIVE BACKUP VIA ONLINE BACKUP API (Non-blocking chunked copy)");
+        out.push("sqlite3 \"" + dbPath + "\" \".timeout 5000\" \".backup '/backups/online-snapshot.db'\"");
+        out.push("-- In Node better-sqlite3: await db.backup('/backups/online-snapshot.db');");
+        if (verify) {
+          out.push("");
+          out.push("-- POST-BACKUP CHECK:");
+          out.push("sqlite3 '/backups/online-snapshot.db' \"PRAGMA quick_check; PRAGMA foreign_key_check;\"");
+        }
+      } else if (task === "migrate_add") {
+        out.push("-- ATOMIC ADDITIVE MIGRATION WITH PRAGMA user_version");
+        out.push("PRAGMA busy_timeout = 5000;");
+        out.push("BEGIN IMMEDIATE;");
+        out.push("  ALTER TABLE orders ADD COLUMN notes TEXT;");
+        out.push("  CREATE INDEX idx_orders_created ON orders(created_at);");
+        out.push("  PRAGMA user_version = 4;");
+        out.push("COMMIT;");
+        if (verify) {
+          out.push("PRAGMA optimize;");
+        }
+      } else if (task === "migrate_rebuild") {
+        out.push("-- OFFICIAL 12-STEP TABLE-REBUILD MIGRATION (Foreign-Key Safe)");
+        out.push("PRAGMA foreign_keys = OFF;  -- MUST execute OUTSIDE transaction!");
+        out.push("BEGIN IMMEDIATE;");
+        out.push("  CREATE TABLE target_new ( ... new STRICT schema ... ) STRICT;");
+        out.push("  INSERT INTO target_new SELECT ... FROM target;");
+        out.push("  DROP TABLE target;");
+        out.push("  ALTER TABLE target_new RENAME TO target;");
+        out.push("  -- Recreate all indexes, triggers, and views here!");
+        if (verify) {
+          out.push("  PRAGMA foreign_key_check; -- Abort & ROLLBACK if any rows returned!");
+        }
+        out.push("  PRAGMA user_version = 5;");
+        out.push("COMMIT;");
+        out.push("PRAGMA foreign_keys = ON;");
+      } else {
+        out.push("// HERMETIC TEST STRATEGY");
+        out.push("// 1. Fast Domain & SQL Tests -> new Database(':memory:') + run migrations()");
+        out.push("//    Remember: PRAGMA foreign_keys = ON; still MUST be set in :memory: tests!");
+        out.push("// 2. WAL Concurrency / Lock / Backup Tests -> unique file in os.tmpdir():");
+        out.push("//    const testDb = path.join(os.tmpdir(), 'test-' + crypto.randomUUID() + '.db');");
+        out.push("//    Clean up testDb, testDb + '-wal', and testDb + '-shm' in afterEach().");
+      }
+
+      document.getElementById("opsOut").textContent = out.join("\n");
+    }
+
+    document.getElementById("runOpsBtn").addEventListener("click", buildOpsPlaybook);
+    ["opsTask", "opsPath", "opsVerify"].forEach(function (id) {
+      document.getElementById(id).addEventListener("change", buildOpsPlaybook);
+    });
+    buildOpsPlaybook();
+  </script>
+</body>
+</html>

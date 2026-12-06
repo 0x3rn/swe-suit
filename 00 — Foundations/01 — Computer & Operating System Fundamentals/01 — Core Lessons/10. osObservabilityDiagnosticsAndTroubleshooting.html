@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 10 — OS Observability, Diagnostics &amp; Troubleshooting | OS Fundamentals</title>
+  <link rel="stylesheet" href="os-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Module 01 · Lesson 10/10</span>
+        <span>Computer &amp; OS Fundamentals</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a class="nav-pill" href="9.%20virtualizationContainersNamespacesAndCgroups.html">&larr; Prev: Containers</a>
+        <a class="nav-pill" href="../index.html">Dashboard</a>
+        <a class="nav-pill primary" href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-os-challenges.html">Practice Arcade &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 10 · Production Linux Incident Triage</span>
+      <h1>OS Observability, Diagnostics &amp; Production Troubleshooting</h1>
+      <p>At 2:00 AM when production latency spikes 20&times; or containers keep dying, guessing wastes hours. Learn how to read CPU load averages, distinguish RSS from VSZ and Page Cache, diagnose <code>iowait</code>, <code>EMFILE</code>, OOM kills, and full disks—using the exact CLI tools senior SREs reach for first.</p>
+      <div class="hero-meta">
+        <span class="hero-chip">Load Averages &amp; %wa / %st</span>
+        <span class="hero-chip">VSZ vs RSS vs PSS</span>
+        <span class="hero-chip">EMFILE &amp; OOM Triage</span>
+        <span class="hero-chip">df -h vs df -i vs lsof +L1</span>
+        <span class="hero-chip">top / ps / lsof / strace</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>1. Reading CPU Load Averages &amp; <code>top</code> Percentages</h2>
+      <p>When you run <code>uptime</code> or <code>top</code>, you see three numbers like <code>load average: 8.40, 6.10, 3.20</code> (1-minute, 5-minute, and 15-minute exponentially weighted averages). What do they actually measure?</p>
+      <ul>
+        <li><strong>Always divide by your CPU core count!</strong> A load average of <code>4.00</code> on a <strong>1-core</strong> machine means 3 tasks are stuck waiting in line (400% overloaded!). On an <strong>8-core</strong> server, <code>4.00</code> means the machine is only 50% busy with plenty of headroom.</li>
+        <li><strong>Trend matters:</strong> <code>8.40, 6.10, 3.20</code> (1m &gt; 5m &gt; 15m) means load is actively <em>climbing</em> right now. <code>1.20, 4.50, 7.80</code> means the storm is subsiding.</li>
+        <li><strong>Linux quirk:</strong> Linux load average counts both <em>CPU-runnable</em> tasks (<code>R</code>) <strong>AND</strong> tasks stuck in <em>uninterruptible disk I/O sleep</em> (<code>D</code>). You can see load average 20.0 with 0% CPU usage if an EBS volume or NFS mount hangs!</li>
+      </ul>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th><code>top</code> CPU Field</th>
+              <th>Meaning</th>
+              <th>When It's High, What Should You Check?</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>%us</code> (User)</td>
+              <td>Application code in Ring 3</td>
+              <td>Hot loops, JSON parsing, regex backtracking, heavy GC, missing DB indexes. Profile your app!</td>
+            </tr>
+            <tr>
+              <td><code>%sy</code> (System)</td>
+              <td>OS Kernel code in Ring 0</td>
+              <td>Excessive tiny syscalls, high context-switch storm, heavy network packet interrupts.</td>
+            </tr>
+            <tr>
+              <td><code>%wa</code> (I/O Wait)</td>
+              <td>CPU idle specifically waiting on disk I/O</td>
+              <td>Slow/saturated SSD/EBS IOPS, swap thrashing, massive unindexed DB table scans. Run <code>iostat -xz 1</code>.</td>
+            </tr>
+            <tr>
+              <td><code>%st</code> (Steal)</td>
+              <td>Cloud VM waiting for hypervisor CPU</td>
+              <td>"Noisy neighbor" or exhausted AWS T-series CPU burst credits! Upgrade instance class.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>2. Memory Metrics: VSZ vs RSS vs PSS &amp; "Linux Ate My RAM!"</h2>
+      <p>New engineers panic when <code>free -h</code> shows only <code>200 MB</code> in the <code>free</code> column on a 16 GB server. Relax—Linux deliberately fills unused RAM with the <strong>Page Cache</strong> (<code>buff/cache</code>) to make file reads blazingly fast, and instantly reclaims it whenever an application needs RAM! Always look at the <strong><code>available</code></strong> column, NOT <code>free</code>.</p>
+
+      <pre><code>$ free -h
+              total        used        free      shared  buff/cache   available
+Mem:           16Gi       4.2Gi       240Mi       120Mi        11.5Gi        11.3Gi  &lt;-- PLENTY OF RAM!
+Swap:          2.0Gi        0B        2.0Gi</code></pre>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>VSZ (Virtual Size)</h4>
+          <p>Total virtual address space mapped by the process (including unused reserved heap, mapped files, and shared libraries). Often looks huge (e.g., 4 GB for a tiny app) and does <strong>not</strong> represent real RAM consumed.</p>
+        </div>
+        <div class="mini-card">
+          <h4>RSS (Resident Set Size)</h4>
+          <p>Actual physical RAM pages currently occupied by the process. Better than VSZ, but <em>over-counts</em> shared libraries (like <code>libc.so</code>) if you sum RSS across 50 processes.</p>
+        </div>
+        <div class="mini-card">
+          <h4>PSS (Proportional Set Size)</h4>
+          <p>Private RAM + (Shared RAM &divide; number of sharing processes). Summing PSS across all processes accurately equals total physical RAM used by applications!</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>3. The Senior Engineer's OS Diagnostic Toolkit</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Command</th>
+              <th>What Question It Answers</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>top</code> / <code>htop</code></td>
+              <td>Live view of CPU (<code>%us/%sy/%wa/%st</code>), load average, memory, and top offending PIDs.</td>
+            </tr>
+            <tr>
+              <td><code>ps aux</code></td>
+              <td>Snapshot of all processes, PIDs, RSS, VSZ, and states (<code>R</code> running, <code>S</code> sleeping, <code>D</code> disk-stuck, <code>Z</code> zombie).</td>
+            </tr>
+            <tr>
+              <td><code>free -h</code> &amp; <code>vmstat 1</code></td>
+              <td>Available RAM, Page Cache, swap-in/out rate (<code>si</code>/<code>so</code> — non-zero sustained values mean thrashing!), and context switches (<code>cs</code>).</td>
+            </tr>
+            <tr>
+              <td><code>df -h</code> vs <code>df -i</code> vs <code>du -sh *</code></td>
+              <td><code>df -h</code> shows free disk bytes; <code>df -i</code> shows free <strong>inodes</strong>; <code>du -sh *</code> finds which directory holds the biggest files.</td>
+            </tr>
+            <tr>
+              <td><code>lsof -p &lt;pid&gt;</code> &amp; <code>lsof +L1</code></td>
+              <td>Lists every open file &amp; TCP socket of a process (diagnosing <code>EMFILE</code> leaks); <code>lsof +L1</code> finds <strong>deleted files still held open</strong> consuming disk space!</td>
+            </tr>
+            <tr>
+              <td><code>ss -tulnp</code></td>
+              <td>Fast modern replacement for <code>netstat</code>: shows which PID is listening on which TCP/UDP port (solves <code>EADDRINUSE</code> instantly).</td>
+            </tr>
+            <tr>
+              <td><code>strace -f -e trace=file &lt;cmd&gt;</code></td>
+              <td>Traces live syscalls to see exact missing files (<code>ENOENT</code>), permission failures (<code>EACCES</code>), or hangs.</td>
+            </tr>
+            <tr>
+              <td><code>dmesg -T | grep -iE "oom|killed"</code></td>
+              <td>Inspects kernel ring buffer logs to confirm whether the Linux OOM Killer assassinated a process (Exit 137).</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- INTERACTIVE LAB -->
+    <section class="lab-panel" aria-labelledby="triage-lab-title">
+      <div class="lab-header">
+        <h2 id="triage-lab-title">Interactive Lab: Production OS Incident Triage Simulator (5 Incidents)</h2>
+        <span class="lab-tag">Hands-On SRE Drill</span>
+      </div>
+      <p>Read the real Linux diagnostic output from each production incident and select the exact root cause and remediation command.</p>
+
+      <div class="lab-grid">
+        <div class="metric-box">
+          <span class="metric-label">Current Incident</span>
+          <span class="metric-val" id="triIdx">Incident 1 / 5</span>
+          <span class="metric-sub" id="triTitle">Disk Full Mystery</span>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Triage Score</span>
+          <span class="metric-val" id="triScore">0 / 5</span>
+          <span class="metric-sub" id="triStatus">Diagnose accurately on first try</span>
+        </div>
+      </div>
+
+      <div class="lab-output" id="triTerminal"></div>
+      <div class="lab-controls" id="triChoices" style="flex-direction:column; align-items:stretch;"></div>
+      <div class="lab-output" id="triFeedback">Select your diagnosis above to verify your root cause analysis.</div>
+
+      <div class="lab-controls">
+        <button type="button" class="btn btn-primary" id="btnNextInc">Next Incident &rarr;</button>
+        <button type="button" class="btn btn-secondary" id="btnResetInc">Restart Triage Drill</button>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>4. Module 01 Mastery Checklist</h2>
+      <p>Before moving to the Practice Arcade and 200 Interview Q&amp;As, make sure you can explain every item below clearly:</p>
+      <ul>
+        <li>How the CPU executes instructions via Fetch-Decode-Execute, why IPC and cache locality matter more than raw GHz, and how Virtual Memory + TLB isolate processes.</li>
+        <li>Why Ring 3 user apps cross into Ring 0 via syscalls, how processes differ from threads, and how lock ordering prevents deadlocks.</li>
+        <li>How inodes, hard links, POSIX permissions, Page Cache, <code>fsync()</code>, <code>epoll</code>, <code>sendfile()</code>, and POSIX signals (<code>SIGTERM</code> vs <code>SIGKILL</code>) govern real production systems.</li>
+        <li>Why Linux containers are ordinary processes isolated by Namespaces + cgroups + OverlayFS, and how to diagnose load, RAM, FDs, inodes, and Exit Code 137 in minutes.</li>
+      </ul>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="footer-link" href="9.%20virtualizationContainersNamespacesAndCgroups.html">&larr; Lesson 9: Containers &amp; cgroups</a>
+      <a class="footer-link next" href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-os-challenges.html">Launch Interactive OS Arcade &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var incidents = [
+        {
+          title: 'Disk Full Mystery (Yet du Shows 40 GB Free!)',
+          terminal: '$ df -h /\nFilesystem      Size  Used Avail Use% Mounted on\n/dev/nvme0n1p1  100G  100G     0 100% /\n\n$ du -sh /*\n58G total used across all visible directories!\n\n$ lsof +L1\nCOMMAND   PID   USER   FD   TYPE  SIZE/OFF NLINK NAME\nnginx    1402   www    7w   REG   42.1G        0 /var/log/nginx/access.log (deleted)',
+          options: [
+            { text: 'The SSD hardware failed; replace the NVMe volume immediately.', ok: false },
+            { text: 'Someone ran `rm` on a 42 GB log file while Nginx still holds FD 7 open — reload Nginx (`kill -USR1` or `systemctl reload nginx`) to release the inode!', ok: true },
+            { text: 'Inodes are exhausted; run `chmod 755 /var/log`.', ok: false }
+          ],
+          explain: 'Correct! Deleting a filename unlinks the directory entry (NLINK=0), but Linux cannot reclaim the 42.1 GB of data blocks until the last open File Descriptor (Nginx FD 7) is closed. Reloading Nginx closes the old FD and frees 42 GB instantaneously!'
+        },
+        {
+          title: 'API Container Keeps Restarting Silently (Exit 137)',
+          terminal: '$ kubectl get pods\ncheckout-api-7f9b   0/1   OOMKilled   Restarts: 9   Last State: Exit Code 137\n\n$ dmesg -T | tail -n 2\n[Tue 02:14:09] Memory cgroup out of memory: Killed process 29114 (node) total-vm:1620MB, anon-rss:514MB\n[Tue 02:14:09] oom_kill_process: cgroup memory.max=512MB exceeded',
+          options: [
+            { text: 'Node.js hit its cgroup v2 `memory.max` (512 MB) so the Linux OOM Killer sent unstoppable SIGKILL (128+9=137). Fix the memory leak or raise the container memory limit + `--max-old-space-size`.', ok: true },
+            { text: 'The server ran out of CPU cores; add 4 more vCPUs.', ok: false },
+            { text: 'Someone pressed Ctrl+C (SIGINT) inside the pod.', ok: false }
+          ],
+          explain: 'Spot on! Exit code 137 = 128 + 9 (SIGKILL). Because the kernel OOM Killer terminates processes immediately without letting user-space handlers run, no JS stack trace appears—always check pod state and host `dmesg`.'
+        },
+        {
+          title: 'Web Server Rejects New Users Under Traffic Spike',
+          terminal: '$ tail -n 2 /var/log/api.err\nError: accept EMFILE: too many open files\n\n$ cat /proc/4812/limits | grep "open files"\nMax open files            1024                 4096                 files\n\n$ lsof -p 4812 | wc -l\n1024',
+          options: [
+            { text: 'The filesystem ran out of inodes; run `df -i`.', ok: false },
+            { text: 'The process hit its soft File Descriptor limit (`ulimit -n = 1024`) from open TCP sockets. Check for socket leaks and raise `LimitNOFILE=65536` in systemd.', ok: true },
+            { text: 'Port 8080 is already bound by another process (`EADDRINUSE`).', ok: false }
+          ],
+          explain: 'Exact diagnosis! Every accepted TCP socket consumes 1 File Descriptor. At 1,024 open FDs, `accept()` fails with `EMFILE`. Raise `LimitNOFILE` and verify your app closes sockets/HTTP keep-alive clients cleanly.'
+        },
+        {
+          title: 'App Says "No space left on device" With 55 GB Free!',
+          terminal: '$ df -h /var/cache\nFilesystem      Size  Used Avail Use% Mounted on\n/dev/xvdb       100G   45G   55G  45% /var/cache\n\n$ df -i /var/cache\nFilesystem       Inodes    IUsed  IFree IUse% Mounted on\n/dev/xvdb       6553600  6553600      0  100% /var/cache',
+          options: [
+            { text: 'Inode exhaustion! Millions of tiny session/cache files consumed 100% of the 6.55M inodes (`IUse% = 100%`). Purge stale tiny files and consolidate cache into Redis/SQLite.', ok: true },
+            { text: 'Swap thrashing is blocking disk writes.', ok: false },
+            { text: 'The partition is mounted read-only due to a bad umask.', ok: false }
+          ],
+          explain: 'Nailed it! Every single file—even a 0-byte file—requires 1 inode. `df -h` checks data blocks (55 GB free), while `df -i` exposes 100% inode exhaustion.'
+        },
+        {
+          title: 'High Load Average (18.5) on 4-Core Server With Only 6% App CPU!',
+          terminal: '$ uptime\nload average: 18.50, 14.20, 9.80  (4 vCPU host)\n\n$ top -bn1 | head -n 4\n%Cpu(s):  6.1 us,  2.4 sy,  0.0 ni,  4.2 id, 87.3 wa,  0.0 st\n\n$ vmstat 1 2\nprocs ---swap---  ---io---\n r  b   si   so     bi    bo\n 1 17  4200 5800  28400 19200',
+          options: [
+            { text: 'Cloud hypervisor CPU steal (`%st`) is throttling the VM.', ok: false },
+            { text: 'Heavy disk I/O wait (`87.3% wa`) driven by Swap Thrashing (`si=4200, so=5800`, 17 processes blocked in D-state)! Free RAM or scale up memory immediately.', ok: true },
+            { text: 'An infinite `while(true)` JavaScript loop is saturating User CPU.', ok: false }
+          ],
+          explain: 'Master-level triage! Linux load averages include processes blocked on disk I/O (`b=17` in D-state). Seeing `87.3% wa` plus massive continuous swap-in (`si`) and swap-out (`so`) proves the server is swap-thrashing!'
+        }
+      ];
+
+      var cur = 0;
+      var score = 0;
+      var answered = {};
+
+      function renderIncident() {
+        var inc = incidents[cur];
+        document.getElementById('triIdx').textContent = 'Incident ' + (cur + 1) + ' / ' + incidents.length;
+        document.getElementById('triTitle').textContent = inc.title;
+        document.getElementById('triScore').textContent = score + ' / ' + incidents.length;
+        document.getElementById('triTerminal').textContent = inc.terminal;
+
+        var box = document.getElementById('triChoices');
+        box.innerHTML = '';
+        inc.options.forEach(function (opt, idx) {
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'btn btn-secondary';
+          btn.style.justifyContent = 'flex-start';
+          btn.style.textAlign = 'left';
+          btn.textContent = String.fromCharCode(65 + idx) + ') ' + opt.text;
+          btn.addEventListener('click', function () {
+            if (!answered[cur]) {
+              answered[cur] = true;
+              if (opt.ok) score += 1;
+              document.getElementById('triScore').textContent = score + ' / ' + incidents.length;
+            }
+            if (opt.ok) {
+              btn.className = 'btn btn-success';
+              document.getElementById('triFeedback').textContent = 'DIAGNOSIS CONFIRMED:\n' + inc.explain;
+            } else {
+              btn.className = 'btn btn-danger';
+              document.getElementById('triFeedback').textContent = 'NOT QUITE — Look closely at the CLI metrics above and try the true OS root cause!';
+            }
+          });
+          box.appendChild(btn);
+        });
+
+        document.getElementById('triFeedback').textContent = 'Inspect the terminal output and pick the accurate root cause & fix.';
+      }
+
+      document.getElementById('btnNextInc').addEventListener('click', function () {
+        cur = (cur + 1) % incidents.length;
+        renderIncident();
+      });
+
+      document.getElementById('btnResetInc').addEventListener('click', function () {
+        cur = 0;
+        score = 0;
+        answered = {};
+        renderIncident();
+      });
+
+      renderIncident();
+    })();
+  </script>
+</body>
+</html>

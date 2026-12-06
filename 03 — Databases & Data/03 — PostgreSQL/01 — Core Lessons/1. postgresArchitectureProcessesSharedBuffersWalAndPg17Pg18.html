@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 01 — PostgreSQL Architecture, Processes, Shared Buffers, WAL &amp; PG 17/18</title>
+  <link rel="stylesheet" href="postgres-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 03 — PostgreSQL Mastery Hub</span>
+      <span class="topbar-badge">Lesson 01 / 09</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="2.%20richPostgresTypesJsonbArraysRangesUuidV7AndDomains.html">Next: Rich Types &amp; JSONB →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-postgres-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 01 · Storage Engine, Process Model &amp; Modern Releases</span>
+      <h1>PostgreSQL Architecture: Processes, Shared Buffers, WAL &amp; PG 16 / 17 / 18</h1>
+      <p>
+        Unlike single-process, thread-per-connection databases, PostgreSQL uses a battle-tested
+        <strong>process-per-connection</strong> architecture coordinated through shared memory and a
+        Write-Ahead Log (WAL). Understanding how the Postmaster, <code>shared_buffers</code>, OS page cache,
+        <code>wal_writer</code>, checkpointer, and PG 17/18 I/O upgrades work together lets you tune Postgres
+        from first principles instead of copying random blog snippets.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Architecture: Processes, Shared Memory &amp; WAL</h2>
+      <div class="analogy">
+        <strong>Architectural Summary:</strong> The <code>postgres</code> supervisor process (Postmaster) forks a dedicated backend process per client connection. Backends read and modify 8 KB data pages inside a shared memory pool (<code>shared_buffers</code>), backed by the OS page cache, and record every change sequentially in the Write-Ahead Log (<code>pg_wal</code>) before acknowledging commits.
+      </div>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Postmaster &amp; Backends</h4>
+          <p><code>postgres</code> (Postmaster) listens on port 5432, initializes shared memory, spawns background helpers, and forks one OS backend process per client connection.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>shared_buffers</code> + OS Cache</h4>
+          <p>Postgres uses a <strong>double-buffered</strong> architecture: 8 KB pages live in <code>shared_buffers</code> (~25% of RAM) while the Linux/OS page cache holds the rest (~50–70% of RAM).</p>
+        </div>
+        <div class="mini-card">
+          <h4>WAL &amp; Crash Recovery</h4>
+          <p>Sequential WAL writes in <code>pg_wal/</code> are flushed via <code>fsync()</code> on <code>COMMIT</code>, turning random dirty heap writes into fast sequential I/O with full ACID durability.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Background Processes That Keep PostgreSQL Alive</h2>
+      <p>Every running PostgreSQL instance coordinates a set of specialized background processes alongside client backends:</p>
+      <table>
+        <thead>
+          <tr><th>Process</th><th>Primary Responsibility</th><th>Production Operational Impact</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Postmaster</strong></td>
+            <td>Master supervisor process; accepts TCP/Unix socket connections, forks backends, and restarts crashed children.</td>
+            <td>If any single backend crashes with SIGSEGV, Postmaster kills all siblings and triggers automatic WAL crash recovery to guarantee memory integrity.</td>
+          </tr>
+          <tr>
+            <td><strong>Backend Process</strong></td>
+            <td>Parses, plans, and executes SQL for one client session; owns private <code>work_mem</code> and catalog caches.</td>
+            <td>Each connection consumes ~5–15 MB baseline RAM plus query memory — this is why you use PgBouncer instead of 5,000 direct backends.</td>
+          </tr>
+          <tr>
+            <td><strong><code>wal_writer</code></strong></td>
+            <td>Periodically flushes WAL buffers from shared memory to disk (<code>pg_wal/</code>) every <code>wal_writer_delay</code> (default 200 ms).</td>
+            <td>Reduces commit latency for async commits (<code>synchronous_commit = off</code>) and smooths WAL bursts before commit time.</td>
+          </tr>
+          <tr>
+            <td><strong><code>checkpointer</code></strong></td>
+            <td>Flushes all dirty pages in <code>shared_buffers</code> to data files and records a recovery redo point in WAL.</td>
+            <td>Spread writes over time with <code>checkpoint_completion_target = 0.9</code> and generous <code>max_wal_size</code> (e.g., 4–16 GB) to eliminate I/O spikes!</td>
+          </tr>
+          <tr>
+            <td><strong><code>bgwriter</code> (Background Writer)</strong></td>
+            <td>Continuously trickles a small number of dirty buffers out to the OS cache so backends find clean buffers ready.</td>
+            <td>Prevents client backends from stalling mid-query to evict and write dirty pages themselves.</td>
+          </tr>
+          <tr>
+            <td><strong><code>autovacuum</code> Launcher &amp; Workers</strong></td>
+            <td>Monitors dead tuples and transaction age; launches workers to run <code>VACUUM</code> and <code>ANALYZE</code>.</td>
+            <td>Prevents table bloat, keeps planner statistics fresh, updates visibility maps, and prevents catastrophic XID wraparound.</td>
+          </tr>
+          <tr>
+            <td><strong><code>archiver</code> / <code>walsender</code> / <code>walreceiver</code></strong></td>
+            <td>Ships completed 16 MB WAL segments to S3/pgBackRest or streams WAL bytes live to streaming/logical replicas.</td>
+            <td>Enables Point-in-Time Recovery (PITR) and sub-second read-replica / high-availability failover.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. Memory Architecture: Shared vs Per-Operation Memory</h2>
+      <p>
+        The single most common PostgreSQL outage caused by misconfiguration is confusing <strong>global shared memory</strong>
+        with <strong>per-operation backend memory</strong>:
+      </p>
+      <pre><code>-- Inspect active memory &amp; WAL settings on a live Postgres instance
+SELECT name, setting, unit, context, source
+FROM pg_settings
+WHERE name IN (
+  'shared_buffers',
+  'effective_cache_size',
+  'work_mem',
+  'maintenance_work_mem',
+  'wal_buffers',
+  'max_wal_size',
+  'checkpoint_completion_target',
+  'io_method'
+)
+ORDER BY name;
+
+-- Production baseline for a dedicated 32 GB RAM / 8 vCPU NVMe OLTP server (PG 17/18)
+-- postgresql.conf (or ALTER SYSTEM SET ...;):
+shared_buffers = '8GB'                -- ~25% of total RAM
+effective_cache_size = '24GB'         -- ~75% of RAM (planner hint only; allocates 0 bytes!)
+work_mem = '32MB'                     -- Per sort/hash node! NOT per connection!
+maintenance_work_mem = '1GB'          -- For VACUUM, CREATE INDEX, ALTER TABLE ADD FK
+wal_buffers = '16MB'                  -- Auto-tuned up to 16MB; holds uncommitted WAL
+max_wal_size = '8GB'                  -- Fewer forced checkpoints under write bursts
+checkpoint_completion_target = 0.9    -- Spread checkpoint writes over 90% of interval
+random_page_cost = 1.1                -- SSD/NVMe default override (classic HDD default is 4.0!)</code></pre>
+
+      <div class="danger-box">
+        <strong>The <code>work_mem</code> OOM Killer Trap:</strong>
+        <code>work_mem</code> is allocated <strong>per sort or hash operator inside each query</strong> — NOT once per
+        connection! A single analytical query with 4 hash joins and 2 sorts running across 50 concurrent sessions can
+        allocate <code>50 * 6 * work_mem</code>. Setting <code>work_mem = 512MB</code> globally can trigger the Linux
+        OOM killer and crash the Postmaster. Keep global <code>work_mem</code> modest (8–64 MB) and raise it per
+        session with <code>SET LOCAL work_mem = '256MB';</code> inside heavy reporting transactions!
+      </div>
+
+      <div class="warn-box">
+        <strong>Why You Rarely Set <code>shared_buffers</code> Above 40% of RAM:</strong>
+        PostgreSQL relies on the OS kernel page cache for read-ahead, write coalescing, and uncached table scans.
+        Giving 80% of RAM to <code>shared_buffers</code> starves the OS page cache, doubles cache eviction overhead,
+        and makes checkpoints flush massive dirty page backlogs. Start at <strong>25% of RAM</strong> (capped sensibly
+        or benchmarked carefully above 64 GB).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Modern PostgreSQL 16, 17 &amp; 18 Production Highlights</h2>
+      <p>PostgreSQL ships a major release every autumn. Here are the high-impact architectural leaps from PG 16 through PG 18:</p>
+      <table>
+        <thead>
+          <tr><th>Release</th><th>Landmark Engineering Upgrades</th><th>Why Production Teams Care</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>PostgreSQL 16</strong><br><small>(2023)</small></td>
+            <td>Logical replication from standby servers; <code>pg_stat_io</code> unified I/O view; SIMD accelerated ASCII/JSON parsing; parallel <code>FULL</code> and <code>RIGHT</code> hash joins.</td>
+            <td>Offload CDC/Debezium off the primary onto read replicas and pinpoint exact I/O read/write/eviction bottlenecks in <code>pg_stat_io</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>PostgreSQL 17</strong><br><small>(2024)</small></td>
+            <td><strong><code>TidStore</code></strong> radix-tree vacuum memory (up to 20x less RAM &amp; removes the 1 GB <code>maintenance_work_mem</code> vacuum ceiling); <strong>Streaming I/O</strong> for sequential scans &amp; <code>ANALYZE</code>; SQL/JSON <strong><code>JSON_TABLE()</code></strong>; <strong>Incremental Backups</strong> in <code>pg_basebackup</code>; <code>COPY ... ON_ERROR ignore</code>.</td>
+            <td>Massive tables vacuum in a single index pass instead of looping multiple times; <code>JSON_TABLE()</code> turns nested JSONB directly into relational rows; incremental backups shrink multi-TB backup windows.</td>
+          </tr>
+          <tr>
+            <td><strong>PostgreSQL 18</strong><br><small>(2025)</small></td>
+            <td><strong>Asynchronous I/O (AIO)</strong> subsystem (<code>io_method = worker | io_uring | sync</code>); native <strong><code>uuidv7()</code></strong> timestamp-ordered UUID generator; <strong>Virtual Generated Columns</strong> (now default, computed on read without storing bytes); B-Tree <strong>Skip Scan</strong>; <code>OLD</code> &amp; <code>NEW</code> in <code>RETURNING</code>; <code>pg_upgrade</code> preserves planner statistics; OAuth 2.0 auth.</td>
+            <td>AIO unlocks 2–3x sequential/bitmap/vacuum read throughput on cloud block storage (EBS/NVMe); native <code>uuidv7()</code> eliminates random UUIDv4 B-Tree page splits; virtual generated columns add zero storage/bloat overhead!</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <pre><code>-- PostgreSQL 17: Turn JSONB directly into relational rows with JSON_TABLE
+SELECT jt.sku, jt.qty, jt.unit_cents
+FROM orders o,
+JSON_TABLE(
+  o.payload,
+  '$.items[*]' COLUMNS (
+    sku        TEXT    PATH '$.sku',
+    qty        INT     PATH '$.qty',
+    unit_cents BIGINT  PATH '$.unit_cents' DEFAULT 0 ON EMPTY
+  )
+) AS jt
+WHERE o.id = 42;
+
+-- PostgreSQL 18: Native uuidv7() + Virtual Generated Columns + OLD/NEW RETURNING
+CREATE TABLE invoices (
+  id             UUID PRIMARY KEY DEFAULT uuidv7(),
+  subtotal_cents BIGINT NOT NULL,
+  tax_cents      BIGINT NOT NULL,
+  total_cents    BIGINT GENERATED ALWAYS AS (subtotal_cents + tax_cents) VIRTUAL
+);
+
+UPDATE invoices
+SET tax_cents = 500
+WHERE id = '0195a3c4-7e10-7b22-9f41-8a12bc34de56'
+RETURNING old.tax_cents AS prev_tax, new.tax_cents AS next_tax, new.total_cents;</code></pre>
+
+      <div class="success-box">
+        <strong>Check <code>pg_stat_io</code> (PG 16+) Before Guessing Disk Performance:</strong>
+        Query <code>SELECT backend_type, object, context, reads, hits, evictions, writes FROM pg_stat_io WHERE reads &gt; 0 OR writes &gt; 0;</code>
+        to verify whether client backends are performing expensive synchronous evictions or if <code>bgwriter</code>/<code>checkpointer</code>
+        are smoothly absorbing dirty writes.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: PostgreSQL Memory &amp; Config Calculator</h3>
+        <span class="lab-tag">postgresql.conf Tuner</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Adjust your server hardware, workload profile, and Postgres version to generate a safe starting
+        <code>postgresql.conf</code> block and see worst-case memory headroom.
+      </p>
+      <div class="controls">
+        <label>Total Server RAM (GB)
+          <input id="ramGb" type="number" min="2" max="1024" value="32" />
+        </label>
+        <label>vCPU Cores
+          <input id="cpuCores" type="number" min="1" max="128" value="8" />
+        </label>
+        <label>Max Active Backends (via Pooler)
+          <input id="maxConns" type="number" min="10" max="1000" value="100" />
+        </label>
+        <label>Workload Type
+          <select id="workload">
+            <option value="oltp" selected>Web / OLTP (Fast Short Queries)</option>
+            <option value="mixed">Mixed OLTP + Reporting</option>
+            <option value="olap">Analytics / Data Warehouse (OLAP)</option>
+          </select>
+        </label>
+        <label>Storage &amp; PG Version
+          <select id="pgStorage">
+            <option value="nvme18" selected>NVMe / Cloud SSD (PG 18 AIO)</option>
+            <option value="ssd17">SSD (PG 17 Streaming I/O)</option>
+            <option value="hdd16">Spinning Disk / HDD (PG 16)</option>
+          </select>
+        </label>
+        <button class="btn" id="calcPgConf" type="button">Calculate Config</button>
+      </div>
+      <div class="output-box" id="pgConfOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="../index.html">← Back to PostgreSQL Hub</a>
+      <a href="2.%20richPostgresTypesJsonbArraysRangesUuidV7AndDomains.html">Lesson 02: Rich Types, JSONB, Ranges &amp; UUIDv7 →</a>
+    </footer>
+  </main>
+
+  <script>
+    function calculatePgConfig() {
+      var ram = Math.max(2, Math.min(1024, parseInt(document.getElementById("ramGb").value, 10) || 32));
+      var cpus = Math.max(1, Math.min(128, parseInt(document.getElementById("cpuCores").value, 10) || 8));
+      var conns = Math.max(10, Math.min(1000, parseInt(document.getElementById("maxConns").value, 10) || 100));
+      var wl = document.getElementById("workload").value;
+      var st = document.getElementById("pgStorage").value;
+
+      var sbRatio = wl === "olap" ? 0.25 : 0.25;
+      var sharedBuffersGb = Math.max(1, Math.round(ram * sbRatio * 10) / 10);
+      if (sharedBuffersGb > 64) {
+        sharedBuffersGb = Math.min(sharedBuffersGb, Math.round(ram * 0.25));
+      }
+      var effCacheGb = Math.max(1, Math.round(ram * 0.75 * 10) / 10);
+      var maintMb = Math.min(wl === "olap" ? 4096 : 2048, Math.max(64, Math.round(ram * 1024 * 0.05)));
+
+      // Leave 25% for OS/page-cache overhead and 25% for shared_buffers; budget work_mem safely across ~2-3 ops per active conn
+      var remainingMb = Math.max(256, ram * 1024 * 0.40);
+      var opsFactor = wl === "olap" ? 2.5 : (wl === "mixed" ? 3.0 : 3.5);
+      var rawWorkMem = Math.floor(remainingMb / (conns * opsFactor));
+      var workMemMb = Math.max(4, Math.min(wl === "olap" ? 256 : 64, rawWorkMem));
+
+      var randomPageCost = st === "hdd16" ? "4.0" : "1.1";
+      var effIoConc = st === "hdd16" ? 2 : 200;
+      var maxWalGb = wl === "olap" ? 16 : (ram >= 32 ? 8 : 4);
+      var parallelWorkers = Math.min(16, Math.max(2, cpus));
+      var parallelPerGather = Math.min(4, Math.max(1, Math.floor(cpus / 2)));
+
+      var ioBlock = "";
+      if (st === "nvme18") {
+        ioBlock = "io_method = 'io_uring'           # PG 18 Async I/O (or 'worker' on non-Linux/restricted containers)\nio_workers = " + Math.max(3, Math.min(16, Math.floor(cpus / 2))) + "                   # Used when io_method = 'worker'\n";
+      } else if (st === "ssd17") {
+        ioBlock = "# PG 17 Streaming I/O active automatically for seq scans, VACUUM, and ANALYZE\n";
+      } else {
+        ioBlock = "# HDD detected: keep random_page_cost = 4.0 so planner favors sequential scans\n";
+      }
+
+      var worstCaseWorkGb = ((conns * 3 * workMemMb) / 1024).toFixed(1);
+      var warningLine = (parseFloat(worstCaseWorkGb) + sharedBuffersGb > ram * 0.9)
+        ? "[WARNING] High connection count (" + conns + ") squeezes RAM headroom! Put PgBouncer in front and lower max_connections.\n"
+        : "[OK] Healthy RAM headroom: shared_buffers (" + sharedBuffersGb + " GB) + 3x concurrent work_mem peak (~" + worstCaseWorkGb + " GB) fits cleanly inside " + ram + " GB RAM.\n";
+
+      var out = "# Recommended postgresql.conf (" + ram + " GB RAM | " + cpus + " vCPU | " + conns + " max_connections | " + wl.toUpperCase() + ")\n"
+        + "shared_buffers = '" + sharedBuffersGb + "GB'\n"
+        + "effective_cache_size = '" + effCacheGb + "GB'\n"
+        + "work_mem = '" + workMemMb + "MB'\n"
+        + "maintenance_work_mem = '" + maintMb + "MB'\n"
+        + "wal_buffers = '16MB'\n"
+        + "max_wal_size = '" + maxWalGb + "GB'\n"
+        + "checkpoint_completion_target = 0.9\n"
+        + "random_page_cost = " + randomPageCost + "\n"
+        + "effective_io_concurrency = " + effIoConc + "\n"
+        + "max_worker_processes = " + Math.max(8, cpus) + "\n"
+        + "max_parallel_workers = " + parallelWorkers + "\n"
+        + "max_parallel_workers_per_gather = " + parallelPerGather + "\n"
+        + ioBlock
+        + "\n" + warningLine
+        + "Tip: Run EXPLAIN (ANALYZE, BUFFERS) on top queries; if you see 'Sort Method: external merge Disk', raise work_mem ONLY for that session via SET LOCAL work_mem.";
+
+      document.getElementById("pgConfOut").textContent = out;
+    }
+
+    document.getElementById("calcPgConf").addEventListener("click", calculatePgConfig);
+    ["ramGb", "cpuCores", "maxConns", "workload", "pgStorage"].forEach(function (id) {
+      document.getElementById(id).addEventListener("change", calculatePgConfig);
+    });
+    calculatePgConfig();
+  </script>
+</body>
+</html>

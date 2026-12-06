@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — Supabase Auth: Profiles Trigger, SSR Cookies &amp; Custom JWT Claims</title>
+  <link rel="stylesheet" href="supabase-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 10 — Supabase Hub</span>
+      <span class="topbar-badge">Lesson 04 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="3.%20rowLevelSecurityRlsPoliciesPerformanceIndexesAndPitfalls.html">← Lesson 03</a>
+      <a href="../index.html">Hub</a>
+      <a href="5.%20supabaseRealtimePostgresChangesBroadcastPresenceAndScale.html">Next: Supabase Realtime →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-supabase-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · Identity, SSR Security &amp; JWT-Backed RBAC</span>
+      <h1>Supabase Auth: Profiles Trigger, PKCE SSR Cookies &amp; Custom JWT Claims</h1>
+      <p>
+        Supabase Auth (GoTrue) stores accounts privately inside <code>auth.users</code> — a schema you never expose directly
+        over PostgREST. Learn how to mirror users safely into <code>public.profiles</code> with an atomic Postgres trigger,
+        run secure PKCE OAuth/Magic Link flows with <code>@supabase/ssr</code>, understand why <code>getSession()</code> on the
+        server is a critical security bug, and inject RBAC claims via Custom Access Token Hooks.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Private Vault (<code>auth.users</code>) vs Public Badge (<code>public.profiles</code>)</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        <code>auth.users</code> is the government passport vault containing password hashes, MFA secrets, phone numbers, and
+        recovery tokens — locked away in the unexposed <code>auth</code> schema. Your app tables (orders, posts, comments) should
+        join against a clean <code>public.profiles</code> table (the conference badge) whose primary key <code>id</code> references
+        <code>auth.users(id) ON DELETE CASCADE</code>, populated automatically whenever a user signs up.
+      </div>
+
+      <h3>Production <code>AFTER INSERT</code> Trigger (<code>SECURITY DEFINER SET search_path = ''</code>)</h3>
+      <pre><code>CREATE TABLE public.profiles (
+  id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  full_name text,
+  avatar_url text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "profiles_select_authenticated"
+  ON public.profiles FOR SELECT TO authenticated
+  USING (true);
+
+CREATE POLICY "profiles_update_own"
+  ON public.profiles FOR UPDATE TO authenticated
+  USING ((select auth.uid()) = id)
+  WITH CHECK ((select auth.uid()) = id);
+
+-- Trigger function MUST use SECURITY DEFINER + pinned search_path = ''
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  INSERT INTO public.profiles (id, full_name, avatar_url)
+  VALUES (
+    NEW.id,
+    NULLIF(TRIM(COALESCE(NEW.raw_user_meta_data -&gt;&gt; 'full_name', '')), ''),
+    NEW.raw_user_meta_data -&gt;&gt; 'avatar_url'
+  )
+  ON CONFLICT (id) DO NOTHING;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW
+  EXECUTE FUNCTION public.handle_new_user();</code></pre>
+
+      <div class="warn-box">
+        <strong>Signup Outage Warning:</strong>
+        Because <code>on_auth_user_created</code> runs synchronously inside the signup transaction on <code>auth.users</code>, any unhandled error (like a <code>NOT NULL</code> or <code>UNIQUE</code> constraint violation on <code>username</code> when an OAuth provider omits metadata) will <strong>roll back the entire user signup</strong>! Keep profile triggers minimal, nullable-safe, and idempotent (<code>ON CONFLICT DO NOTHING</code>).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. OAuth, Magic Links &amp; PKCE Flow with <code>@supabase/ssr</code></h2>
+      <p>
+        In server-rendered apps (Next.js App Router, Remix, SvelteKit, Astro), older implicit hash-fragment tokens
+        (<code>#access_token=...</code>) are invisible to the server! Modern Supabase Auth uses the
+        <strong>PKCE (Proof Key for Code Exchange)</strong> flow:
+      </p>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Step 1: Challenge</h4>
+          <p>Client generates a secret <code>code_verifier</code> (stored in a cookie), hashes it into <code>code_challenge</code>, and redirects to OAuth / sends Magic Link.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Step 2: Auth Code</h4>
+          <p>Provider redirects to <code>/auth/callback?code=...</code> (short-lived, single-use authorization code).</p>
+        </div>
+        <div class="mini-card">
+          <h4>Step 3: Cookie Exchange</h4>
+          <p>Server route calls <code>supabase.auth.exchangeCodeForSession(code)</code> and writes HttpOnly-friendly auth cookies onto the response.</p>
+        </div>
+      </div>
+
+      <h3>Next.js App Router: Middleware Refresh + Route Callback</h3>
+      <pre><code>// app/auth/callback/route.ts
+import { NextResponse } from "next/server";
+import { createClient } from "@/utils/supabase/server";
+
+export async function GET(request: Request) {
+  const { searchParams, origin } = new URL(request.url);
+  const code = searchParams.get("code");
+  const next = searchParams.get("next") ?? "/dashboard";
+
+  // Prevent open redirects — allow only relative paths starting with single "/"
+  const safeNext = next.startsWith("/") &amp;&amp; !next.startsWith("//") ? next : "/dashboard";
+
+  if (code) {
+    const supabase = await createClient();
+    const { error } = await supabase.auth.exchangeCodeForSession(code);
+    if (!error) {
+      return NextResponse.redirect(origin + safeNext);
+    }
+  }
+  return NextResponse.redirect(origin + "/auth/auth-code-error");
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. CRITICAL Server Rule: <code>getUser()</code> / <code>getClaims()</code> vs <code>getSession()</code></h2>
+      <div class="danger-box">
+        <strong>NEVER Trust <code>supabase.auth.getSession()</code> Inside Server Components, Server Actions, Route Handlers, or Middleware</strong>
+        <code>getSession()</code> reads the JWT straight out of incoming HTTP cookies <em>without</em> verifying it against the Auth server or cryptographic signing keys! An attacker can craft a fake cookie payload locally and bypass authorization checks if your server trusts <code>getSession()</code>.
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>Method</th><th>Verification Behavior</th><th>Safe on Server?</th><th>Best Use Case</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>supabase.auth.getSession()</code></td>
+            <td>Reads session directly from storage/cookies without validating signature or revocation.</td>
+            <td><strong>NO (Unsafe!)</strong></td>
+            <td>Client-side UI display only (or reading local access token before making an RLS-protected DB call).</td>
+          </tr>
+          <tr>
+            <td><code>supabase.auth.getUser()</code></td>
+            <td>Makes a live network call to Supabase Auth server (<code>/auth/v1/user</code>) to verify token validity and active session/ban status.</td>
+            <td><strong>YES (Gold Standard)</strong></td>
+            <td>Protecting pages, mutations, billing endpoints, and middleware session refresh.</td>
+          </tr>
+          <tr>
+            <td><code>supabase.auth.getClaims()</code></td>
+            <td>Cryptographically verifies asymmetric JWT signatures locally via cached JWKS (no Auth DB round-trip per request!).</td>
+            <td><strong>YES (Fast Verification)</strong></td>
+            <td>Ultra-low-latency SSR/Edge authorization when asymmetric JWT signing keys are enabled (note: revocation waits until short JWT expiry).</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>4. Custom Access Token Hooks for High-Speed RBAC Claims</h2>
+      <p>
+        Instead of joining a <code>user_roles</code> table on every single RLS check, you can attach signed, tamper-proof RBAC
+        claims (such as <code>user_role</code> or <code>active_org_id</code>) into the user's JWT at token issuance time using a
+        <strong>Custom Access Token Hook</strong> (configured in Dashboard → Authentication → Hooks):
+      </p>
+      <pre><code>CREATE OR REPLACE FUNCTION public.custom_access_token_hook(event jsonb)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SET search_path = ''
+AS $$
+DECLARE
+  claims jsonb;
+  v_role text;
+BEGIN
+  SELECT role INTO v_role
+  FROM public.user_roles
+  WHERE user_id = (event -&gt;&gt; 'user_id')::uuid;
+
+  claims := event -&gt; 'claims';
+
+  IF v_role IS NOT NULL THEN
+    claims := jsonb_set(claims, '{user_role}', to_jsonb(v_role));
+  ELSE
+    claims := jsonb_set(claims, '{user_role}', '"member"');
+  END IF;
+
+  RETURN jsonb_set(event, '{claims}', claims);
+END;
+$$;
+
+-- CRITICAL: Only supabase_auth_admin should execute auth hooks!
+GRANT USAGE ON SCHEMA public TO supabase_auth_admin;
+GRANT EXECUTE ON FUNCTION public.custom_access_token_hook TO supabase_auth_admin;
+REVOKE EXECUTE ON FUNCTION public.custom_access_token_hook FROM authenticated, anon, public;
+GRANT SELECT ON TABLE public.user_roles TO supabase_auth_admin;
+
+-- Now use the signed JWT claim directly inside RLS with initPlan caching!
+CREATE POLICY "admin_delete_audit_logs"
+  ON public.audit_logs FOR DELETE TO authenticated
+  USING ((select auth.jwt() -&gt;&gt; 'user_role') = 'admin');</code></pre>
+
+      <div class="warn-box">
+        <strong>Stale Claim Caveat:</strong>
+        JWT claims refresh when the access token rotates (default every 1 hour) or when you call <code>supabase.auth.refreshSession()</code>. For instant revocation (e.g., firing an employee immediately), either keep JWT TTL short, force session revocation, or verify critical mutations against a live database table!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: SSR Auth Flow &amp; Cookie Security Checker</h3>
+        <span class="lab-tag">Auth Security Checker</span>
+      </div>
+      <p>Pick an execution environment, auth check method, and RBAC strategy to audit for cookie-spoofing bugs and generate safe <code>@supabase/ssr</code> code.</p>
+      <div class="controls">
+        <label>Execution Environment
+          <select id="authEnv">
+            <option value="rsc" selected>Next.js Server Component / Route Handler</option>
+            <option value="mw">Next.js Middleware (proxy.ts / middleware.ts)</option>
+            <option value="browser">Browser Client Component</option>
+          </select>
+        </label>
+        <label>Auth Verification Call
+          <select id="authCall">
+            <option value="getSession">supabase.auth.getSession()</option>
+            <option value="getUser" selected>supabase.auth.getUser()</option>
+            <option value="getClaims">supabase.auth.getClaims() (Asymmetric JWKS)</option>
+          </select>
+        </label>
+        <label>Role / Claim Source
+          <select id="authRoleSrc">
+            <option value="hook" selected>Custom Access Token Hook (signed JWT claim)</option>
+            <option value="user_meta">user.user_metadata.role</option>
+            <option value="db_table">Direct DB query with RLS</option>
+          </select>
+        </label>
+        <button class="btn" id="runAuthCheck" type="button">Audit Auth Flow</button>
+      </div>
+      <div class="output-box" id="authOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="3.%20rowLevelSecurityRlsPoliciesPerformanceIndexesAndPitfalls.html">← Lesson 03: Row Level Security (RLS)</a>
+      <a href="5.%20supabaseRealtimePostgresChangesBroadcastPresenceAndScale.html">Lesson 05: Supabase Realtime &amp; Scale →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runAuthCheck() {
+      var env = document.getElementById("authEnv").value;
+      var call = document.getElementById("authCall").value;
+      var roleSrc = document.getElementById("authRoleSrc").value;
+
+      var status = "SAFE";
+      var issues = [];
+      var snippet = "";
+
+      if ((env === "rsc" || env === "mw") && call === "getSession") {
+        status = "CRITICAL VULNERABILITY — Cookie Spoofing Risk!";
+        issues.push("1) getSession() does NOT verify the JWT signature or session validity on the server! Replace with getUser() or getClaims().");
+      }
+      if (roleSrc === "user_meta") {
+        status = "CRITICAL VULNERABILITY — Self-Escalation via user_metadata!";
+        issues.push("2) Users can edit their own user_metadata via supabase.auth.updateUser(). NEVER use user_metadata for roles or permissions!");
+      }
+      if (env === "rsc" && call === "getUser" && roleSrc !== "user_meta") {
+        issues.push("Verified live against GoTrue Auth server. Note: Server Components cannot write refreshed cookies, so keep Next.js Middleware refreshing tokens!");
+      }
+      if (env === "mw" && call === "getUser") {
+        issues.push("Middleware refreshes expired access tokens via cookies.setAll() AND forwards updated cookies to Server Components.");
+      }
+      if (call === "getClaims") {
+        issues.push("Asymmetric JWKS verification avoids a network hop to Auth server; remember revoked users stay valid until JWT TTL expires.");
+      }
+
+      if (env === "browser") {
+        snippet =
+          'import { createBrowserClient } from "@supabase/ssr";\n' +
+          'const supabase = createBrowserClient(url, publishableKey);\n' +
+          'const { data: { user } } = await supabase.auth.getUser();\n' +
+          '// Remember: Browser UI checks are UX only; PostgreSQL RLS is the real security boundary!';
+      } else if (env === "mw") {
+        snippet =
+          'import { createServerClient } from "@supabase/ssr";\n' +
+          '// Inside middleware: createServerClient with request/response getAll & setAll\n' +
+          'const { data: { user } } = await supabase.auth.getUser();\n' +
+          'if (!user && request.nextUrl.pathname.startsWith("/dashboard")) {\n' +
+          '  return NextResponse.redirect(new URL("/login", request.url));\n' +
+          '}';
+      } else {
+        var checkLine = (call === "getClaims")
+          ? 'const { data, error } = await supabase.auth.getClaims();\nconst claims = data?.claims;'
+          : 'const { data: { user }, error } = await supabase.auth.getUser();';
+        snippet =
+          'const supabase = await createClient(); // @supabase/ssr createServerClient\n' +
+          checkLine + '\n' +
+          'if (error || !' + (call === "getClaims" ? "claims" : "user") + ') {\n' +
+          '  redirect("/login");\n' +
+          '}';
+      }
+
+      document.getElementById("authOut").textContent =
+        "Security Verdict : " + status + "\n" +
+        "Diagnostics      :\n  - " + (issues.length ? issues.join("\n  - ") : "Configuration passes all production SSR checks!") + "\n\n" +
+        "Recommended Pattern:\n" + snippet;
+    }
+
+    document.getElementById("runAuthCheck").addEventListener("click", runAuthCheck);
+    document.getElementById("authEnv").addEventListener("change", runAuthCheck);
+    document.getElementById("authCall").addEventListener("change", runAuthCheck);
+    document.getElementById("authRoleSrc").addEventListener("change", runAuthCheck);
+    runAuthCheck();
+  </script>
+</body>
+</html>

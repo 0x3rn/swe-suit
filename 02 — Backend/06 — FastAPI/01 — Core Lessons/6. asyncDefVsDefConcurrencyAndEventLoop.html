@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 06 — async def vs def, Event Loop &amp; Concurrency</title>
+  <link rel="stylesheet" href="fastapi-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html">06 — FastAPI Hub <span class="topbar-badge">Lesson 06 / 12</span></a>
+    <nav class="topbar-nav">
+      <a href="5.%20dependencyInjectionYieldAndScopes.html">← Prev</a>
+      <a href="../index.html">Dashboard</a>
+      <a href="7.%20databasesSqlAlchemyAsyncSqlModelAndAlembic.html">Next: Databases →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 06 · The #1 FastAPI Production Pitfall</span>
+      <h1><code>async def</code> vs <code>def</code>, Event Loop &amp; Concurrency</h1>
+      <p>
+        Putting <code>async def</code> on an endpoint that calls a synchronous library does NOT make it faster—it
+        <strong>freezes your entire worker process</strong>. Learn the exact rules FastAPI and AnyIO use to schedule routes.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. The Golden Rule of FastAPI Concurrency</h2>
+      <p>FastAPI inspects whether your endpoint (and each dependency!) is defined with <code>async def</code> or regular <code>def</code>:</p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4><code>async def endpoint()</code></h4>
+          <p>Runs <strong>directly on the single main asyncio event loop</strong>. Blazingly fast for thousands of concurrent I/O waits (<code>await httpx</code>, <code>await async_db</code>), but ANY blocking call freezes every other user!</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>def endpoint()</code> (No <code>async</code>)</h4>
+          <p>FastAPI automatically offloads it to <strong>AnyIO's external threadpool</strong> (default 40 worker threads per process) and awaits the thread without blocking the event loop.</p>
+        </div>
+      </div>
+
+      <div class="analogy">
+        <strong>Concurrency Rule:</strong> <code>async def</code> endpoints execute directly on the event loop and must never call blocking I/O (such as <code>time.sleep()</code> or synchronous <code>requests</code>), which stalls all concurrent requests. Synchronous <code>def</code> routes execute safely inside an AnyIO worker threadpool.
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>What Your Route Calls</th>
+            <th>Use <code>async def</code> or <code>def</code>?</th>
+            <th>Why?</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>httpx.AsyncClient</code>, <code>asyncpg</code>, <code>redis.asyncio</code>, <code>AsyncSession</code></td>
+            <td><strong><code>async def</code></strong></td>
+            <td>True non-blocking I/O—handles thousands of concurrent waits with tiny RAM.</td>
+          </tr>
+          <tr>
+            <td><code>requests.get</code>, sync SQLAlchemy/psycopg2, <code>boto3</code>, <code>time.sleep</code></td>
+            <td><strong>Plain <code>def</code></strong> (or <code>await asyncio.to_thread(...)</code>)</td>
+            <td>Runs safely in AnyIO's threadpool without freezing the event loop!</td>
+          </tr>
+          <tr>
+            <td>Heavy CPU math (image resizing, PDF generation, ML inference, bcrypt/Argon2)</td>
+            <td><strong>ProcessPoolExecutor / Background Worker Queue</strong></td>
+            <td>Python's GIL (unless running free-threaded 3.13t/3.14t+) limits CPU threads in one process; offload heavy CPU to separate processes or Celery/ARQ workers.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Good vs Catastrophic Code Side-by-Side</h2>
+      <pre><code>import asyncio
+import time
+import httpx
+import requests
+from fastapi import FastAPI
+
+app = FastAPI()
+
+# ❌ CATASTROPHIC: Blocking call inside async def freezes ALL concurrent requests!
+@app.get("/bad-blocking")
+async def bad_blocking():
+    res = requests.get("https://api.example.com/slow")  # Blocks event loop!
+    return res.json()
+
+# ✅ GOOD (Option 1): Use async-native library inside async def
+@app.get("/good-async")
+async def good_async():
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        res = await client.get("https://api.example.com/slow")
+    return res.json()
+
+# ✅ GOOD (Option 2): Keep sync library in a plain `def` route (runs in threadpool)
+@app.get("/good-sync")
+def good_sync():
+    res = requests.get("https://api.example.com/slow", timeout=5.0)
+    return res.json()
+
+# ✅ GOOD (Option 3): Inside an async def, wrap occasional sync calls with asyncio.to_thread
+@app.get("/good-hybrid")
+async def good_hybrid():
+    data = await asyncio.to_thread(time.sleep, 0.2)
+    return {"done": True}</code></pre>
+
+      <div class="danger-box">
+        <strong>Hidden Trap — Sync Dependencies Too</strong>
+        The same rule applies to every <code>Depends(...)</code> function. A blocking call inside an <code>async def get_current_user()</code>
+        (for example, calling a synchronous database or synchronous Argon2 verification directly on the event loop) blocks the entire server.
+        Make blocking dependencies plain <code>def</code> or wrap CPU-heavy hashing in <code>await asyncio.to_thread(password_hash.verify, ...)</code>!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Event Loop vs Threadpool Throughput Simulator</h3>
+        <span class="lab-tag">Live Math Simulator</span>
+      </div>
+      <p>Simulate <strong>N concurrent users</strong> hitting an endpoint that waits <strong>200 ms</strong> on an external API.</p>
+      <div class="controls">
+        <label>Concurrent Requests
+          <input id="concN" type="number" value="20" min="1" max="200" />
+        </label>
+        <label>Endpoint Implementation
+          <select id="concMode">
+            <option value="bad">❌ async def + requests.get() (Blocking Event Loop)</option>
+            <option value="sync">✅ plain def + requests.get() (40-Thread AnyIO Pool)</option>
+            <option value="async">🚀 async def + await httpx.AsyncClient() (Non-Blocking)</option>
+          </select>
+        </label>
+        <button class="btn" onclick="simConc()">Simulate Latency</button>
+      </div>
+      <div id="concOut" class="output-box"></div>
+    </section>
+
+    <nav class="lesson-footer">
+      <a href="5.%20dependencyInjectionYieldAndScopes.html">← Lesson 05</a>
+      <a href="7.%20databasesSqlAlchemyAsyncSqlModelAndAlembic.html">Next: Lesson 07 — Databases &amp; Async SQLAlchemy →</a>
+    </nav>
+  </main>
+
+  <script>
+    function simConc() {
+      const n = Math.max(1, Math.min(200, Number(document.getElementById("concN").value) || 20));
+      const mode = document.getElementById("concMode").value;
+      const ioMs = 200;
+      let totalMs, p50, p99, verdict;
+
+      if (mode === "bad") {
+        totalMs = n * ioMs;
+        p50 = Math.round((n / 2) * ioMs);
+        p99 = totalMs;
+        verdict = "EVENT LOOP FROZEN! Every request waits sequentially in line behind all earlier requests. Health checks time out!";
+      } else if (mode === "sync") {
+        const batches = Math.ceil(n / 40);
+        totalMs = batches * ioMs + 15;
+        p50 = ioMs + 10;
+        p99 = totalMs;
+        verdict = n <= 40
+          ? "HEALTHY! All " + n + " requests run simultaneously inside AnyIO's 40-thread pool without blocking the event loop."
+          : "QUEUED AT 40 THREADS: Runs in " + batches + " waves of 40 threads. For >40 simultaneous waits, switch to true async I/O.";
+      } else {
+        totalMs = ioMs + Math.round(n * 0.4);
+        p50 = ioMs + 4;
+        p99 = totalMs;
+        verdict = "OPTIMAL! Single event loop multiplexes all " + n + " sockets concurrently with minimal RAM and ~200 ms latency!";
+      }
+
+      document.getElementById("concOut").textContent = [
+        `Concurrent Requests : ${n}`,
+        `Upstream I/O Wait   : ${ioMs} ms`,
+        `Median Latency (p50): ~${p50} ms`,
+        `Total Wall Time     : ~${totalMs} ms`,
+        `Diagnosis           : ${verdict}`
+      ].join("\n");
+    }
+    simConc();
+  </script>
+</body>
+</html>

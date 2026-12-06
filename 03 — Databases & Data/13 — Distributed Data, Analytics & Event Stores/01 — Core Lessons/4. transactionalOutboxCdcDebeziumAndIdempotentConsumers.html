@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — Transactional Outbox, CDC, Debezium &amp; Idempotent Consumers</title>
+  <link rel="stylesheet" href="distributed-data-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 13 — Distributed Data &amp; Analytics</span>
+      <span class="topbar-badge">Lesson 04 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="3.%20partitioningShardingConsistentHashingHotSpotsAndDistributedTx.html">← Lesson 03</a>
+      <a href="5.%20eventStreamingKafkaRedpandaEventSourcingAndCqrs.html">Next: Kafka &amp; Event Sourcing →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-distributed-data-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · Reliable Event Publishing Without Distributed 2PC</span>
+      <h1>The Dual-Write Problem, Transactional Outbox, CDC (Debezium) &amp; Idempotent Consumers</h1>
+      <p>
+        One of the most frequent data-corruption bugs in production backends is writing to PostgreSQL and publishing an
+        event to Kafka in two separate network calls. Learn why <strong>Dual Writes</strong> silently corrupt downstream systems,
+        and how the <strong>Transactional Outbox + Debezium WAL CDC + Idempotent Inbox</strong> pattern guarantees
+        rock-solid reliability.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. The Dual-Write Problem (Why Naive App Code Silently Breaks)</h2>
+      <div class="analogy">
+        <strong>The Two-Notebooks Trap:</strong>
+        Imagine writing an order in your paper ledger (PostgreSQL) and then walking across the room to drop a shipping ticket
+        in the mail chute (Kafka). What if the power goes out after writing the ledger, before reaching the chute? The customer
+        paid, but shipping never learns about it! What if you reverse the order (mail chute first, ledger second) and the
+        ledger rejects the order due to a constraint? Now shipping sends a free TV for a nonexistent order!
+      </div>
+      <pre><code>// ANTI-PATTERN: Dual Write Across Two Independent Systems!
+async function createOrderBroken(db, kafka, order) {
+  await db.query("INSERT INTO orders (id, total_cents) VALUES ($1, $2)", [order.id, order.total]);
+  // &lt;-- CRASH, OOM, pod eviction, or Kafka timeout right here = PERMANENT DATA DIVERGENCE!
+  await kafka.send({ topic: "orders.created", messages: [{ key: order.id, value: JSON.stringify(order) }] });
+}</code></pre>
+      <div class="danger-box">
+        <strong>No Retry Loop Fixes Dual Writes:</strong> Even wrapping <code>kafka.send()</code> in a retry loop fails if the container receives <code>SIGKILL</code> or loses power right after the Postgres <code>COMMIT</code>. You CANNOT achieve atomicity across two separate networked systems without either 2PC (blocking/slow) or the <strong>Transactional Outbox</strong>.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. The Transactional Outbox Pattern (One Local ACID Transaction)</h2>
+      <p>
+        The solution is brilliantly simple: <strong>never publish directly to Kafka from the request handler</strong>.
+        Instead, insert the domain row AND an immutable event row into an <code>outbox_events</code> table in the
+        <strong>exact same PostgreSQL ACID transaction</strong>. Either both commit atomically, or both roll back!
+      </p>
+      <pre><code>-- 1. Production Outbox Table Schema (PostgreSQL)
+CREATE TABLE outbox_events (
+  event_id        UUID PRIMARY KEY,
+  aggregate_type  TEXT NOT NULL,          -- e.g., 'Order'
+  aggregate_id    TEXT NOT NULL,          -- Becomes Kafka Partition Key!
+  event_type      TEXT NOT NULL,          -- e.g., 'OrderCreated.v1'
+  payload         JSONB NOT NULL,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 2. Single Atomic Transaction (Zero Dual-Write Window!)
+BEGIN;
+  INSERT INTO orders (id, customer_id, total_cents, status)
+  VALUES ('ord_901', 'cust_42', 12900, 'CONFIRMED');
+
+  INSERT INTO outbox_events (event_id, aggregate_type, aggregate_id, event_type, payload)
+  VALUES (
+    '7f91c2a0-1b2c-4d3e-8f90-123456789abc',
+    'Order',
+    'ord_901',
+    'OrderCreated.v1',
+    '{"orderId":"ord_901","customerId":"cust_42","totalCents":12900}'::jsonb
+  );
+COMMIT;</code></pre>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Option A: Polling Publisher</h4>
+          <p>A background worker runs <code>SELECT ... FOR UPDATE SKIP LOCKED</code> on <code>outbox_events</code>, pushes to Kafka, and deletes/marks sent. Simple to start, but adds DB polling IOPS, higher latency (50–500 ms), and index bloat on high write throughput.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Option B: Log-Based CDC (Debezium)</h4>
+          <p><strong>Debezium</strong> attaches to PostgreSQL's <strong>Logical Replication WAL</strong> (<code>wal_level = logical</code>, <code>pgoutput</code>), streaming every committed outbox insert to Kafka in &lt;10 ms with <strong>zero polling queries</strong> on your tables!</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Change Data Capture (CDC) via Debezium + Outbox Event Router SMT</h2>
+      <p>
+        Reading internal database tables directly with CDC couples downstream consumers to your private SQL schema (if you rename
+        a column, you break 12 microservices!). Pairing <strong>Debezium</strong> with the <strong>Outbox Event Router</strong>
+        Single Message Transform (SMT) gives you the best of both worlds: WAL-speed delivery + a clean, versioned public event contract!
+      </p>
+      <pre><code>// Debezium PostgreSQL Connector Config (Kafka Connect + Outbox Router SMT)
+{
+  "name": "orders-outbox-connector",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "plugin.name": "pgoutput",
+    "slot.name": "debezium_orders_slot",
+    "publication.name": "outbox_pub",
+    "table.include.list": "public.outbox_events",
+    "transforms": "outbox",
+    "transforms.outbox.type": "io.debezium.transforms.outbox.EventRouter",
+    "transforms.outbox.table.field.event.id": "event_id",
+    "transforms.outbox.table.field.event.key": "aggregate_id",
+    "transforms.outbox.table.field.event.payload": "payload",
+    "transforms.outbox.route.by.field": "aggregate_type",
+    "transforms.outbox.route.topic.replacement": "domain.${routedByValue}.events"
+  }
+}</code></pre>
+      <div class="warn-box">
+        <strong>Critical Postgres Operations Pitfall — Abandoned Replication Slots</strong>
+        If Debezium stops for days while its logical replication slot stays open, PostgreSQL refuses to recycle old WAL segments —
+        filling up your primary disk until Postgres crashes! Always configure <code>max_slot_wal_keep_size</code> (e.g., <code>20GB</code>)
+        and monitor <code>pg_replication_slots</code> lag alerts. Also, you can safely <code>DELETE</code> rows from <code>outbox_events</code>
+        immediately after insert (or truncate old partitions) because Debezium reads the WAL stream, not the live table!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. At-Least-Once Delivery &amp; Idempotent Consumer Inbox (<code>processed_events</code>)</h2>
+      <p>
+        Because Debezium or a polling relay can crash <em>after</em> publishing to Kafka but <em>before</em> checkpointing its LSN/offset,
+        every real event pipeline delivers events <strong>At-Least-Once</strong> — meaning duplicate messages WILL happen!
+        Downstream consumers achieve <strong>Effectively-Once Processing</strong> by combining their business mutation with a
+        <code>processed_events</code> deduplication table in a single local ACID transaction:
+      </p>
+      <pre><code>-- Downstream Billing Service: Idempotent Inbox Deduplication
+CREATE TABLE processed_events (
+  event_id      UUID PRIMARY KEY,
+  processed_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Inside Consumer Handler Transaction:
+BEGIN;
+  -- Claim the event_id atomically using the PRIMARY KEY constraint!
+  INSERT INTO processed_events (event_id)
+  VALUES ($1)
+  ON CONFLICT (event_id) DO NOTHING
+  RETURNING event_id;
+
+  -- If 0 rows returned =&gt; duplicate delivery! COMMIT/no-op and ack Kafka offset.
+  -- If 1 row returned  =&gt; execute business logic (e.g., credit ledger) in THIS SAME TX!
+  INSERT INTO billing_invoices (order_id, amount_cents) VALUES ($2, $3);
+COMMIT;</code></pre>
+      <div class="success-box">
+        <strong>Why the <code>PRIMARY KEY</code> Check Beats App-Level <code>SELECT</code>-Then-<code>INSERT</code>:</strong>
+        Two concurrent consumer workers processing a duplicate event at the exact same millisecond would both pass a <code>SELECT</code> check and double-charge the customer. Enforcing uniqueness via the database <code>PRIMARY KEY</code> + <code>ON CONFLICT DO NOTHING</code> inside the same transaction makes deduplication mathematically race-free!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Dual-Write vs Transactional Outbox Failure Simulator</h3>
+        <span class="lab-tag">Fault-Injection Simulator</span>
+      </div>
+      <div class="controls">
+        <label>Publishing Architecture
+          <select id="owArch">
+            <option value="dual_db_first">Broken Dual-Write (DB first -&gt; Kafka second)</option>
+            <option value="dual_kafka_first">Broken Dual-Write (Kafka first -&gt; DB second)</option>
+            <option value="outbox_cdc" selected>Transactional Outbox + Debezium CDC + Idempotent Inbox</option>
+          </select>
+        </label>
+        <label>Injected Failure Point
+          <select id="owFault">
+            <option value="none">No Failure (Happy Path)</option>
+            <option value="crash_between" selected>App Pod SIGKILL Between Step 1 &amp; Step 2</option>
+            <option value="db_rollback">DB Constraint Failure / Rollback</option>
+            <option value="relay_dup">Debezium / Relay Crashes Before Checkpoint (Duplicate Delivery)</option>
+          </select>
+        </label>
+        <button class="btn" id="runOutboxSim" type="button">Inject Fault &amp; Trace State</button>
+      </div>
+      <div class="output-box" id="outboxOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="3.%20partitioningShardingConsistentHashingHotSpotsAndDistributedTx.html">← Lesson 03: Sharding &amp; Sagas</a>
+      <a href="5.%20eventStreamingKafkaRedpandaEventSourcingAndCqrs.html">Lesson 05: Kafka, Redpanda, Event Sourcing &amp; CQRS →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runOutboxLab() {
+      const arch = document.getElementById("owArch").value;
+      const fault = document.getElementById("owFault").value;
+      const lines = [];
+
+      lines.push("=== FAULT INJECTION TRACE ===");
+      lines.push("Architecture: " + arch);
+      lines.push("Fault:        " + fault);
+      lines.push("");
+
+      if (arch === "dual_db_first") {
+        if (fault === "none") {
+          lines.push("1. [DB]    COMMIT orders(ord_901) -> OK");
+          lines.push("2. [Kafka] Publish OrderCreated   -> OK");
+          lines.push("3. [Downstream] Shipped once      -> CONSISTENT (only because nothing crashed!)");
+        } else if (fault === "crash_between") {
+          lines.push("1. [DB]    COMMIT orders(ord_901) -> OK");
+          lines.push("2. [CRASH] App pod receives SIGKILL before kafka.send()!");
+          lines.push("3. [Kafka] Event NEVER published.");
+          lines.push("");
+          lines.push("[X] DATA CORRUPTION (LOST EVENT): Customer was charged in Postgres, but Shipping & Analytics NEVER received OrderCreated!");
+        } else if (fault === "db_rollback") {
+          lines.push("1. [DB]    ROLLBACK orders(ord_901) due to constraint violation.");
+          lines.push("2. [Kafka] Not called.");
+          lines.push("[OK] Consistent on rollback, but still vulnerable to crash-between!");
+        } else {
+          lines.push("1. [DB]    COMMIT orders(ord_901) -> OK");
+          lines.push("2. [Kafka] Network retry sends event TWICE without idempotent inbox.");
+          lines.push("[X] DUPLICATE SIDE EFFECT: Downstream billed/shipped customer twice!");
+        }
+      } else if (arch === "dual_kafka_first") {
+        if (fault === "none") {
+          lines.push("1. [Kafka] Publish OrderCreated   -> OK");
+          lines.push("2. [DB]    COMMIT orders(ord_901) -> OK");
+          lines.push("[OK] Consistent only on happy path.");
+        } else if (fault === "crash_between" || fault === "db_rollback") {
+          lines.push("1. [Kafka] Publish OrderCreated   -> COMMITTED TO LOG (cannot un-publish!)");
+          lines.push("2. [DB]    " + (fault === "db_rollback" ? "ROLLBACK (constraint error)" : "App crashed before DB commit!"));
+          lines.push("");
+          lines.push("[X] DATA CORRUPTION (PHANTOM EVENT): Shipping dispatches a free item for an order that does NOT exist in Postgres!");
+        } else {
+          lines.push("1. [Kafka] Producer retry publishes duplicate event.");
+          lines.push("2. [DB]    COMMIT orders(ord_901).");
+          lines.push("[X] Without Idempotent Inbox, downstream processes duplicate event twice!");
+        }
+      } else {
+        if (fault === "none") {
+          lines.push("1. [DB TX]    INSERT orders + INSERT outbox_events -> SINGLE ACID COMMIT");
+          lines.push("2. [Debezium] Streams WAL LSN -> publishes OrderCreated (key=ord_901) to Kafka");
+          lines.push("3. [Consumer] INSERT processed_events(event_id) + business write -> SINGLE ACID COMMIT");
+          lines.push("[OK] EFFECTIVELY-ONCE END-TO-END CONSISTENCY!");
+        } else if (fault === "crash_between") {
+          lines.push("1. [DB TX]    INSERT orders + INSERT outbox_events -> SINGLE ACID COMMIT");
+          lines.push("2. [CRASH]    App pod receives SIGKILL immediately after COMMIT.");
+          lines.push("3. [Debezium] Completely decoupled from app pod! Reads committed WAL entry and publishes to Kafka.");
+          lines.push("4. [Consumer] Processes event once via processed_events PK.");
+          lines.push("[OK] ZERO LOST EVENTS! App crash cannot break DB-to-Kafka consistency.");
+        } else if (fault === "db_rollback") {
+          lines.push("1. [DB TX]    Constraint failed -> BOTH orders AND outbox_events ROLLED BACK.");
+          lines.push("2. [Debezium] Never emits uncommitted/rolled-back WAL transactions.");
+          lines.push("[OK] ZERO PHANTOM EVENTS! Downstream stays 100% consistent.");
+        } else {
+          lines.push("1. [DB TX]    Single ACID commit of orders + outbox_events.");
+          lines.push("2. [Debezium] Publishes event_id=7f91..., crashes before LSN checkpoint, restarts and publishes 7f91... AGAIN.");
+          lines.push("3. [Consumer] Delivery #1: INSERT processed_events(7f91...) succeeds -> executes business write.");
+          lines.push("4. [Consumer] Delivery #2: ON CONFLICT (event_id) DO NOTHING -> 0 rows -> safely skipped!");
+          lines.push("[OK] EFFECTIVELY-ONCE GUARANTEED! Duplicate delivery caused zero double-processing.");
+        }
+      }
+
+      document.getElementById("outboxOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runOutboxSim").addEventListener("click", runOutboxLab);
+    runOutboxLab();
+  </script>
+</body>
+</html>

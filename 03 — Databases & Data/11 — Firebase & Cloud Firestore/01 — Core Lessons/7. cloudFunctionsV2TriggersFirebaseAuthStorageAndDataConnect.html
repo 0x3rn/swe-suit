@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Cloud Functions v2 Triggers, Firebase Auth, Storage Rules &amp; Data Connect</title>
+  <link rel="stylesheet" href="firestore-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 11 — Firebase &amp; Cloud Firestore</span>
+      <span class="topbar-badge">Lesson 07 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="6.%20realtimeListenersOfflineCacheAndCostOptimization.html">← Lesson 06</a>
+      <a href="../index.html">Hub</a>
+      <a href="8.%20localEmulatorSuiteRulesTestingBackupsAndMonitoring.html">Next: Emulators, Testing &amp; Ops →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Serverless Ecosystem &amp; Relational Power</span>
+      <h1>Cloud Functions v2 Triggers, Firebase Auth, Storage Rules &amp; Firebase Data Connect</h1>
+      <p>
+        Cloud Firestore shines brightest when paired with the full Firebase platform: <strong>Cloud Functions v2
+        (Eventarc / Cloud Run)</strong> for reactive backend workflows, <strong>Firebase Auth + Admin SDK</strong> for
+        identity &amp; Custom Claims, <strong>Cloud Storage Security Rules</strong> for safe file uploads, and
+        <strong>Firebase Data Connect</strong> when your domain demands real <strong>PostgreSQL</strong>!
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Cloud Functions v2 Firestore Triggers: Idempotency &amp; Infinite-Loop Guards</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Putting a microphone next to a speaker creates deafening feedback. Writing an <code>onDocumentUpdated</code>
+        trigger that unconditionally updates the <em>exact same document</em> (e.g., stamping <code>updatedAt</code>)
+        creates a <strong>cloud billing feedback loop</strong> — every update triggers another update thousands of times
+        per minute until your credit card screams!
+      </div>
+      <p>
+        Cloud Functions v2 runs on <strong>Cloud Run + Eventarc</strong> (supporting multi-request concurrency per
+        container, up to 60-min HTTP timeouts, and <code>onDocumentCreated</code> / <code>onDocumentUpdated</code> /
+        <code>onDocumentDeleted</code> / <code>onDocumentWritten</code>). Two engineering rules are non-negotiable:
+      </p>
+      <ol>
+        <li><strong>At-Least-Once Delivery = Mandatory Idempotency:</strong> Eventarc can deliver the exact same Firestore event <em>more than once</em>! Never blindly call <code>increment(1)</code> or charge a card without recording <code>event.id</code> inside a deduplication ledger (or checking state transitions inside a transaction).</li>
+        <li><strong>Always Guard Against Self-Trigger Loops:</strong> Before writing back to the triggered document, compare <code>before</code> and <code>after</code> data and <strong>exit early</strong> if the fields you care about did not change!</li>
+      </ol>
+
+      <pre><code>import { onDocumentUpdated } from "firebase-functions/v2/firestore";
+import { getFirestore, FieldValue } from "firebase-admin/firestore";
+
+export const syncOrderSearchTerms = onDocumentUpdated(
+  { document: "orders/{orderId}", region: "us-central1", maxInstances: 20 },
+  async (event) =&gt; {
+    const before = event.data?.before.data();
+    const after = event.data?.after.data();
+    if (!before || !after) return;
+
+    // 1) INFINITE LOOP GUARD: Only run if 'title' actually changed!
+    if (before.title === after.title) return;
+
+    const db = getFirestore();
+    const eventLedgerRef = db.doc(`processedEvents/${event.id}`);
+
+    // 2) IDEMPOTENCY GUARD: Atomic check of event.id prevents duplicate side effects
+    await db.runTransaction(async (tx) =&gt; {
+      const seen = await tx.get(eventLedgerRef);
+      if (seen.exists) return;
+
+      const normalizedTitle = String(after.title || "").trim().toLowerCase();
+      tx.update(event.data.after.ref, {
+        normalizedTitle,
+        lastIndexedEventId: event.id
+      });
+      tx.set(eventLedgerRef, { processedAt: FieldValue.serverTimestamp() });
+    });
+  }
+);</code></pre>
+      <div class="danger-box">
+        <strong>Always Set <code>maxInstances</code> on Triggers</strong> A runaway trigger without
+        <code>maxInstances</code> can spin up hundreds of concurrent containers during an accidental loop or bulk
+        migration. Setting <code>maxInstances</code> caps blast radius while you inspect logs.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Firebase Auth + Admin SDK &amp; Cloud Storage Security Rules</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Admin SDK Custom Claims (RBAC)</h4>
+          <p>
+            Set custom roles exclusively from trusted backend code via <code>getAuth().setCustomUserClaims(uid, { role: "admin", orgId: "acme" })</code>.
+            Keep payloads tiny (<strong>1,000-byte JWT limit</strong>). Remember claims propagate when the client refreshes
+            its ID token (<code>user.getIdToken(true)</code>) or on hourly auto-refresh!
+          </p>
+        </div>
+        <div class="mini-card">
+          <h4>Verifying ID Tokens Server-Side</h4>
+          <p>
+            On custom Express/Fastify/Next.js APIs, verify incoming Bearer tokens using
+            <code>await getAuth().verifyIdToken(idToken, true)</code> — the second argument (<code>checkRevoked = true</code>)
+            rejects tokens from disabled or logged-out accounts!
+          </p>
+        </div>
+      </div>
+
+      <h3>Hardened Cloud Storage Security Rules (<code>storage.rules</code>)</h3>
+      <p>
+        Never allow arbitrary file uploads to Cloud Storage! Always validate <strong>authentication</strong>,
+        <strong>path ownership</strong>, <strong>max file size</strong>, and <strong>MIME contentType</strong> —
+        and leverage cross-service <code>firestore.exists()</code> when needed:
+      </p>
+      <pre><code>rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Default deny everything
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    // User avatar uploads: owner-only, images only, max 5 MiB!
+    match /avatars/{uid}/{fileName} {
+      allow read: if request.auth != null;
+      allow write: if request.auth != null
+        &amp;&amp; request.auth.uid == uid
+        &amp;&amp; request.resource != null
+        &amp;&amp; request.resource.size &lt; 5 * 1024 * 1024
+        &amp;&amp; request.resource.contentType.matches('image/(png|jpeg|webp)');
+    }
+
+    // Org attachments verified via cross-service Firestore lookup
+    match /orgs/{orgId}/docs/{docFile} {
+      allow read: if request.auth != null
+        &amp;&amp; firestore.exists(/databases/(default)/documents/orgs/$(orgId)/members/$(request.auth.uid));
+    }
+  }
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Firebase Data Connect (Cloud SQL PostgreSQL + GraphQL + Type-Safe SDKs)</h2>
+      <p>
+        When your Firebase app needs <strong>true relational tables, foreign keys, multi-table JOINs, ACID SQL
+        transactions, or <code>pgvector</code> similarity search</strong>, <strong>Firebase Data Connect</strong> bridges
+        Firebase directly to <strong>Cloud SQL for PostgreSQL</strong>!
+      </p>
+      <ul>
+        <li><strong>Schema-First GraphQL → PostgreSQL DDL:</strong> You define <code>@table</code> types in GraphQL; Data Connect automatically generates PostgreSQL tables, foreign keys, and schema migrations!</li>
+        <li><strong>Pre-Compiled Parameterized Operations:</strong> Unlike open-ended GraphQL servers vulnerable to deep query DoS attacks, Data Connect deploys <em>fixed</em> named queries &amp; mutations to Google's servers and generates <strong>zero-boilerplate, fully typed Web, iOS, Android, and Flutter SDKs</strong>!</li>
+        <li><strong>Native Firebase Auth Integration:</strong> Built-in <code>@auth(level: USER)</code> directives and server-evaluated <code>auth.uid</code> expressions enforce row-level security cleanly on PostgreSQL without trusting client parameters!</li>
+      </ul>
+
+      <pre><code># dataconnect/schema/schema.gql  (Compiles to real PostgreSQL tables!)
+type User @table(key: "uid") {
+  uid: String!
+  email: String! @col(name: "email")
+  displayName: String!
+}
+
+type Invoice @table {
+  id: UUID! @default(expr: "uuidV4()")
+  customer: User!                  # Real PostgreSQL FOREIGN KEY!
+  amountCents: Int!
+  status: String! @default(value: "open")
+  createdAt: Timestamp! @default(expr: "request.time")
+}
+
+# dataconnect/connector/queries.gql (Server-enforced ownership via auth.uid!)
+query ListMyInvoices @auth(level: USER) {
+  invoices(
+    where: { customerUid: { eq_expr: "auth.uid" } }
+    orderBy: [{ createdAt: DESC }]
+  ) {
+    id
+    amountCents
+    status
+    customer { displayName }
+  }
+}</code></pre>
+      <div class="success-box">
+        <strong>Best of Both Worlds:</strong> In a single Firebase project, you can run <strong>Cloud Firestore</strong>
+        for offline-first chat &amp; realtime collaboration alongside <strong>Firebase Data Connect (PostgreSQL)</strong>
+        for billing ledgers, complex reporting, and strict relational inventory — sharing the exact same Firebase Auth
+        users!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Trigger Infinite-Loop &amp; Idempotency Checker</h3>
+        <span class="lab-tag">Cloud Functions v2 Auditor</span>
+      </div>
+      <p>Inspect common Cloud Functions v2 Firestore trigger patterns to catch infinite billing loops, non-idempotent side effects, and missing region/concurrency safeguards.</p>
+      <div class="controls">
+        <label>Trigger Event Type
+          <select id="trgEvent">
+            <option value="onDocumentUpdated" selected>onDocumentUpdated("orders/{id}")</option>
+            <option value="onDocumentCreated">onDocumentCreated("orders/{id}")</option>
+            <option value="onDocumentWritten">onDocumentWritten("orders/{id}")</option>
+          </select>
+        </label>
+        <label>Target Write Destination
+          <select id="trgTarget">
+            <option value="same_doc" selected>Writes back to the SAME document (orders/{id})</option>
+            <option value="other_doc">Writes to a DIFFERENT collection (stats/global)</option>
+          </select>
+        </label>
+        <label>Before/After Field Change Guard?
+          <select id="trgGuard">
+            <option value="no" selected>No (runs unconditionally on every invocation)</option>
+            <option value="yes">Yes (returns early if watched field unchanged)</option>
+          </select>
+        </label>
+        <label>Idempotency Check via <code>event.id</code>?
+          <select id="trgIdem">
+            <option value="no" selected>No (performs increment/email directly)</option>
+            <option value="yes">Yes (deduplicates event.id in transaction)</option>
+          </select>
+        </label>
+        <button class="btn" id="checkTrgBtn" type="button">Audit Trigger Safety</button>
+      </div>
+      <div class="output-box" id="trgOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20realtimeListenersOfflineCacheAndCostOptimization.html">← Lesson 06: Realtime &amp; Cost Optimization</a>
+      <a href="8.%20localEmulatorSuiteRulesTestingBackupsAndMonitoring.html">Next: Lesson 08 — Emulators, Rules Testing &amp; Ops →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var evEl = document.getElementById("trgEvent");
+      var targetEl = document.getElementById("trgTarget");
+      var guardEl = document.getElementById("trgGuard");
+      var idemEl = document.getElementById("trgIdem");
+      var out = document.getElementById("trgOut");
+
+      function auditTrigger() {
+        var ev = evEl.value;
+        var target = targetEl.value;
+        var hasGuard = guardEl.value === "yes";
+        var hasIdem = idemEl.value === "yes";
+        var risks = [];
+        var ok = [];
+
+        if ((ev === "onDocumentUpdated" || ev === "onDocumentWritten") && target === "same_doc") {
+          if (!hasGuard) {
+            risks.push("[CRITICAL — INFINITE BILLING LOOP!] " + ev + " writes back to the SAME document with NO before/after field guard! Every execution triggers another execution forever!");
+          } else {
+            ok.push("[SAFE — Loop Guarded] Comparing before vs. after fields breaks the recursion after 1 write. Double-check that you do NOT update a changing timestamp on every pass!");
+          }
+        } else if (ev === "onDocumentCreated" && target === "same_doc") {
+          ok.push("[SAFE — No Self-Loop] Updating the same doc inside onDocumentCreated does NOT re-trigger onDocumentCreated (only updates/writes).");
+        } else {
+          ok.push("[SAFE — Cross-Collection Write] Writing to a different collection avoids direct self-recursion (still watch out for A -> B -> A circular triggers!).");
+        }
+
+        if (!hasIdem) {
+          risks.push("[HIGH — NON-IDEMPOTENT!] Eventarc delivers triggers with AT-LEAST-ONCE semantics. Without deduplicating event.id (or idempotent overwrites), retries will double-increment counters or send duplicate emails/charges!");
+        } else {
+          ok.push("[SAFE — Idempotent] Recording event.id inside a transaction guarantees duplicate Eventarc deliveries are harmless no-ops.");
+        }
+
+        if (target === "other_doc") {
+          risks.push("[WATCH — Hot-Doc Check] If every order increments a single 'stats/global' doc, >1 order/sec will trigger write contention — use Sharded Counters or Cloud Tasks rollup!");
+        }
+
+        var lines = ["=== CLOUD FUNCTIONS V2 TRIGGER AUDIT ===", ""];
+        if (risks.length) {
+          lines.push("RISKS DETECTED:");
+          risks.forEach(function (r) { lines.push("  " + r); });
+          lines.push("");
+        }
+        if (ok.length) {
+          lines.push("VERIFIED CONTROLS:");
+          ok.forEach(function (o) { lines.push("  " + o); });
+          lines.push("");
+        }
+        lines.push("Deployment Best Practice: Pin region to match Firestore location AND set maxInstances (e.g., maxInstances: 20)!");
+        out.textContent = lines.join("\n");
+      }
+
+      document.getElementById("checkTrgBtn").addEventListener("click", auditTrigger);
+      auditTrigger();
+    })();
+  </script>
+</body>
+</html>

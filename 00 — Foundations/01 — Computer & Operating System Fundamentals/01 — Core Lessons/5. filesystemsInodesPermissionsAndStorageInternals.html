@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 5 — Filesystems, Inodes, Permissions &amp; Storage Internals | OS Fundamentals</title>
+  <link rel="stylesheet" href="os-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Module 01 · Lesson 5/10</span>
+        <span>Computer &amp; OS Fundamentals</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a class="nav-pill" href="4.%20processesThreadsSchedulingAndConcurrency.html">&larr; Prev: Processes</a>
+        <a class="nav-pill" href="../index.html">Dashboard</a>
+        <a class="nav-pill primary" href="6.%20ioModelsBlockingNonBlockingAsyncAndZeroCopy.html">Next: I/O Models &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Persistent Storage &amp; Access Control</span>
+      <h1>Filesystems, Inodes, POSIX Permissions &amp; Storage Internals</h1>
+      <p>A raw SSD knows nothing about folders, filenames, or permissions—it is just a giant numbered list of 4 KB blocks. The OS Filesystem turns those raw blocks into files, inodes, hard links, permissions, crash-safe journals, and per-process file descriptors.</p>
+      <div class="hero-meta">
+        <span class="hero-chip">Inodes &amp; Data Blocks</span>
+        <span class="hero-chip">Hard Links vs Symlinks</span>
+        <span class="hero-chip">chmod / chown / umask</span>
+        <span class="hero-chip">ext4 / APFS / NTFS</span>
+        <span class="hero-chip">File Descriptors &amp; ulimit</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>1. Inodes: Why Filenames Are NOT Stored Inside Files</h2>
+      <p>In Unix/Linux filesystems (like <code>ext4</code> and <code>XFS</code>), a file's actual identity is its <strong>Inode</strong> (Index Node)—a metadata record with a unique integer ID (e.g., <code>inode #48291</code>). Remarkably, an inode stores <em>almost everything</em> about the file <strong>except its filename</strong>:</p>
+      <ul>
+        <li>File size in bytes, owner UID &amp; group GID, permission bits (<code>rwx</code>)</li>
+        <li>Timestamps: <code>mtime</code> (content modified), <code>ctime</code> (inode/metadata changed), <code>atime</code> (last accessed)</li>
+        <li><strong>Link Count:</strong> how many directory entries point to this inode</li>
+        <li><strong>Block Pointers:</strong> where the actual file content blocks live on the disk</li>
+      </ul>
+      <p>So where are filenames stored? Inside <strong>Directory entries</strong>! A directory is simply a small lookup table mapping <code>filename &rarr; inode number</code>.</p>
+
+      <pre><code>Directory "/var/app"                 Inode Table                   Disk Data Blocks
++------------------------+           +------------------------+    +-------------------+
+| "server.log" -&gt; #48291 |----------&gt;| Inode #48291           |---&gt;| Block 9102: data  |
+| "backup.log" -&gt; #48291 |--(hard)--&gt;| Owner: app, Mode: 0644 |---&gt;| Block 9103: data  |
+| "latest.log" -&gt; #51002 |           | Link count: 2          |    +-------------------+
++------------------------+           +------------------------+
+                                     +------------------------+
+                                     | Inode #51002 (Symlink) |---&gt; text: "server.log"
+                                     +------------------------+</code></pre>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Hard Link (<code>ln a b</code>)</h4>
+          <p>Adds a second filename pointing to the <strong>exact same inode number</strong> (link count becomes 2). Deleting <code>a</code> leaves <code>b</code> completely intact—disk blocks are freed only when link count hits 0 <em>and</em> zero processes hold the file open! Cannot cross filesystems or link directories.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Symbolic Link / Symlink (<code>ln -s a b</code>)</h4>
+          <p>A separate tiny inode whose content is simply a text path pointing to <code>a</code> (like a shortcut). Can cross disks and link directories. If you delete or rename <code>a</code>, the symlink breaks ("dangling symlink").</p>
+        </div>
+      </div>
+
+      <div class="callout danger">
+        <span class="callout-title">Classic Production Outages Caused by Inodes</span>
+        <strong>Outage 1 (Inode Exhaustion):</strong> Creating millions of tiny 1 KB cache/session files can consume 100% of an <code>ext4</code> partition's fixed inode table. <code>df -h</code> shows 60% free disk space, yet the app crashes with <code>No space left on device</code>! Always check <code>df -i</code>.<br>
+        <strong>Outage 2 (Deleted-but-Open File):</strong> Running <code>rm /var/log/huge.log</code> removes the directory entry, but if Nginx still holds an open File Descriptor to that inode, the disk space is <strong>NOT reclaimed</strong> until Nginx closes the FD or reloads!
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>2. POSIX Permissions: rwx, Octal Modes, chown &amp; umask</h2>
+      <p>Every file and directory carries 9 standard permission bits grouped into three triplets: <strong>Owner (u)</strong>, <strong>Group (g)</strong>, and <strong>Others (o)</strong>. Each triplet sums three binary weights: <strong>Read (<code>r</code> = 4)</strong>, <strong>Write (<code>w</code> = 2)</strong>, and <strong>Execute (<code>x</code> = 1)</strong>.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Mode</th>
+              <th>Symbolic</th>
+              <th>Meaning &amp; Typical Use</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>644</code></td>
+              <td><code>-rw-r--r--</code></td>
+              <td>Owner reads/writes; everyone else reads. Standard for config files, HTML, source code.</td>
+            </tr>
+            <tr>
+              <td><code>755</code></td>
+              <td><code>-rwxr-xr-x</code></td>
+              <td>Owner has full access; group/others can read &amp; execute (or traverse, for directories). Standard for scripts, binaries, and directories.</td>
+            </tr>
+            <tr>
+              <td><code>600</code></td>
+              <td><code>-rw-------</code></td>
+              <td>Owner-only read/write; zero access for anyone else. Mandatory for SSH private keys (<code>~/.ssh/id_ed25519</code>) and <code>.env</code> secrets!</td>
+            </tr>
+            <tr>
+              <td><code>777</code></td>
+              <td><code>-rwxrwxrwx</code></td>
+              <td><strong>DANGER:</strong> World-writable and executable by every user on the system. Never use <code>chmod 777</code> as a lazy "fix"!</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p><strong>Directories treat <code>rwx</code> differently:</strong> <code>r</code> lets you list filenames (<code>ls</code>), <code>w</code> lets you create/delete/rename entries inside the directory (even if you don't own the file itself, unless the <strong>Sticky Bit</strong> <code>+t</code> like on <code>/tmp</code> mode <code>1777</code> is set!), and <code>x</code> lets you <em>enter/traverse</em> (<code>cd</code>) into the directory.</p>
+      <p><strong>What is <code>umask</code>?</strong> When a process creates a new file (default base <code>666</code>) or directory (default base <code>777</code>), the kernel subtracts (bitwise masks out) the process's <code>umask</code>. With the standard <code>umask 022</code>, new files get <code>666 &amp; ~022 = 644</code> and new directories get <code>777 &amp; ~022 = 755</code>.</p>
+    </section>
+
+    <section class="section-card">
+      <h2>3. Crash Safety: Journaling vs Copy-on-Write (ext4, NTFS, APFS)</h2>
+      <p>What if power fails halfway through renaming a file or updating an inode and free-block bitmap? Without crash protection, the filesystem becomes corrupted.</p>
+      <ul>
+        <li><strong>Journaling Filesystems (Linux <code>ext4</code>, <code>XFS</code>, Windows <code>NTFS</code>):</strong> Before updating metadata in place, the OS writes an intent record into a circular log called the <strong>Journal</strong> (Write-Ahead Log). After a crash, replaying the journal restores filesystem consistency in seconds instead of scanning the entire drive.</li>
+        <li><strong>Copy-on-Write (CoW) Filesystems (macOS <code>APFS</code>, Linux <code>ZFS</code> / <code>Btrfs</code>):</strong> Never overwrite live blocks in place. Modified data is written to fresh free blocks, then a single root pointer flips atomically. This makes instant zero-copy file clones and snapshots possible!</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>4. File Descriptors: "Everything Is a File"</h2>
+      <p>In Unix/Linux, open files, directories, pipes, terminals, and TCP network sockets are all accessed through small non-negative integers called <strong>File Descriptors (FDs)</strong> stored in a per-process FD table:</p>
+      <ul>
+        <li><code>FD 0</code> &mdash; <strong>stdin</strong> (Standard Input)</li>
+        <li><code>FD 1</code> &mdash; <strong>stdout</strong> (Standard Output)</li>
+        <li><code>FD 2</code> &mdash; <strong>stderr</strong> (Standard Error)</li>
+        <li><code>FD 3, 4, 5...</code> &mdash; Every file, pipe, or TCP connection your program opens.</li>
+      </ul>
+      <div class="callout warn">
+        <span class="callout-title">Production Limit: ulimit -n and EMFILE</span>
+        Every open TCP connection consumes 1 File Descriptor. Linux defaults a process's soft FD limit (<code>ulimit -n</code>) to just <strong>1,024</strong> on many distributions! A busy web server or reverse proxy receiving 1,500 concurrent sockets will immediately fail with <code>EMFILE: too many open files</code> unless you raise the limit (e.g., <code>LimitNOFILE=65536</code> in systemd) and fix any unclosed socket/file leaks.
+      </div>
+    </section>
+
+    <!-- INTERACTIVE LAB -->
+    <section class="lab-panel" aria-labelledby="chmod-lab-title">
+      <div class="lab-header">
+        <h2 id="chmod-lab-title">Interactive Lab: POSIX Permission (chmod) &amp; Umask Calculator</h2>
+        <span class="lab-tag">Hands-On Calculator</span>
+      </div>
+      <p>Toggle permission checkboxes below or pick a real-world preset to inspect octal modes, symbolic strings, security audits, and how <code>umask</code> shapes newly created files and directories.</p>
+
+      <div class="lab-controls">
+        <button type="button" class="btn btn-secondary" data-preset="0644">Preset: 644 (Config)</button>
+        <button type="button" class="btn btn-secondary" data-preset="0755">Preset: 755 (Script/Dir)</button>
+        <button type="button" class="btn btn-secondary" data-preset="0600">Preset: 600 (SSH Key)</button>
+        <button type="button" class="btn btn-secondary" data-preset="1777">Preset: 1777 (/tmp Sticky)</button>
+        <button type="button" class="btn btn-danger" data-preset="0777">Preset: 777 (Danger!)</button>
+      </div>
+
+      <div class="lab-grid">
+        <div class="metric-box">
+          <span class="metric-label">Owner (u)</span>
+          <label style="display:block; margin-top:0.4rem;"><input type="checkbox" id="ur" checked> Read (4)</label>
+          <label style="display:block;"><input type="checkbox" id="uw" checked> Write (2)</label>
+          <label style="display:block;"><input type="checkbox" id="ux" checked> Execute (1)</label>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Group (g)</span>
+          <label style="display:block; margin-top:0.4rem;"><input type="checkbox" id="gr" checked> Read (4)</label>
+          <label style="display:block;"><input type="checkbox" id="gw"> Write (2)</label>
+          <label style="display:block;"><input type="checkbox" id="gx" checked> Execute (1)</label>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Others (o)</span>
+          <label style="display:block; margin-top:0.4rem;"><input type="checkbox" id="or" checked> Read (4)</label>
+          <label style="display:block;"><input type="checkbox" id="ow"> Write (2)</label>
+          <label style="display:block;"><input type="checkbox" id="ox" checked> Execute (1)</label>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Special Bits</span>
+          <label style="display:block; margin-top:0.4rem;"><input type="checkbox" id="suid"> SetUID (4)</label>
+          <label style="display:block;"><input type="checkbox" id="sgid"> SetGID (2)</label>
+          <label style="display:block;"><input type="checkbox" id="sticky"> Sticky (1)</label>
+        </div>
+      </div>
+
+      <div class="lab-grid">
+        <div class="metric-box">
+          <span class="metric-label">Octal Mode</span>
+          <span class="metric-val" id="outOctal">0755</span>
+          <span class="metric-sub" id="outCmd">chmod 755 deploy.sh</span>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Symbolic (ls -l)</span>
+          <span class="metric-val" id="outSym">-rwxr-xr-x</span>
+          <span class="metric-sub" id="outRisk">Status: Safe standard mode</span>
+        </div>
+      </div>
+
+      <div class="lab-output" id="chmodExplain"></div>
+
+      <h3 style="color:#171614; margin-top:1.4rem; margin-bottom:0.5rem;">Part B: Umask Default Creation Mode Calculator</h3>
+      <div class="lab-controls">
+        <div class="lab-control-group">
+          <label for="selUmask">Process umask value</label>
+          <select class="lab-select" id="selUmask">
+            <option value="022" selected>022 (Standard Linux/macOS default)</option>
+            <option value="002">002 (Shared team group write)</option>
+            <option value="027">027 (Private from Others, group read)</option>
+            <option value="077">077 (Strict owner-only secrets)</option>
+          </select>
+        </div>
+      </div>
+      <div class="lab-output" id="umaskOut"></div>
+    </section>
+
+    <section class="section-card">
+      <h2>5. Practical Engineering Takeaways</h2>
+      <ul>
+        <li><strong>Never fix permission bugs with <code>chmod 777</code>:</strong> Fix ownership with <code>chown appuser:appgroup</code> and apply minimal permissions (<code>640</code>/<code>600</code> for secrets, <code>755</code> for executables).</li>
+        <li><strong>Use atomic writes for config files:</strong> Write to <code>config.tmp</code>, call <code>fsync()</code>, then <code>rename("config.tmp", "config.json")</code>—POSIX <code>rename()</code> atomically swaps the directory entry's inode pointer so readers never see a half-written file!</li>
+        <li><strong>Always close files and sockets in <code>finally</code>/<code>defer</code>/<code>with</code> blocks:</strong> Prevents silent File Descriptor leaks that eventually trigger <code>EMFILE</code> outages.</li>
+      </ul>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="footer-link" href="4.%20processesThreadsSchedulingAndConcurrency.html">&larr; Lesson 4: Processes &amp; Concurrency</a>
+      <a class="footer-link next" href="6.%20ioModelsBlockingNonBlockingAsyncAndZeroCopy.html">Lesson 6: I/O Models &amp; Zero-Copy &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var ids = ['ur', 'uw', 'ux', 'gr', 'gw', 'gx', 'or', 'ow', 'ox', 'suid', 'sgid', 'sticky'];
+
+      function calcPerm() {
+        var u = (document.getElementById('ur').checked ? 4 : 0) + (document.getElementById('uw').checked ? 2 : 0) + (document.getElementById('ux').checked ? 1 : 0);
+        var g = (document.getElementById('gr').checked ? 4 : 0) + (document.getElementById('gw').checked ? 2 : 0) + (document.getElementById('gx').checked ? 1 : 0);
+        var o = (document.getElementById('or').checked ? 4 : 0) + (document.getElementById('ow').checked ? 2 : 0) + (document.getElementById('ox').checked ? 1 : 0);
+        var s = (document.getElementById('suid').checked ? 4 : 0) + (document.getElementById('sgid').checked ? 2 : 0) + (document.getElementById('sticky').checked ? 1 : 0);
+
+        var suid = document.getElementById('suid').checked;
+        var sgid = document.getElementById('sgid').checked;
+        var sticky = document.getElementById('sticky').checked;
+
+        var uSym = (u & 4 ? 'r' : '-') + (u & 2 ? 'w' : '-') + (suid ? ((u & 1) ? 's' : 'S') : ((u & 1) ? 'x' : '-'));
+        var gSym = (g & 4 ? 'r' : '-') + (g & 2 ? 'w' : '-') + (sgid ? ((g & 1) ? 's' : 'S') : ((g & 1) ? 'x' : '-'));
+        var oSym = (o & 4 ? 'r' : '-') + (o & 2 ? 'w' : '-') + (sticky ? ((o & 1) ? 't' : 'T') : ((o & 1) ? 'x' : '-'));
+
+        var octal = (s > 0 ? String(s) : '') + String(u) + String(g) + String(o);
+        var sym = '-' + uSym + gSym + oSym;
+
+        document.getElementById('outOctal').textContent = (s > 0 ? octal : '0' + octal);
+        document.getElementById('outCmd').textContent = 'chmod ' + octal + ' target_file';
+        document.getElementById('outSym').textContent = sym;
+
+        var risk = 'Safe standard permission set.';
+        if ((o & 2) && !sticky) {
+          risk = 'SECURITY WARNING: World-writable by any local user! Avoid in production.';
+        } else if (suid && (o & 2)) {
+          risk = 'CRITICAL RISK: SetUID + World-Writable enables instant privilege escalation!';
+        } else if (s === 1 && u === 7 && g === 7 && o === 7) {
+          risk = 'Sticky bit active: users can create files here but can only delete their OWN files (like /tmp).';
+        } else if (octal === '600') {
+          risk = 'Hardened private mode: ideal for SSH keys, TLS private keys, and .env secrets.';
+        }
+        document.getElementById('outRisk').textContent = risk;
+
+        function describe(val) {
+          var parts = [];
+          if (val & 4) parts.push('Read');
+          if (val & 2) parts.push('Write');
+          if (val & 1) parts.push('Execute/Traverse');
+          return parts.length ? parts.join(' + ') : 'NO ACCESS';
+        }
+
+        document.getElementById('chmodExplain').textContent =
+          'Owner (u=' + u + '):  ' + describe(u) + '\n' +
+          'Group (g=' + g + '):  ' + describe(g) + '\n' +
+          'Others(o=' + o + '):  ' + describe(o) + '\n' +
+          'Special (s=' + s + '): ' +
+          [suid ? 'SetUID (runs as file owner)' : '', sgid ? 'SetGID (inherits group)' : '', sticky ? 'Sticky (owner-only delete)' : ''].filter(Boolean).join(', ') || 'None';
+      }
+
+      function applyPreset(str) {
+        var s = parseInt(str[0], 10);
+        var u = parseInt(str[1], 10);
+        var g = parseInt(str[2], 10);
+        var o = parseInt(str[3], 10);
+        document.getElementById('suid').checked = Boolean(s & 4);
+        document.getElementById('sgid').checked = Boolean(s & 2);
+        document.getElementById('sticky').checked = Boolean(s & 1);
+        document.getElementById('ur').checked = Boolean(u & 4);
+        document.getElementById('uw').checked = Boolean(u & 2);
+        document.getElementById('ux').checked = Boolean(u & 1);
+        document.getElementById('gr').checked = Boolean(g & 4);
+        document.getElementById('gw').checked = Boolean(g & 2);
+        document.getElementById('gx').checked = Boolean(g & 1);
+        document.getElementById('or').checked = Boolean(o & 4);
+        document.getElementById('ow').checked = Boolean(o & 2);
+        document.getElementById('ox').checked = Boolean(o & 1);
+        calcPerm();
+      }
+
+      ids.forEach(function (id) {
+        document.getElementById(id).addEventListener('change', calcPerm);
+      });
+      document.querySelectorAll('[data-preset]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          applyPreset(btn.getAttribute('data-preset'));
+        });
+      });
+
+      function calcUmask() {
+        var raw = document.getElementById('selUmask').value;
+        var mask = parseInt(raw, 8);
+        var fileMode = (0o666 & ~mask).toString(8).padStart(3, '0');
+        var dirMode = (0o777 & ~mask).toString(8).padStart(3, '0');
+        document.getElementById('umaskOut').textContent =
+          'umask ' + raw + ':\n' +
+          '  New Regular Files (base 666 & ~' + raw + ')      -> ' + fileMode + '\n' +
+          '  New Directories   (base 777 & ~' + raw + ')      -> ' + dirMode + '\n' +
+          'Note: Files never receive execute (+x) automatically from umask for security.';
+      }
+
+      document.getElementById('selUmask').addEventListener('change', calcUmask);
+      calcPerm();
+      calcUmask();
+    })();
+  </script>
+</body>
+</html>

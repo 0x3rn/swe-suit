@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 7 — Scaling Laws: Amdahl&rsquo;s Law, Universal Scalability &amp; Horizontal Scale</title>
+  <link rel="stylesheet" href="perf-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Module 12</span>
+        <span>Lesson 7 of 10 &mdash; Scaling Laws &amp; Horizontal Scale</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson Navigation">
+        <a href="6.%20databasePerformanceIndexesQueryPlansPaginationAndPools.html">&larr; Prev</a>
+        <a href="../index.html">Dashboard</a>
+        <a href="8.%20backOfTheEnvelopeCapacityPlanningQpsStorageAndBandwidth.html">Next: Capacity Planning &rarr;</a>
+        <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-perf-challenges.html">Arcade</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-shell">
+    <section class="hero">
+      <span class="hero-kicker">Lesson 07 &bull; Why Adding More Servers Sometimes Slows You Down</span>
+      <h1>Scaling Laws: Amdahl&rsquo;s Law, Universal Scalability &amp; Horizontal Scale</h1>
+      <p>
+        If 1 server handles 1,000 QPS, do 10 servers handle 10,000 QPS? Almost never. Serial bottlenecks put a hard ceiling on speedup (<strong>Amdahl&rsquo;s Law</strong>), and cross-node coordination overhead can actually make 20 servers <em>slower</em> than 10 (<strong>Universal Scalability Law</strong>). In this lesson you will master vertical vs. horizontal scaling, stateless vs. stateful tiers, read replicas, and sharding.
+      </p>
+      <div class="hero-meta">
+        <span class="hero-pill">Vertical vs Horizontal Scale</span>
+        <span class="hero-pill">Amdahl&rsquo;s Law</span>
+        <span class="hero-pill">Universal Scalability Law (USL)</span>
+        <span class="hero-pill">Stateless vs Stateful Tiers</span>
+        <span class="hero-pill">Sharding &amp; Read Replicas</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>1. Vertical Scaling (Scale Up) vs. Horizontal Scaling (Scale Out)</h2>
+      <div class="two-col">
+        <div class="mini-card">
+          <h4>Vertical Scaling (Bigger Machine)</h4>
+          <p><strong>What it is:</strong> Upgrade from 4 vCPUs / 16 GB RAM to 64 vCPUs / 512 GB RAM.<br>
+          <strong>Pros:</strong> Zero code rewrite, zero network hops between cores, simpler ACID transactions.<br>
+          <strong>Cons:</strong> Hard hardware ceiling, exponential cost at the top end, single point of failure (SPOF), downtime during upgrades.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Horizontal Scaling (More Machines)</h4>
+          <p><strong>What it is:</strong> Run 10 or 100 smaller commodity nodes behind a load balancer.<br>
+          <strong>Pros:</strong> Near-unlimited ceiling, fault tolerance (one node dies, traffic shifts automatically), elastic autoscaling.<br>
+          <strong>Cons:</strong> Distributed state complexity, network latency, cross-node consensus &amp; cache coherency overhead.</p>
+        </div>
+      </div>
+
+      <div class="callout tip">
+        <strong class="callout-title">Pragmatic Advice: Don&rsquo;t Be Ashamed to Scale Up First</strong>
+        Modern cloud machines with 64&ndash;128 cores and fast NVMe SSDs can easily serve tens of thousands of QPS on a single primary PostgreSQL database. Scale vertically until you need high availability (multi-AZ failover) or hit genuine single-node write/storage limits&mdash;sharding prematurely adds huge operational complexity!
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>2. Amdahl&rsquo;s Law: The Serial Bottleneck Ceiling</h2>
+      <p>
+        Gene Amdahl showed in 1967 that if even a tiny fraction <code>s</code> of a program must run <strong>serially</strong> (like acquiring a global lock, writing to a single primary DB table, or parsing a single-threaded bottleneck), adding infinite parallel servers can NEVER exceed <code>1 / s</code> speedup!
+      </p>
+
+      <div class="formula-box">
+        Amdahl&rsquo;s Speedup(N) = 1 / ( s + (1 &minus; s) / N )
+        &nbsp;&nbsp;&rarr;&nbsp;&nbsp;
+        Max Speedup as N &rarr; &infin; = 1 / s
+      </div>
+
+      <p>
+        Think about that: if <strong>10%</strong> of your request work is serial (<code>s = 0.10</code>) and <strong>90%</strong> is perfectly parallelizable:
+      </p>
+      <ul>
+        <li>With <strong>10 servers</strong>: speedup = <code>1 / (0.10 + 0.90/10) = 5.26&times;</code> (nearly half your fleet is wasted waiting!).</li>
+        <li>With <strong>100 servers</strong>: speedup = <code>1 / (0.10 + 0.90/100) = 9.17&times;</code>.</li>
+        <li>With <strong>1,000,000 servers</strong>: speedup STILL cannot pass <strong><code>10&times;</code></strong>!</li>
+      </ul>
+
+      <div class="callout analogy">
+        <strong>Amdahl&rsquo;s Law:</strong> A workload&rsquo;s serial bottleneck limits maximum parallel speedup regardless of core count. If a 60-minute task contains an irreducible 10-minute sequential step, infinite parallel workers can never reduce total runtime below 10 minutes.
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>3. Gunther&rsquo;s Universal Scalability Law (USL): Retrograde Scaling</h2>
+      <p>
+        Amdahl&rsquo;s Law assumes adding more nodes eventually flattens out at <code>1 / s</code>. In real distributed systems, things get even worse: adding more nodes can make throughput <strong>drop backward (retrograde scaling)</strong>!
+      </p>
+      <p>
+        Dr. Neil Gunther&rsquo;s <strong>Universal Scalability Law (USL)</strong> adds a second penalty term <code>&beta;</code> for <strong>coherency (cross-talk) overhead</strong>&mdash;nodes gossiping, invalidating caches, synchronizing distributed locks, or running 2-phase commits across all <code>N(N &minus; 1)</code> pairs:
+      </p>
+
+      <div class="formula-box">
+        USL Throughput C(N) = N / ( 1 + &alpha;(N &minus; 1) + &beta; &times; N &times; (N &minus; 1) )
+      </div>
+      <ul>
+        <li><strong><code>&alpha;</code> (Contention / Serial fraction):</strong> Waiting in line for a shared resource (like Amdahl&rsquo;s Law). Flattens the curve.</li>
+        <li><strong><code>&beta;</code> (Coherency / Pairwise crosstalk):</strong> Cost of keeping nodes consistent with each other (grows quadratically as <code>N&sup2;</code>!). Causes the curve to <strong>peak and then plunge downward</strong>!</li>
+      </ul>
+
+      <div class="diagram-box">Throughput
+  ^       /  Ideal Linear (alpha=0, beta=0)
+  |      /
+  |     /   ____ Amdahl Limit (alpha &gt; 0, beta = 0)
+  |    /  /
+  |   / /   .--. USL Curve (alpha &gt; 0, beta &gt; 0)
+  |  //    /    \   &lt;-- Retrograde Scaling: adding more nodes
+  | //    /      \      actually REDUCES total throughput!
+  +------------------------&gt; Number of Nodes (N)</div>
+    </section>
+
+    <section class="section-card">
+      <h2>4. Stateless Tiers, Read Replicas &amp; Sharding</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Scaling Pattern</th>
+              <th>How It Works</th>
+              <th>What It Scales</th>
+              <th>Key Trade-Off / Pitfall</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Stateless App Tier</strong></td>
+              <td>Move sessions/files out of app RAM into Redis/S3 so any web server can serve any request.</td>
+              <td>App CPU &amp; HTTP traffic linearly</td>
+              <td>Pushes state bottleneck downstream to Redis/DB.</td>
+            </tr>
+            <tr>
+              <td><strong>Read Replicas</strong></td>
+              <td>Async copy writes from 1 Primary DB to N read-only followers.</td>
+              <td>Read-heavy workloads (e.g., 90% reads / 10% writes)</td>
+              <td><strong>Replication lag!</strong> A user writes a profile edit and immediately reloads from a lagging replica, seeing stale data (read-your-own-writes bug).</td>
+            </tr>
+            <tr>
+              <td><strong>Database Sharding (Partitioning)</strong></td>
+              <td>Split rows horizontally across independent DB primaries by a shard key (e.g., <code>tenant_id</code> or <code>user_id</code>).</td>
+              <td>Write throughput AND total storage beyond 1 machine</td>
+              <td><strong>Hot shards</strong> (celebrity user!), painful cross-shard JOINs/transactions, and expensive resharding migrations.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="lab-panel" aria-labelledby="lab7-title">
+      <div class="lab-header">
+        <h2 id="lab7-title">Interactive Lab: Amdahl&rsquo;s Law &amp; Universal Scalability Calculator</h2>
+        <span class="lab-tag">Interactive Exercise</span>
+      </div>
+      <p>
+        Adjust the serial contention fraction (<code>&alpha;</code>), cross-node coherency overhead (<code>&beta;</code>), and node count (<code>N</code>) to see Amdahl&rsquo;s ceiling and USL retrograde scaling in action.
+      </p>
+
+      <div class="lab-controls">
+        <div class="field-group">
+          <label for="amdahl-n">Nodes / Cores (N): <span id="amdahl-n-val">16</span></label>
+          <input type="range" id="amdahl-n" min="1" max="128" value="16">
+        </div>
+        <div class="field-group">
+          <label for="amdahl-s">Serial Contention (&alpha; %): <span id="amdahl-s-val">5</span>%</label>
+          <input type="range" id="amdahl-s" min="0" max="50" step="1" value="5">
+        </div>
+        <div class="field-group">
+          <label for="usl-beta">Coherency Crosstalk (&beta; %): <span id="usl-beta-val">0.20</span>%</label>
+          <input type="range" id="usl-beta" min="0" max="2" step="0.05" value="0.20">
+        </div>
+      </div>
+
+      <div class="btn-group">
+        <button type="button" class="btn btn-secondary" id="btn-sc-stateless">Stateless API (&alpha;=1%, &beta;=0%)</button>
+        <button type="button" class="btn btn-secondary" id="btn-sc-db">Shared Lock Contention (&alpha;=10%, &beta;=0.3%)</button>
+        <button type="button" class="btn btn-secondary" id="btn-sc-chatty">Chatty Distributed Lock (&alpha;=5%, &beta;=1.0%)</button>
+      </div>
+
+      <div class="metric-grid" id="lab7-metrics"></div>
+      <div class="lab-result-card" id="lab7-bars"></div>
+      <div class="lab-output" id="lab7-output"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="footer-link" href="6.%20databasePerformanceIndexesQueryPlansPaginationAndPools.html">&larr; Prev: Lesson 6</a>
+      <a class="footer-link primary" href="8.%20backOfTheEnvelopeCapacityPlanningQpsStorageAndBandwidth.html">Next: Lesson 8 &mdash; Capacity Planning &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const nIn = document.getElementById("amdahl-n");
+      const nVal = document.getElementById("amdahl-n-val");
+      const sIn = document.getElementById("amdahl-s");
+      const sVal = document.getElementById("amdahl-s-val");
+      const bIn = document.getElementById("usl-beta");
+      const bVal = document.getElementById("usl-beta-val");
+      const metricsEl = document.getElementById("lab7-metrics");
+      const barsEl = document.getElementById("lab7-bars");
+      const outEl = document.getElementById("lab7-output");
+
+      function amdahl(n, s) {
+        return 1 / (s + (1 - s) / n);
+      }
+
+      function usl(n, alpha, beta) {
+        return n / (1 + alpha * (n - 1) + beta * n * (n - 1));
+      }
+
+      function render() {
+        const n = parseInt(nIn.value, 10) || 1;
+        const alphaPct = parseFloat(sIn.value) || 0;
+        const betaPct = parseFloat(bIn.value) || 0;
+        nVal.textContent = String(n);
+        sVal.textContent = alphaPct.toFixed(0);
+        bVal.textContent = betaPct.toFixed(2);
+
+        const alpha = alphaPct / 100;
+        const beta = betaPct / 100;
+
+        const amdSpeed = amdahl(n, alpha);
+        const uslSpeed = usl(n, alpha, beta);
+        const amdMax = alpha > 0 ? (1 / alpha) : Infinity;
+        const nPeak = beta > 0 ? Math.floor(Math.sqrt((1 - alpha) / beta)) : Infinity;
+        const peakSpeed = Number.isFinite(nPeak) && nPeak >= 1 ? usl(nPeak, alpha, beta) : amdMax;
+
+        metricsEl.innerHTML =
+          '<div class="metric-tile"><span class="metric-tile-val">' + amdSpeed.toFixed(2) + 'x</span><span class="metric-tile-label">Amdahl Speedup (N=' + n + ')</span></div>' +
+          '<div class="metric-tile"><span class="metric-tile-val">' + uslSpeed.toFixed(2) + 'x</span><span class="metric-tile-label">USL Effective Speedup</span></div>' +
+          '<div class="metric-tile"><span class="metric-tile-val">' + (Number.isFinite(amdMax) ? amdMax.toFixed(1) + "x" : "Unlimited") + '</span><span class="metric-tile-label">Amdahl Hard Ceiling (1/&alpha;)</span></div>' +
+          '<div class="metric-tile"><span class="metric-tile-val">' + (Number.isFinite(nPeak) ? "N = " + Math.max(1, nPeak) : "No Peak") + '</span><span class="metric-tile-label">USL Peak Before Retrograde Drop</span></div>';
+
+        const samples = [1, 4, 8, 16, 32, 64, 128];
+        const maxVal = Math.max.apply(null, samples.map(function (k) { return Math.max(amdahl(k, alpha), usl(k, alpha, beta)); }));
+        barsEl.innerHTML =
+          "<strong>USL Throughput Curve Across Node Counts (Peak &asymp; " + (Number.isFinite(peakSpeed) ? peakSpeed.toFixed(1) + "x" : "Linear") + ")</strong>" +
+          samples.map(function (k) {
+            const val = usl(k, alpha, beta);
+            const w = Math.max(2, (val / Math.max(maxVal, 1)) * 100);
+            const isPastPeak = Number.isFinite(nPeak) && k > nPeak;
+            const color = isPastPeak ? "#dc2626" : "#d97706";
+            return (
+              '<div class="bar-row">' +
+                "<span>N = " + k + " nodes" + (isPastPeak ? " (drop!)" : "") + "</span>" +
+                '<div class="bar-track"><div class="bar-fill" style="width:' + w.toFixed(1) + '%;background:' + color + ';"></div></div>' +
+                '<span style="font-family:var(--font-mono);font-weight:700;">' + val.toFixed(1) + "x</span>" +
+              "</div>"
+            );
+          }).join("");
+
+        const efficiency = (uslSpeed / n) * 100;
+        let advice = "Scaling well — parallel work dominates.";
+        if (Number.isFinite(nPeak) && n > nPeak) {
+          advice = "RETROGRADE SCALING! Running " + n + " nodes gives LESS throughput than running " + Math.max(1, nPeak) + " nodes! Reduce cross-node coherency/locks before adding hardware.";
+        } else if (efficiency < 40) {
+          advice = "DIMINISHING RETURNS: Cluster efficiency is only " + efficiency.toFixed(0) + "%. Profile and shrink the " + alphaPct + "% serial bottleneck instead of buying more servers.";
+        }
+
+        outEl.textContent =
+          "=== Scaling Law Summary (N = " + n + " nodes) ===\n" +
+          "Ideal Linear Speedup : " + n.toFixed(1) + "x (100% efficiency)\n" +
+          "Amdahl's Law         : " + amdSpeed.toFixed(2) + "x (serial alpha = " + alphaPct + "%)\n" +
+          "USL (with coherency) : " + uslSpeed.toFixed(2) + "x (coherency beta = " + betaPct.toFixed(2) + "%, efficiency = " + efficiency.toFixed(1) + "%)\n" +
+          "Diagnosis: " + advice;
+      }
+
+      [nIn, sIn, bIn].forEach(function (el) { el.addEventListener("input", render); });
+      document.getElementById("btn-sc-stateless").addEventListener("click", function () { sIn.value = "1"; bIn.value = "0"; render(); });
+      document.getElementById("btn-sc-db").addEventListener("click", function () { sIn.value = "10"; bIn.value = "0.30"; render(); });
+      document.getElementById("btn-sc-chatty").addEventListener("click", function () { sIn.value = "5"; bIn.value = "1.00"; render(); });
+      render();
+    })();
+  </script>
+</body>
+</html>

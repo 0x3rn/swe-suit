@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Database FinOps: Cost Optimization, Right-Sizing, Pruning &amp; Archival</title>
+  <link rel="stylesheet" href="data-ops-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 15 — Data Architecture &amp; Ops Hub</span>
+      <span class="topbar-badge">Lesson 07 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="6.%20incidentResponsePlaybooksCpuDiskLocksLagAndWraparound.html">← Lesson 06</a>
+      <a href="8.%20productionReadinessReviewAndDatabaseArchitectureChecklist.html">Next: PRR Checklist →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-data-ops-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Cloud Database Economics &amp; Unit Cost Engineering</span>
+      <h1>Database FinOps: Right-Sizing, Index Pruning, Tiered Archival &amp; Cost Attribution</h1>
+      <p>
+        Databases routinely consume <strong>35%–60% of a company's entire cloud bill</strong> — and half of that spend often pays
+        for unused indexes, cold 3-year-old logs sitting on expensive SSDs, idle staging clusters running 24/7, and overprovisioned IOPS.
+        Learn how principal engineers cut database bills by <strong>40%–70%</strong> while making queries <em>faster</em>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Tiered Storage Architecture and Database Cost Attribution</h2>
+      <div class="analogy">
+        <strong>Storage Economics:</strong> Retaining multi-year read-once audit records on Multi-AZ primary NVMe storage multiplies compute, replica, and backup costs. Archiving aged partitions (&gt;90 days) into columnar Apache Parquet on object storage cuts retention costs by 95%+ and keeps active indexes resident in RAM.
+      </div>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Hot Tier (0–90 Days)</h4>
+          <p>Active PostgreSQL SSD + RAM working set. Sub-10ms transactional reads/writes. Priced per vCPU, RAM, and provisioned IOPS.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Warm Tier (90–365 Days)</h4>
+          <p>Detached partitions or cheaper analytical replica / ClickHouse / DuckDB-over-Parquet for occasional customer exports.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Cold Archive (1–7 Years)</h4>
+          <p>Zstd-compressed Parquet on S3 Glacier / R2 with lifecycle policies. Queryable on demand via Athena / DuckDB / Trino at pennies per TB.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Hunting Unused &amp; Duplicate Indexes (Instant Free Performance)</h2>
+      <p>
+        Unused indexes are pure financial waste: you pay for them on the primary disk, every read replica disk, every snapshot backup,
+        every WAL byte, and every GB of RAM they steal from real hot indexes!
+      </p>
+      <pre><code>-- Find Unused Non-Unique Indexes (Check BOTH Primary AND All Read Replicas First!)
+SELECT
+  s.schemaname,
+  s.relname AS table_name,
+  s.indexrelname AS index_name,
+  s.idx_scan,
+  pg_size_pretty(pg_relation_size(s.indexrelid)) AS index_size,
+  pg_relation_size(s.indexrelid) AS index_bytes
+FROM pg_stat_user_indexes s
+JOIN pg_index i ON s.indexrelid = i.indexrelid
+WHERE s.idx_scan = 0
+  AND NOT i.indisprimary          -- NEVER drop Primary Keys!
+  AND NOT i.indisunique           -- NEVER drop Unique constraints (enforced on writes)!
+  AND NOT i.indisexclusion        -- NEVER drop Exclusion constraints!
+  AND pg_relation_size(s.indexrelid) &gt; 50 * 1024 * 1024 -- &gt; 50 MB
+ORDER BY pg_relation_size(s.indexrelid) DESC;
+
+-- Drop safely without locking production reads/writes:
+DROP INDEX CONCURRENTLY IF EXISTS public.idx_orders_legacy_unused;</code></pre>
+
+      <div class="warn-box">
+        <strong>Two Critical Safety Checks Before Dropping Any <code>idx_scan = 0</code> Index:</strong>
+        <ol style="margin:6px 0 0;padding-left:20px;">
+          <li><strong>Check ALL Read Replicas!</strong> An index with <code>idx_scan = 0</code> on the primary might be heavily scanned by reporting queries on a read replica!</li>
+          <li><strong>Check Stats Reset Age &amp; Monthly Jobs:</strong> Check <code>pg_stat_database.stats_reset</code>. An index might only run during month-end billing or quarterly tax close!</li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Right-Sizing Compute, IOPS, Partition Drops &amp; Scale-to-Zero</h2>
+      <table>
+        <thead>
+          <tr><th>FinOps Lever</th><th>Typical Savings</th><th>How Principal Engineers Execute It Safely</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Storage Tiering (<code>gp3</code> vs <code>io2</code>)</strong></td>
+            <td>25%–55% storage/IOPS</td>
+            <td>Many teams leave expensive <code>io1/io2</code> provisioned at 20,000 IOPS when peak P99 usage is 4,000 IOPS. AWS <code>gp3</code> delivers up to 16,000 IOPS &amp; 1,000 MB/s at a fraction of <code>io2</code> cost!</td>
+          </tr>
+          <tr>
+            <td><strong>ARM64 (Graviton) + Reserved Capacity</strong></td>
+            <td>30%–45% compute</td>
+            <td>Migrate x86 instances to ARM64 (e.g., AWS <code>db.r7g</code>/<code>db.m7g</code> for ~20% better price/perf) and commit baseline 24/7 production fleet to 1-year Reserved Instances / Savings Plans.</td>
+          </tr>
+          <tr>
+            <td><strong>Partition Archival (Zero Bloat Drop)</strong></td>
+            <td>40%–80% total footprint</td>
+            <td>Never run <code>DELETE FROM events WHERE created_at &lt; now() - interval '90 days'</code> (causes massive WAL + bloat!). Instead, export the monthly partition to Parquet on S3/R2, then <code>ALTER TABLE events DETACH PARTITION events_2025_01 CONCURRENTLY; DROP TABLE events_2025_01;</code> — instant space reclamation!</td>
+          </tr>
+          <tr>
+            <td><strong>Dev / Staging Scale-to-Zero</strong></td>
+            <td>65%–75% non-prod bill</td>
+            <td>Engineering teams work ~50 hours/week out of 168 hours (70% idle!). Use serverless scale-to-zero (Neon / Aurora Serverless v2 with <code>min_capacity = 0</code>) or automated night/weekend stop schedules.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>4. Query Cost Attribution by Tenant &amp; Microservice</h2>
+      <p>
+        You cannot optimize what teams cannot see. Tag queries using Google's open-source <strong><code>sqlcommenter</code></strong>
+        or dedicated database roles / <code>application_name</code> per microservice, then attribute exact DB CPU-seconds and dollar spend
+        back to each feature team or enterprise tenant!
+      </p>
+      <pre><code>-- 1. Set application_name on every service connection pool:
+-- postgresql://billing_svc@pgbouncer:6432/prod?application_name=checkout-api
+
+-- 2. Monthly Cost Attribution by Service Role (Combine with Total Monthly DB Bill):
+SELECT
+  r.rolname AS service_owner,
+  count(*) AS distinct_queries,
+  round((sum(s.total_exec_time) / 1000.0)::numeric, 1) AS total_exec_sec,
+  round((100.0 * sum(s.total_exec_time) /
+    NULLIF(sum(sum(s.total_exec_time)) OVER (), 0))::numeric, 1) AS pct_db_cost_share
+FROM pg_stat_statements s
+JOIN pg_roles r ON r.oid = s.userid
+GROUP BY r.rolname
+ORDER BY total_exec_sec DESC;</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Database FinOps Savings Calculator</h3>
+        <span class="lab-tag">Cloud Economics</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Model your current monthly cloud database bill and see how much annual budget you can reclaim via FinOps right-sizing, index pruning, Parquet archival, and scale-to-zero non-prod environments.
+      </p>
+      <div class="controls">
+        <label>Prod Monthly Compute ($/mo)
+          <input type="number" id="finProdCompute" value="18000" min="500" max="1000000" />
+        </label>
+        <label>Prod Monthly Storage+IOPS ($/mo)
+          <input type="number" id="finProdStorage" value="9000" min="100" max="500000" />
+        </label>
+        <label>Dev/Staging Monthly Spend ($/mo)
+          <input type="number" id="finNonProd" value="6500" min="0" max="200000" />
+        </label>
+        <label>Cold Data &gt;90d to Archive (%)
+          <input type="number" id="finColdPct" value="60" min="0" max="90" />
+        </label>
+        <label>ARM64 + 1-Yr RI Eligible?
+          <select id="finRi">
+            <option value="yes">Yes (Graviton ARM64 + 1-Yr Reserved)</option>
+            <option value="partial">ARM64 Only (Keep On-Demand)</option>
+            <option value="no">No (Already Committed)</option>
+          </select>
+        </label>
+        <label>Drop Unused Indexes &amp; Right-Size?
+          <select id="finPrune">
+            <option value="yes">Yes (Reclaim ~25% RAM/Storage/IOPS)</option>
+            <option value="no">No (Already Audited)</option>
+          </select>
+        </label>
+        <button class="btn" id="finCalcBtn" type="button">Calculate Annual FinOps Savings</button>
+      </div>
+      <div class="output-box" id="finOutput">Click "Calculate Annual FinOps Savings" to generate your savings roadmap.</div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20incidentResponsePlaybooksCpuDiskLocksLagAndWraparound.html">← Lesson 06: Incident Playbooks</a>
+      <a href="8.%20productionReadinessReviewAndDatabaseArchitectureChecklist.html">Lesson 08: Production Readiness Review (PRR) →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      function calcFinOps() {
+        const prodCompute = Math.max(0, Number(document.getElementById("finProdCompute").value) || 0);
+        const prodStorage = Math.max(0, Number(document.getElementById("finProdStorage").value) || 0);
+        const nonProd = Math.max(0, Number(document.getElementById("finNonProd").value) || 0);
+        const coldPct = Math.min(90, Math.max(0, Number(document.getElementById("finColdPct").value) || 0));
+        const riMode = document.getElementById("finRi").value;
+        const pruneMode = document.getElementById("finPrune").value;
+
+        const baselineMonthly = prodCompute + prodStorage + nonProd;
+
+        // 1. Compute ARM64 + RI savings
+        const riRate = riMode === "yes" ? 0.38 : (riMode === "partial" ? 0.18 : 0);
+        const computeSavings = prodCompute * riRate;
+
+        // 2. Cold Parquet archival savings (keep ~5% cost for S3/R2 Parquet)
+        const archiveSavings = prodStorage * (coldPct / 100) * 0.90;
+
+        // 3. Unused index pruning + gp3 IOPS right-sizing on remaining storage + smaller RAM class
+        const pruneSavings = pruneMode === "yes"
+          ? (prodStorage * (1 - coldPct / 100) * 0.25) + ((prodCompute - computeSavings) * 0.12)
+          : 0;
+
+        // 4. Dev/Staging scale-to-zero (~68% idle nights & weekends)
+        const nonProdSavings = nonProd * 0.68;
+
+        const totalMonthlySavings = computeSavings + archiveSavings + pruneSavings + nonProdSavings;
+        const newMonthly = Math.max(0, baselineMonthly - totalMonthlySavings);
+        const pctSaved = baselineMonthly > 0 ? (totalMonthlySavings / baselineMonthly) * 100 : 0;
+
+        const fmt = (n) => "$" + Math.round(n).toLocaleString();
+        const lines = [
+          "=== DATABASE FINOPS SAVINGS BREAKDOWN ===",
+          "Current Monthly Database Bill:    " + fmt(baselineMonthly) + "/mo (" + fmt(baselineMonthly * 12) + "/yr)",
+          "Optimized Monthly Database Bill:  " + fmt(newMonthly) + "/mo (" + fmt(newMonthly * 12) + "/yr)",
+          "TOTAL ESTIMATED SAVINGS:          " + fmt(totalMonthlySavings) + "/mo  |  " + fmt(totalMonthlySavings * 12) + "/yr (" + pctSaved.toFixed(1) + "%)",
+          "",
+          "=== SAVINGS BY OPTIMIZATION LEVER ===",
+          "1. Cold Partition -> S3/R2 Parquet (" + coldPct + "% cold): " + fmt(archiveSavings) + "/mo",
+          "2. Compute ARM64 / Reserved Instances:            " + fmt(computeSavings) + "/mo",
+          "3. Dev/Staging Scale-to-Zero (68% idle):          " + fmt(nonProdSavings) + "/mo",
+          "4. Index Pruning &amp; gp3 IOPS Right-Sizing:         " + fmt(pruneSavings) + "/mo",
+          "",
+          "EXECUTION ORDER: Start with #3 (zero prod risk) -> #4 (verify replica scans first!) -> #2 (Blue-Green to ARM64) -> #1 (monthly partition detach + Parquet pipeline)."
+        ];
+        document.getElementById("finOutput").textContent = lines.join("\n").replace("&amp;", "&");
+      }
+
+      document.getElementById("finCalcBtn").addEventListener("click", calcFinOps);
+      calcFinOps();
+    })();
+  </script>
+</body>
+</html>

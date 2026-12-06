@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Event Streaming (Kafka &amp; Redpanda), Event Sourcing &amp; CQRS</title>
+  <link rel="stylesheet" href="distributed-data-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 13 — Distributed Data &amp; Analytics</span>
+      <span class="topbar-badge">Lesson 05 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="4.%20transactionalOutboxCdcDebeziumAndIdempotentConsumers.html">← Lesson 04</a>
+      <a href="6.%20olapColumnarAnalyticsClickhouseDuckdbSnowflakeAndBigquery.html">Next: Columnar OLAP →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-distributed-data-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Distributed Commit Logs &amp; Event-Driven State</span>
+      <h1>Apache Kafka, Redpanda, Event Sourcing &amp; CQRS</h1>
+      <p>
+        Traditional message queues (RabbitMQ, SQS) delete messages once acknowledged. Distributed event logs like
+        <strong>Apache Kafka</strong> and <strong>Redpanda</strong> treat events as an immutable, replayable append-only
+        log — unlocking independent fan-out consumers, <strong>Event Sourcing</strong>, and <strong>CQRS</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Kafka &amp; Redpanda Log Architecture (Topics, Partitions, Offsets &amp; ISR)</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        A Kafka <strong>Topic</strong> (e.g., <code>payments.events</code>) is split into <strong>Partitions</strong> — independent,
+        strictly ordered append-only log files spread across brokers. Every message in a partition gets a monotonically increasing
+        64-bit integer <strong>Offset</strong> (0, 1, 2...). Consumers do NOT destroy messages when reading; each
+        <strong>Consumer Group</strong> merely bookmarks its own offset — so Analytics, Fraud, and Billing can all independently
+        read and even <em>rewind</em> the exact same event stream!
+      </div>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Partition Key &amp; Ordering</h4>
+          <p>Kafka guarantees strict ordering <strong>ONLY within a single partition</strong>, never across partitions! Setting <code>key = account_id</code> hashes all events for that account to the same partition so <code>Deposited</code> is always processed before <code>Withdrawn</code>.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Consumer Group Parallelism</h4>
+          <p>Inside one Consumer Group, each partition is assigned to <strong>at most one consumer instance</strong>. If a topic has 6 partitions and you deploy 10 consumer pods, <strong>4 pods sit completely idle</strong>! Max parallelism = Partition Count.</p>
+        </div>
+        <div class="mini-card">
+          <h4>ISR, <code>acks=all</code> &amp; Log Compaction</h4>
+          <p>Replicas caught up with the partition leader form the <strong>In-Sync Replicas (ISR)</strong>. Durability requires <code>acks=all</code> + <code>min.insync.replicas=2</code> (with RF=3). <strong>Log Compaction</strong> retains at least the latest value per key — turning a topic into a durable key-value changelog.</p>
+        </div>
+      </div>
+
+      <h3>Kafka vs Redpanda (Modern C++ Raft Alternative)</h3>
+      <table>
+        <thead>
+          <tr><th>Dimension</th><th>Apache Kafka (KRaft Mode)</th><th>Redpanda</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Runtime</strong></td><td>JVM (Java/Scala) — relies on OS page cache + GC tuning</td><td>C++ (Seastar thread-per-core) — zero JVM GC pauses, direct I/O</td></tr>
+          <tr><td><strong>Consensus</strong></td><td>KRaft (Raft-based metadata quorum; replaced ZooKeeper in Kafka 3.3+/4.0)</td><td>Native Raft per partition from day 1 — single binary deployment</td></tr>
+          <tr><td><strong>Wire Compatibility</strong></td><td>Canonical Kafka protocol + massive Connect/Streams ecosystem</td><td>100% Kafka API wire-compatible (same clients/SDKs) + ultra-low p99 tail latency</td></tr>
+        </tbody>
+      </table>
+      <pre><code>// Production Kafka Producer Safety Config (No Silent Data Loss or Reordering)
+{
+  "acks": "all",                          // Wait for all ISR brokers to persist
+  "enable.idempotence": true,             // Producer PID + sequence prevents broker duplicates on retry
+  "max.in.flight.requests.per.connection": 5, // Safe with idempotence enabled (preserves order!)
+  "retries": 2147483647,                  // Controlled by delivery.timeout.ms
+  "delivery.timeout.ms": 120000
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Event Sourcing: Append-Only Facts as Source of Truth</h2>
+      <p>
+        In standard CRUD, updating an account balance from $100 to $70 overwrites $100 forever — destroying <em>why</em> it changed.
+        In <strong>Event Sourcing</strong>, you never store mutable current state as the source of truth; instead, you append
+        immutable domain facts (<code>AccountOpened(+100)</code>, <code>FundsWithdrawn(-30)</code>) and derive current state
+        by folding (replaying) the stream!
+      </p>
+      <pre><code>-- Event Store Table in PostgreSQL (with Optimistic Concurrency Control!)
+CREATE TABLE event_store (
+  global_position  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  stream_id        TEXT NOT NULL,          -- e.g., 'bank-account:acc_42'
+  stream_version   INT  NOT NULL,          -- 1, 2, 3... strictly contiguous!
+  event_type       TEXT NOT NULL,
+  payload          JSONB NOT NULL,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- Optimistic Concurrency Lock: two concurrent writers fighting for version 4
+  -- CANNOT both succeed; the loser gets a unique violation and retries!
+  UNIQUE (stream_id, stream_version)
+);
+
+-- Snapshotting Optimization:
+-- If an account has 50,000 events, store a snapshot every 500 events:
+-- (stream_id, version=50000, state_json) -&gt; replay only events WHERE stream_version &gt; 50000!</code></pre>
+      <div class="warn-box">
+        <strong>When NOT to Use Event Sourcing:</strong>
+        Do NOT event-source simple CRUD (user settings, CMS blog posts). Event Sourcing adds schema evolution complexity
+        (<strong>upcasting</strong> old v1 events forever), GDPR right-to-be-forgotten challenges (solved via <strong>crypto-shredding</strong>:
+        encrypt PII with a per-user key and delete the key), and eventual consistency across read views. Reserve it for
+        financial ledgers, audit-heavy healthcare/compliance workflows, and complex domain state machines!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. CQRS (Command Query Responsibility Segregation)</h2>
+      <p>
+        Event Sourcing naturally pairs with <strong>CQRS</strong>: separating the <strong>Write Model (Commands)</strong>
+        — which validates business invariants against normalized aggregates/event streams — from one or more denormalized
+        <strong>Read Models (Projections)</strong> tailored to exact UI queries (PostgreSQL views, Elasticsearch full-text indexes,
+        Redis leaderboards, or ClickHouse dashboards).
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Huge Architectural Superpower</h4>
+          <p>Need a brand-new analytics dashboard or search view 2 years later? Deploy a new projection worker, replay the immutable event log from offset 0, and materialize a fresh read database without touching the write path!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Eventual Consistency UX Pattern</h4>
+          <p>Because projections update asynchronously (e.g., 15–150 ms lag), UIs handle CQRS cleanly using optimistic UI updates, returning the written aggregate version/command ID, or short polling until <code>projection.version &gt;= command.version</code>.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Kafka Partition &amp; Consumer Group Assignment Simulator</h3>
+        <span class="lab-tag">Ordering &amp; Parallelism Lab</span>
+      </div>
+      <div class="controls">
+        <label>Topic Partitions (P)
+          <input id="kfParts" type="number" min="1" max="12" value="6" />
+        </label>
+        <label>Consumers in Group A
+          <input id="kfCons" type="number" min="1" max="12" value="4" />
+        </label>
+        <label>Partition Key Strategy
+          <select id="kfKeyMode">
+            <option value="entity_id" selected>Key = order_id / account_id (Sticky Ordering)</option>
+            <option value="null_key">Key = null (Sticky Batch / Round-Robin)</option>
+            <option value="hot_tenant">Key = tenant_id (1 Mega-Tenant = 70% Traffic)</option>
+          </select>
+        </label>
+        <button class="btn" id="runKafkaSim" type="button">Compute Assignment &amp; Throughput</button>
+      </div>
+      <div class="output-box" id="kafkaOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20transactionalOutboxCdcDebeziumAndIdempotentConsumers.html">← Lesson 04: Outbox &amp; CDC</a>
+      <a href="6.%20olapColumnarAnalyticsClickhouseDuckdbSnowflakeAndBigquery.html">Lesson 06: Columnar OLAP Analytics →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runKafkaLab() {
+      const p = Math.max(1, Math.min(12, Number(document.getElementById("kfParts").value) || 6));
+      const c = Math.max(1, Math.min(12, Number(document.getElementById("kfCons").value) || 4));
+      const keyMode = document.getElementById("kfKeyMode").value;
+
+      document.getElementById("kfParts").value = p;
+      document.getElementById("kfCons").value = c;
+
+      const activeConsumers = Math.min(p, c);
+      const idleConsumers = Math.max(0, c - p);
+      const assignments = Array.from({ length: c }, () => []);
+      for (let i = 0; i < p; i++) {
+        assignments[i % activeConsumers].push("P" + i);
+      }
+
+      const lines = [];
+      lines.push("=== KAFKA CONSUMER GROUP ASSIGNMENT (P=" + p + ", Consumers=" + c + ") ===");
+      lines.push("Active Consumers: " + activeConsumers + "  |  Idle Consumers: " + idleConsumers);
+      for (let idx = 0; idx < c; idx++) {
+        const list = assignments[idx].length ? assignments[idx].join(", ") : "(IDLE — no partitions left!)";
+        lines.push("  Consumer-" + (idx + 1) + " -> " + list);
+      }
+      lines.push("");
+
+      if (idleConsumers > 0) {
+        lines.push("[!] SCALING CEILING HIT: " + idleConsumers + " consumer pod(s) are wasted! Increase topic partitions above " + p + " (note: increasing partitions changes hash(key) % P routing for existing keys!).");
+      } else if (p % c !== 0) {
+        lines.push("[~] UNEVEN LOAD: " + p + " partitions across " + c + " consumers means some consumers handle 2x the partitions of others. Prefer P divisible by common consumer counts (e.g., 12 partitions works evenly for 1, 2, 3, 4, 6, 12 consumers).");
+      } else {
+        lines.push("[OK] PERFECT BALANCE: Every consumer owns exactly " + (p / c) + " partition(s).");
+      }
+
+      lines.push("");
+      lines.push("=== ORDERING & HOT-PARTITION ANALYSIS ===");
+      if (keyMode === "entity_id") {
+        lines.push("[OK] Entity Key (order_id/account_id): Strict per-entity event ordering preserved inside a single partition with smooth load balance.");
+      } else if (keyMode === "null_key") {
+        lines.push("[!] Null Key: Maximum throughput balance, BUT ZERO ordering guarantee! OrderPaid may arrive at a consumer BEFORE OrderCreated!");
+      } else {
+        lines.push("[X] Hot Partition Skew: 70% of traffic hashes to ONE partition owned by Consumer-1! Adding more consumers CANNOT speed up that single partition — consider finer-grained keys (tenant_id + entity_id) or dedicated high-tier topic.");
+      }
+
+      document.getElementById("kafkaOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runKafkaSim").addEventListener("click", runKafkaLab);
+    runKafkaLab();
+  </script>
+</body>
+</html>

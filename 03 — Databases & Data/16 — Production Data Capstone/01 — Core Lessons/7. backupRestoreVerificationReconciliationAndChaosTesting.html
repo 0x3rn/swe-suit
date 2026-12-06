@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Backup/Restore Verification, Reconciliation &amp; Chaos Testing</title>
+  <link rel="stylesheet" href="capstone-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 16 — Production Data Capstone</span>
+      <span class="topbar-badge">Lesson 07 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="6.%20zeroDowntimeExpandAndContractMigrationWalkthrough.html">← Lesson 06</a>
+      <a href="../index.html">Hub</a>
+      <a href="8.%20operationsRunbookCapacityModelAndCapstoneDefenseRubric.html">Lesson 08 →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-capstone-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Module 16 · Resilience, Forensics &amp; Disaster Recovery</span>
+      <h1>Backup/Restore Verification, Financial Reconciliation &amp; Chaos Testing</h1>
+      <p>
+        An untested backup is not a backup, and an unverified ledger is a ticking audit bomb. Implement online
+        <code>VACUUM INTO</code> / PITR snapshots, three-layer automated reconciliation (zero-sum journals, balance
+        parity, SHA-256 audit hash chain), and automated chaos fault injection tests.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Backup Restoration, Reconciliation, and Fault Testing</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong> Hospitals never assume their backup generators work just because they bought
+        them—they cut main power on a scheduled drill and verify the lights stay on. Similarly, Meridian doesn't just
+        copy a database file and pray: it takes a transactionally consistent online snapshot (<code>VACUUM INTO</code>
+        or PostgreSQL WAL/PITR), opens the restored copy in isolation, runs <code>PRAGMA integrity_check</code>, and
+        executes the full three-layer forensic auditor. And because each row in <code>audit_log</code> hashes the
+        previous row's digest—like interlocking wax seals on every page of a physical ledger—changing even one digit
+        from three months ago breaks every wax seal that follows.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Safe Online Backups: <code>VACUUM INTO</code> vs. PostgreSQL PITR</h2>
+      <div class="grid-2">
+        <div>
+          <h3>SQLite Safe Online Snapshot</h3>
+          <pre><code>// NEVER run 'cp primary.sqlite backup.sqlite' on a live WAL database!
+// Copying mid-write corrupts pages or misses uncommitted -wal frames.
+
+// SAFE: Transactionally consistent, defragmented online snapshot:
+const stmt = db.prepare("VACUUM INTO ?");
+stmt.run("/backups/meridian-2026-12-06.sqlite");
+
+// THEN VERIFY BY RESTORING:
+const restored = createDataEngine("/backups/meridian-2026-12-06.sqlite");
+const check = restored.verifyIntegrity();
+assert.equal(check.ok, true);</code></pre>
+        </div>
+        <div>
+          <h3>PostgreSQL Continuous PITR (pgBackRest / WAL-G)</h3>
+          <pre><code># postgresql.conf — continuous WAL archiving for &lt; 1 min RPO
+wal_level = replica
+archive_mode = on
+archive_command = 'pgbackrest --stanza=meridian archive-push %p'
+archive_timeout = 60
+
+# Automated nightly restore drill to ephemeral verification host:
+pgbackrest --stanza=meridian --type=time \
+  --target="2026-12-06 04:00:00+00" restore
+# Boot restored PG -> run Meridian reconciliation SQL -> alert on diff!</code></pre>
+        </div>
+      </div>
+
+      <h3>Three-Layer Financial &amp; Forensic Reconciliation SQL</h3>
+      <pre><code>-- LAYER 1: Every double-entry transaction MUST sum to exactly 0 cents
+SELECT tenant_id, tx_id, SUM(amount_cents) AS net_cents
+FROM ledger_entries
+GROUP BY tenant_id, tx_id
+HAVING SUM(amount_cents) &lt;&gt; 0;
+-- Expected result: 0 rows!
+
+-- LAYER 2: Every account's materialized balance MUST match its ledger history sum
+SELECT a.tenant_id, a.account_id,
+       a.balance_cents AS materialized_cents,
+       COALESCE(SUM(le.amount_cents), 0) AS ledger_sum_cents
+FROM accounts a
+LEFT JOIN ledger_entries le
+  ON le.tenant_id = a.tenant_id AND le.account_id = a.account_id
+GROUP BY a.tenant_id, a.account_id
+HAVING a.balance_cents &lt;&gt; COALESCE(SUM(le.amount_cents), 0);
+-- Expected result: 0 rows!
+
+-- LAYER 3: Cryptographic SHA-256 Audit Chain Verification (engine.mjs)
+-- For seq = 1..N ordered ASC:
+--   assert(row.prev_hash === expectedPrev)   // seq=1 uses 64 zeros
+--   assert(sha256(row.prev_hash|tenant_id|actor|action|entity_type|entity_id|payload_json|created_at) === row.entry_hash)
+--   expectedPrev = row.entry_hash</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Chaos Fault Injection Matrix (Automated in CI)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Chaos Scenario</th>
+            <th>Fault Injected</th>
+            <th>Expected System Reaction</th>
+            <th>Verified In Runnable Test</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Duplicate Retry Storm</strong></td>
+            <td>Replay identical <code>Idempotency-Key</code> 2x+</td>
+            <td>Returns original <code>txId</code> (<code>replayed: true</code>), zero extra debit.</td>
+            <td><code>engine.test.mjs</code> Test #4</td>
+          </tr>
+          <tr>
+            <td><strong>Payload Tamper on Retry</strong></td>
+            <td>Reuse <code>Idempotency-Key</code> with higher amount</td>
+            <td>Immediate <code>409 IDEMPOTENCY_CONFLICT</code> rollback.</td>
+            <td><code>engine.test.mjs</code> Test #5</td>
+          </tr>
+          <tr>
+            <td><strong>Cross-Tenant Breach</strong></td>
+            <td>Transfer or SQL insert linking <code>t_alpha</code> to <code>t_beta</code></td>
+            <td>API returns <code>404</code>; raw SQL fails <code>FOREIGN KEY constraint failed</code>.</td>
+            <td><code>engine.test.mjs</code> Tests #7 &amp; #8</td>
+          </tr>
+          <tr>
+            <td><strong>Mid-Flight Overdraft Rollback</strong></td>
+            <td>Debit exceeding balance on non-overdraft account</td>
+            <td><code>422 INSUFFICIENT_FUNDS</code>; zero rows in <code>ledger_entries</code> or <code>outbox_events</code>.</td>
+            <td><code>engine.test.mjs</code> Test #3</td>
+          </tr>
+          <tr>
+            <td><strong>Insider Audit Tampering</strong></td>
+            <td>Direct SQL <code>UPDATE audit_log SET payload_json = ...</code></td>
+            <td><code>verifyIntegrity()</code> flags exact tampered <code>seq</code> immediately.</td>
+            <td><code>engine.test.mjs</code> Test #11</td>
+          </tr>
+          <tr>
+            <td><strong>Balance Drift Injection</strong></td>
+            <td>Direct SQL <code>UPDATE accounts SET balance_cents = balance_cents + 1</code></td>
+            <td><code>verifyIntegrity()</code> pinpoints exact drifted account &amp; cent delta.</td>
+            <td><code>engine.test.mjs</code> Test #12</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="danger-box">
+        <strong>Backup Anti-Pattern — Copying Raw SQLite Files While Open:</strong> Using shell <code>cp</code> or
+        <code>tar</code> on a live SQLite database in WAL mode risks grabbing half of a checkpointed page and missing
+        frames in the <code>-wal</code> file, producing a silently corrupted backup. Always use <code>VACUUM INTO</code>
+        or the SQLite Online Backup API.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Interactive Lab: Ledger &amp; Hash-Chain Integrity Auditor</h2>
+      <div class="lab-panel">
+        <div class="lab-header">
+          <h3 class="lab-title">Run Real-Time Reconciliation &amp; Inject Tamper Faults</h3>
+          <span class="lab-tag">Forensic Auditor</span>
+        </div>
+        <p>Inspect a live 3-entry ledger + hash-chained audit log. Inject either a rogue balance drift or an insider audit log edit, then run the auditor to catch it.</p>
+        <div class="controls">
+          <button class="btn" id="runAuditBtn" type="button">Run Full Integrity Audit</button>
+          <button class="btn btn-gold" id="tamperAuditBtn" type="button">Inject Rogue Audit Edit (seq #2)</button>
+          <button class="btn btn-gold" id="tamperBalBtn" type="button">Inject +1 Cent Balance Drift</button>
+          <button class="btn btn-secondary" id="restoreCleanBtn" type="button">Restore From Verified Backup</button>
+        </div>
+        <div class="output-box" id="auditOut"></div>
+      </div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20zeroDowntimeExpandAndContractMigrationWalkthrough.html">← Lesson 06: Zero-Downtime Migrations</a>
+      <a href="8.%20operationsRunbookCapacityModelAndCapstoneDefenseRubric.html">Lesson 08: Ops Runbook &amp; Defense Rubric →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const out = document.getElementById("auditOut");
+
+      // Deterministic synchronous hash (FNV-1a 64-bit hex style for instant offline browser demo matching chain semantics)
+      function digest(str) {
+        let h1 = 0xdeadbeef ^ str.length;
+        let h2 = 0x41c6ce57 ^ str.length;
+        for (let i = 0; i < str.length; i++) {
+          const ch = str.charCodeAt(i);
+          h1 = Math.imul(h1 ^ ch, 2654435761);
+          h2 = Math.imul(h2 ^ ch, 1597334677);
+        }
+        h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+        h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+        return ("00000000" + (h2 >>> 0).toString(16)).slice(-8) + ("00000000" + (h1 >>> 0).toString(16)).slice(-8);
+      }
+
+      let state = null;
+
+      function buildClean() {
+        const genesis = "0000000000000000";
+        const r1Payload = '{"tenant":"acme","action":"TENANT_CREATED"}';
+        const r1Hash = digest(genesis + "|" + r1Payload);
+        const r2Payload = '{"tx":"tx_1","from":"checking","to":"merchant","cents":3500}';
+        const r2Hash = digest(r1Hash + "|" + r2Payload);
+        const r3Payload = '{"tx":"tx_2","from":"checking","to":"merchant","cents":1500}';
+        const r3Hash = digest(r2Hash + "|" + r3Payload);
+
+        state = {
+          accounts: { checking: 5000, merchant: 5000, SYSTEM_GENESIS: -10000 },
+          entries: [
+            { tx: "tx_open", acct: "SYSTEM_GENESIS", amt: -10000 },
+            { tx: "tx_open", acct: "checking", amt: 10000 },
+            { tx: "tx_1", acct: "checking", amt: -3500 },
+            { tx: "tx_1", acct: "merchant", amt: 3500 },
+            { tx: "tx_2", acct: "checking", amt: -1500 },
+            { tx: "tx_2", acct: "merchant", amt: 1500 }
+          ],
+          audit: [
+            { seq: 1, payload: r1Payload, prev: genesis, hash: r1Hash },
+            { seq: 2, payload: r2Payload, prev: r1Hash, hash: r2Hash },
+            { seq: 3, payload: r3Payload, prev: r2Hash, hash: r3Hash }
+          ]
+        };
+      }
+
+      function runAudit(note) {
+        const txSums = {};
+        const acctSums = {};
+        for (const e of state.entries) {
+          txSums[e.tx] = (txSums[e.tx] || 0) + e.amt;
+          acctSums[e.acct] = (acctSums[e.acct] || 0) + e.amt;
+        }
+        const badTx = Object.entries(txSums).filter(([, sum]) => sum !== 0);
+        const badAccts = Object.entries(state.accounts).filter(([k, bal]) => bal !== (acctSums[k] || 0));
+
+        let prev = "0000000000000000";
+        let chainErr = null;
+        for (const row of state.audit) {
+          if (row.prev !== prev) {
+            chainErr = "Broken prev_hash link at seq=" + row.seq;
+            break;
+          }
+          const recomputed = digest(row.prev + "|" + row.payload);
+          if (recomputed !== row.hash) {
+            chainErr = "TAMPER DETECTED at seq=" + row.seq + " (expected hash=" + row.hash + ", recomputed=" + recomputed + ")";
+            break;
+          }
+          prev = row.hash;
+        }
+
+        const ok = badTx.length === 0 && badAccts.length === 0 && !chainErr;
+        const lines = [];
+        if (note) lines.push(note, "---------------------------------------------------------------------");
+        lines.push("OVERALL INTEGRITY STATUS : " + (ok ? "PASS (ALL 3 LAYERS CLEAN)" : "FAIL — ALERT PAGER IMMEDIATELY!"));
+        lines.push("1. Double-Entry Zero-Sum : " + (badTx.length === 0 ? "PASS (3/3 journals sum to 0)" : "FAIL " + JSON.stringify(badTx)));
+        lines.push("2. Balance Parity Check  : " + (badAccts.length === 0 ? "PASS (all accounts match SUM(ledger_entries))" : "FAIL drift on " + badAccts.map(([k, b]) => k + " materialized=" + b + "c vs ledger=" + (acctSums[k] || 0) + "c").join(", ")));
+        lines.push("3. Audit Hash Chain      : " + (!chainErr ? "PASS (3/3 chained hashes verified -> tip=" + prev + ")" : "FAIL — " + chainErr));
+        out.textContent = lines.join("\n");
+      }
+
+      document.getElementById("runAuditBtn").addEventListener("click", () => runAudit("[AUDIT] Executed 3-layer verification."));
+      document.getElementById("tamperAuditBtn").addEventListener("click", () => {
+        state.audit[1].payload = '{"tx":"tx_1","from":"checking","to":"merchant","cents":350}';
+        runAudit("[CHAOS INJECTED] Rogue SQL UPDATE altered audit_log seq=2 cents from 3500 -> 350!");
+      });
+      document.getElementById("tamperBalBtn").addEventListener("click", () => {
+        state.accounts.merchant += 1;
+        runAudit("[CHAOS INJECTED] Rogue SQL UPDATE added +1 cent directly to merchant balance without ledger entry!");
+      });
+      document.getElementById("restoreCleanBtn").addEventListener("click", () => {
+        buildClean();
+        runAudit("[RESTORE] Restored clean snapshot from verified VACUUM INTO / PITR backup.");
+      });
+
+      buildClean();
+      runAudit("[INIT] Clean Meridian database ready for audit.");
+    })();
+  </script>
+</body>
+</html>

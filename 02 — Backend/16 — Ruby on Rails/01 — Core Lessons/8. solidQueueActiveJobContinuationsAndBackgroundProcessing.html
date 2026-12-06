@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Solid Queue &amp; Rails 8.1 Active Job Continuations</title>
+  <link rel="stylesheet" href="rails-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 16 — Ruby on Rails</span>
+      <span class="topbar-badge">Lesson 08 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="7.%20hotwireTurbo8MorphingStimulusPropshaftAndMarkdownViews.html">← Prev</a>
+      <a href="../index.html">Hub</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-rails-challenges.html">Arcade</a>
+      <a href="9.%20solidCacheSolidCableActionCableAndRealTimePerformance.html">Next →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Background Jobs Without Redis</span>
+      <h1>Solid Queue, Concurrency Controls &amp; Rails 8.1 Active Job Continuations</h1>
+      <p>
+        Learn how <strong>Solid Queue</strong> turns your regular database (PostgreSQL, MySQL, or SQLite) into a
+        production-grade background job system using <code>FOR UPDATE SKIP LOCKED</code>, how to monitor it with
+        <strong>Mission Control: Jobs</strong>, and how <strong>Rails 8.1 Active Job Continuations</strong> resume
+        long-running jobs cleanly across zero-downtime deploys.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Why Solid Queue Replaced Redis + Sidekiq as the Rails 8 Default</h2>
+      <p>
+        For years, running background jobs in Rails meant paying for and babysitting a separate Redis server plus
+        Sidekiq. Modern relational databases support <code>SELECT ... FOR UPDATE SKIP LOCKED</code>, which lets
+        hundreds of workers atomically claim jobs without locking each other out — giving you:
+      </p>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>One Less Moving Part</h4>
+          <p>No Redis memory limits, eviction bugs, or separate backup pipelines. Jobs live durably in SQL tables.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Built-In Concurrency &amp; Cron</h4>
+          <p>Native concurrency throttling (<code>limits_concurrency</code>) and recurring scheduled jobs in <code>config/recurring.yml</code> — features that cost extra in Sidekiq Enterprise!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Mission Control: Jobs</h4>
+          <p>Official Rails web dashboard to inspect queues, retry failed jobs, and view blocked jobs right inside your app.</p>
+        </div>
+      </div>
+
+      <pre><code># app/jobs/sync_billing_job.rb
+class SyncBillingJob &lt; ApplicationJob
+  queue_as :billing
+
+  # Solid Queue native concurrency control: only 1 job per customer runs at a time!
+  limits_concurrency to: 1, key: ->(account_id) { account_id }, duration: 5.minutes
+
+  # Exponential backoff on transient network errors; discard permanently if record deleted:
+  retry_on Net::OpenTimeout, wait: :polynomially_longer, attempts: 5
+  discard_on ActiveJob::DeserializationError
+
+  def perform(account_id)
+    account = Account.find(account_id)
+    # Pass IDs (NOT full objects or sensitive secrets) as job arguments!
+    BillingSyncService.call(account)
+  end
+end</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Rails 8.1 Game-Changer: Active Job Continuations (<code>ActiveJob::Continuable</code>)</h2>
+      <p>
+        Suppose a CSV import job takes 6 minutes to process 50,000 rows, and you deploy a new version of your app with
+        Kamal 2 (which gives workers a 30-second graceful shutdown window). Previously, the worker got killed mid-job
+        and had to restart from row 1 — risking duplicate emails or wasted CPU!
+      </p>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Without Continuations, a container restart sends your job all the way back to Level 1. With
+        <strong>Rails 8.1 <code>ActiveJob::Continuable</code></strong>, your job drops a saved checkpoint (cursor) after
+        each step or record — so when the new container boots up, it resumes at exact record #14,208!
+      </div>
+      <pre><code># Verified Rails 8.1 ActiveJob::Continuable API:
+class ProcessImportJob &lt; ApplicationJob
+  include ActiveJob::Continuable
+
+  def perform(import_id)
+    @import = Import.find(import_id)
+
+    step :initialize do
+      @import.mark_started!
+    end
+
+    step :process do |step|
+      # Resumes seamlessly from the saved cursor if interrupted by a deploy!
+      @import.rows.find_each(start: step.cursor) do |row|
+        row.process!
+        step.advance! from: row.id
+      end
+    end
+
+    step :finalize do
+      @import.mark_completed!
+    end
+  end
+end</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Golden Rules of Production Background Jobs</h2>
+      <ul>
+        <li><strong>Always make jobs idempotent:</strong> At-least-once delivery means any job might run twice. Use unique keys (<code>idempotency_key</code>), database unique constraints, or state checks (<code>return if order.receipt_sent_at?</code>).</li>
+        <li><strong>Pass scalar IDs, not serialized hashes:</strong> Arguments are serialized into the database. Pass <code>order.id</code> (or GlobalID <code>order</code>) and fetch fresh state inside <code>perform</code>.</li>
+        <li><strong>Separate queues by urgency:</strong> Put password-reset emails in <code>:critical</code> and massive nightly CSV exports in <code>:low</code> so slow batch jobs never starve urgent user notifications.</li>
+        <li><strong>Trust Rails 8.2 transaction commit deferral:</strong> With <code>config.active_job.enqueue_after_transaction_commit = true</code>, jobs enqueued inside <code>ActiveRecord::Base.transaction</code> won't run until the DB commits!</li>
+      </ul>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Active Job Continuation Deploy-Interruption Simulator</h3>
+        <span class="lab-tag">Rails 8.1 Continuations</span>
+      </div>
+      <p>
+        Simulate a Kamal 2 zero-downtime deploy sending <code>SIGTERM</code> right in the middle of processing 1,000
+        import rows. Watch the difference between a classic job and Rails 8.1 <code>ActiveJob::Continuable</code>!
+      </p>
+      <div class="controls">
+        <label>
+          Job Style
+          <select id="jobMode">
+            <option value="classic">Classic Active Job (No Continuations)</option>
+            <option value="continuable" selected>Rails 8.1 ActiveJob::Continuable (step + cursor)</option>
+          </select>
+        </label>
+        <label>
+          Deploy Interrupt At Row #
+          <input id="interruptRow" type="number" min="50" max="950" value="420" style="width:110px" />
+        </label>
+        <button class="btn" id="simJobBtn" type="button">Simulate Deploy Interruption</button>
+      </div>
+      <div class="output-box" id="jobOutput"></div>
+    </section>
+
+    <div class="lesson-footer">
+      <a href="7.%20hotwireTurbo8MorphingStimulusPropshaftAndMarkdownViews.html">← Lesson 07: Hotwire Turbo 8 &amp; Propshaft</a>
+      <a href="9.%20solidCacheSolidCableActionCableAndRealTimePerformance.html">Lesson 09: Solid Cache &amp; Solid Cable →</a>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      const modeEl = document.getElementById("jobMode");
+      const rowEl = document.getElementById("interruptRow");
+      const outEl = document.getElementById("jobOutput");
+
+      function sim() {
+        const mode = modeEl.value;
+        const cut = Math.max(50, Math.min(950, parseInt(rowEl.value, 10) || 420));
+        if (mode === "classic") {
+          outEl.textContent = [
+            "[Worker #1 — Old Container] Running ProcessImportJob(import_id: 99)...",
+            "  Processed rows 1.." + cut + " / 1000",
+            "[Kamal 2 Deploy] SIGTERM sent! 30s shutdown grace period expired -> Worker #1 killed.",
+            "[Solid Queue] Marks job failed/claimed-lost -> Re-enqueues from scratch.",
+            "[Worker #2 — New Container] Restarts ProcessImportJob(import_id: 99) at row 1!",
+            "  WARNING: Rows 1.." + cut + " re-processed (wasted work + risk of duplicate side effects if not idempotent!).",
+            "Total row operations executed: " + (1000 + cut) + " (+" + cut + " wasted)"
+          ].join("\n");
+        } else {
+          outEl.textContent = [
+            "[Worker #1 — Old Container] Running ProcessImportJob (include ActiveJob::Continuable)",
+            "  step :initialize -> DONE",
+            "  step :process    -> processed rows 1.." + cut + ", saving cursor=" + cut + " via step.advance!",
+            "[Kamal 2 Deploy] SIGTERM received! Continuable catches shutdown cleanly at row " + cut + ".",
+            "[Solid Queue] Persists continuation state { step: :process, cursor: " + cut + " } & re-enqueues.",
+            "[Worker #2 — New Container] Resumes ProcessImportJob:",
+            "  step :initialize -> SKIPPED (already completed)",
+            "  step :process    -> find_each(start: " + (cut + 1) + ") processes rows " + (cut + 1) + "..1000",
+            "  step :finalize   -> DONE",
+            "Total row operations executed: 1000 (0 wasted, 0 duplicate rows!)"
+          ].join("\n");
+        }
+      }
+
+      document.getElementById("simJobBtn").addEventListener("click", sim);
+      modeEl.addEventListener("change", sim);
+      rowEl.addEventListener("input", sim);
+      sim();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 02 — Relevance Ranking: TF-IDF, BM25, Boosting, Freshness &amp; Typo Tolerance</title>
+  <link rel="stylesheet" href="search-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 14 — Search &amp; Retrieval Hub</span>
+      <span class="topbar-badge">Lesson 02 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="1.%20howSearchEnginesWorkInvertedIndexesAndTextAnalysisPipelines.html">← Lesson 01</a>
+      <a href="3.%20postgresNativeSearchTsvectorGinTrigramsVsDedicatedEngines.html">Next: Postgres Native Search →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-search-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 02 · Information Retrieval Math &amp; Ranking</span>
+      <h1>Relevance Ranking: TF-IDF, BM25, Boosting, Freshness &amp; Typo Tolerance</h1>
+      <p>
+        Finding matching documents is only half the problem — sorting 50,000 matches so the single right answer lands at
+        <strong>position #1</strong> is what separates great search from broken search. Master <strong>BM25</strong>,
+        multi-field boosting, freshness decay, and <strong>Damerau-Levenshtein</strong> fuzzy matching.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: From TF-IDF to Okapi BM25</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Suppose you search for <strong>"ramen"</strong>. Classic <strong>TF-IDF</strong> multiplies Term Frequency by Inverse Document Frequency (how rare the word is across the corpus).
+        Its flaw? TF grows linearly (or by square root) without a ceiling — so a spammy 5,000-word page repeating <em>"ramen ramen ramen..."</em> 80 times crushes a crisp 120-word guide that mentions <em>"ramen"</em> 4 times!
+        <strong>BM25 (Best Matching 25)</strong> fixes both flaws with two elegant dials:
+        (1) <strong>Term-frequency saturation (<code>k1</code>)</strong>: the 2nd mention of "ramen" helps a lot, the 5th helps a little, and the 50th adds almost zero extra credit.
+        (2) <strong>Field-length normalization (<code>b</code>)</strong>: matching "ramen" twice in a 6-word title is far stronger evidence than matching it twice in a 2,000-word article!
+      </div>
+
+      <h3>The Okapi BM25 Scoring Formula</h3>
+      <pre><code>BM25(D, Q) = SUM over query terms t of:
+
+  IDF(t) * [ tf(t, D) * (k1 + 1) ] / [ tf(t, D) + k1 * (1 - b + b * (|D| / avgdl)) ]
+
+Where:
+  IDF(t) = ln( 1 + (N - df(t) + 0.5) / (df(t) + 0.5) )
+  N      = total number of documents in the corpus (or shard!)
+  df(t)  = number of documents containing term t
+  tf     = occurrences of term t in document D
+  |D|    = length (token count) of document D in this field
+  avgdl  = average document length of this field across the corpus
+  k1     = TF saturation parameter (default 1.2; typical range 1.2 - 2.0)
+  b      = length normalization factor (default 0.75; 0 = ignore length, 1 = full penalty)</code></pre>
+
+      <table>
+        <thead>
+          <tr><th>BM25 Parameter</th><th>Default</th><th>Lower Value Effect</th><th>Higher Value Effect</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong><code>k1</code></strong> (TF Saturation)</td>
+            <td><code>1.2</code></td>
+            <td><code>k1 = 0</code> turns TF into binary presence (1 hit = 100 hits). Best for very short fields like titles or SKUs.</td>
+            <td><code>k1 = 2.0+</code> rewards repeated mentions more heavily. Useful for long technical docs or legal filings.</td>
+          </tr>
+          <tr>
+            <td><strong><code>b</code></strong> (Length Normalization)</td>
+            <td><code>0.75</code></td>
+            <td><code>b = 0</code> completely disables length penalty. Use when document length shouldn't penalize long authoritative guides.</td>
+            <td><code>b = 1.0</code> applies maximum penalty to long documents. Ideal for short fields where brevity implies focus.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="warn-box">
+        <strong>Distributed Shard IDF Skew Trap:</strong>
+        In Elasticsearch/OpenSearch, each shard computes local <code>N</code> and <code>df(t)</code> by default! On small indexes (e.g., 5,000 docs split across 5 shards), one shard might see <code>df = 2</code> while another sees <code>df = 12</code>, producing inconsistent rankings across identical docs. Fix small indexes by using <strong>1 primary shard</strong>, or enable <code>?search_type=dfs_query_then_fetch</code> when exact global IDF is mandatory.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Multi-Field Boosting, Freshness Decay &amp; Popularity Signals</h2>
+      <p>
+        Real search applications rarely search a single flat text blob. Documents have structured fields (<code>title</code>,
+        <code>sku</code>, <code>category</code>, <code>body</code>) plus business signals (<code>published_at</code>,
+        <code>sales_30d</code>, <code>in_stock</code>).
+      </p>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Multi-Field Boosting</h4>
+          <p>Weight high-signal fields above noisy body text: <code>["title^4", "tags^2", "body^1"]</code>. Use <code>best_fields</code> (dis_max with <code>tie_breaker: 0.3</code>) so one strong field wins without letting 5 weak fields drown out an exact title match.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Freshness Decay</h4>
+          <p>Apply Gaussian or Exponential decay over <code>published_at</code> (e.g., <code>scale: "30d", decay: 0.5</code>) so recent news/jobs naturally rise without hiding a classic exact match from 6 months ago.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Log-Dampened Popularity</h4>
+          <p>Never multiply BM25 by raw <code>views</code> (a viral item with 1M views will hijack every unrelated query!). Use <code>log1p(sales_30d)</code> with a capped <code>max_boost</code> so text relevance always remains primary.</p>
+        </div>
+      </div>
+
+      <pre><code>// Production Function Score Query: BM25 + Multi-Field Boost + Recency + Log Popularity
+{
+  "query": {
+    "function_score": {
+      "query": {
+        "multi_match": {
+          "query": "mechanical keyboard",
+          "fields": ["title^4", "brand^2", "description^1"],
+          "type": "best_fields",
+          "tie_breaker": 0.3
+        }
+      },
+      "functions": [
+        {
+          "gauss": {
+            "released_at": { "origin": "now", "scale": "90d", "offset": "14d", "decay": 0.5 }
+          },
+          "weight": 1.5
+        },
+        {
+          "field_value_factor": {
+            "field": "orders_last_30d",
+            "modifier": "log1p",
+            "factor": 0.4,
+            "missing": 0
+          }
+        }
+      ],
+      "score_mode": "sum",
+      "boost_mode": "multiply",
+      "max_boost": 3.0
+    }
+  }
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Typo Tolerance: Levenshtein, Damerau-Levenshtein &amp; Fuzzy Automata</h2>
+      <p>
+        Humans mistype roughly <strong>10–15% of all search queries</strong> (<code>postrges</code>, <code>kubernets</code>, <code>reciept</code>).
+        Search engines tolerate typos using <strong>edit distance</strong> — the minimum number of single-character edits needed to transform string A into string B:
+      </p>
+
+      <table>
+        <thead>
+          <tr><th>Algorithm</th><th>Allowed Operations</th><th>Example: <code>"teh" -&gt; "the"</code></th><th>Used By</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Levenshtein Distance</strong></td>
+            <td>Insertion, Deletion, Substitution</td>
+            <td>Distance = <strong>2</strong> (substitute <code>e-&gt;h</code>, substitute <code>h-&gt;e</code>)</td>
+            <td>Classic DP, simple spellcheckers</td>
+          </tr>
+          <tr>
+            <td><strong>Damerau-Levenshtein</strong></td>
+            <td>Insertion, Deletion, Substitution, <strong>Adjacent Transposition</strong></td>
+            <td>Distance = <strong>1</strong> (swap <code>eh -&gt; he</code>)</td>
+            <td>Lucene/Elasticsearch, Meilisearch, Typesense, Algolia (80%+ of human typos are 1 Damerau edit!)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="success-box">
+        <strong>How Engines Do Fuzzy Search Without Scanning Every Word:</strong>
+        Computing edit distance against 2 million dictionary words at query time would take seconds. Instead, Lucene compiles the query term into a tiny <strong>Levenshtein Automaton</strong> (finite state machine for edit distance &lt;= 1 or 2) and intersects it directly with the sorted <strong>FST Term Dictionary</strong> in under 1 millisecond!
+        Production rule of thumb: set <code>fuzziness: "AUTO"</code> (0 edits for 1–2 chars, 1 edit for 3–5 chars, 2 edits for 6+ chars) and <code>prefix_length: 1</code> (first letter rarely has typos and prunes 95% of false matches).
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Live BM25 Score &amp; Typo Distance Calculator</h3>
+        <span class="lab-tag">BM25 + Fuzzy Sandbox</span>
+      </div>
+      <div class="controls">
+        <label>k1 (TF Saturation): <strong id="k1Val">1.2</strong>
+          <input id="k1" type="range" min="0" max="3" step="0.1" value="1.2" />
+        </label>
+        <label>b (Length Norm): <strong id="bVal">0.75</strong>
+          <input id="b" type="range" min="0" max="1" step="0.05" value="0.75" />
+        </label>
+        <label>Corpus Size (N)
+          <input id="corpusN" type="number" value="10000" min="10" max="10000000" />
+        </label>
+        <label>Doc Frequency (df)
+          <input id="docDf" type="number" value="120" min="1" max="10000000" />
+        </label>
+        <label>Avg Doc Length (avgdl)
+          <input id="avgDl" type="number" value="200" min="10" max="10000" />
+        </label>
+      </div>
+
+      <div class="controls">
+        <label>Typo Check Query
+          <input id="typoA" type="text" value="postrges" />
+        </label>
+        <label>Dictionary Candidate
+          <input id="typoB" type="text" value="postgres" />
+        </label>
+        <button class="btn" id="recalcBtn" type="button">Recalculate BM25 &amp; Edit Distance</button>
+      </div>
+
+      <div class="output-box" id="bm25Out"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="1.%20howSearchEnginesWorkInvertedIndexesAndTextAnalysisPipelines.html">← Lesson 01: Inverted Indexes &amp; Analysis</a>
+      <a href="3.%20postgresNativeSearchTsvectorGinTrigramsVsDedicatedEngines.html">Lesson 03: Postgres Native Search vs Dedicated Engines →</a>
+    </footer>
+  </main>
+
+  <script>
+    function damerauLevenshtein(a, b) {
+      const m = a.length, n = b.length;
+      const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+      for (let i = 0; i <= m; i++) dp[i][0] = i;
+      for (let j = 0; j <= n; j++) dp[0][j] = j;
+      for (let i = 1; i <= m; i++) {
+        for (let j = 1; j <= n; j++) {
+          const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+          dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+          if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+            dp[i][j] = Math.min(dp[i][j], dp[i - 2][j - 2] + 1);
+          }
+        }
+      }
+      return dp[m][n];
+    }
+
+    function levenshtein(a, b) {
+      const m = a.length, n = b.length;
+      const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+      for (let i = 0; i <= m; i++) dp[i][0] = i;
+      for (let j = 0; j <= n; j++) dp[0][j] = j;
+      for (let i = 1; i <= m; i++) {
+        for (let j = 1; j <= n; j++) {
+          const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+          dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+        }
+      }
+      return dp[m][n];
+    }
+
+    function computeBm25() {
+      const k1 = parseFloat(document.getElementById("k1").value);
+      const b = parseFloat(document.getElementById("b").value);
+      const N = Math.max(10, parseInt(document.getElementById("corpusN").value, 10) || 10000);
+      const df = Math.min(N, Math.max(1, parseInt(document.getElementById("docDf").value, 10) || 120));
+      const avgdl = Math.max(10, parseInt(document.getElementById("avgDl").value, 10) || 200);
+
+      document.getElementById("k1Val").textContent = k1.toFixed(1);
+      document.getElementById("bVal").textContent = b.toFixed(2);
+
+      const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+      const docs = [
+        { name: "Doc A (Focused Title/Short Guide)", tf: 3, dl: 80, ageDays: 5, titleHit: true },
+        { name: "Doc B (Keyword-Stuffed Spam Page)", tf: 40, dl: 2200, ageDays: 180, titleHit: false },
+        { name: "Doc C (Balanced Long Deep-Dive)", tf: 8, dl: 450, ageDays: 20, titleHit: true }
+      ];
+
+      const scored = docs.map(d => {
+        const bm25 = idf * ((d.tf * (k1 + 1)) / (d.tf + k1 * (1 - b + b * (d.dl / avgdl))));
+        const rawTfIdf = d.tf * Math.log(N / df);
+        const freshnessBoost = Math.exp(-Math.pow(d.ageDays / 90, 2) * Math.LN2);
+        const fieldBoost = d.titleHit ? 1.8 : 1.0;
+        const blended = bm25 * fieldBoost * (0.7 + 0.3 * freshnessBoost);
+        return { ...d, bm25, rawTfIdf, freshnessBoost, blended };
+      }).sort((x, y) => y.bm25 - x.bm25);
+
+      const lines = [
+        "=== BM25 vs CLASSIC TF-IDF RANKING (IDF = " + idf.toFixed(4) + ", k1 = " + k1.toFixed(1) + ", b = " + b.toFixed(2) + ") ===",
+        ""
+      ];
+      scored.forEach((d, idx) => {
+        lines.push(
+          "#" + (idx + 1) + " " + d.name +
+          "\n    tf=" + d.tf + ", length=" + d.dl + " tokens (ratio=" + (d.dl / avgdl).toFixed(2) + "x avgdl), age=" + d.ageDays + "d" +
+          "\n    Pure BM25: " + d.bm25.toFixed(4) +
+          " | Blended (+title & freshness): " + d.blended.toFixed(4) +
+          " | Naive TF-IDF: " + d.rawTfIdf.toFixed(2) + (d.tf === 40 ? "  <-- TF-IDF gets fooled by spam!" : "")
+        );
+      });
+
+      const a = document.getElementById("typoA").value.trim().toLowerCase();
+      const tB = document.getElementById("typoB").value.trim().toLowerCase();
+      const lev = levenshtein(a, tB);
+      const dLev = damerauLevenshtein(a, tB);
+      const autoAllowed = a.length <= 2 ? 0 : (a.length <= 5 ? 1 : 2);
+      lines.push("\n=== FUZZY EDIT DISTANCE INSPECTOR ===");
+      lines.push("Query: \"" + a + "\" vs Dictionary Term: \"" + tB + "\"");
+      lines.push("  Standard Levenshtein distance:         " + lev);
+      lines.push("  Damerau-Levenshtein (w/ swap):         " + dLev);
+      lines.push("  Lucene AUTO max edits for len(" + a.length + "):     " + autoAllowed + " -> " + (dLev <= autoAllowed ? "MATCHES!" : "NO MATCH (too distant)"));
+
+      document.getElementById("bm25Out").textContent = lines.join("\n");
+    }
+
+    ["k1", "b", "corpusN", "docDf", "avgDl", "typoA", "typoB"].forEach(id => {
+      document.getElementById(id).addEventListener("input", computeBm25);
+    });
+    document.getElementById("recalcBtn").addEventListener("click", computeBm25);
+    computeBm25();
+  </script>
+</body>
+</html>

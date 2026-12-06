@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — Caching Patterns, TTL Jitter, Stampede Prevention &amp; Eviction Policies</title>
+  <link rel="stylesheet" href="redis-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 07 — Redis &amp; Valkey Hub</span>
+      <span class="topbar-badge">Lesson 03 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="2.%20coreDataStructuresStringsHashesListsSetsZsetsBitmapsHllGeo.html">← Lesson 02</a>
+      <a href="../index.html">Hub</a>
+      <a href="4.%20rateLimitingIdempotencyKeysAndSessionStores.html">Next: Rate Limiting &amp; Sessions →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-redis-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 03 · Caching Architecture &amp; Failure Modes</span>
+      <h1>Caching Patterns, TTL Jitter, Stampede Prevention &amp; Eviction Policies</h1>
+      <p>
+        Putting Redis in front of PostgreSQL is easy — keeping PostgreSQL alive at 100k RPS when a viral key expires or a bot floods fake IDs is where Staff Engineers earn their stripes.
+        Master <strong>Cache-Aside</strong>, <strong>Read/Write-Through</strong>, <strong>Write-Behind</strong>, the
+        <strong>3 Classic Caching Disasters</strong> (Penetration, Avalanche, Breakdown/Stampede), and <code>maxmemory-policy</code> eviction mechanics.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: The Four Core Caching Patterns</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        PostgreSQL is the deep underground archive; Redis is the quick-reference desk right at the entrance.
+        In <strong>Cache-Aside</strong>, your app checks the desk first, walks to the archive only on a miss, and puts a copy on the desk for the next visitor.
+        In <strong>Read-Through / Write-Through</strong>, the desk attendant manages the archive transparently.
+        In <strong>Write-Behind</strong>, you hand a sticky note to the desk and immediately walk away while a runner batches notes down to the archive asynchronously (fast writes, risk of data loss if the desk burns down!).
+      </div>
+      <table>
+        <thead>
+          <tr><th>Pattern</th><th>Read Path</th><th>Write Path</th><th>Best For / Trade-off</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Cache-Aside</strong><br><small>(Lazy Loading)</small></td>
+            <td>App checks Redis → on miss, reads DB → writes Redis with TTL.</td>
+            <td>App writes DB → <strong>deletes</strong> (invalidates) Redis key.</td>
+            <td><strong>Default 90% web pattern.</strong> Resilient if Redis restarts; only hot data enters RAM. Minor stale-window on concurrent read+write.</td>
+          </tr>
+          <tr>
+            <td><strong>Read-Through</strong></td>
+            <td>App asks Cache Library → Library loads from DB automatically on miss.</td>
+            <td>App writes DB (or pairs with Write-Through).</td>
+            <td>Clean app code; couples cache provider directly to DB schema/loader.</td>
+          </tr>
+          <tr>
+            <td><strong>Write-Through</strong></td>
+            <td>App reads Redis (always warm after writes).</td>
+            <td>App writes Cache → Cache synchronously writes DB before returning OK.</td>
+            <td>Strong read-after-write consistency; higher write latency and caches cold writes that may never be read.</td>
+          </tr>
+          <tr>
+            <td><strong>Write-Behind</strong><br><small>(Write-Back)</small></td>
+            <td>App reads Redis.</td>
+            <td>App writes Redis (instant OK) → async worker batches writes to DB later.</td>
+            <td>Extreme write absorption (like counters, view counts, telemetry). <strong>Risk:</strong> data loss if Redis crashes before flush!</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="warn-box">
+        <strong>Why Delete Cache on Update Instead of Updating Cache?</strong>
+        In Cache-Aside, two concurrent writes (T1 writes A, T2 writes B) can finish in DB order A→B but update Redis in reverse order B→A, leaving permanent stale data! Deleting the key (<code>DEL</code>) after the DB commit (and optionally using a short TTL or CDC/outbox invalidation) prevents long-lived corruption.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. The 3 Classic Caching Disasters (and Exact Defenses)</h2>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>1. Cache Penetration</h4>
+          <p><strong>Symptom:</strong> Requests for IDs that do NOT exist in Redis OR the DB (e.g., <code>product:-999</code> or bot scrape) bypass the cache 100% of the time and hammer PostgreSQL.<br><br>
+          <strong>Fix:</strong> Put a <strong>Bloom Filter</strong> (<code>BF.EXISTS</code>) in front + <strong>Null-Value Caching</strong> (<code>SET key "__NULL__" EX 60</code>) + strict input validation.</p>
+        </div>
+        <div class="mini-card">
+          <h4>2. Cache Avalanche</h4>
+          <p><strong>Symptom:</strong> 500,000 keys were warmed at midnight with identical <code>EX 3600</code> — at 01:00:00 they ALL expire simultaneously (or the Redis node dies), causing a tsunami of DB queries.<br><br>
+          <strong>Fix:</strong> Add <strong>TTL Jitter</strong> (<code>baseTTL + random(0..20%)</code>), keep Redis HA (Sentinel/Cluster), and enforce DB circuit breakers.</p>
+        </div>
+        <div class="mini-card">
+          <h4>3. Cache Breakdown / Stampede (Dogpile)</h4>
+          <p><strong>Symptom:</strong> ONE ultra-hot key (e.g., Super Bowl homepage or flash-sale SKU) expires and 5,000 concurrent requests ALL miss at once and execute the same heavy SQL query.<br><br>
+          <strong>Fix:</strong> <strong>Singleflight</strong> (in-process coalescing) + distributed <strong>Mutex Lock</strong> (<code>SET lock:k tok NX PX 3000</code>) OR <strong>Probabilistic Early Expiration (XFetch)</strong> so one background caller refreshes BEFORE expiry!</p>
+        </div>
+      </div>
+
+      <h3>Production Defense Code: TTL Jitter + Null Cache + Stampede Mutex + XFetch</h3>
+      <pre><code>// Node.js (ioredis) — Production Cache-Aside with Penetration, Avalanche &amp; Stampede Protection
+const NULL_SENTINEL = "__NULL__";
+
+function jitteredTtl(baseSeconds) {
+  // Adds +0% to +20% random jitter to prevent Cache Avalanche
+  const jitter = Math.floor(Math.random() * baseSeconds * 0.2);
+  return baseSeconds + jitter;
+}
+
+async function getProductSafe(redis, db, productId) {
+  const key = "product:" + productId;
+
+  // 1) Fast path: Bloom filter stops Cache Penetration before DB
+  const maybeExists = await redis.call("BF.EXISTS", "bf:products", productId);
+  if (maybeExists === 0) return null;
+
+  // 2) Check Redis cache
+  const cached = await redis.get(key);
+  if (cached !== null) {
+    return cached === NULL_SENTINEL ? null : JSON.parse(cached);
+  }
+
+  // 3) Stampede / Dogpile defense: only ONE worker rebuilds this hot key
+  const lockKey = "lock:" + key;
+  const lockToken = crypto.randomUUID();
+  const acquired = await redis.set(lockKey, lockToken, "NX", "PX", 3000);
+
+  if (!acquired) {
+    // Wait briefly and retry cache read (avoid hammering DB!)
+    await new Promise((r) => setTimeout(r, 40));
+    const retried = await redis.get(key);
+    if (retried !== null) return retried === NULL_SENTINEL ? null : JSON.parse(retried);
+  }
+
+  try {
+    const row = await db.findProduct(productId);
+    if (!row) {
+      // Short-TTL null cache stops repeated DB hits for missing IDs
+      await redis.set(key, NULL_SENTINEL, "EX", jitteredTtl(60));
+      return null;
+    }
+    await redis.set(key, JSON.stringify(row), "EX", jitteredTtl(300));
+    return row;
+  } finally {
+    if (acquired) {
+      // Atomic compare-and-delete Lua unlock (covered in detail in Lesson 06)
+      await redis.eval(
+        "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
+        1, lockKey, lockToken
+      );
+    }
+  }
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Memory Limits &amp; <code>maxmemory-policy</code> Eviction</h2>
+      <p>
+        When Redis reaches <code>maxmemory</code>, it executes its configured <code>maxmemory-policy</code>. Notice that Redis uses <strong>approximated LRU / LFU</strong> (sampling <code>maxmemory-samples</code> keys — default 5, tunable to 10 — to avoid the huge memory cost of a true global doubly-linked list).
+      </p>
+      <table>
+        <thead>
+          <tr><th>Policy</th><th>What Gets Evicted</th><th>When to Use</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>noeviction</code> (default)</td><td>Nothing — returns <code>OOM command not allowed</code> error on writes!</td><td><strong>Primary state / queues / locks / sessions</strong> where silent key loss would cause bugs or lost money.</td></tr>
+          <tr><td><code>allkeys-lru</code></td><td>Least Recently Used across ALL keys (even without TTL).</td><td>General-purpose pure cache with strong temporal locality (recent items stay hot).</td></tr>
+          <tr><td><code>allkeys-lfu</code></td><td>Least Frequently Used (Morris probabilistic counter with decay).</td><td><strong>Best modern default for skewed caches</strong> — prevents a one-time full scan from evicting truly popular hot keys!</td></tr>
+          <tr><td><code>volatile-lru</code> / <code>volatile-lfu</code></td><td>LRU / LFU ONLY among keys that have an <code>EXPIRE</code> TTL set.</td><td>Mixed instance holding both persistent keys (no TTL) and cache keys (with TTL) — though separating instances is safer!</td></tr>
+          <tr><td><code>volatile-ttl</code></td><td>Keys with an <code>EXPIRE</code> set, favoring the shortest remaining TTL.</td><td>Time-sensitive feeds or rolling windows where soon-to-expire entries have lowest value.</td></tr>
+          <tr><td><code>allkeys-random</code> / <code>volatile-random</code></td><td>Random key eviction.</td><td>Uniform random access patterns where every key has equal probability of reuse.</td></tr>
+        </tbody>
+      </table>
+      <div class="danger-box">
+        <strong>Production Incident Classic: Mixing Cache + Locks on <code>allkeys-lru</code></strong>
+        Never share a single Redis instance configured with <code>allkeys-lru</code> between your product cache AND your distributed locks, rate limiters, or Sidekiq/BullMQ job queues. When cache fills RAM, Redis will happily evict an active lock key or queued payment job! Isolate <strong>Cache Redis</strong> (<code>allkeys-lfu</code>) from <strong>State/Queue Redis</strong> (<code>noeviction</code>).
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Cache Disaster &amp; Eviction Simulator</h3>
+        <span class="lab-tag">Disaster Stress Test</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Trigger one of the 3 classic caching disasters or an eviction scenario, toggle your defenses, and watch what happens to PostgreSQL QPS and cache hit rate!
+      </p>
+      <div class="controls">
+        <label>Disaster Scenario
+          <select id="disScenario">
+            <option value="penetration">Cache Penetration (5,000 req/s of fake IDs)</option>
+            <option value="avalanche">Cache Avalanche (200k keys expire at exact same second)</option>
+            <option value="stampede" selected>Cache Stampede / Dogpile (1 viral key expires at 4,000 req/s)</option>
+            <option value="eviction">OOM Eviction Wave (RAM hits 100% maxmemory)</option>
+          </select>
+        </label>
+        <label>Active Defense / Policy
+          <select id="disDefense">
+            <option value="none" selected>No Defense (Naive Cache-Aside / Default)</option>
+            <option value="bloom_null">Bloom Filter + Short Null Cache</option>
+            <option value="jitter">TTL Jitter (+20% Random Spread)</option>
+            <option value="singleflight">Singleflight + Mutex Lock / XFetch</option>
+            <option value="lfu_isolated">Isolated Cache (allkeys-lfu) + State (noeviction)</option>
+          </select>
+        </label>
+        <button class="btn" id="runDisSim" type="button">Simulate Traffic Spike</button>
+      </div>
+      <div style="font-size:0.86rem;font-weight:700;color:var(--accent-dark);">PostgreSQL Database CPU Saturation</div>
+      <div class="bar-track"><div class="bar-fill" id="dbLoadBar" style="width:95%"></div></div>
+      <div class="output-box" id="disOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="2.%20coreDataStructuresStringsHashesListsSetsZsetsBitmapsHllGeo.html">← Lesson 02: Core Data Structures</a>
+      <a href="4.%20rateLimitingIdempotencyKeysAndSessionStores.html">Lesson 04: Rate Limiting, Idempotency &amp; Sessions →</a>
+    </footer>
+  </main>
+
+  <script>
+    function simulateDisaster() {
+      var sc = document.getElementById("disScenario").value;
+      var def = document.getElementById("disDefense").value;
+      var dbQps = 0;
+      var dbLoadPct = 0;
+      var hitRate = 0;
+      var status = "";
+      var lesson = "";
+
+      if (sc === "penetration") {
+        if (def === "bloom_null") {
+          dbQps = 5; dbLoadPct = 8; hitRate = 99.9;
+          status = "PROTECTED — Bloom filter rejected 99.9% of fake IDs in O(1) RAM; 0.1% false positives cached as __NULL__ for 60s.";
+          lesson = "Perfect pairing: BF.EXISTS blocks non-existent keys before PostgreSQL ever wakes up.";
+        } else {
+          dbQps = 5000; dbLoadPct = 100; hitRate = 0;
+          status = "OUTAGE — Every single fake ID missed Redis and slammed PostgreSQL (5,000 QPS)!";
+          lesson = "Wrong defense for Penetration! Neither TTL jitter nor mutex locks stop random non-existent IDs. Enable Bloom Filter + Null Caching.";
+        }
+      } else if (sc === "avalanche") {
+        if (def === "jitter") {
+          dbQps = 140; dbLoadPct = 22; hitRate = 97.2;
+          status = "PROTECTED — Expirations spread smoothly across a 60-second window instead of 1 catastrophic second.";
+          lesson = "Always add 10-20% random jitter to every bulk-loaded TTL (e.g., 300 + random(0..60)).";
+        } else {
+          dbQps = 4800; dbLoadPct = 98; hitRate = 12;
+          status = "OUTAGE — All 200,000 keys expired on the exact same tick, triggering a synchronized DB storm!";
+          lesson = "Fix Cache Avalanche with TTL Jitter (+ HA replicas + circuit breakers).";
+        }
+      } else if (sc === "stampede") {
+        if (def === "singleflight") {
+          dbQps = 1; dbLoadPct = 6; hitRate = 99.97;
+          status = "PROTECTED — Exactly 1 request rebuilt the viral key (or XFetch refreshed it early) while 3,999 callers reused the fresh result!";
+          lesson = "Singleflight + distributed SET NX PX lock (or probabilistic early expiration XFetch) eliminates hot-key dogpiles.";
+        } else {
+          dbQps = 4000; dbLoadPct = 99; hitRate = 0.1;
+          status = "OUTAGE — 4,000 concurrent threads saw a cache miss on the SAME hot key and executed 4,000 identical SQL queries!";
+          lesson = "TTL jitter does NOT stop a single hot key from expiring under heavy traffic. Use Singleflight / Mutex Lock / XFetch.";
+        }
+      } else {
+        if (def === "lfu_isolated") {
+          dbQps = 90; dbLoadPct = 18; hitRate = 96.4;
+          status = "PROTECTED — Cache cluster evicted only cold keys via allkeys-lfu; Sessions/Locks ran on a separate noeviction instance untouched!";
+          lesson = "allkeys-lfu resists one-off scan pollution far better than LRU, and isolating state protects locks/queues from silent eviction.";
+        } else {
+          dbQps = 1800; dbLoadPct = 82; hitRate = 48;
+          status = "DEGRADED / OOM RISK — Either writes are throwing OOM errors (noeviction on cache) OR hot keys &amp; locks are being randomly evicted!";
+          lesson = "Never run cache + locks/queues together under allkeys-lru. Split Cache (allkeys-lfu) from State (noeviction).";
+        }
+      }
+
+      document.getElementById("dbLoadBar").style.width = dbLoadPct + "%";
+
+      var lines = [
+        "=== Cache Disaster Telemetry ===",
+        "Scenario          : " + sc.toUpperCase(),
+        "Defense Applied   : " + def,
+        "Effective Hit Rate: " + hitRate + "%",
+        "PostgreSQL Load   : " + dbQps.toLocaleString() + " QPS (" + dbLoadPct + "% CPU)",
+        "",
+        "Outcome           : " + status,
+        "Engineering Take  : " + lesson
+      ];
+      document.getElementById("disOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runDisSim").addEventListener("click", simulateDisaster);
+    document.getElementById("disScenario").addEventListener("change", simulateDisaster);
+    document.getElementById("disDefense").addEventListener("change", simulateDisaster);
+    simulateDisaster();
+  </script>
+</body>
+</html>

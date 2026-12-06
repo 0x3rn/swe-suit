@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 9 — Virtualization, Containers, Namespaces &amp; cgroups | OS Fundamentals</title>
+  <link rel="stylesheet" href="os-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Module 01 · Lesson 9/10</span>
+        <span>Computer &amp; OS Fundamentals</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a class="nav-pill" href="8.%20bootProcessEnvironmentVariablesAndDynamicLinking.html">&larr; Prev: Boot &amp; Linking</a>
+        <a class="nav-pill" href="../index.html">Dashboard</a>
+        <a class="nav-pill primary" href="10.%20osObservabilityDiagnosticsAndTroubleshooting.html">Next: OS Diagnostics &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 09 · Cloud Compute &amp; Kernel Isolation</span>
+      <h1>Virtualization, Containers, Linux Namespaces &amp; cgroups</h1>
+      <p>The biggest myth in cloud engineering is that "Docker containers are tiny Virtual Machines." They are not! A Linux container is simply an ordinary Linux process running straight on the host OS kernel, boxed in by <strong>Namespaces</strong>, resource-capped by <strong>cgroups</strong>, and layered with <strong>OverlayFS</strong>.</p>
+      <div class="hero-meta">
+        <span class="hero-chip">Type-1 vs Type-2 Hypervisors</span>
+        <span class="hero-chip">Linux Namespaces</span>
+        <span class="hero-chip">cgroups v2 Limits</span>
+        <span class="hero-chip">OverlayFS Layers</span>
+        <span class="hero-chip">OOM Killer (Exit 137)</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>1. Virtual Machines: Type-1 vs Type-2 Hypervisors</h2>
+      <p>A <strong>Virtual Machine (VM)</strong> emulates an entire computer—virtual CPU, virtual RAM, virtual SSD, virtual network card—and boots a <strong>full, separate Guest OS Kernel</strong> inside it. Hardware extensions (Intel VT-x / AMD-V) let guest instructions run at near-native speed while trapping privileged operations into the <strong>Hypervisor</strong>.</p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Type-1 (Bare-Metal) Hypervisor</h4>
+          <p>Runs directly on physical server hardware with no general-purpose desktop OS underneath. Powers cloud data centers: <strong>KVM</strong> (Linux kernel hypervisor powering AWS/GCP), <strong>VMware ESXi</strong>, <strong>Microsoft Hyper-V</strong>, and <strong>AWS Firecracker</strong> microVMs.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Type-2 (Hosted) Hypervisor</h4>
+          <p>Runs as a regular application on top of your existing macOS/Windows/Linux host OS: <strong>VirtualBox</strong>, <strong>VMware Fusion/Workstation</strong>, <strong>Parallels</strong>. Great for local testing; extra host-OS overhead.</p>
+        </div>
+      </div>
+
+      <pre><code>  VIRTUAL MACHINES (Strong Hardware Isolation)       LINUX CONTAINERS (Shared Host Kernel)
+  +------------------+  +------------------+         +------------------+  +------------------+
+  | App A + Libs     |  | App B + Libs     |         | App A + Libs     |  | App B + Libs     |
+  +------------------+  +------------------+         | (Namespaces +    |  | (Namespaces +    |
+  | Guest OS Kernel  |  | Guest OS Kernel  |         |  cgroups + CoW)  |  |  cgroups + CoW)  |
+  +------------------+  +------------------+         +------------------+--+------------------+
+  |       Hypervisor (KVM / ESXi)          |         |        Container Runtime (runc)        |
+  +----------------------------------------+         +----------------------------------------+
+  |         Physical Hardware              |         |         SINGLE Host Linux Kernel       |
+  +----------------------------------------+         +----------------------------------------+
+  Boot: Seconds (or ~125ms Firecracker)              Start: Milliseconds (just a process!)
+  Overhead: Hundreds of MB per Guest OS              Overhead: ~0 MB extra kernel RAM</code></pre>
+    </section>
+
+    <section class="section-card">
+      <h2>2. What a Linux Container Really Is (The 3 Kernel Building Blocks)</h2>
+      <p>There is actually no single "container" object inside the Linux kernel! When you run <code>docker run nginx</code>, the runtime simply spawns a normal Linux process configured with three native kernel features:</p>
+
+      <h3>Building Block A: Namespaces (What the Process Can SEE)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Namespace</th>
+              <th>What It Isolates</th>
+              <th>Observable Effect Inside Container</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>pid</code></td>
+              <td>Process IDs</td>
+              <td>Container's main app thinks it is <strong>PID 1</strong> and cannot see host processes—yet on the host, <code>ps aux</code> sees it as a regular PID like <code>18492</code>!</td>
+            </tr>
+            <tr>
+              <td><code>net</code></td>
+              <td>Network stack</td>
+              <td>Private virtual Ethernet device (<code>veth</code>), own IP address, routing table, and port space (two containers can both bind port <code>8080</code> without conflict).</td>
+            </tr>
+            <tr>
+              <td><code>mnt</code></td>
+              <td>Filesystem mount points</td>
+              <td>Private root directory (<code>/</code>) via <code>pivot_root</code>; cannot browse the host's <code>/etc</code> or <code>/home</code> unless explicitly bind-mounted.</td>
+            </tr>
+            <tr>
+              <td><code>uts</code></td>
+              <td>Hostname &amp; domain</td>
+              <td>Container has its own hostname (e.g., <code>api-pod-7f9b</code>).</td>
+            </tr>
+            <tr>
+              <td><code>ipc</code></td>
+              <td>Shared memory &amp; semaphores</td>
+              <td>Prevents containers from reading another container's shared memory segments.</td>
+            </tr>
+            <tr>
+              <td><code>user</code></td>
+              <td>UID / GID mapping</td>
+              <td>Maps UID <code>0</code> (root) inside the container to an unprivileged UID (e.g., <code>100000</code>) on the host—crucial for security!</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Building Block B: cgroups v2 (How Much the Process Can USE)</h3>
+      <p>Namespaces hide neighbors, but they don't stop a buggy container from eating 100% of the host's RAM or CPU (the "Noisy Neighbor" problem). <strong>Control Groups (cgroups v2)</strong> let the kernel enforce hard resource ceilings:</p>
+      <ul>
+        <li><code>memory.max</code> &mdash; Hard RAM cap (e.g., <code>512M</code>). Exceeding it triggers the kernel's <strong>OOM Killer</strong> inside that cgroup!</li>
+        <li><code>cpu.max</code> &mdash; CPU quota throttling (e.g., max <code>500ms</code> of CPU time per <code>1000ms</code> period = 0.5 vCPU).</li>
+        <li><code>pids.max</code> &mdash; Caps total processes/threads so a fork bomb inside one container cannot exhaust the host's PID table.</li>
+      </ul>
+
+      <h3>Building Block C: OverlayFS (Copy-on-Write Layered Filesystem)</h3>
+      <p>When you run 20 containers from the same 150 MB Node.js image, Docker does <em>not</em> duplicate 3 GB on disk. <strong>OverlayFS</strong> stacks shared read-only image layers (<code>lowerdir</code>) beneath a tiny per-container writable layer (<code>upperdir</code>). Reading a file reads straight from the shared layer; modifying a file triggers <strong>Copy-on-Write (CoW)</strong>, copying only that file into the container's writable layer.</p>
+    </section>
+
+    <section class="section-card">
+      <h2>3. The Linux OOM Killer &amp; Exit Code 137</h2>
+      <p>What happens when a container with <code>--memory=512m</code> tries to allocate 600 MB of heap? The Linux kernel refuses to let it steal memory from other containers. Instead, the kernel's <strong>OOM (Out-Of-Memory) Killer</strong> immediately selects the highest-scoring offender (based on memory usage and <code>oom_score_adj</code>) inside that cgroup and terminates it with an unstoppable <code>SIGKILL</code> (signal 9).</p>
+      <div class="callout danger">
+        <span class="callout-title">Production Mystery: Why Did My Container Die with Exit Code 137 and Zero Stack Trace?</span>
+        Because <code>SIGKILL</code> cannot be caught by your application, Node/Python/Go/Java cannot even print an error log before vanishing! The only clue is Kubernetes/Docker reporting <code>OOMKilled (Exit Code 137)</code> and the host kernel's ring buffer (<code>dmesg | grep -i oom</code>). Remember: <code>128 + 9 (SIGKILL) = 137</code>.
+      </div>
+      <div class="callout tip">
+        <span class="callout-title">Security Note: Why Multi-Tenant Clouds Use MicroVMs (Firecracker)</span>
+        Because containers share a <strong>single host Linux kernel</strong>, a zero-day kernel vulnerability allows a container escape to the host. That is why platforms running untrusted user code (like AWS Lambda, Fargate, Vercel Sandboxes) wrap workloads inside lightweight hardware-isolated <strong>Firecracker microVMs</strong> (each with its own minimal kernel booting in ~125 ms)!
+      </div>
+    </section>
+
+    <!-- INTERACTIVE LAB -->
+    <section class="lab-panel" aria-labelledby="cont-lab-title">
+      <div class="lab-header">
+        <h2 id="cont-lab-title">Interactive Lab: VM vs Container Namespace &amp; cgroup OOM Inspector</h2>
+        <span class="lab-tag">Interactive Exercise</span>
+      </div>
+      <p>Toggle Linux namespaces on/off to see how a container's view of PIDs, networking, and filesystems changes compared to the host—then push container memory past its <code>cgroup memory.max</code> cap to trigger a live OOM Kill (Exit 137).</p>
+
+      <div class="lab-controls">
+        <div class="lab-control-group">
+          <label for="selIsoMode">Isolation Technology</label>
+          <select class="lab-select" id="selIsoMode">
+            <option value="container" selected>Linux Container (Shared Kernel + Namespaces + cgroups)</option>
+            <option value="vm">Type-1 Hypervisor VM (Dedicated Guest Kernel)</option>
+          </select>
+        </div>
+        <div class="lab-control-group">
+          <label for="inMemMax">cgroup memory.max: <span id="valMemMax">512</span> MB</label>
+          <input class="lab-input" type="range" id="inMemMax" min="256" max="2048" step="128" value="512">
+        </div>
+        <div class="lab-control-group">
+          <label for="inAppMem">App Memory Usage: <span id="valAppMem">320</span> MB</label>
+          <input class="lab-input" type="range" id="inAppMem" min="64" max="2200" step="64" value="320">
+        </div>
+      </div>
+
+      <div class="lab-controls" id="nsToggles">
+        <label style="color:#bfdbfe; font-size:0.86rem;"><input type="checkbox" id="nsPid" checked> PID Namespace</label>
+        <label style="color:#bfdbfe; font-size:0.86rem;"><input type="checkbox" id="nsNet" checked> NET Namespace</label>
+        <label style="color:#bfdbfe; font-size:0.86rem;"><input type="checkbox" id="nsMnt" checked> MNT Namespace</label>
+        <label style="color:#bfdbfe; font-size:0.86rem;"><input type="checkbox" id="nsUser" checked> USER Namespace (Rootless)</label>
+      </div>
+
+      <div class="lab-grid">
+        <div class="metric-box">
+          <span class="metric-label">Kernel Boundary</span>
+          <span class="metric-val" id="isoKernel">Shared Host Kernel</span>
+          <span class="metric-sub" id="isoBoot">Start time: ~35 ms</span>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Container Process Status</span>
+          <span class="metric-val" id="isoStatus">HEALTHY</span>
+          <div class="bar-track"><div class="bar-fill green" id="isoMemBar" style="width:62%"></div></div>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Host Stability</span>
+          <span class="metric-val" id="isoHost">PROTECTED</span>
+          <span class="metric-sub" id="isoHostNote">Other workloads unaffected</span>
+        </div>
+      </div>
+
+      <div class="lab-output" id="isoInspector"></div>
+    </section>
+
+    <section class="section-card">
+      <h2>4. Practical Engineering Takeaways</h2>
+      <ul>
+        <li><strong>Containers are processes, not VMs:</strong> You can run <code>docker top &lt;container&gt;</code> or <code>ps aux</code> on the Linux host and see every single containerized process directly.</li>
+        <li><strong>Why Docker Desktop runs a Linux VM on macOS/Windows:</strong> Because containers rely on <em>Linux</em> namespaces and cgroups, macOS and Windows run a hidden lightweight Linux VM to host the Linux kernel.</li>
+        <li><strong>Always set memory limits and requests thoughtfully:</strong> Unbounded containers can OOM-kill critical system daemons on the host; too-tight limits cause constant Exit 137 crash loops.</li>
+      </ul>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="footer-link" href="8.%20bootProcessEnvironmentVariablesAndDynamicLinking.html">&larr; Lesson 8: Boot, Env &amp; Linking</a>
+      <a class="footer-link next" href="10.%20osObservabilityDiagnosticsAndTroubleshooting.html">Lesson 10: OS Observability &amp; Triage &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      function updateIso() {
+        var mode = document.getElementById('selIsoMode').value;
+        var memMax = parseInt(document.getElementById('inMemMax').value, 10);
+        var appMem = parseInt(document.getElementById('inAppMem').value, 10);
+        var nsPid = document.getElementById('nsPid').checked;
+        var nsNet = document.getElementById('nsNet').checked;
+        var nsMnt = document.getElementById('nsMnt').checked;
+        var nsUser = document.getElementById('nsUser').checked;
+
+        document.getElementById('valMemMax').textContent = String(memMax);
+        document.getElementById('valAppMem').textContent = String(appMem);
+        document.getElementById('nsToggles').style.opacity = mode === 'vm' ? '0.45' : '1';
+
+        var pct = Math.min(100, Math.round((appMem / memMax) * 100));
+        var oom = appMem > memMax;
+        var bar = document.getElementById('isoMemBar');
+        bar.style.width = pct + '%';
+        bar.className = oom ? 'bar-fill red' : pct >= 80 ? 'bar-fill amber' : 'bar-fill green';
+
+        if (mode === 'vm') {
+          document.getElementById('isoKernel').textContent = 'Dedicated Guest Kernel';
+          document.getElementById('isoBoot').textContent = 'Boot: ~2–15s (~125ms Firecracker)';
+          document.getElementById('isoStatus').textContent = oom ? 'GUEST OOM KILL (137)' : 'RUNNING (' + pct + '% RAM)';
+          document.getElementById('isoHost').textContent = 'HARDWARE ISOLATED';
+          document.getElementById('isoHostNote').textContent = 'Hypervisor VT-x/AMD-V boundary';
+          document.getElementById('isoInspector').textContent =
+            '[Type-1 Virtual Machine View]\n' +
+            '- Guest Kernel: Independent Linux 6.x kernel booted inside hypervisor virtual hardware.\n' +
+            '- Security: Strongest multi-tenant boundary (kernel bug in Guest cannot easily crash Host).\n' +
+            '- Memory Budget: ' + appMem + ' MB app + ~180 MB Guest OS overhead vs ' + memMax + ' MB virtual RAM.\n' +
+            (oom
+              ? '- OOM EVENT: Guest kernel OOM Killer killed app (Exit 137) inside VM; Host hypervisor completely untouched.'
+              : '- Status: Running smoothly with dedicated virtual NIC, disk, and PID space.');
+          return;
+        }
+
+        document.getElementById('isoKernel').textContent = 'Shared Host Linux Kernel';
+        document.getElementById('isoBoot').textContent = 'Start time: ~35 ms (0 MB extra kernel)';
+        document.getElementById('isoStatus').textContent = oom ? 'OOMKilled (Exit 137!)' : 'RUNNING (' + pct + '% cgroup)';
+        document.getElementById('isoHost').textContent = 'HOST PROTECTED';
+        document.getElementById('isoHostNote').textContent = 'cgroup v2 caps blast radius';
+
+        var lines = [
+          '[Linux Container Kernel Inspection]',
+          'Host ps aux view:       PID 18492  node server.js  (ordinary Linux process on host kernel!)',
+          'Inside container ps:    ' + (nsPid ? 'PID 1  node server.js  (isolated — cannot see host PIDs)' : 'WARNING: Sees ALL host processes (like --pid=host)!'),
+          'Network stack (NET):    ' + (nsNet ? 'Private veth0 IP 172.17.0.4, isolated port 8080' : 'WARNING: Shares host NIC & ports (--network=host)!'),
+          'Root filesystem (MNT):  ' + (nsMnt ? 'OverlayFS image root (/), host files hidden' : 'WARNING: Host root filesystem exposed!'),
+          'User privileges (USER): ' + (nsUser ? 'Container root (UID 0) mapped to unprivileged Host UID 100000' : 'CAUTION: Container UID 0 == real Host root UID 0!'),
+          'cgroup v2 memory.max:   ' + appMem + ' MB / ' + memMax + ' MB (' + pct + '%)'
+        ];
+
+        if (oom) {
+          lines.push('\n!!! KERNEL OOM KILLER TRIGGERED (dmesg) !!!');
+          lines.push('Memory cgroup out of memory: Killed process 18492 (node) total-vm:' + appMem + 'MB, anon-rss:' + appMem + 'MB');
+          lines.push('Kernel sent SIGKILL (9) -> Container exited with status 137 (OOMKilled). Host OS stayed 100% stable!');
+        }
+
+        document.getElementById('isoInspector').textContent = lines.join('\n');
+      }
+
+      ['selIsoMode', 'inMemMax', 'inAppMem', 'nsPid', 'nsNet', 'nsMnt', 'nsUser'].forEach(function (id) {
+        document.getElementById(id).addEventListener('input', updateIso);
+        document.getElementById(id).addEventListener('change', updateIso);
+      });
+      updateIso();
+    })();
+  </script>
+</body>
+</html>

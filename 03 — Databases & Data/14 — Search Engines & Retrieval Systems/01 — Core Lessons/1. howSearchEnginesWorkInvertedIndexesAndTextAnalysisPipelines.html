@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 01 — How Search Engines Work: Inverted Indexes &amp; Text Analysis Pipelines</title>
+  <link rel="stylesheet" href="search-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 14 — Search &amp; Retrieval Hub</span>
+      <span class="topbar-badge">Lesson 01 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="2.%20relevanceRankingTfIdfBm25BoostingFreshnessAndTypoTolerance.html">Next: BM25 &amp; Relevance →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-search-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 01 · Search Engine Internals</span>
+      <h1>How Search Engines Work: Inverted Indexes &amp; Text Analysis Pipelines</h1>
+      <p>
+        Why relational <code>LIKE '%term%'</code> collapses under load, how an <strong>Inverted Index</strong>
+        turns multi-second table scans into sub-millisecond lookups, and how the 3-stage
+        <strong>Text Analysis Pipeline</strong> transforms messy human prose into searchable tokens.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Why SQL <code>LIKE '%term%'</code> Fails at Scale</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Suppose you have a 1,000-page database textbook and need every page mentioning <strong>"inverted index"</strong>.
+        Running <code>WHERE body LIKE '%inverted%'</code> is like flipping through all 1,000 pages line-by-line from page 1 to page 1,000 (an <strong>O(N) full table scan</strong>).
+        A B-tree index on <code>body</code> only helps with left-anchored prefixes like <code>LIKE 'inverted%'</code> because B-trees sort strings alphabetically from the first character.
+        By contrast, the <strong>back-of-the-book index</strong> lists terms alphabetically and maps each term directly to its page numbers — letting you jump straight to pages 14, 88, and 412 in milliseconds. That back-of-the-book structure is an <strong>Inverted Index</strong>!
+      </div>
+
+      <pre><code>-- ❌ CATASTROPHIC ON 10M ROWS: B-tree cannot use leading wildcard '%'
+EXPLAIN ANALYZE
+SELECT id, title
+FROM articles
+WHERE body ILIKE '%postgresql%';
+-- Result: Parallel Seq Scan on articles (cost=0.00..482910.00 rows=9200 actual time=3420.12 ms)
+
+-- ⚠️ EVEN PREFIX B-TREE FAILS FOR WORDS INSIDE A SENTENCE:
+-- 'Understanding PostgreSQL Indexes' does NOT start with 'PostgreSQL'!</code></pre>
+
+      <div class="danger-box">
+        <strong>Three Fatal Flaws of SQL <code>LIKE</code> for Search:</strong>
+        (1) <strong>Performance</strong>: Leading <code>%</code> wildcards force sequential scans over every row and heap page, blowing out buffer cache.
+        (2) <strong>No Linguistics</strong>: Searching <code>running</code> misses <code>run</code>, <code>ran</code>, and <code>runs</code>.
+        (3) <strong>No Relevance Ranking</strong>: <code>LIKE</code> returns an unranked boolean match — a 20,000-word essay mentioning a word once in a footnote ranks identically to a document whose title IS that exact word!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Anatomy of an Inverted Index</h2>
+      <p>
+        A forward index maps <code>DocID -&gt; [words in doc]</code>. An <strong>Inverted Index</strong> flips the relationship to
+        <code>Normalized Term -&gt; Postings List</code>. Modern engines (Apache Lucene, Tantivy, PostgreSQL GIN) split this into two high-speed data structures:
+      </p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>1. Term Dictionary (FST / B-Tree)</h4>
+          <p>Stores every unique normalized term in sorted order. Lucene compiles an in-memory <strong>Finite State Transducer (FST)</strong> term index that shares prefixes and suffixes, jumping directly to the exact disk offset of a term's postings list in O(term length) time.</p>
+        </div>
+        <div class="mini-card">
+          <h4>2. Postings Lists (Doc IDs + Metadata)</h4>
+          <p>Each term points to a sorted, delta-encoded compressed list of <code>docID</code>s containing that term, along with <strong>Term Frequency (tf)</strong> for BM25 scoring, <strong>Term Positions</strong> for exact phrase and proximity queries, and <strong>Skip Lists</strong> for fast list intersection (<code>AND</code>).</p>
+        </div>
+      </div>
+
+      <pre><code>Corpus:
+  Doc 1: "Postgres indexes accelerate full-text search."
+  Doc 2: "Search engines build inverted indexes."
+  Doc 3: "Full-text search with Postgres GIN indexes."
+
+Inverted Index (after lowercase + basic stemming):
+  Term        | DF | Postings List: [ (docID, tf, [positions]) ]
+  ------------+----+-----------------------------------------------
+  acceler     | 1  | [ (1, 1, [2]) ]
+  build       | 1  | [ (2, 1, [2]) ]
+  engin       | 1  | [ (2, 1, [1]) ]
+  full        | 2  | [ (1, 1, [3]), (3, 1, [0]) ]
+  gin         | 1  | [ (3, 1, [4]) ]
+  index       | 3  | [ (1, 1, [1]), (2, 1, [4]), (3, 1, [5]) ]
+  invert      | 1  | [ (2, 1, [3]) ]
+  postgr      | 2  | [ (1, 1, [0]), (3, 1, [3]) ]
+  search      | 3  | [ (1, 1, [5]), (2, 1, [0]), (3, 1, [2]) ]
+  text        | 2  | [ (1, 1, [4]), (3, 1, [1]) ]</code></pre>
+
+      <h3>How Phrase Queries &amp; Boolean Intersections Work</h3>
+      <ul>
+        <li><strong>Boolean <code>AND</code> (<code>postgr AND gin</code>):</strong> The engine walks the sorted postings lists in parallel using skip pointers (galloping/leapfrog intersection), starting from the rarest term (<code>gin</code>: only Doc 3) and skipping straight to Doc 3 in <code>postgr</code>.</li>
+        <li><strong>Phrase Query (<code>"full text"</code>):</strong> Both terms must appear in the same document AND satisfy <code>pos("text") == pos("full") + 1</code>. Doc 1 has <code>full@3, text@4</code> (match!) and Doc 3 has <code>full@0, text@1</code> (match!). Without stored positions, phrase matching is impossible.</li>
+        <li><strong>Compression (Delta + Frame-of-Reference / Roaring Bitsets):</strong> Storing sorted Doc IDs <code>[1001, 1004, 1009, 1011]</code> as deltas <code>[1001, +3, +5, +2]</code> shrinks posting lists dramatically so hot lists stay resident in OS page cache.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>3. The 3-Stage Text Analysis Pipeline</h2>
+      <p>
+        Before any text enters the inverted index (<strong>index-time</strong>) or matches against it (<strong>query-time</strong>),
+        it flows through a deterministic 3-stage <strong>Analyzer</strong>:
+      </p>
+
+      <table>
+        <thead>
+          <tr><th>Stage</th><th>Input -&gt; Output</th><th>What It Does</th><th>Production Examples</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1. Character Filters</strong><br><small>(0 or more)</small></td>
+            <td>Raw string -&gt; Cleaned string</td>
+            <td>Add, remove, or replace raw characters before word splitting.</td>
+            <td><code>html_strip</code> (strips <code>&lt;b&gt;</code>, <code>&lt;p&gt;</code>), mapping <code>&amp;</code> -&gt; <code>and</code>, normalizing curly quotes or emoji aliases.</td>
+          </tr>
+          <tr>
+            <td><strong>2. Tokenizer</strong><br><small>(Exactly 1)</small></td>
+            <td>String -&gt; Stream of tokens + offsets</td>
+            <td>Splits text into discrete words/terms and records character offsets &amp; token positions.</td>
+            <td><code>standard</code> (Unicode UAX #29 word boundaries), <code>whitespace</code>, <code>keyword</code> (whole string as 1 token), <code>uax_url_email</code> (keeps URLs/emails intact).</td>
+          </tr>
+          <tr>
+            <td><strong>3. Token Filters</strong><br><small>(0 or more, ordered)</small></td>
+            <td>Token stream -&gt; Normalized token stream</td>
+            <td>Modify, delete, or inject tokens at the same or sequential positions.</td>
+            <td><code>lowercase</code>, <code>asciifolding</code> (<code>café</code> -&gt; <code>cafe</code>), <strong>stemming</strong>, <strong>lemmatization</strong>, <strong>stopwords</strong>, <strong>synonyms</strong>, <strong>edge n-grams</strong>.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Key Token Filter Trade-offs Every Search Engineer Must Know</h3>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Stemming vs. Lemmatization</h4>
+          <p><strong>Stemming</strong> (Porter, Snowball, KStem) uses fast heuristic suffix-stripping rules (<code>running -&gt; run</code>, <code>universities -&gt; univers</code>). Fast and low RAM, but can over-stem (<code>organization</code> &amp; <code>organ</code> colliding). <strong>Lemmatization</strong> uses a morphological dictionary + part-of-speech analysis (<code>better -&gt; good</code>, <code>mice -&gt; mouse</code>) — higher precision, heavier CPU/memory.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Stopwords: Don't Blindly Strip Them</h4>
+          <p>Dropping <code>the</code>, <code>to</code>, <code>be</code>, <code>or</code>, <code>not</code> used to save disk space, but breaks famous queries like <code>"to be or not to be"</code> or <code>"The Who"</code> or <code>"Vitamin A"</code>. Modern engines (BM25 + Block-Max WAND) naturally give common words near-zero IDF weight without deleting them!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Synonyms: Index-Time vs. Query-Time</h4>
+          <p><strong>Index-time synonyms</strong> (<code>laptop =&gt; laptop, notebook</code>) make queries fast, but updating a synonym rule requires <strong>reindexing</strong> every document and can distort IDF stats. <strong>Query-time synonyms</strong> update instantly without reindexing, though multi-word synonyms (<code>ny =&gt; new york</code>) require synonym graph tokenizers to keep phrase positions intact.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Edge N-Grams for Autocomplete</h4>
+          <p>To match prefixes as the user types <code>pos</code> -&gt; <code>postgres</code>, apply an <code>edge_ngram</code> filter (<code>min_gram: 2, max_gram: 15</code>) at <strong>index time</strong> (<code>po</code>, <code>pos</code>, <code>post</code>, <code>postg</code>...), while keeping the <strong>search analyzer</strong> as standard (NOT edge_ngram!) so typing <code>post</code> doesn't match every word starting with <code>po</code>.</p>
+        </div>
+      </div>
+
+      <div class="warn-box">
+        <strong>The Analyzer Parity Rule (and Its One Exception):</strong>
+        In 95% of cases, your <strong>index-time analyzer</strong> and <strong>query-time analyzer</strong> MUST match — if you lowercase at index time but forget to lowercase at query time, searching <code>Postgres</code> will return 0 hits against indexed token <code>postgres</code>! The classic deliberate <em>asymmetry</em> is <strong>autocomplete (edge n-grams)</strong> and <strong>query-time synonyms</strong>, where index-time and search-time analyzers are intentionally configured separately.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Production Analyzer Configuration Example (Elasticsearch / OpenSearch)</h2>
+      <pre><code>PUT /products_v1
+{
+  "settings": {
+    "analysis": {
+      "char_filter": {
+        "strip_html": { "type": "html_strip" }
+      },
+      "filter": {
+        "english_stemmer": { "type": "stemmer", "language": "light_english" },
+        "autocomplete_edge": { "type": "edge_ngram", "min_gram": 2, "max_gram": 15 },
+        "tech_synonyms": {
+          "type": "synonym_graph",
+          "synonyms": ["pg, postgres, postgresql", "k8s, kubernetes", "js, javascript"]
+        }
+      },
+      "analyzer": {
+        "product_index_analyzer": {
+          "type": "custom",
+          "char_filter": ["strip_html"],
+          "tokenizer": "standard",
+          "filter": ["lowercase", "asciifolding", "english_stemmer"]
+        },
+        "product_search_analyzer": {
+          "type": "custom",
+          "tokenizer": "standard",
+          "filter": ["lowercase", "asciifolding", "tech_synonyms", "english_stemmer"]
+        },
+        "autocomplete_index": {
+          "tokenizer": "standard",
+          "filter": ["lowercase", "asciifolding", "autocomplete_edge"]
+        },
+        "autocomplete_search": {
+          "tokenizer": "standard",
+          "filter": ["lowercase", "asciifolding"]
+        }
+      }
+    }
+  }
+}</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Text Analyzer &amp; Inverted Index Builder</h3>
+        <span class="lab-tag">Live Pipeline Inspector</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Edit the mini-corpus below, toggle text analysis stages, and test a search query to watch how tokens transform and populate the Inverted Index postings lists in real time.
+      </p>
+      <div class="grid-3">
+        <div class="controls" style="margin:0;">
+          <label style="width:100%;">Doc 1
+            <textarea id="doc1" rows="3">&lt;b&gt;PostgreSQL&lt;/b&gt; running fast full-text searches with GIN indexes!</textarea>
+          </label>
+        </div>
+        <div class="controls" style="margin:0;">
+          <label style="width:100%;">Doc 2
+            <textarea id="doc2" rows="3">Modern Search Engines build inverted indexes for café menus &amp; laptops.</textarea>
+          </label>
+        </div>
+        <div class="controls" style="margin:0;">
+          <label style="width:100%;">Doc 3
+            <textarea id="doc3" rows="3">Deploying PG notebooks on Kubernetes clusters with zero-downtime reindexing.</textarea>
+          </label>
+        </div>
+      </div>
+
+      <div class="controls" style="margin-top:14px;">
+        <label style="flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" id="optHtml" checked /> Strip HTML</label>
+        <label style="flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" id="optLower" checked /> Lowercase &amp; ASCII Fold</label>
+        <label style="flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" id="optStop" checked /> Remove Stopwords</label>
+        <label style="flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" id="optStem" checked /> Light Stemming</label>
+        <label style="flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" id="optSyn" checked /> Expand Synonyms (pg/postgres, laptop/notebook)</label>
+        <label style="flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" id="optNgram" /> Edge N-Grams (2..5)</label>
+      </div>
+
+      <div class="controls">
+        <label style="flex:1;min-width:220px;">Test Search Query
+          <input id="queryInput" type="text" value="postgres index" />
+        </label>
+        <button class="btn" id="runAnalyzer" type="button">Analyze &amp; Build Index</button>
+        <button class="btn btn-secondary" id="presetAutocomplete" type="button">Preset: Autocomplete ("post")</button>
+      </div>
+      <div class="output-box" id="analyzerOutput"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="../index.html">← Back to Search Hub</a>
+      <a href="2.%20relevanceRankingTfIdfBm25BoostingFreshnessAndTypoTolerance.html">Lesson 02: BM25, Boosting &amp; Typo Tolerance →</a>
+    </footer>
+  </main>
+
+  <script>
+    const STOPWORDS = new Set(["the", "a", "an", "and", "or", "for", "with", "on", "in", "to", "of", "is", "are"]);
+    const SYNONYMS = {
+      "pg": ["postgres", "postgresql"],
+      "postgres": ["pg", "postgresql"],
+      "postgresql": ["pg", "postgres"],
+      "laptop": ["notebook"],
+      "notebook": ["laptop"]
+    };
+
+    function lightStem(word) {
+      if (word.length <= 3) return word;
+      if (word.endsWith("ing") && word.length > 5) {
+        let base = word.slice(0, -3);
+        if (base.length >= 2 && base[base.length - 1] === base[base.length - 2]) base = base.slice(0, -1);
+        return base;
+      }
+      if (word.endsWith("ies") && word.length > 4) return word.slice(0, -3) + "y";
+      if (word.endsWith("es") && word.length > 4) return word.slice(0, -2);
+      if (word.endsWith("s") && !word.endsWith("ss") && word.length > 3) return word.slice(0, -1);
+      return word;
+    }
+
+    function asciiFold(str) {
+      return str.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    }
+
+    function analyzeText(raw, opts, isQuery) {
+      let stage1 = raw;
+      if (opts.stripHtml) stage1 = stage1.replace(/<[^>]+>/g, " ");
+      const rawTokens = stage1.match(/[A-Za-zÀ-ÿ0-9]+/g) || [];
+      const finalTokens = [];
+
+      rawTokens.forEach((tok, idx) => {
+        let t = tok;
+        if (opts.lower) t = asciiFold(t).toLowerCase();
+        if (opts.stop && STOPWORDS.has(t.toLowerCase())) return;
+        const stemmed = opts.stem ? lightStem(t) : t;
+        const expanded = [stemmed];
+
+        if (opts.syn) {
+          const synList = SYNONYMS[t.toLowerCase()] || SYNONYMS[stemmed.toLowerCase()];
+          if (synList) {
+            synList.forEach(s => {
+              const normSyn = opts.stem ? lightStem(s) : s;
+              if (!expanded.includes(normSyn)) expanded.push(normSyn);
+            });
+          }
+        }
+
+        expanded.forEach(term => {
+          if (opts.ngram && !isQuery) {
+            const maxG = Math.min(5, term.length);
+            for (let g = 2; g <= maxG; g++) {
+              finalTokens.push({ term: term.slice(0, g), pos: idx });
+            }
+            if (term.length > 5) finalTokens.push({ term, pos: idx });
+          } else {
+            finalTokens.push({ term, pos: idx });
+          }
+        });
+      });
+
+      return { stage1: stage1.trim(), rawTokens, finalTokens };
+    }
+
+    function runLab() {
+      const opts = {
+        stripHtml: document.getElementById("optHtml").checked,
+        lower: document.getElementById("optLower").checked,
+        stop: document.getElementById("optStop").checked,
+        stem: document.getElementById("optStem").checked,
+        syn: document.getElementById("optSyn").checked,
+        ngram: document.getElementById("optNgram").checked
+      };
+      const docs = [
+        { id: 1, text: document.getElementById("doc1").value },
+        { id: 2, text: document.getElementById("doc2").value },
+        { id: 3, text: document.getElementById("doc3").value }
+      ];
+
+      const inverted = new Map();
+      const lines = ["=== STAGE-BY-STAGE DOCUMENT ANALYSIS ==="];
+
+      docs.forEach(d => {
+        const res = analyzeText(d.text, opts, false);
+        lines.push("Doc " + d.id + " tokens (" + res.finalTokens.length + "): [" + res.finalTokens.map(x => x.term + "@" + x.pos).join(", ") + "]");
+        res.finalTokens.forEach(({ term, pos }) => {
+          if (!inverted.has(term)) inverted.set(term, new Map());
+          const docMap = inverted.get(term);
+          if (!docMap.has(d.id)) docMap.set(d.id, []);
+          docMap.get(d.id).push(pos);
+        });
+      });
+
+      lines.push("\n=== INVERTED INDEX (TERM DICTIONARY -> POSTINGS LISTS) ===");
+      const sortedTerms = Array.from(inverted.keys()).sort();
+      sortedTerms.slice(0, 28).forEach(term => {
+        const postings = Array.from(inverted.get(term).entries())
+          .map(([docId, positions]) => "(doc" + docId + ", tf=" + positions.length + ", pos=[" + positions.join(",") + "])")
+          .join(", ");
+        lines.push("  " + term.padEnd(16) + " -> " + postings);
+      });
+      if (sortedTerms.length > 28) {
+        lines.push("  ... (" + (sortedTerms.length - 28) + " additional terms omitted for brevity)");
+      }
+
+      const qRaw = document.getElementById("queryInput").value;
+      const qRes = analyzeText(qRaw, opts, true);
+      const qTerms = Array.from(new Set(qRes.finalTokens.map(x => x.term)));
+      lines.push("\n=== QUERY EXECUTION: \"" + qRaw + "\" ===");
+      lines.push("Query tokens (search-time): [" + qTerms.join(", ") + "]");
+
+      const docHits = new Map();
+      qTerms.forEach(qt => {
+        const postings = inverted.get(qt);
+        if (postings) {
+          postings.forEach((positions, docId) => {
+            if (!docHits.has(docId)) docHits.set(docId, []);
+            docHits.get(docId).push(qt + " (tf=" + positions.length + ")");
+          });
+        }
+      });
+
+      if (docHits.size === 0) {
+        lines.push("Matches: 0 documents. Check analyzer parity (e.g., lowercase or edge n-grams)!");
+      } else {
+        Array.from(docHits.entries())
+          .sort((a, b) => b[1].length - a[1].length)
+          .forEach(([docId, matched]) => {
+            lines.push("  MATCH Doc " + docId + " -> matched terms: " + matched.join(", "));
+          });
+      }
+
+      document.getElementById("analyzerOutput").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runAnalyzer").addEventListener("click", runLab);
+    document.getElementById("presetAutocomplete").addEventListener("click", () => {
+      document.getElementById("optNgram").checked = true;
+      document.getElementById("optStem").checked = false;
+      document.getElementById("queryInput").value = "post";
+      runLab();
+    });
+    ["optHtml", "optLower", "optStop", "optStem", "optSyn", "optNgram"].forEach(id => {
+      document.getElementById(id).addEventListener("change", runLab);
+    });
+    runLab();
+  </script>
+</body>
+</html>

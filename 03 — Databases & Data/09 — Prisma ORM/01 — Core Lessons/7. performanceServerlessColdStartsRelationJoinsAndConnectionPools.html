@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Performance, Serverless Cold Starts, Relation Joins &amp; Connection Pools</title>
+  <link rel="stylesheet" href="prisma-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span>▲ 09 — Prisma ORM Hub</span>
+      <span class="topbar-badge">Lesson 07 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="6.%20rawSqlTypedSqlClientExtensionsAndSoftDeletes.html">← Prev</a>
+      <a href="8.%20testingMultiTenancyRlsObservabilityAndZeroDowntimeDeploys.html">Next: Testing, RLS &amp; Zero-Downtime →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-prisma-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Latency, Pooling &amp; N+1 Elimination</span>
+      <h1>Performance, Serverless Cold Starts, Relation Joins &amp; Connection Pools</h1>
+      <p>
+        Most Prisma performance incidents stem from four predictable causes: instantiating too many clients in Next.js
+        dev/serverless, exhausting PostgreSQL's <code>max_connections</code> without PgBouncer, running multiple
+        round-trips instead of SQL <code>JOIN</code>s, and N+1 loops in GraphQL/REST resolvers. Here is the exact playbook
+        to diagnose and fix all four.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. The <code>globalThis.prisma</code> Singleton Pattern (Next.js / HMR)</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Each <code>new PrismaClient()</code> opens its own database connection pool. In Next.js development mode,
+        Hot Module Replacement (HMR) re-evaluates module files on every save — without caching the client on
+        <code>globalThis</code>, saving your code 20 times leaves 20 leaked pools open until Postgres rejects new
+        connections with <code>FATAL: sorry, too many clients already</code>!
+      </div>
+<pre><code>// src/lib/prisma.ts — Production &amp; Next.js HMR-safe singleton
+import { Pool } from "pg";
+import { PrismaPg } from "@prisma/adapter-pg";
+import { PrismaClient } from "../generated/prisma/client";
+
+const globalForPrisma = globalThis as unknown as {
+  prisma?: PrismaClient;
+};
+
+function createPrismaClient() {
+  const pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    max: process.env.NODE_ENV === "production" ? 10 : 5,
+  });
+  return new PrismaClient({
+    adapter: new PrismaPg(pool),
+    omit: { user: { passwordHash: true } },
+  });
+}
+
+export const prisma = globalForPrisma.prisma ?? createPrismaClient();
+
+if (process.env.NODE_ENV !== "production") {
+  globalForPrisma.prisma = prisma;
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Serverless Connection Exhaustion, PgBouncer &amp; <code>DIRECT_URL</code></h2>
+      <p>
+        PostgreSQL spawns a dedicated OS backend process (~5–10 MB RAM) per client connection. If 300 concurrent AWS
+        Lambda or Vercel Serverless invocations each open a pool of 5 connections, they demand <strong>1,500
+        connections</strong> — crashing a Postgres instance whose <code>max_connections</code> is 200!
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Runtime Queries: PgBouncer Transaction Pooler</h4>
+          <p>Point <code>DATABASE_URL</code> at PgBouncer / Supavisor / RDS Proxy / Neon Pooler (<code>?pgbouncer=true&amp;connection_limit=1</code> for classic engine, or small <code>max</code> in <code>pg.Pool</code> with adapters). Note: <code>?pgbouncer=true</code> disables named prepared statements that conflict with transaction-mode pooling.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Migrations: Direct Connection (<code>DIRECT_URL</code>)</h4>
+          <p><code>prisma migrate deploy</code> acquires session-level PostgreSQL advisory locks that PgBouncer transaction pooling cannot hold across transactions. Always set <code>directUrl = env("DIRECT_URL")</code> in <code>datasource db</code> so CLI migrations bypass the pooler cleanly!</p>
+        </div>
+      </div>
+
+      <h3>Slashing Serverless &amp; Edge Cold Starts</h3>
+      <ul>
+        <li><strong>Use Driver Adapters + Pure-TS <code>prisma-client</code>:</strong> Removes the 15–40 MB Rust query engine binary from Lambda/Vercel/Cloudflare bundles, shrinking deployment zip sizes and cutting cold starts dramatically.</li>
+        <li><strong>Edge Runtimes (Cloudflare Workers / Vercel Edge):</strong> Use HTTP/WebSocket adapters (<code>@prisma/adapter-neon</code>, <code>@prisma/adapter-libsql</code>, <code>@prisma/adapter-d1</code>) or Cloudflare Hyperdrive + <code>@prisma/adapter-pg</code>.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>3. <code>relationLoadStrategy: &quot;join&quot;</code> vs <code>&quot;query&quot;</code></h2>
+      <p>
+        Historically, Prisma loaded relations via multiple separate SQL queries (<code>relationLoadStrategy: "query"</code>:
+        fetch parents, then <code>SELECT ... WHERE parent_id IN (...)</code>, then merge in memory). With the
+        <code>relationJoins</code> feature on PostgreSQL and MySQL, Prisma pushes a single correlated
+        <code>LEFT JOIN LATERAL</code> + JSON aggregation straight into the database!
+      </p>
+<pre><code>// Single SQL round-trip using LATERAL JOIN (PostgreSQL / MySQL)
+const customersWithRecentOrders = await prisma.customer.findMany({
+  relationLoadStrategy: "join",
+  take: 25,
+  include: {
+    orders: {
+      orderBy: { createdAt: "desc" },
+      take: 5,
+    },
+  },
+});</code></pre>
+      <table>
+        <thead>
+          <tr><th>Strategy</th><th>SQL Executed</th><th>Best For</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>"join"</code></td><td>1 SQL query with <code>LEFT JOIN LATERAL</code> &amp; JSON aggregation.</td><td>Low-latency read paths, serverless/high-RTT links (app and DB in different AZs), 1:1 &amp; bounded 1:N includes.</td></tr>
+          <tr><td><code>"query"</code></td><td>1 query per relation level + JS/engine merge.</td><td>Very wide multi-level graphs where a single massive JOIN would duplicate huge parent columns or overload DB CPU/RAM.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>4. Killing N+1 Queries with Automatic <code>findUnique</code> DataLoader Batching</h2>
+      <p>
+        In GraphQL field resolvers (or <code>Promise.all(ids.map(...))</code>), calling <code>prisma.user.findUnique</code>
+        50 times in the same JavaScript event-loop tick does <strong>NOT</strong> fire 50 SQL queries! Prisma automatically
+        batches identical <code>findUnique</code> calls (same model, same <code>select</code>/<code>include</code> shape,
+        single-field unique lookup) into ONE SQL query: <code>SELECT ... FROM users WHERE id IN ($1, $2, ..., $50)</code>!
+      </p>
+<pre><code>// AUTOMATICALLY BATCHED INTO 1 SQL QUERY (same tick + findUnique + identical selection):
+const authors = await Promise.all(
+  postIds.map((authorId) =&gt;
+    prisma.customer.findUnique({
+      where: { id: authorId },
+      select: { id: true, email: true },
+    })
+  )
+);
+
+// ALSO AUTOMATICALLY BATCHED: Fluent API relation traversal!
+const ordersByCustomer = await Promise.all(
+  customerIds.map((id) =&gt;
+    prisma.customer.findUnique({ where: { id } }).orders({ take: 5 })
+  )
+);</code></pre>
+      <div class="warning-box">
+        <strong>When Automatic Batching Does NOT Trigger:</strong>
+        Using <code>findFirst</code> instead of <code>findUnique</code>, running <code>await</code> sequentially inside a
+        <code>for...of</code> loop (different event-loop ticks!), or passing different <code>select</code> shapes prevents
+        batching and brings the N+1 query storm right back!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Prisma Performance &amp; Pool Diagnoser</h3>
+        <span class="lab-tag">Perf Diagnoser</span>
+      </div>
+      <div class="controls">
+        <label>Observed Production Symptom
+          <select id="perfSymptom">
+            <option value="too_many_clients">FATAL: sorry, too many clients already (Serverless spike)</option>
+            <option value="p2024_timeout">P2024: Timed out fetching a new connection from the connection pool</option>
+            <option value="graphql_n1">GraphQL endpoint fires 85 SQL queries per request (400 ms latency)</option>
+            <option value="high_rtt_include">findMany with 3 nested includes takes 90 ms over 20 ms DB RTT</option>
+            <option value="migrate_hang">prisma migrate deploy hangs or errors with prepared statement / lock failure</option>
+          </select>
+        </label>
+        <button class="btn" id="runPerfBtn" type="button">Diagnose &amp; Fix</button>
+      </div>
+      <div class="output-box" id="perfOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20rawSqlTypedSqlClientExtensionsAndSoftDeletes.html">← Lesson 06: Raw SQL, TypedSQL &amp; Extensions</a>
+      <a href="8.%20testingMultiTenancyRlsObservabilityAndZeroDowntimeDeploys.html">Lesson 08: Testing, RLS &amp; Zero-Downtime →</a>
+    </footer>
+  </main>
+
+  <script>
+    function diagnosePerf() {
+      const sym = document.getElementById("perfSymptom").value;
+      const guide = {
+        too_many_clients: [
+          "ROOT CAUSE: Concurrent serverless functions x per-function pool size > Postgres max_connections (or missing globalThis singleton in dev).",
+          "FIXES:",
+          "  1. Route runtime DATABASE_URL through PgBouncer / RDS Proxy / Neon Pooler (transaction mode).",
+          "  2. Set connection_limit=1 (classic engine) or pg Pool max=1..3 per serverless function.",
+          "  3. Keep DIRECT_URL pointing directly at Postgres for prisma migrate deploy.",
+          "  4. Verify only ONE PrismaClient singleton exists per process."
+        ],
+        p2024_timeout: [
+          "ROOT CAUSE: All connections in Prisma's local pool are busy for longer than pool_timeout (default 10s).",
+          "COMMON CULPRITS:",
+          "  - Long interactive $transaction callbacks calling external HTTP APIs.",
+          "  - Slow unindexed sequential scans tying up DB workers (check EXPLAIN ANALYZE + missing FK @@index).",
+          "  - Unintentional mixing of global prisma inside $transaction(async (tx) => ...) causing self-deadlock!",
+          "FIX: Add missing indexes, shorten transactions, remove HTTP calls from tx, and size pool proportionally to DB CPU cores."
+        ],
+        graphql_n1: [
+          "ROOT CAUSE: Resolver uses findFirst() or awaits queries sequentially in a loop, defeating Prisma's DataLoader batching.",
+          "FIXES:",
+          "  1. Switch resolvers to prisma.model.findUnique({ where: { id } }) (or fluent .findUnique({ where: { id } }).relation()).",
+          "  2. Keep select/include shapes uniform across batched calls in the same tick.",
+          "  3. Or eager-load via relationLoadStrategy: 'join' at the root query when field selection is known."
+        ],
+        high_rtt_include: [
+          "ROOT CAUSE: Default relationLoadStrategy: 'query' executes 4 sequential round-trips (4 x 20 ms = 80 ms pure network RTT).",
+          "FIX:",
+          "  Enable previewFeatures = ['relationJoins'] and pass relationLoadStrategy: 'join' on the query.",
+          "  Result: Collapsed into 1 SQL LATERAL JOIN query (~22 ms total — nearly 4x faster!)."
+        ],
+        migrate_hang: [
+          "ROOT CAUSE: Prisma Migrate was pointed at a PgBouncer Transaction Pooler URL instead of a direct Postgres session.",
+          "FIX:",
+          "  Set both url = env('DATABASE_URL') and directUrl = env('DIRECT_URL') in datasource db.",
+          "  Prisma Migrate automatically uses DIRECT_URL so advisory locks and DDL transactions succeed reliably."
+        ]
+      };
+      document.getElementById("perfOut").textContent = guide[sym].join("\n");
+    }
+
+    document.getElementById("runPerfBtn").addEventListener("click", diagnosePerf);
+    document.getElementById("perfSymptom").addEventListener("change", diagnosePerf);
+    diagnosePerf();
+  </script>
+</body>
+</html>

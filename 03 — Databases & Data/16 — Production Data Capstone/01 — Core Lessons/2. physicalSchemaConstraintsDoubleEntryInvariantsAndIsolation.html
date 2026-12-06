@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 02 — Physical Schema, Double-Entry Invariants &amp; Isolation</title>
+  <link rel="stylesheet" href="capstone-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 16 — Production Data Capstone</span>
+      <span class="topbar-badge">Lesson 02 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="1.%20capstoneSystemSpecMultiTenantCommerceAndLedgerPlatform.html">← Lesson 01</a>
+      <a href="../index.html">Hub</a>
+      <a href="3.%20indexingStrategyExplainPlansAndPerformanceBudgeting.html">Lesson 03 →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-capstone-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Module 16 · Relational Enforcement &amp; Financial Integrity</span>
+      <h1>Physical Schema, Constraints, Double-Entry Invariants &amp; Tenant Isolation</h1>
+      <p>
+        Never trust application code alone to guard money or tenant boundaries. Learn how Meridian encodes
+        financial conservation laws, integer minor units, composite tenant-scoped foreign keys, and cryptographic
+        audit fields directly into the physical database schema.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Physical Schema Invariants and Tenant Isolation</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong> Application-level validation is a polite road sign saying "Please stay in your
+        lane." Database constraints (<code>PRIMARY KEY</code>, composite <code>FOREIGN KEY</code>, <code>CHECK</code>,
+        <code>UNIQUE</code>, <code>STRICT</code>) are steel concrete guardrails bolted into the cliff. Even if a buggy
+        microservice deploy, an ad-hoc migration script, or a midnight hotfix tries to steer off the road—debiting a
+        customer below zero or linking Tenant A's journal to Tenant B's account—the storage engine physically rejects
+        the write and rolls the entire transaction back.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Multi-Tenant Composite Keys &amp; Core DDL</h2>
+      <p>
+        A classic multi-tenant mistake is giving <code>accounts</code> a bare <code>account_id PRIMARY KEY</code> and
+        referencing only <code>account_id</code> from <code>ledger_entries</code>. If a bug passes Tenant B's
+        <code>account_id</code> while operating under Tenant A's session, a single-column foreign key silently allows
+        cross-tenant money movement! Meridian eliminates this entire vulnerability class with composite tenant keys:
+      </p>
+      <pre><code>CREATE TABLE tenants (
+  tenant_id   TEXT PRIMARY KEY,
+  name        TEXT NOT NULL CHECK (length(trim(name)) &gt; 0),
+  status      TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'SUSPENDED')),
+  created_at  TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE accounts (
+  account_id      TEXT NOT NULL,
+  tenant_id       TEXT NOT NULL,
+  name            TEXT NOT NULL CHECK (length(trim(name)) &gt; 0),
+  account_type    TEXT NOT NULL CHECK (account_type IN ('ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE')),
+  allow_overdraft INTEGER NOT NULL DEFAULT 0 CHECK (allow_overdraft IN (0, 1)),
+  balance_cents   INTEGER NOT NULL DEFAULT 0,
+  version         INTEGER NOT NULL DEFAULT 1 CHECK (version &gt;= 1),
+  created_at      TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, account_id),
+  FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id),
+  CHECK (allow_overdraft = 1 OR balance_cents &gt;= 0)
+) STRICT;</code></pre>
+
+      <h3>Double-Entry Journal &amp; Entry Tables</h3>
+      <pre><code>CREATE TABLE ledger_transactions (
+  tx_id           TEXT NOT NULL,
+  tenant_id       TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  memo            TEXT NOT NULL DEFAULT '',
+  status          TEXT NOT NULL DEFAULT 'POSTED' CHECK (status IN ('POSTED', 'REVERSED')),
+  created_at      TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, tx_id),
+  UNIQUE (tenant_id, idempotency_key),
+  FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id)
+) STRICT;
+
+CREATE TABLE ledger_entries (
+  entry_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id     TEXT NOT NULL,
+  tx_id         TEXT NOT NULL,
+  account_id    TEXT NOT NULL,
+  direction     TEXT NOT NULL CHECK (direction IN ('DEBIT', 'CREDIT')),
+  amount_cents  INTEGER NOT NULL CHECK (amount_cents &lt;&gt; 0),
+  created_at    TEXT NOT NULL,
+  CHECK (
+    (direction = 'DEBIT'  AND amount_cents &lt; 0) OR
+    (direction = 'CREDIT' AND amount_cents &gt; 0)
+  ),
+  FOREIGN KEY (tenant_id, tx_id)      REFERENCES ledger_transactions(tenant_id, tx_id),
+  FOREIGN KEY (tenant_id, account_id) REFERENCES accounts(tenant_id, account_id)
+) STRICT;</code></pre>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Why Signed Integer Cents?</h4>
+          <p>Binary floating point (<code>0.1 + 0.2 = 0.30000000000000004</code>) causes penny drift across millions of journals. Storing signed 64-bit integer minor units (<code>amount_cents</code>) makes <code>SUM(amount_cents) = 0</code> exact and index-friendly.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Why <code>SYSTEM_GENESIS</code> Equity?</h4>
+          <p>Money never appears out of thin air. When an account opens with $250.00 (<code>25000</code> cents), Meridian posts a balanced journal debiting <code>SYSTEM_GENESIS</code> (<code>-25000</code>) and crediting the account (<code>+25000</code>).</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Idempotency, Outbox &amp; Tamper-Evident Audit DDL</h2>
+      <pre><code>CREATE TABLE idempotency_keys (
+  tenant_id       TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  request_hash    TEXT NOT NULL,
+  status_code     INTEGER NOT NULL DEFAULT 201,
+  response_json   TEXT NOT NULL,
+  created_at      TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, idempotency_key),
+  FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id)
+) STRICT;
+
+CREATE TABLE outbox_events (
+  event_id       TEXT PRIMARY KEY,
+  tenant_id      TEXT NOT NULL,
+  aggregate_type TEXT NOT NULL,
+  aggregate_id   TEXT NOT NULL,
+  event_type     TEXT NOT NULL,
+  payload_json   TEXT NOT NULL,
+  status         TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'PUBLISHED', 'FAILED')),
+  attempts       INTEGER NOT NULL DEFAULT 0 CHECK (attempts &gt;= 0),
+  created_at     TEXT NOT NULL,
+  published_at   TEXT,
+  FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id)
+) STRICT;
+
+CREATE TABLE audit_log (
+  seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id    TEXT NOT NULL,
+  actor        TEXT NOT NULL,
+  action       TEXT NOT NULL,
+  entity_type  TEXT NOT NULL,
+  entity_id    TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  prev_hash    TEXT NOT NULL CHECK (length(prev_hash) = 64),
+  entry_hash   TEXT NOT NULL CHECK (length(entry_hash) = 64),
+  created_at   TEXT NOT NULL,
+  FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id)
+) STRICT;</code></pre>
+
+      <h3>PostgreSQL Defense-in-Depth: Row-Level Security (RLS)</h3>
+      <p>When deploying Meridian on PostgreSQL, pair composite foreign keys with mandatory Row-Level Security so every connection is locked to a single tenant context:</p>
+      <pre><code>ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE accounts FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY accounts_tenant_isolation ON accounts
+  USING (tenant_id = current_setting('app.current_tenant', true))
+  WITH CHECK (tenant_id = current_setting('app.current_tenant', true));</code></pre>
+
+      <div class="danger-box">
+        <strong>Security Trap — SQLite Foreign Keys Default OFF:</strong> In SQLite, <code>PRAGMA foreign_keys</code>
+        defaults to <code>OFF</code> on every new connection! Always execute <code>PRAGMA foreign_keys = ON;</code>
+        immediately after opening a database handle, and verify it in automated tests (as Test #8 in our runnable capstone proves).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Interactive Lab: Double-Entry Balance &amp; Isolation Invariant Checker</h2>
+      <div class="lab-panel">
+        <div class="lab-header">
+          <h3 class="lab-title">Validate a Proposed Multi-Leg Journal Entry Against Meridian Constraints</h3>
+          <span class="lab-tag">Interactive Validator</span>
+        </div>
+        <p>Configure a debit leg and up to two credit legs (e.g., merchant payout + platform fee split). Test unbalanced legs, overdraft violations, float mistakes, or cross-tenant breaches.</p>
+        <div class="controls">
+          <label>
+            Tx Tenant
+            <select id="txTenant">
+              <option value="t_alpha">t_alpha</option>
+              <option value="t_beta">t_beta</option>
+            </select>
+          </label>
+          <label>
+            Source Account (Bal: 10000c, t_alpha)
+            <select id="srcAcct">
+              <option value="t_alpha:checking">t_alpha:checking (10000c)</option>
+              <option value="t_beta:vault">t_beta:vault (50000c)</option>
+            </select>
+          </label>
+          <label>
+            Debit Cents (negative)
+            <input id="debitAmt" type="number" value="-3500" step="100" />
+          </label>
+          <label>
+            Credit Merchant Cents
+            <input id="credit1Amt" type="number" value="3200" step="100" />
+          </label>
+          <label>
+            Credit Fee Cents
+            <input id="credit2Amt" type="number" value="300" step="100" />
+          </label>
+          <button class="btn" id="validateBtn" type="button">Check Invariants</button>
+        </div>
+        <div class="output-box" id="validatorOut"></div>
+      </div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="1.%20capstoneSystemSpecMultiTenantCommerceAndLedgerPlatform.html">← Lesson 01: System Spec</a>
+      <a href="3.%20indexingStrategyExplainPlansAndPerformanceBudgeting.html">Lesson 03: Indexing &amp; EXPLAIN Plans →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const txTenant = document.getElementById("txTenant");
+      const srcAcct = document.getElementById("srcAcct");
+      const debitAmt = document.getElementById("debitAmt");
+      const credit1Amt = document.getElementById("credit1Amt");
+      const credit2Amt = document.getElementById("credit2Amt");
+      const out = document.getElementById("validatorOut");
+
+      const balances = { "t_alpha:checking": 10000, "t_beta:vault": 50000 };
+
+      function check() {
+        const tenant = txTenant.value;
+        const [acctTenant, acctId] = srcAcct.value.split(":");
+        const d = Number(debitAmt.value);
+        const c1 = Number(credit1Amt.value);
+        const c2 = Number(credit2Amt.value);
+        const errors = [];
+
+        if (!Number.isInteger(d) || !Number.isInteger(c1) || !Number.isInteger(c2)) {
+          errors.push("CHECK FAILED: All amounts must be exact integers (minor units / cents).");
+        }
+        if (d >= 0) {
+          errors.push("CHECK FAILED: DEBIT leg must have amount_cents < 0.");
+        }
+        if (c1 <= 0 || c2 < 0) {
+          errors.push("CHECK FAILED: CREDIT legs must have positive integer cents.");
+        }
+        if (acctTenant !== tenant) {
+          errors.push("FOREIGN KEY FAILED: Composite FK (tenant_id, account_id) rejects referencing " + srcAcct.value + " inside tenant '" + tenant + "'.");
+        }
+        const net = d + c1 + c2;
+        if (net !== 0) {
+          errors.push("DOUBLE-ENTRY INVARIANT FAILED: SUM(amount_cents) = " + net + " (must equal 0!).");
+        }
+        const newBal = balances[srcAcct.value] + d;
+        if (newBal < 0) {
+          errors.push("OVERDRAFT CHECK FAILED: accounts.balance_cents would become " + newBal + " (allow_overdraft = 0).");
+        }
+
+        if (errors.length === 0) {
+          out.textContent =
+            "STATUS: PASS — All physical & double-entry invariants satisfied!\n" +
+            "  Tenant Isolation : OK (" + tenant + " -> " + acctId + ")\n" +
+            "  Signed Direction : DEBIT=" + d + "c, CREDIT_MERCHANT=+" + c1 + "c, CREDIT_FEE=+" + c2 + "c\n" +
+            "  Zero-Sum Proof   : (" + d + ") + (" + c1 + ") + (" + c2 + ") = 0\n" +
+            "  Post-Tx Balance  : " + acctId + " = " + newBal + " cents ($" + (newBal / 100).toFixed(2) + ")";
+        } else {
+          out.textContent = "STATUS: ROLLBACK — Transaction rejected!\n\n" + errors.map((e, i) => (i + 1) + ". " + e).join("\n");
+        }
+      }
+
+      document.getElementById("validateBtn").addEventListener("click", check);
+      [txTenant, srcAcct, debitAmt, credit1Amt, credit2Amt].forEach((el) => el.addEventListener("input", check));
+      check();
+    })();
+  </script>
+</body>
+</html>

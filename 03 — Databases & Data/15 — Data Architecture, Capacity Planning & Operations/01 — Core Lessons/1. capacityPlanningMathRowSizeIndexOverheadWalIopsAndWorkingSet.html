@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 01 — Capacity Planning Math, Index Overhead, WAL, IOPS &amp; Working-Set Cliffs</title>
+  <link rel="stylesheet" href="data-ops-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 15 — Data Architecture &amp; Ops Hub</span>
+      <span class="topbar-badge">Lesson 01 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="2.%20connectionManagementPoolingQueueingTheoryAndConnectionStorms.html">Next: Connection Pooling →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-data-ops-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 01 · Quantitative Database Capacity Engineering</span>
+      <h1>Capacity Planning Math: Row Size, Index Overhead, WAL, IOPS &amp; The RAM Working-Set Cliff</h1>
+      <p>
+        Guessing "let's start with a 100 GB disk and 16 GB RAM" is how fast-growing apps wake up to a
+        <strong>50x latency cliff</strong> six months after launch. Learn exact tuple math, index amplification,
+        MVCC bloat headroom, WAL throughput, IOPS budgeting, and 12-to-36-month capacity forecasting.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Working Set Memory Sizing vs. Total Storage Footprint</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Think of database <strong>RAM</strong> (<code>shared_buffers</code> + OS page cache) as your workshop bench,
+        and <strong>SSD/NVMe storage</strong> as the back warehouse. As long as your active blueprints (hot B-tree indexes)
+        and active boards (hot heap pages) fit on the bench, every lookup finishes in <strong>~100 nanoseconds to 0.2 ms</strong>.
+        The single afternoon your hot indexes grow 5% past your RAM ceiling, you start walking to the warehouse on every query.
+        Latency does not degrade linearly by 5% — it falls off a <strong>50x–100x cliff</strong> because disk reads are orders of
+        magnitude slower than RAM and trigger severe IOPS queueing!
+      </div>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Raw Data != Disk Footprint</h4>
+          <p>A 60-byte logical row frequently consumes <strong>104+ bytes</strong> on disk after tuple headers, alignment padding, page headers, and 30–40% MVCC bloat.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Indexes Multiply Cost</h4>
+          <p>Every extra B-tree index adds storage, WAL writes, vacuum work, and RAM consumption. Six indexes often exceed the table heap itself.</p>
+        </div>
+        <div class="mini-card">
+          <h4>The Working-Set Rule</h4>
+          <p>You do not need the entire multi-terabyte archive in RAM — only your <strong>hot working set</strong> (active indexes + hot 7–30 day pages).</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Exact Tuple Header, Alignment Padding &amp; 8 KB Page Math</h2>
+      <p>
+        In PostgreSQL, every table row (tuple) is stored inside an <strong>8,192-byte (8 KB) page</strong>. Before a single byte of
+        your user columns is written, PostgreSQL reserves fixed structural overhead:
+      </p>
+      <ul>
+        <li><strong>Page Header:</strong> 24 bytes per 8 KB page.</li>
+        <li><strong>Item Pointer (Line Pointer):</strong> 4 bytes per tuple in the page header array.</li>
+        <li><strong>Tuple Header (<code>HeapTupleHeaderData</code>):</strong> 23 bytes (+ optional null bitmap if columns are nullable), padded to an 8-byte boundary = <strong>24 bytes minimum</strong>.</li>
+        <li><strong>CPU Alignment Padding (<code>MAXALIGN</code> = 8 bytes on 64-bit):</strong> <code>bigint</code> and <code>timestamptz</code> must start at 8-byte boundaries; <code>int4</code> at 4-byte boundaries. Bad column ordering wastes 16–32 bytes per row in silent padding!</li>
+      </ul>
+
+      <pre><code>-- BAD column order: wastes ~20 bytes of alignment padding per row!
+CREATE TABLE events_padded (
+  is_processed boolean,      -- 1 byte + 7 bytes padding!
+  created_at   timestamptz,  -- 8 bytes
+  retry_count  smallint,     -- 2 bytes + 6 bytes padding!
+  tenant_id    bigint,       -- 8 bytes
+  status_code  smallint,     -- 2 bytes + 2 bytes padding
+  amount_cents integer       -- 4 bytes
+); -- Total payload + padding = 40 bytes (+ 24B header = 64 bytes/row)
+
+-- GOOD column order (largest fixed-width types first, varlena/text last):
+CREATE TABLE events_packed (
+  created_at   timestamptz,  -- 8 bytes (offset 0)
+  tenant_id    bigint,       -- 8 bytes (offset 8)
+  amount_cents integer,      -- 4 bytes (offset 16)
+  retry_count  smallint,     -- 2 bytes (offset 20)
+  status_code  smallint,     -- 2 bytes (offset 22)
+  is_processed boolean       -- 1 byte  (offset 24, +7B tail pad to 32B)
+); -- Total payload + padding = 32 bytes (+ 24B header = 56 bytes/row)
+-- Across 500M rows, column packing alone saves ~4 GB of heap + RAM + backup size!</code></pre>
+
+      <div class="warn-box">
+        <strong>Fillfactor &amp; MVCC Bloat Headroom (30%–40% Rule):</strong>
+        Because PostgreSQL MVCC creates a new row version on every <code>UPDATE</code> instead of overwriting in place,
+        tables with heavy updates require <strong>30–40% free space headroom</strong> so <code>AUTOVACUUM</code> can reclaim dead
+        tuples before pages expand uncontrollably. Setting <code>fillfactor = 80</code> on update-heavy tables enables
+        <strong>HOT (Heap-Only Tuple)</strong> updates, avoiding expensive index writes altogether.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. The Index Size Multiplier &amp; Write Amplification</h2>
+      <p>
+        Developers often add indexes "just in case." In production capacity planning, every secondary index carries a
+        <strong>four-way tax</strong>: disk space, RAM residency, write amplification (IOPS + WAL), and autovacuum duration.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Index Count on Table</th><th>Typical Storage Ratio (Indexes : Heap)</th><th>Write Amplification Effect</th><th>Operational Impact</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>1 (PK only)</strong></td><td>~0.25x – 0.40x</td><td>1x baseline</td><td>Fast inserts, tiny RAM footprint.</td></tr>
+          <tr><td><strong>3–4 Indexes</strong></td><td>~0.8x – 1.3x</td><td>2x – 3x page dirties</td><td>Healthy OLTP balance when every index is actively scanned.</td></tr>
+          <tr><td><strong>7–10+ Indexes</strong></td><td><strong>2.0x – 4.0x</strong></td><td>5x – 8x WAL &amp; random IOPS</td><td>Kills write throughput, blows past RAM working set, slows <code>VACUUM</code>.</td></tr>
+        </tbody>
+      </table>
+
+      <pre><code>-- Inspect exact heap vs. index vs. TOAST size on your largest tables:
+SELECT
+  relname AS table_name,
+  pg_size_pretty(pg_relation_size(relid))              AS heap_size,
+  pg_size_pretty(pg_indexes_size(relid))               AS indexes_size,
+  pg_size_pretty(pg_total_relation_size(relid))        AS total_size,
+  round(100.0 * pg_indexes_size(relid) / NULLIF(pg_total_relation_size(relid), 0), 1) AS index_pct
+FROM pg_catalog.pg_statio_user_tables
+ORDER BY pg_total_relation_size(relid) DESC
+LIMIT 15;</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. WAL Generation, Full-Page Writes &amp; IOPS Budgeting</h2>
+      <p>
+        Every <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, and index modification must be written to the
+        <strong>Write-Ahead Log (WAL)</strong> before commit returns. Worse yet, the <em>first</em> modification to any 8 KB page
+        after a checkpoint logs the <strong>entire 8 KB page image</strong> (<code>full_page_writes = on</code>) to protect against
+        torn pages on crash!
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>WAL Throughput Math</h4>
+          <p>At 2,000 write TPS touching 1 heap page + 3 index pages after a checkpoint, Full-Page Writes can briefly spike WAL to <strong>2,000 × 4 × 8 KB ≈ 64 MB/sec</strong> (~5.5 TB/day if checkpoints run too frequently!). Enable <code>wal_compression = lz4</code> or <code>zstd</code> and tune <code>max_wal_size</code> + <code>checkpoint_timeout = 15min</code>.</p>
+        </div>
+        <div class="mini-card">
+          <h4>IOPS &amp; Throughput Ceilings</h4>
+          <p>Cloud volumes separate <strong>IOPS</strong> (operations/sec, e.g., 3,000 baseline on AWS gp3) from <strong>Throughput</strong> (MB/sec, e.g., 125 MB/s baseline). Random OLTP lookups burn IOPS; sequential scans, checkpoints, and backups burn MB/s. Always provision at least <strong>2x peak P99 write + read IOPS</strong> so checkpoints never stall foreground queries.</p>
+        </div>
+      </div>
+
+      <div class="danger-box">
+        <strong>The RAM Working-Set Cliff (Why 95% Full Feels Like 0% Performance):</strong>
+        Suppose your hot working set (active B-tree indexes + last 14 days of hot rows) is <strong>52 GB</strong> on a 64 GB RAM box
+        (~48 GB usable for Postgres + OS cache). For months, cache hit rate is 99.8% and p95 latency is 3 ms.
+        Once traffic grows 15%, the working set hits <strong>60 GB</strong>. Pages thrash out of cache before reuse, physical SSD reads jump from
+        80 IOPS to <strong>14,000 IOPS</strong>, disk queue depth explodes, and p95 latency spikes from <strong>3 ms to 180 ms+</strong> overnight!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>5. 12-to-36-Month Growth Forecasting</h2>
+      <p>
+        Linear extrapolation hides compounding product adoption. Always model storage, RAM working set, and IOPS across
+        <strong>12, 24, and 36 months</strong> using compound monthly growth <code>Size(m) = Base × (1 + g)^m</code> and define
+        <strong>hard architecture trigger thresholds</strong> (e.g., partition when a table crosses 100 GB; archive cold data past 90 days;
+        evaluate read replicas or sharding when primary write CPU crosses 60% at peak).
+      </p>
+      <pre><code>-- Trigger Threshold Playbook:
+-- 1. Storage Utilization &gt; 70%   -&gt; Auto-expand volume or trigger partition archival
+-- 2. Working Set &gt; 75% of RAM    -&gt; Scale RAM, prune unused indexes, or partition hot/cold
+-- 3. Peak Write IOPS &gt; 60% cap   -&gt; Increase gp3/io2 IOPS + tune checkpoint_completion_target = 0.9
+-- 4. Single Table &gt; 100 GB       -&gt; Range-partition by time (monthly/daily) before autovacuum lags</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Live Capacity, WAL, IOPS &amp; RAM Working-Set Cliff Calculator</h3>
+        <span class="lab-tag">Capacity Engine</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Adjust your workload assumptions to compute exact storage footprint, RAM working-set safety margin, WAL MB/sec, IOPS budget, and 12/24/36-month growth forecast.
+      </p>
+      <div class="controls">
+        <label>Current Rows (Millions)
+          <input type="number" id="capRowsM" value="120" min="1" max="50000" />
+        </label>
+        <label>Logical Payload (Bytes/Row)
+          <input type="number" id="capPayload" value="140" min="16" max="8000" />
+        </label>
+        <label>Total Indexes (incl. PK)
+          <input type="number" id="capIndexes" value="5" min="1" max="20" />
+        </label>
+        <label>MVCC Bloat Headroom (%)
+          <input type="number" id="capBloat" value="35" min="10" max="100" />
+        </label>
+        <label>Peak Write TPS
+          <input type="number" id="capWriteTps" value="1800" min="10" max="200000" />
+        </label>
+        <label>Hot Working Set (% of Total)
+          <input type="number" id="capHotPct" value="30" min="5" max="100" />
+        </label>
+        <label>Instance RAM (GB)
+          <input type="number" id="capRamGb" value="64" min="4" max="2048" />
+        </label>
+        <label>Monthly Growth (%)
+          <input type="number" id="capGrowth" value="8" min="0" max="50" />
+        </label>
+        <button class="btn" id="calcCapBtn" type="button">Calculate Capacity Plan</button>
+      </div>
+      <div class="output-box" id="capOutput">Click "Calculate Capacity Plan" to run the capacity model.</div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="../index.html">← Module 15 Hub</a>
+      <a href="2.%20connectionManagementPoolingQueueingTheoryAndConnectionStorms.html">Lesson 02: Connection Pooling &amp; Queueing Theory →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      function runCapacityCalc() {
+        const rowsM = Math.max(1, Number(document.getElementById("capRowsM").value) || 120);
+        const payload = Math.max(16, Number(document.getElementById("capPayload").value) || 140);
+        const indexes = Math.max(1, Number(document.getElementById("capIndexes").value) || 5);
+        const bloatPct = Math.max(10, Number(document.getElementById("capBloat").value) || 35);
+        const writeTps = Math.max(10, Number(document.getElementById("capWriteTps").value) || 1800);
+        const hotPct = Math.min(100, Math.max(5, Number(document.getElementById("capHotPct").value) || 30));
+        const ramGb = Math.max(4, Number(document.getElementById("capRamGb").value) || 64);
+        const growthPct = Math.max(0, Number(document.getElementById("capGrowth").value) || 8);
+
+        // Tuple math: 24B HeapTupleHeader + 4B line pointer + payload aligned to 8 bytes
+        const alignedPayload = Math.ceil(payload / 8) * 8;
+        const physicalRowBytes = 28 + alignedPayload;
+        const pageFillEfficiency = 8168 / 8192; // 24B page header
+        const rawHeapGb = (rowsM * 1e6 * physicalRowBytes) / pageFillEfficiency / (1024 ** 3);
+
+        // Index overhead: ~0.28x of heap per index (approx 36-48B per index entry + 70% B-tree fill)
+        const indexRatio = indexes * 0.28;
+        const rawIndexGb = rawHeapGb * indexRatio;
+        const bloatMultiplier = 1 + bloatPct / 100;
+
+        const heapWithBloatGb = rawHeapGb * bloatMultiplier;
+        const indexWithBloatGb = rawIndexGb * bloatMultiplier;
+        const totalDiskGb = heapWithBloatGb + indexWithBloatGb;
+        const provisionedDiskGb = Math.ceil(totalDiskGb * 1.45); // 45% headroom for temp/WAL/snapshots
+
+        // Working set: hot heap slice + ALL hot index leaves (indexes dominate RAM residency)
+        const workingSetGb = (heapWithBloatGb * (hotPct / 100)) + (indexWithBloatGb * Math.min(1, (hotPct / 100) + 0.35));
+        const usableRamGb = ramGb * 0.78; // reserve 22% for OS, connections, work_mem
+        const ramRatioPct = (workingSetGb / usableRamGb) * 100;
+
+        // WAL & IOPS estimation (assume 25% of writes trigger full-page writes + 1.5 KB logical WAL)
+        const avgWalKbPerWrite = 1.5 + (0.25 * (1 + indexes * 0.6) * 8);
+        const walMbPerSec = (writeTps * avgWalKbPerWrite) / 1024;
+        const estWriteIops = Math.round(writeTps * (1 + indexes * 0.55) * 0.35);
+        const estReadIops = ramRatioPct > 95 ? Math.round(writeTps * 3.2) : Math.round(writeTps * 0.25);
+        const recommendedIops = Math.max(3000, Math.ceil((estWriteIops + estReadIops) * 2 / 500) * 500);
+
+        const g = growthPct / 100;
+        const m12 = totalDiskGb * Math.pow(1 + g, 12);
+        const m24 = totalDiskGb * Math.pow(1 + g, 24);
+        const m36 = totalDiskGb * Math.pow(1 + g, 36);
+        const ws12 = workingSetGb * Math.pow(1 + g, 12);
+
+        let cliffStatus = "SAFE: Working set fits comfortably inside usable RAM.";
+        if (ramRatioPct >= 100) {
+          cliffStatus = "CRITICAL RAM CLIFF: Working set EXCEEDS usable RAM (" + ramRatioPct.toFixed(0) + "%)! Expect 10x-50x latency spikes & SSD IOPS thrashing.";
+        } else if (ramRatioPct >= 75) {
+          cliffStatus = "WARNING: Working set at " + ramRatioPct.toFixed(0) + "% of usable RAM. Scale RAM, prune unused indexes, or partition soon.";
+        }
+
+        const lines = [
+          "=== PHYSICAL TUPLE & STORAGE BREAKDOWN ===",
+          "Physical Row Size (incl. 24B header + 4B line ptr + 8B align): " + physicalRowBytes + " bytes",
+          "Heap Storage (with " + bloatPct + "% MVCC bloat headroom):     " + heapWithBloatGb.toFixed(1) + " GB",
+          "Index Storage (" + indexes + " indexes, ~" + indexRatio.toFixed(2) + "x heap + bloat):  " + indexWithBloatGb.toFixed(1) + " GB",
+          "Current Active Footprint:                                    " + totalDiskGb.toFixed(1) + " GB",
+          "Recommended Provisioned Volume (+45% WAL/temp/growth cap):   " + provisionedDiskGb + " GB",
+          "",
+          "=== RAM WORKING-SET CLIFF ANALYSIS ===",
+          "Estimated Hot Working Set (hot heap + active indexes):       " + workingSetGb.toFixed(1) + " GB",
+          "Usable DB Cache RAM (~78% of " + ramGb + " GB instance):              " + usableRamGb.toFixed(1) + " GB",
+          "Status: " + cliffStatus,
+          "",
+          "=== WAL & IOPS BUDGET ===",
+          "Estimated Peak WAL Generation (with FPW):                    " + walMbPerSec.toFixed(1) + " MB/sec (" + (walMbPerSec * 86.4).toFixed(0) + " GB/day)",
+          "Estimated Peak IOPS (Read + Write):                          " + (estWriteIops + estReadIops).toLocaleString() + " IOPS",
+          "Recommended Provisioned IOPS (2x safety margin):             " + recommendedIops.toLocaleString() + " IOPS",
+          "",
+          "=== 12 / 24 / 36-MONTH COMPOUND FORECAST (" + growthPct + "%/mo) ===",
+          "Month 12 Storage: " + m12.toFixed(0) + " GB   |  Month 12 Working Set: " + ws12.toFixed(1) + " GB",
+          "Month 24 Storage: " + m24.toFixed(0) + " GB   |  Month 36 Storage:     " + m36.toFixed(0) + " GB"
+        ];
+        document.getElementById("capOutput").textContent = lines.join("\n");
+      }
+
+      document.getElementById("calcCapBtn").addEventListener("click", runCapacityCalc);
+      runCapacityCalc();
+    })();
+  </script>
+</body>
+</html>

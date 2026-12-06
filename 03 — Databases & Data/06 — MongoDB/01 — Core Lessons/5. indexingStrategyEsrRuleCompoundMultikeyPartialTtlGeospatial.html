@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Indexing Strategy: ESR Rule, Compound, Multikey, Partial, TTL &amp; Geospatial</title>
+  <link rel="stylesheet" href="mongodb-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 06 — MongoDB Mastery Hub</span>
+      <span class="topbar-badge">Lesson 05 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="4.%20aggregationPipelineMasteryMatchGroupLookupFacetWindowFields.html">← Prev: Aggregation Pipeline</a>
+      <a href="6.%20queryProfilingExplainExecutionStatsCoveredQueriesAndLimits.html">Next: Explain &amp; Profiling →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-mongodb-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · B-Tree Index Engineering &amp; Specialized Index Types</span>
+      <h1>Indexing Strategy: The Golden ESR Rule, Compound, Multikey, Partial, TTL &amp; Geospatial</h1>
+      <p>
+        Indexes are the single highest-leverage performance tool in MongoDB — turning 10-second full collection scans
+        into 0.4 ms B-Tree lookups. Learn the golden <strong>ESR Rule</strong> (Equality → Sort → Range), compound
+        prefix rules, Multikey array indexing &amp; the parallel-array restriction, plus Partial, TTL, Wildcard,
+        <code>2dsphere</code> Geospatial, and Hidden indexes.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: The Golden ESR Rule</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Imagine searching a giant phonebook sorted by <code>(City, LastName, Age)</code>. Finding everyone in
+        <code>City = "Austin"</code> (Equality) ordered alphabetically by <code>LastName</code> (Sort) whose
+        <code>Age &gt;= 21</code> (Range) lets you jump straight to the Austin section and walk straight down in
+        already-sorted order! Now imagine the phonebook was sorted by <code>(City, Age, LastName)</code> instead
+        (Range before Sort): every single age bracket (21, 22, 23...) has its own separate A–Z list, so you are forced
+        to gather everyone into RAM and re-sort them from scratch!
+      </div>
+
+      <h3>Order Compound Index Keys Strictly as E → S → R</h3>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>1. E — Equality First</h4>
+          <p>Exact match fields (<code>status: "active"</code>, <code>tenantId: "t1"</code>). Narrows the B-Tree search immediately to one contiguous slice.</p>
+        </div>
+        <div class="mini-card">
+          <h4>2. S — Sort Second</h4>
+          <p><code>.sort({ createdAt: -1 })</code>. Because the Equality key is fixed, the Sort keys right behind it are already strictly ordered — zero in-memory <code>SORT</code>!</p>
+        </div>
+        <div class="mini-card">
+          <h4>3. R — Range Last</h4>
+          <p>Inequality bounds (<code>$gt</code>, <code>$gte</code>, <code>$lt</code>, <code>$ne</code>, regex). Filters scanned keys without disrupting the Sort order.</p>
+        </div>
+      </div>
+
+      <pre><code>// Query: Equality (tenantId) + Range (totalUsd) + Sort (createdAt DESC)
+db.orders.find({
+  tenantId: "acme",
+  totalUsd: { $gte: 100 }
+}).sort({ createdAt: -1 }).limit(25);
+
+// OPTIMAL ESR Index: Equality (tenantId) -> Sort (createdAt) -> Range (totalUsd)
+db.orders.createIndex({ tenantId: 1, createdAt: -1, totalUsd: 1 });
+
+// SUBOPTIMAL Index: { tenantId: 1, totalUsd: 1, createdAt: -1 }
+// Putting Range (totalUsd) BEFORE Sort (createdAt) breaks index-backed sorting and forces a blocking in-memory SORT!</code></pre>
+
+      <h3>Compound Index Prefix &amp; Sort Direction Rules</h3>
+      <ul>
+        <li>An index <code>{ a: 1, b: 1, c: 1 }</code> automatically accelerates queries on <code>{ a }</code>, <code>{ a, b }</code>, and <code>{ a, b, c }</code> — so NEVER create a redundant single-field index <code>{ a: 1 }</code>!</li>
+        <li>It does <strong>not</strong> accelerate queries filtering ONLY on <code>{ b }</code> or <code>{ c }</code> (missing left prefix).</li>
+        <li><strong>Sort direction inversion:</strong> An index <code>{ a: 1, b: -1 }</code> supports both <code>sort({ a: 1, b: -1 })</code> AND exact reverse <code>sort({ a: -1, b: 1 })</code> (walking B-Tree leaves backwards), but does <strong>not</strong> support <code>sort({ a: 1, b: 1 })</code>.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>2. Specialized MongoDB Index Types You Need in Production</h2>
+      <table>
+        <thead>
+          <tr><th>Index Type</th><th>Syntax Example</th><th>Best Use Case &amp; Critical Rules</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Multikey Index</strong></td>
+            <td><code>{ tags: 1 }</code> or <code>{ "items.sku": 1 }</code></td>
+            <td>Automatically created whenever an indexed field contains an array (one B-Tree entry per element). <strong>Parallel-Array Restriction:</strong> A single compound index CANNOT index two array fields simultaneously (Cartesian explosion prevention!).</td>
+          </tr>
+          <tr>
+            <td><strong>Partial Index</strong></td>
+            <td><code>createIndex({ email: 1 }, { unique: true, partialFilterExpression: { deletedAt: { $exists: false } } })</code></td>
+            <td>Indexes ONLY documents matching the filter! Slashes RAM &amp; write cost; strictly superior to legacy Sparse indexes and enables unique constraints with soft deletes.</td>
+          </tr>
+          <tr>
+            <td><strong>TTL Index</strong></td>
+            <td><code>createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })</code></td>
+            <td>Auto-deletes expired sessions, OTP codes, or logs via a background monitor thread running every ~60 seconds. Field MUST be a BSON <code>Date</code> (or array of Dates) and MUST be a single-field index (cannot be compound!).</td>
+          </tr>
+          <tr>
+            <td><strong>Wildcard Index</strong></td>
+            <td><code>createIndex({ "metadata.$**": 1 })</code></td>
+            <td>Indexes arbitrary dynamic subfields under <code>metadata</code> for polymorphic/user-defined schemas. Keep scoped to a sub-document; consider the Attribute Pattern when you need compound sorting.</td>
+          </tr>
+          <tr>
+            <td><strong>2dsphere Geospatial</strong></td>
+            <td><code>createIndex({ location: "2dsphere" })</code></td>
+            <td>Spherical Earth-surface geometry on GeoJSON (<code>{ type: "Point", coordinates: [lng, lat] }</code> — longitude FIRST!). Powers <code>$near</code>, <code>$geoWithin</code>, and <code>$geoIntersects</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Hidden Index</strong></td>
+            <td><code>db.orders.hideIndex("idx_old")</code></td>
+            <td>Keeps the index maintained on writes, but makes it invisible to the query planner! Lets you verify zero query regressions in production <em>before</em> permanently dropping a huge index (instant <code>unhideIndex()</code> rollback!).</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="danger-box">
+        <strong>Two Silent Production Index Killers:</strong>
+        (1) <strong>Over-indexing:</strong> Every extra index slows down writes, bloats WiredTiger cache, and burns RAM — audit unused indexes periodically with <code>db.col.aggregate([{ $indexStats: {} }])</code>.
+        (2) <strong>Partial Index Mismatch:</strong> For the query planner to use a Partial Index, your query filter MUST explicitly include a predicate that is a subset of the <code>partialFilterExpression</code> (e.g., <code>deletedAt: { $exists: false }</code> or <code>status: "active"</code>)!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: ESR Compound Index Order Checker</h3>
+        <span class="lab-tag">Index Optimizer</span>
+      </div>
+      <p>Given the query <code>db.orders.find({ tenantId: "acme", status: "paid", amount: { $gte: 100 } }).sort({ createdAt: -1 })</code>, choose the key order for your compound index and inspect how MongoDB executes it!</p>
+      <div class="controls">
+        <label>Index Key 1 (Prefix)
+          <select id="k1">
+            <option value="tenantId" selected>tenantId (Equality)</option>
+            <option value="status">status (Equality)</option>
+            <option value="createdAt">createdAt (Sort)</option>
+            <option value="amount">amount (Range $gte)</option>
+          </select>
+        </label>
+        <label>Index Key 2
+          <select id="k2">
+            <option value="tenantId">tenantId (Equality)</option>
+            <option value="status" selected>status (Equality)</option>
+            <option value="createdAt">createdAt (Sort)</option>
+            <option value="amount">amount (Range $gte)</option>
+          </select>
+        </label>
+        <label>Index Key 3
+          <select id="k3">
+            <option value="tenantId">tenantId (Equality)</option>
+            <option value="status">status (Equality)</option>
+            <option value="createdAt" selected>createdAt (Sort)</option>
+            <option value="amount">amount (Range $gte)</option>
+          </select>
+        </label>
+        <label>Index Key 4
+          <select id="k4">
+            <option value="tenantId">tenantId (Equality)</option>
+            <option value="status">status (Equality)</option>
+            <option value="createdAt">createdAt (Sort)</option>
+            <option value="amount" selected>amount (Range $gte)</option>
+          </select>
+        </label>
+        <button class="btn" id="checkEsrBtn" type="button">Grade Compound Index</button>
+      </div>
+      <div class="output-box" id="esrOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20aggregationPipelineMasteryMatchGroupLookupFacetWindowFields.html">← Lesson 04: Aggregation Pipeline</a>
+      <a href="6.%20queryProfilingExplainExecutionStatsCoveredQueriesAndLimits.html">Lesson 06: Explain &amp; Profiling →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const roles = { tenantId: "E", status: "E", createdAt: "S", amount: "R" };
+
+      function evaluateEsr() {
+        const keys = [
+          document.getElementById("k1").value,
+          document.getElementById("k2").value,
+          document.getElementById("k3").value,
+          document.getElementById("k4").value
+        ];
+
+        const unique = new Set(keys);
+        const out = document.getElementById("esrOut");
+        if (unique.size < 4) {
+          out.textContent = "ERROR: Duplicate key selected! Each of the 4 fields (tenantId, status, createdAt, amount) must appear once.";
+          return;
+        }
+
+        const seq = keys.map(function (k) { return roles[k]; }).join(" -> ");
+        const idxDef = "{ " + keys.map(function (k) { return k + ": " + (k === "createdAt" ? -1 : 1); }).join(", ") + " }";
+
+        let grade = "";
+        let scanBehavior = "";
+        let sortStage = "";
+        let tip = "";
+
+        if (seq === "E -> E -> S -> R") {
+          grade = "GRADE A+ — OPTIMAL ESR INDEX!";
+          scanBehavior = "Single tight IXSCAN bounded by tenantId + status, walking createdAt in exact descending order and filtering amount in-index.";
+          sortStage = "NO in-memory SORT stage! Returns top-N rows immediately with O(log N) latency.";
+          tip = "Bonus: Put the higher-cardinality equality key (tenantId) first if other queries also filter by tenantId alone!";
+        } else if (seq === "E -> E -> R -> S") {
+          grade = "GRADE C — SUBOPTIMAL (E -> R -> S breaks index sort)";
+          scanBehavior = "Tight IXSCAN on tenantId + status + amount >= 100, BUT matching keys arrive ordered by amount instead of createdAt.";
+          sortStage = "FORCES a blocking in-memory SORT stage (risks hitting the 100 MiB RAM limit under heavy datasets!).";
+          tip = "Swap createdAt BEFORE amount -> { tenantId: 1, status: 1, createdAt: -1, amount: 1 } (unless range is super selective and matches < 10 rows).";
+        } else if (roles[keys[0]] === "R") {
+          grade = "GRADE F — BROKEN (Range Prefix)";
+          scanBehavior = "Starts by scanning EVERY document with amount >= 100 across ALL tenants and statuses!";
+          sortStage = "FORCES massive blocking in-memory SORT + huge totalKeysExamined.";
+          tip = "NEVER lead a compound index with a wide Range key when Equality filters exist!";
+        } else if (roles[keys[0]] === "S") {
+          grade = "GRADE D — POOR (Sort Prefix without Equality)";
+          scanBehavior = "Walks the entire collection in createdAt order checking tenantId/status/amount one by one — awful for low-volume tenants!";
+          sortStage = "Avoids in-memory SORT, but may scan millions of unrelated tenant keys before finding 25 matches.";
+          tip = "Move Equality keys (tenantId, status) ahead of createdAt!";
+        } else {
+          grade = "GRADE D — MIXED ORDER (" + seq + ")";
+          scanBehavior = "Prefix fails to group all Equality predicates together before Sort and Range.";
+          sortStage = "Planner either incurs extra key scans or falls back to an in-memory SORT.";
+          tip = "Follow strict ESR: Equality (tenantId, status) -> Sort (createdAt: -1) -> Range (amount: 1).";
+        }
+
+        out.textContent = [
+          "Candidate Index : db.orders.createIndex(" + idxDef + ")",
+          "ESR Pattern     : " + seq,
+          "Verdict         : " + grade,
+          "",
+          "B-Tree Behavior : " + scanBehavior,
+          "Sort Execution  : " + sortStage,
+          "Architect Tip   : " + tip
+        ].join("\n");
+      }
+
+      ["k1", "k2", "k3", "k4"].forEach(function (id) {
+        document.getElementById(id).addEventListener("change", evaluateEsr);
+      });
+      document.getElementById("checkEsrBtn").addEventListener("click", evaluateEsr);
+      evaluateEsr();
+    })();
+  </script>
+</body>
+</html>

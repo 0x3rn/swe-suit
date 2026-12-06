@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 10 — Async I/O, System.Text.Json Source Gen &amp; HttpClient Socket Safety</title>
+  <link rel="stylesheet" href="csharp-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 12 — Modern C# Hub</span>
+      <span class="topbar-badge">Lesson 10 / 12</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="9.%20exceptionsResultPatternsIDisposableAndResourceSafety.html">← Lesson 09</a>
+      <a href="../index.html">Hub</a>
+      <a href="11.%20databaseAccessAdoNetDapperEfCoreAndTransactions.html">Next: ADO.NET, Dapper &amp; EF Core →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 10 · High-Throughput Serialization, Streaming &amp; Outbound HTTP</span>
+      <h1>Async I/O, <code>System.Text.Json</code> Source Generators &amp; <code>HttpClient</code> Safety</h1>
+      <p>
+        Two classic .NET production traps destroy uptime: creating a new <code>HttpClient</code> per request
+        (exhausting OS TCP ports!) and using slow reflection JSON serializers instead of UTF-8
+        <strong><code>System.Text.Json</code> Source Generators</strong>. Master both right here.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. <code>System.Text.Json</code> + Compile-Time Source Generators (Native AOT Ready!)</h2>
+      <p>
+        Modern .NET ships <code>System.Text.Json</code> operating directly on UTF-8 bytes (avoiding UTF-16 string conversions). Adding a <code>[JsonSerializable]</code> context eliminates runtime reflection completely — making serialization <strong>faster, lower-RAM, and 100% Native AOT compatible</strong>:
+      </p>
+      <pre><code>using System.Text.Json;
+using System.Text.Json.Serialization;
+
+public sealed record OrderDto(Guid Id, decimal Total, DateTimeOffset CreatedAt);
+
+// Compile-time Roslyn Source Generator emits zero-reflection UTF-8 readers/writers!
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSerializable(typeof(OrderDto))]
+public partial class AppJsonContext : JsonSerializerContext {}
+
+// Usage:
+string json = JsonSerializer.Serialize(dto, AppJsonContext.Default.OrderDto);
+OrderDto? parsed = JsonSerializer.Deserialize(json, AppJsonContext.Default.OrderDto);</code></pre>
+      <div class="warning-box">
+        <strong>Reuse <code>JsonSerializerOptions</code></strong> Creating a <code>new JsonSerializerOptions()</code> inside a hot request loop rebuilds type metadata caches on every single call — crashing throughput! Always reuse a static singleton or a generated <code>JsonSerializerContext</code>.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. The Infamous <code>HttpClient</code> Socket Exhaustion Trap &amp; <code>IHttpClientFactory</code></h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Writing <code>using var client = new HttpClient();</code> per request closes the C# object, but the Linux/Windows TCP stack holds every closed socket in <code>TIME_WAIT</code> for 60–240 seconds! Under 500 req/s, your server runs out of ephemeral TCP ports and throws <code>SocketException: Cannot assign requested address</code>!
+      </div>
+      <ul>
+        <li><strong>Best Practice (DI / ASP.NET Core):</strong> Use <strong><code>IHttpClientFactory</code></strong> (Typed Clients via <code>builder.Services.AddHttpClient&lt;StripeClient&gt;(...)</code>) + <code>AddStandardResilienceHandler()</code> (Microsoft.Extensions.Http.Resilience: timeouts, retries with jitter, circuit breaker!).</li>
+        <li><strong>Standalone Console/Worker Apps:</strong> Reuse ONE static <code>HttpClient</code> configured with <code>new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(2) }</code> so connections pool AND respect DNS changes!</li>
+      </ul>
+      <pre><code>// Safe standalone / library HttpClient singleton (pools sockets + refreshes DNS every 2m):
+private static readonly HttpClient SharedHttp = new(new SocketsHttpHandler
+{
+    PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+    ConnectTimeout = TimeSpan.FromSeconds(3),
+    AllowAutoRedirect = false // Prevent SSRF redirect bypasses!
+})
+{
+    Timeout = TimeSpan.FromSeconds(10)
+};</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Modern Async File I/O &amp; Path Traversal Defense</h2>
+      <pre><code>// Stream huge files line-by-line asynchronously (zero full-file heap spike!):
+await foreach (string line in File.ReadLinesAsync(logPath, ct))
+{
+    if (line.Contains("\"ERROR\"", StringComparison.Ordinal)) errorCount++;
+}
+
+// Path Traversal Defense:
+string baseDir = Path.GetFullPath("/srv/uploads") + Path.DirectorySeparatorChar;
+string fullPath = Path.GetFullPath(Path.Combine(baseDir, userFilename));
+if (!fullPath.StartsWith(baseDir, StringComparison.Ordinal))
+    throw new UnauthorizedAccessException("Blocked path traversal!");</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: <code>HttpClient</code> &amp; JSON Config Health Auditor</h3>
+        <span class="lab-tag">Production Audit</span>
+      </div>
+      <div class="controls">
+        <label><code>HttpClient</code> Lifecycle
+          <select id="httpLife">
+            <option value="per_req">using var c = new HttpClient() inside controller</option>
+            <option value="static_naive">static readonly HttpClient without PooledConnectionLifetime</option>
+            <option value="factory" selected>IHttpClientFactory / SocketsHttpHandler(PooledConnectionLifetime=2m)</option>
+          </select>
+        </label>
+        <label>JSON Strategy
+          <select id="jsonStrat">
+            <option value="new_opts">new JsonSerializerOptions() per request</option>
+            <option value="source_gen" selected>System.Text.Json [JsonSerializable] Source Generator</option>
+          </select>
+        </label>
+        <button class="btn" id="runNetIo" type="button">Audit I/O Setup</button>
+      </div>
+      <div class="output-box" id="netIoOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="9.%20exceptionsResultPatternsIDisposableAndResourceSafety.html">← Lesson 09: Exceptions &amp; Union Results</a>
+      <a href="11.%20databaseAccessAdoNetDapperEfCoreAndTransactions.html">Lesson 11: ADO.NET, Dapper, EF Core &amp; Transactions →</a>
+    </footer>
+  </main>
+
+  <script>
+    const httpNotes = {
+      per_req: "CRITICAL BUG: Exhausts OS ephemeral TCP ports (TIME_WAIT sockets) under traffic -> SocketException outage!",
+      static_naive: "SUBTLE DNS BUG: Solves socket exhaustion, BUT holds open connections forever and misses blue/green DNS failover! Set SocketsHttpHandler.PooledConnectionLifetime = 2 min.",
+      factory: "GOLD STANDARD: Pools connections cleanly, respects DNS rotation every 2 minutes, and supports Microsoft.Extensions.Http.Resilience!"
+    };
+    const jsonNotes = {
+      new_opts: "PERF BUG: Allocates and rebuilds serialization metadata caches on EVERY HTTP call!",
+      source_gen: "GOLD STANDARD: Zero runtime reflection, direct UTF-8 Span serialization, 100% Native AOT compatible!"
+    };
+    function renderNetIo() {
+      document.getElementById("netIoOut").textContent =
+        "HttpClient Audit : " + httpNotes[document.getElementById("httpLife").value] + "\n\n" +
+        "JSON Audit       : " + jsonNotes[document.getElementById("jsonStrat").value];
+    }
+    document.getElementById("runNetIo").addEventListener("click", renderNetIo);
+    document.getElementById("httpLife").addEventListener("change", renderNetIo);
+    document.getElementById("jsonStrat").addEventListener("change", renderNetIo);
+    renderNetIo();
+  </script>
+</body>
+</html>

@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — Transactions: Batch vs Interactive, Isolation &amp; Optimistic Concurrency</title>
+  <link rel="stylesheet" href="prisma-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span>▲ 09 — Prisma ORM Hub</span>
+      <span class="topbar-badge">Lesson 04 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="3.%20crudFilteringPaginationSelectIncludeOmitAndTypeUtilities.html">← Prev</a>
+      <a href="5.%20prismaMigrateDevDeployStatusResolveShadowDbAndSeeding.html">Next: Prisma Migrate &amp; Seeding →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-prisma-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · ACID Guarantees &amp; Race-Free Writes</span>
+      <h1>Transactions: Batch vs Interactive, Isolation Levels &amp; Optimistic Concurrency</h1>
+      <p>
+        Single-statement writes are easy; multi-step financial transfers, inventory reservations, and idempotent webhooks
+        fail silently under concurrency unless you master Prisma's <strong>Sequential Batch</strong> vs
+        <strong>Interactive</strong> transactions, strict <code>tx</code> scoping, <code>isolationLevel</code>,
+        <code>maxWait</code>/<code>timeout</code>, and Optimistic Concurrency Control (OCC).
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Sequential Batch Transactions vs. Interactive Transactions</h2>
+      <div class="analogy">
+        <strong>Transaction Modes:</strong> Sequential batch transactions (<code>$transaction([...])</code>) dispatch predefined operations atomically in minimal round-trips; interactive transactions (<code>$transaction(async (tx) =&gt; ...)</code>) hold a dedicated connection open across conditional application logic.
+      </div>
+      <table>
+        <thead>
+          <tr><th>Transaction Type</th><th>Syntax</th><th>Strengths</th><th>Risks &amp; Guardrails</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Nested Write</strong></td>
+            <td><code>prisma.order.create({ data: { items: { create: [...] } } })</code></td>
+            <td>Implicit single transaction, zero extra boilerplate.</td>
+            <td>Only covers related models along foreign key edges.</td>
+          </tr>
+          <tr>
+            <td><strong>Sequential Batch</strong></td>
+            <td><code>prisma.$transaction([q1, q2], { isolationLevel })</code></td>
+            <td>Lowest lock duration; no JS round-trip pause between statements; ideal for consistent read snapshots or independent writes.</td>
+            <td>Cannot branch in JS based on the result of <code>q1</code> before building <code>q2</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Interactive <code>tx</code></strong></td>
+            <td><code>prisma.$transaction(async (tx) =&gt; { ... }, { maxWait, timeout, isolationLevel })</code></td>
+            <td>Full arbitrary business logic, read-then-write checks, and custom rollbacks by throwing any Error.</td>
+            <td>Pins a DB connection for the entire callback! NEVER call external HTTP APIs (Stripe/SendGrid) inside <code>tx</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. The #1 Interactive Transaction Bug: Mixing Global <code>prisma</code> Inside <code>tx</code></h2>
+      <div class="danger-box">
+        <strong>NEVER Use Global <code>prisma</code> Inside an Interactive Transaction Callback</strong>
+        Every query inside <code>prisma.$transaction(async (tx) =&gt; ...)</code> MUST use the callback parameter
+        <code>tx</code>. Calling the outer <code>prisma</code> client runs on a <strong>completely separate connection
+        outside the transaction</strong> — breaking atomicity (writes persist even after rollback!) and easily causing a
+        <strong>self-deadlock</strong> when the pool is full or when <code>tx</code> holds a row lock that <code>prisma</code> tries to read/update!
+      </div>
+<pre><code>// SAFE INTERACTIVE TRANSACTION WITH ISOLATION, TIMEOUTS &amp; P2034 RETRY
+import { Prisma } from "./generated/prisma/client";
+
+export async function transferFunds(fromId: string, toId: string, cents: number) {
+  const MAX_RETRIES = 3;
+
+  for (let attempt = 1; attempt &lt;= MAX_RETRIES; attempt++) {
+    try {
+      return await prisma.$transaction(
+        async (tx) =&gt; {
+          // ALWAYS use tx, NEVER global prisma!
+          const debited = await tx.account.updateMany({
+            where: { id: fromId, balanceCents: { gte: cents } }, // Atomic guard!
+            data: { balanceCents: { decrement: cents } },
+          });
+          if (debited.count === 0) {
+            throw new Error("INSUFFICIENT_FUNDS"); // Automatically triggers ROLLBACK
+          }
+
+          await tx.account.update({
+            where: { id: toId },
+            data: { balanceCents: { increment: cents } },
+          });
+
+          return tx.ledgerEntry.create({
+            data: { fromAccountId: fromId, toAccountId: toId, amountCents: cents },
+          });
+        },
+        {
+          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+          maxWait: 2_000, // Max ms to wait for a free connection from the pool (default 2000)
+          timeout: 5_000, // Max ms the transaction may stay open (default 5000)
+        }
+      );
+    } catch (err) {
+      // P2034 = Transaction failed due to write conflict / deadlock under Serializable!
+      if (err instanceof Prisma.PrismaClientKnownRequestError &amp;&amp; err.code === "P2034" &amp;&amp; attempt &lt; MAX_RETRIES) {
+        continue; // Safe bounded retry with jitter in production
+      }
+      throw err;
+    }
+  }
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Isolation Levels, Optimistic Concurrency (OCC) &amp; Idempotency Keys</h2>
+      <p>
+        Choosing the right isolation level balances correctness against contention:
+      </p>
+      <ul>
+        <li><code>ReadCommitted</code> (PostgreSQL default): Prevents dirty reads, but two concurrent reads inside one transaction can see different committed data (non-repeatable reads) and allow check-then-act race conditions unless you use atomic <code>WHERE</code> predicates or <code>SELECT ... FOR UPDATE</code>.</li>
+        <li><code>RepeatableRead</code> (MySQL InnoDB default): Snapshot isolation; in Postgres it aborts concurrent conflicting writes with serialization error <code>P2034</code>.</li>
+        <li><code>Serializable</code>: Strictest guarantee (eliminates write skew like double-booking across two rows), but requires application-level retry loops on <code>P2034</code>.</li>
+      </ul>
+
+      <h3>Optimistic Concurrency Control (OCC) Without Long Locks</h3>
+      <p>
+        When a user edits a form for 3 minutes, you cannot hold a database transaction open. Add an integer <code>version</code>
+        column and update with <code>where: { id, version: expectedVersion }</code> plus <code>version: { increment: 1 }</code>.
+        If <code>count === 0</code>, someone else modified the record first — return HTTP <code>409 Conflict</code>!
+      </p>
+<pre><code>// Optimistic Concurrency Check (OCC) + Idempotency Key Table Pattern
+const updated = await prisma.document.updateMany({
+  where: { id: docId, version: clientVersion },
+  data: { title: newTitle, version: { increment: 1 } },
+});
+if (updated.count === 0) {
+  throw new ConflictError("Stale document version — reload and retry");
+}
+
+// Idempotent Payment Webhook / Command Handler
+await prisma.$transaction(async (tx) =&gt; {
+  try {
+    await tx.idempotencyKey.create({
+      data: { key: requestKey, scope: "charge_order" }, // Unique index on (key, scope)
+    });
+  } catch (e) {
+    if (e instanceof Prisma.PrismaClientKnownRequestError &amp;&amp; e.code === "P2002") {
+      return; // Already processed! Exit idempotently without double-charging.
+    }
+    throw e;
+  }
+  await tx.order.update({ where: { id: orderId }, data: { status: "PAID" } });
+});</code></pre>
+      <div class="warning-box">
+        <strong>Interactive Transaction Timeout Tuning:</strong>
+        Prisma's default <code>maxWait</code> is <code>2000 ms</code> and <code>timeout</code> is <code>5000 ms</code>.
+        If a transaction hits <code>P2028</code> (expired transaction), do NOT blindly raise <code>timeout</code> to 60 seconds —
+        move slow HTTP calls, file uploads, and PDF rendering <strong>outside</strong> the transaction, and use the
+        <strong>Transactional Outbox</strong> pattern for reliable async side effects!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Prisma Transaction Mode &amp; Isolation Advisor</h3>
+        <span class="lab-tag">Concurrency Advisor</span>
+      </div>
+      <div class="controls">
+        <label>Operation Scenario
+          <select id="txScenario">
+            <option value="parent_child">Create Order + 4 OrderItems together</option>
+            <option value="dashboard_snap">Consistent count() + findMany() read snapshot</option>
+            <option value="transfer">Check balance &gt;= amount, debit A, credit B, write ledger</option>
+            <option value="edit_form">User edits record in browser over 2 minutes then clicks Save</option>
+            <option value="stripe_checkout">Reserve inventory + call Stripe HTTP API + mark PAID</option>
+          </select>
+        </label>
+        <button class="btn" id="runTxBtn" type="button">Recommend Pattern</button>
+      </div>
+      <div class="output-box" id="txOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="3.%20crudFilteringPaginationSelectIncludeOmitAndTypeUtilities.html">← Lesson 03: CRUD, Pagination &amp; Omit</a>
+      <a href="5.%20prismaMigrateDevDeployStatusResolveShadowDbAndSeeding.html">Lesson 05: Prisma Migrate &amp; Seeding →</a>
+    </footer>
+  </main>
+
+  <script>
+    function adviseTx() {
+      const s = document.getElementById("txScenario").value;
+      const map = {
+        parent_child: [
+          "RECOMMENDED: Single Transactional Nested Write",
+          "Isolation:   Database default (ReadCommitted)",
+          "Why:         Prisma automatically wraps nested create/connect writes in one atomic transaction with zero interactive connection hold time.",
+          "",
+          "Code Sketch:",
+          "  await prisma.order.create({",
+          "    data: { customerId, items: { create: lineItems } },",
+          "  });"
+        ],
+        dashboard_snap: [
+          "RECOMMENDED: Sequential Batch $transaction([...])",
+          "Isolation:   RepeatableRead (consistent snapshot between count and rows)",
+          "Why:         Executes both queries in one transaction without JS round-trip pauses, guaranteeing totalCount matches the rows slice.",
+          "",
+          "Code Sketch:",
+          "  const [total, items] = await prisma.$transaction(",
+          "    [prisma.order.count({ where }), prisma.order.findMany({ where, take: 20 })],",
+          "    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }",
+          "  );"
+        ],
+        transfer: [
+          "RECOMMENDED: Interactive $transaction(async (tx) => ...) + P2034 Retry Loop",
+          "Isolation:   Serializable (or ReadCommitted + atomic WHERE balanceCents >= amount)",
+          "Why:         Requires conditional branching after checking/debiting funds. Always use tx (NEVER global prisma) and retry on P2034.",
+          "",
+          "Options:",
+          "  { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, maxWait: 2000, timeout: 5000 }"
+        ],
+        edit_form: [
+          "RECOMMENDED: Optimistic Concurrency Control (OCC) via version column (NO long transaction!)",
+          "Isolation:   ReadCommitted (single atomic updateMany)",
+          "Why:         Holding a DB transaction open across human think-time exhausts connection pools and locks tables.",
+          "",
+          "Code Sketch:",
+          "  const res = await prisma.doc.updateMany({",
+          "    where: { id, version: expectedVersion },",
+          "    data: { body, version: { increment: 1 } },",
+          "  });",
+          "  if (res.count === 0) throw new ConflictError('409 Stale Version');"
+        ],
+        stripe_checkout: [
+          "RECOMMENDED: Two Short Transactions + Idempotency Key (NEVER call Stripe inside $transaction!)",
+          "Pattern:     1) Short tx: reserve stock + create PENDING order + store idempotencyKey.",
+          "             2) Outside tx: call Stripe API with the same idempotencyKey.",
+          "             3) Webhook / second short tx: transition order PENDING -> PAID atomically.",
+          "Why:         An external API timeout inside tx pins DB locks, triggers P2028, and causes cascading connection pool exhaustion!"
+        ]
+      };
+      document.getElementById("txOut").textContent = map[s].join("\n");
+    }
+
+    document.getElementById("runTxBtn").addEventListener("click", adviseTx);
+    document.getElementById("txScenario").addEventListener("change", adviseTx);
+    adviseTx();
+  </script>
+</body>
+</html>

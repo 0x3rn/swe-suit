@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Supabase Realtime: Broadcast, Presence, Postgres Changes &amp; Scale</title>
+  <link rel="stylesheet" href="supabase-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 10 — Supabase Hub</span>
+      <span class="topbar-badge">Lesson 05 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="4.%20supabaseAuthProfilesTriggerSsrCookiesAndCustomJwtClaims.html">← Lesson 04</a>
+      <a href="../index.html">Hub</a>
+      <a href="6.%20supabaseStorageBucketsRlsPoliciesSignedUrlsAndTusUploads.html">Next: Supabase Storage →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-supabase-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Distributed Elixir WebSockets &amp; WAL Scaling Limits</span>
+      <h1>Supabase Realtime: Broadcast, Presence, Postgres Changes &amp; Scaling Architecture</h1>
+      <p>
+        Supabase Realtime runs on a globally distributed <strong>Elixir / Phoenix Channels</strong> cluster — giving you
+        three distinct real-time engines over a single WebSocket connection: <strong>Broadcast</strong>,
+        <strong>Presence</strong>, and <strong>Postgres Changes</strong>. Picking the wrong one is the #1 scaling mistake
+        teams hit when they grow past a few hundred concurrent subscribers!
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Three Engines Over One WebSocket</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        <ul>
+          <li><strong>Broadcast</strong> is a lightning-fast stadium walkie-talkie channel: messages fan out directly through Elixir memory in milliseconds without hammering Postgres on every subscriber.</li>
+          <li><strong>Presence</strong> is a self-healing digital roll-call board powered by Conflict-Free Replicated Data Types (CRDTs): when users connect, disconnect, or drop Wi-Fi, the cluster automatically converges who is online.</li>
+          <li><strong>Postgres Changes</strong> is a wiretap on PostgreSQL's Write-Ahead Log (WAL): every committed row change is streamed to Realtime and checked against each subscriber's RLS rules before delivery.</li>
+        </ul>
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>Engine</th><th>Backed By</th><th>Latency &amp; Fanout Scale</th><th>Best Use Cases</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Broadcast</strong></td>
+            <td>Elixir PubSub (+ optional DB trigger <code>realtime.broadcast_changes</code>)</td>
+            <td><strong>Ultra-low latency, massive horizontal scale</strong> (10,000+ subscribers per topic)</td>
+            <td>Live chat rooms, cursor movements, live notifications, scalable DB change fanout via triggers!</td>
+          </tr>
+          <tr>
+            <td><strong>Presence</strong></td>
+            <td>Phoenix Presence (CRDT state across Elixir nodes)</td>
+            <td><strong>High scale for small/medium rooms</strong> (auto-cleans dropped connections)</td>
+            <td>Online user badges, collaborative doc avatars, typing indicators, active viewers.</td>
+          </tr>
+          <tr>
+            <td><strong>Postgres Changes</strong></td>
+            <td>Postgres Logical Replication WAL (<code>supabase_realtime</code> publication)</td>
+            <td><strong>Single-threaded bottleneck at scale</strong> (RLS checked per subscriber per write!)</td>
+            <td>Low-concurrency admin dashboards, personal single-user queues, rapid prototyping.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Why <code>Postgres Changes</code> Bottlenecks at Scale (And How <code>broadcast_changes</code> Solves It)</h2>
+      <div class="danger-box">
+        <strong>The Single-Threaded WAL + RLS Fanout Trap:</strong>
+        PostgreSQL logical replication streams WAL events on a <strong>single thread</strong> in commit order.
+        When 1 row is inserted into <code>public.messages</code> and <strong>1,000 users</strong> are subscribed via
+        <code>postgres_changes</code> on a table with RLS, Supabase Realtime must execute <strong>1,000 individual RLS read checks against Postgres</strong>
+        for that ONE insert! At 50 inserts/sec × 1,000 subscribers, you just triggered <strong>50,000 DB queries/sec</strong> — saturating CPU and spiking message lag to seconds!
+      </div>
+
+      <h3>The Scalable Production Pattern: DB Trigger + <code>realtime.broadcast_changes()</code></h3>
+      <p>
+        Instead of checking RLS 1,000 times per write, authorize users <strong>ONCE when they subscribe to a private topic</strong>
+        (using RLS on <code>realtime.messages</code>), then broadcast changes directly from a Postgres trigger using
+        <code>realtime.broadcast_changes()</code>!
+      </p>
+      <pre><code>-- 1. Authorize channel access ONCE on subscribe via RLS on realtime.messages
+CREATE POLICY "room_members_can_listen"
+  ON realtime.messages
+  FOR SELECT
+  TO authenticated
+  USING (
+    realtime.topic() LIKE 'room:%'
+    AND EXISTS (
+      SELECT 1 FROM public.room_members rm
+      WHERE rm.user_id = (select auth.uid())
+        AND rm.room_id = split_part(realtime.topic(), ':', 2)::uuid
+    )
+  );
+
+-- 2. Trigger broadcasts DB writes straight to topic "room:&lt;room_id&gt;"
+CREATE OR REPLACE FUNCTION public.broadcast_message_changes()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  PERFORM realtime.broadcast_changes(
+    'room:' || COALESCE(NEW.room_id, OLD.room_id)::text, -- topic
+    TG_OP,                                              -- event (INSERT/UPDATE/DELETE)
+    TG_OP,                                              -- operation
+    TG_TABLE_NAME,                                      -- table
+    TG_TABLE_SCHEMA,                                    -- schema
+    NEW,                                                -- new record
+    OLD                                                 -- old record
+  );
+  RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER trg_messages_broadcast
+  AFTER INSERT OR UPDATE OR DELETE ON public.messages
+  FOR EACH ROW
+  EXECUTE FUNCTION public.broadcast_message_changes();</code></pre>
+
+      <pre><code>// Client subscribes to the private Broadcast channel (verified ONCE on join!)
+await supabase.realtime.setAuth(); // ensure fresh JWT for private channel RLS
+
+const channel = supabase
+  .channel("room:" + roomId, { config: { private: true } })
+  .on("broadcast", { event: "INSERT" }, (payload) =&gt; {
+    appendMessage(payload.payload.record);
+  })
+  .subscribe();</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Presence (CRDT Online State) &amp; Postgres Changes Caveats</h2>
+      <div class="grid-2">
+        <div>
+          <h3>Presence: Online Users &amp; Typing</h3>
+          <pre><code>const room = supabase.channel("doc:42", {
+  config: { presence: { key: userId } }
+});
+
+room
+  .on("presence", { event: "sync" }, () =&gt; {
+    const state = room.presenceState();
+    renderOnlineUsers(Object.keys(state));
+  })
+  .subscribe(async (status) =&gt; {
+    if (status === "SUBSCRIBED") {
+      await room.track({
+        user_id: userId,
+        typing: false,
+        online_at: new Date().toISOString()
+      });
+    }
+  });
+
+// Always unsubscribe cleanly on unmount!
+// supabase.removeChannel(room);</code></pre>
+        </div>
+        <div>
+          <h3>When You DO Use <code>postgres_changes</code></h3>
+          <pre><code>-- Enable table in publication (only tables you actually need!)
+ALTER PUBLICATION supabase_realtime
+  ADD TABLE public.user_notifications;
+
+-- Need OLD record columns on DELETE/UPDATE?
+-- Default REPLICA IDENTITY only sends primary key on DELETE!
+-- WARNING: FULL increases WAL volume &amp; disk writes.
+ALTER TABLE public.user_notifications
+  REPLICA IDENTITY FULL;</code></pre>
+          <div class="warn-box">
+            <strong>Filter &amp; Cleanup Discipline:</strong>
+            Always pass a server-side filter like <code>filter: "user_id=eq." + userId</code> on <code>postgres_changes</code> to avoid streaming unrelated events, and ALWAYS call <code>supabase.removeChannel(channel)</code> in React <code>useEffect</code> cleanup to prevent duplicate listeners and connection leaks!
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Realtime Engine Chooser &amp; Fanout Calculator</h3>
+        <span class="lab-tag">Realtime Scale Advisor</span>
+      </div>
+      <p>Model your real-time feature's concurrency and write rate to choose the right Supabase Realtime engine and see the exact RLS database load difference.</p>
+      <div class="controls">
+        <label>Feature / Use Case
+          <select id="rtUseCase">
+            <option value="chat_large" selected>Multi-user Chat / Live Feed (DB persisted)</option>
+            <option value="cursors">Multiplayer Cursors / Ephemeral Reactions</option>
+            <option value="online">Online Avatars / Typing Indicators</option>
+            <option value="personal">Single-User Job Status / Personal Notifications</option>
+          </select>
+        </label>
+        <label>Concurrent Subscribers / Topic
+          <input id="rtSubs" type="number" min="1" max="50000" value="500" />
+        </label>
+        <label>Writes / Second
+          <input id="rtWps" type="number" min="1" max="5000" value="20" />
+        </label>
+        <button class="btn" id="runRtCalc" type="button">Evaluate Architecture</button>
+      </div>
+      <div class="output-box" id="rtOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20supabaseAuthProfilesTriggerSsrCookiesAndCustomJwtClaims.html">← Lesson 04: Supabase Auth &amp; SSR</a>
+      <a href="6.%20supabaseStorageBucketsRlsPoliciesSignedUrlsAndTusUploads.html">Lesson 06: Supabase Storage, RLS &amp; TUS →</a>
+    </footer>
+  </main>
+
+  <script>
+    function runRtCalc() {
+      var uc = document.getElementById("rtUseCase").value;
+      var subs = Math.max(1, parseInt(document.getElementById("rtSubs").value, 10) || 1);
+      var wps = Math.max(1, parseInt(document.getElementById("rtWps").value, 10) || 1);
+
+      var rlsChecksPerSec = subs * wps;
+      var recommended = "";
+      var why = "";
+      var warning = "";
+
+      if (uc === "cursors") {
+        recommended = "Broadcast (Ephemeral WebSocket Pub/Sub)";
+        why = "Zero database writes needed; Elixir distributes cursor/reaction frames in ~10–30 ms directly in memory.";
+        warning = "Throttle client cursor emissions (e.g., 30–50 ms) and enable private channel authorization if room content is confidential.";
+      } else if (uc === "online") {
+        recommended = "Presence (CRDT Shared State)";
+        why = "Built-in CRDT sync automatically handles joins, leaves, and abrupt network disconnects across regions.";
+        warning = "Keep Presence payloads tiny (user_id, status, cursor_color) — avoid putting large arrays inside track().";
+      } else if (uc === "personal" && subs <= 5 && rlsChecksPerSec <= 100) {
+        recommended = "Postgres Changes (with filter: user_id=eq.<id>) OR Broadcast from DB";
+        why = "With very low fanout (" + subs + " subscribers) and " + rlsChecksPerSec + " RLS checks/sec, postgres_changes is simple and fast.";
+        warning = "Remember to add the table to publication supabase_realtime and call supabase.removeChannel() on unmount.";
+      } else {
+        recommended = "Broadcast + Database Trigger (realtime.broadcast_changes) with Private Channel RLS";
+        why = "Postgres Changes would force " + rlsChecksPerSec.toLocaleString() + " RLS evaluations/sec on a single-threaded WAL pipeline! Broadcast authorizes each subscriber ONCE on join (0 per-message RLS queries!).";
+        warning = "Create a private channel policy on realtime.messages and trigger realtime.broadcast_changes() AFTER INSERT/UPDATE/DELETE.";
+      }
+
+      document.getElementById("rtOut").textContent =
+        "Workload Profile         : " + subs.toLocaleString() + " concurrent subscribers @ " + wps.toLocaleString() + " events/sec\n" +
+        "Postgres Changes DB Load : " + rlsChecksPerSec.toLocaleString() + " RLS checks/sec (single-threaded WAL bottleneck!)\n" +
+        "Broadcast DB Load        : 0 per-message RLS checks (checked ONCE on channel subscribe!)\n\n" +
+        "Recommended Engine       : " + recommended + "\n" +
+        "Engineering Rationale    : " + why + "\n" +
+        "Production Guardrail     : " + warning;
+    }
+
+    document.getElementById("runRtCalc").addEventListener("click", runRtCalc);
+    document.getElementById("rtUseCase").addEventListener("change", runRtCalc);
+    document.getElementById("rtSubs").addEventListener("input", runRtCalc);
+    document.getElementById("rtWps").addEventListener("input", runRtCalc);
+    runRtCalc();
+  </script>
+</body>
+</html>

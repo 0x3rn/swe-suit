@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 9 — Operational Runbook, Monitoring &amp; Simulated Outage Drill | EdgePulse</title>
+  <link rel="stylesheet" href="capstone-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Milestone 14</span>
+        <span>EdgePulse Capstone — Lesson 9 of 10</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a href="8.%20testingStrategyUnitContractPropertyAndFaultInjection.html">&larr; Prev: Lesson 8</a>
+        <a href="../index.html">Capstone Hub</a>
+        <a href="10.%20capstoneRfcPortfolioPresentationAndNextTrackBridge.html">Next: Lesson 10 &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-inner">
+      <div class="lesson-eyebrow">Capstone Blueprint 09 &bull; Modules 01, 03, 08, 12 &amp; 13</div>
+      <h1>Operational Runbook, RED/USE Dashboards &amp; Live Outage Triage Drill</h1>
+      <p>
+        Shipping code is Day 1 — keeping it alive at 2:14 AM is the real job. Here we design EdgePulse's RED &amp; USE
+        dashboards, distinguish <code>/health/live</code> from <code>/health/ready</code>, diagnose a real simulated
+        outage (<strong>retry storm + <code>EMFILE</code> socket exhaustion</strong>), and write a Blameless Postmortem.
+      </p>
+      <div class="hero-meta">
+        <span class="meta-pill">RED &amp; USE Metrics</span>
+        <span class="meta-pill">/health/live vs /ready</span>
+        <span class="meta-pill">EMFILE Outage Drill</span>
+        <span class="meta-pill">Blameless Postmortem</span>
+      </div>
+    </div>
+  </section>
+
+  <main class="container">
+    <article class="section-card">
+      <h2>1. Observability: RED + USE Metrics &amp; Structured Logs</h2>
+      <p>
+        When your pager rings, you need two lenses working together: <strong>RED</strong> (how customer requests feel)
+        and <strong>USE</strong> (how your OS hardware/sockets are holding up).
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>RED (Service / Request-Driven)</h4>
+          <p><strong>R</strong>ate (probes/sec, webhooks/sec), <strong>E</strong>rrors (5xx, SSRF blocks, dead-letters), <strong>D</strong>uration (p50, p95, p99 dispatch lag &amp; probe latency).</p>
+        </div>
+        <div class="mini-card">
+          <h4>USE (Host / Resource-Driven)</h4>
+          <p><strong>U</strong>tilization (CPU %, RAM %, open FDs / <code>ulimit -n</code>), <strong>S</strong>aturation (scheduler queue depth, TCP listen backlog), <strong>E</strong>rrors (<code>EMFILE</code>, <code>ETIMEDOUT</code>, OOM kills).</p>
+        </div>
+      </div>
+
+      <h3><code>/health/live</code> vs. <code>/health/ready</code> (Never Confuse Them!)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Endpoint</th>
+              <th>Question Answered</th>
+              <th>What Fails It</th>
+              <th>Orchestrator Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>GET /health/live</code></td>
+              <td>"Is the process alive and event loop responsive?"</td>
+              <td>Deadlocked loop or process crash (NEVER check external DB here!).</td>
+              <td>Restart the container/process.</td>
+            </tr>
+            <tr>
+              <td><code>GET /health/ready</code></td>
+              <td>"Should this instance receive new traffic or jobs?"</td>
+              <td><code>SIGTERM</code> received, DB disconnected, or open FDs &gt; 85% cap.</td>
+              <td>Remove from load balancer; keep process alive to drain cleanly.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout danger">
+        <strong>Classic Prod Meltdown: Checking Downstream DB in <code>/health/live</code></strong>
+        If your database hiccups for 10 seconds and <code>/health/live</code> returns 500, Kubernetes restarts ALL
+        your EdgePulse pods at the exact same time — turning a 10-second DB blip into a 15-minute cold-boot outage!
+      </div>
+    </article>
+
+    <article class="section-card">
+      <h2>2. Simulated 2:14 AM Incident: Retry Storm + <code>EMFILE</code> Exhaustion</h2>
+      <p>
+        Walk through this real-world incident telemetry from an EdgePulse staging-to-production failure:
+      </p>
+<pre><code>02:14:02Z  [ALERT]  us-east-1 major cloud provider suffers 8s latency spike across 6,000 monitored URLs
+02:14:15Z  [METRIC] Little's Law spike: W jumped 0.25s -&gt; 8.0s =&gt; in-flight sockets jumped 625 -&gt; 9,600!
+02:14:21Z  [WARN]   Webhook failures trigger synchronized 1s/2s/4s retries (jitter disabled in config!)
+02:14:38Z  [ERROR]  {"level":"error","err":"EMFILE: too many open files","open_fds":1024,"limit":1024}
+02:14:40Z  [PAGE]   /health/ready returns 503; scheduler dispatch lag p99 climbs to 14,200 ms!</code></pre>
+
+      <h3>Immediate Runbook Triage Commands (Module 03 Shell + Module 01 OS)</h3>
+<pre><code># 1. Inspect open file descriptors vs OS limit on the struggling prober node
+ulimit -n &amp;&amp; ls /proc/$(pgrep -f edgepulse-prober)/fd | wc -l
+
+# 2. Count socket states (detect TIME_WAIT / SYN_SENT buildup)
+ss -tan | awk '{print $1}' | sort | uniq -c
+
+# 3. Slice structured JSON logs with jq for top error codes &amp; affected webhook hosts
+jq -r 'select(.level=="error") | [.err, .targetHost] | @tsv' /var/log/edgepulse.jsonl | sort | uniq -c | sort -rn | head</code></pre>
+    </article>
+
+    <article class="section-card">
+      <h2>3. Writing a Blameless Postmortem (Module 13)</h2>
+      <p>
+        "Bob forgot to raise <code>ulimit -n</code>" is a useless root cause — tomorrow Alice will make the same
+        mistake. A <strong>Blameless Postmortem</strong> focuses on <em>systemic defenses</em>:
+      </p>
+      <ul>
+        <li><strong>Impact &amp; Error Budget Burn:</strong> 11 minutes of degraded probe dispatch (25.5% of the 43.2-minute 99.9% monthly budget).</li>
+        <li><strong>Contributing Factors:</strong> (1) Container shipped with default <code>nofile=1024</code>, (2) missing hard <code>maxSockets</code> cap, (3) jitter flag defaulted to <code>false</code>.</li>
+        <li><strong>Concrete Action Items (with Owners &amp; Dates):</strong> Set <code>nofile=65536</code> in container spec; enforce <code>maxSockets=500</code> per worker; make full jitter unconditional; add CI check rejecting configs without socket caps; alert at 70% FD utilization.</li>
+      </ul>
+    </article>
+
+    <section class="lab-box" aria-labelledby="lab9-title">
+      <div class="lab-header">
+        <h2 id="lab9-title">Interactive Lab: 2:14 AM Outage Triage &amp; Postmortem Decision Drill</h2>
+        <span class="lab-tag">Incident Simulator</span>
+      </div>
+      <p>
+        You are the on-call engineer for EdgePulse at 2:14 AM. Open sockets hit <code>1024/1024 (EMFILE)</code> and
+        dispatch lag is 14 seconds. Choose your mitigation actions step-by-step to stabilize the service and score
+        your incident response!
+      </p>
+
+      <div class="lab-controls">
+        <div class="field">
+          <label for="step1Act">Step 1: Immediate Stabilization (First 2 Minutes)</label>
+          <select id="step1Act">
+            <option value="restart_blind">Blindly run kill -9 on all prober nodes at once</option>
+            <option value="shed_jitter" selected>Enable circuit breaker + jittered backoff + shed low-priority retries</option>
+            <option value="disable_logs">Turn off all logging to save disk I/O</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="step2Act">Step 2: OS &amp; Socket Pool Fix</label>
+          <select id="step2Act">
+            <option value="cap_ulimit" selected>Raise container ulimit -n to 65536 AND cap worker maxSockets=500</option>
+            <option value="infinite_timeout">Raise HTTP timeout from 10s to 120s so probes stop failing</option>
+            <option value="check_db_live">Add external DB check into /health/live</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="step3Act">Step 3: Postmortem Culture &amp; Follow-Up</label>
+          <select id="step3Act">
+            <option value="blame">Reprimand the engineer who wrote the Dockerfile and close ticket</option>
+            <option value="blameless" selected>Write Blameless Postmortem + add FD-70% alert + chaos test in CI</option>
+            <option value="ignore">Skip postmortem because service recovered in 11 minutes</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn gold" id="evalDrillBtn" type="button">Execute Incident Response &amp; Score Drill</button>
+        <button class="btn danger" id="worstCaseBtn" type="button">See What Happens With Panic Decisions</button>
+      </div>
+
+      <div class="metric-grid" id="drillMetrics"></div>
+      <div class="lab-output" id="drillOutput"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="secondary-link" href="8.%20testingStrategyUnitContractPropertyAndFaultInjection.html">&larr; Lesson 8: Testing &amp; Fault Injection</a>
+      <a href="10.%20capstoneRfcPortfolioPresentationAndNextTrackBridge.html">Lesson 10: RFC, Portfolio &amp; Next Tracks &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      function evaluateDrill() {
+        var s1 = document.getElementById('step1Act').value;
+        var s2 = document.getElementById('step2Act').value;
+        var s3 = document.getElementById('step3Act').value;
+
+        var score = 0;
+        var budgetBurnMin = 11;
+        var notes = [];
+
+        if (s1 === 'shed_jitter') {
+          score += 35;
+          notes.push('[STEP 1 — STRONG] Circuit breaker + full jitter breaks the retry storm immediately without dropping healthy monitors.');
+        } else if (s1 === 'restart_blind') {
+          budgetBurnMin += 20;
+          notes.push('[STEP 1 — HARMFUL] kill -9 drops every in-flight probe & webhook, triggering an even bigger cold-boot thundering herd!');
+        } else {
+          budgetBurnMin += 15;
+          notes.push('[STEP 1 — HARMFUL] Disabling logs blinds you during an active outage while sockets remain exhausted.');
+        }
+
+        if (s2 === 'cap_ulimit') {
+          score += 35;
+          notes.push('[STEP 2 — STRONG] Raising OS nofile=65536 plus explicit maxSockets=500 eliminates EMFILE and bounds concurrency.');
+        } else if (s2 === 'infinite_timeout') {
+          budgetBurnMin += 30;
+          notes.push('[STEP 2 — CATASTROPHIC] Raising timeout to 120s multiplies W by 12x in Little\'s Law (L = lambda * W), locking up EVERY socket!');
+        } else {
+          budgetBurnMin += 25;
+          notes.push('[STEP 2 — HARMFUL] Checking external DB in /health/live triggers crash-looping restarts across the entire fleet.');
+        }
+
+        if (s3 === 'blameless') {
+          score += 30;
+          notes.push('[STEP 3 — STRONG] Blameless postmortem + 70% FD alert + CI fault test prevents this class of outage permanently.');
+        } else {
+          notes.push('[STEP 3 — WEAK] Blaming people or skipping follow-ups leaves the exact same trap armed for next month.');
+        }
+
+        var remaining = Math.max(0, 43.2 - budgetBurnMin);
+        var verdict = score === 100 ? 'SENIOR ON-CALL READY' : (score >= 65 ? 'PARTIAL RECOVERY' : 'SLO BREACHED — ESCALATE');
+
+        document.getElementById('drillMetrics').innerHTML =
+          '<div class="metric-box"><div class="metric-val">' + score + ' / 100</div><div class="metric-lbl">Incident Response Score</div></div>' +
+          '<div class="metric-box"><div class="metric-val">' + budgetBurnMin + ' min</div><div class="metric-lbl">Error Budget Burned</div></div>' +
+          '<div class="metric-box"><div class="metric-val">' + remaining.toFixed(1) + ' min</div><div class="metric-lbl">Budget Remaining (of 43.2m)</div></div>' +
+          '<div class="metric-box"><div class="metric-val" style="font-size:0.92rem">' + verdict + '</div><div class="metric-lbl">Commander Verdict</div></div>';
+
+        document.getElementById('drillOutput').textContent =
+          '=== INCIDENT COMMANDER DEBRIEF ===\n' +
+          notes.join('\n') + '\n\n' +
+          'BLAMELESS POSTMORTEM SUMMARY:\n' +
+          '  Incident:    INC-2026-0412 — EdgePulse Prober EMFILE Exhaustion\n' +
+          '  Budget Used: ' + budgetBurnMin + ' / 43.2 minutes (' + ((budgetBurnMin / 43.2) * 100).toFixed(1) + '% of 30-day 99.9% SLO)\n' +
+          '  Status:      ' + verdict;
+      }
+
+      document.getElementById('evalDrillBtn').addEventListener('click', evaluateDrill);
+      document.getElementById('worstCaseBtn').addEventListener('click', function () {
+        document.getElementById('step1Act').value = 'restart_blind';
+        document.getElementById('step2Act').value = 'infinite_timeout';
+        document.getElementById('step3Act').value = 'blame';
+        evaluateDrill();
+      });
+
+      evaluateDrill();
+    })();
+  </script>
+</body>
+</html>

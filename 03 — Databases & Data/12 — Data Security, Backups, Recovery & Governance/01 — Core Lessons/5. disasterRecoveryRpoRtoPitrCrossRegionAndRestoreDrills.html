@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 05 — Disaster Recovery: RPO, RTO, PITR, Cross-Region DR &amp; Restore Drills</title>
+  <link rel="stylesheet" href="data-security-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 12 — Data Security, Recovery &amp; Governance</span>
+      <span class="topbar-badge">Lesson 05 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="4.%20backupStrategiesLogicalPhysicalWalArchivingAnd32110Rule.html">← Lesson 04</a>
+      <a href="6.%20auditLoggingImmutableTrailsHashChainsAndAnomalyDetection.html">Next: Audit Logging &amp; Hash Chains →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-data-security-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 05 · Business Continuity, Time-Travel Recovery &amp; GameDays</span>
+      <h1>Disaster Recovery: RPO, RTO, PITR, Cross-Region DR &amp; Restore Drills</h1>
+      <p>
+        Backups are meaningless without a measured recovery plan. Disaster Recovery engineering translates business
+        tolerance into two hard numbers — <strong>RPO</strong> and <strong>RTO</strong> — and proves you can hit them
+        under pressure through Point-in-Time Recovery (PITR), cross-region standby topologies, and automated quarterly restore drills.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: RPO vs RTO on a Timeline</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Suppose an outage strikes at <strong>14:00:00 UTC</strong>.
+        <strong>RPO (Recovery Point Objective)</strong> looks <em>backward</em> from 14:00:00 — "How many seconds or minutes of committed
+        data can the business afford to lose?" (e.g., RPO = 1 minute means we must recover up to at least 13:59:00).
+        <strong>RTO (Recovery Time Objective)</strong> looks <em>forward</em> from 14:00:00 — "How many minutes can the app stay down
+        before we are serving traffic again?" (e.g., RTO = 15 minutes means full service restoration by 14:15:00).
+      </div>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>RPO (Data Loss Budget)</h4>
+          <p>Driven by backup/WAL archive frequency or synchronous vs asynchronous replication lag. Tightening RPO from 24 hours → 60 seconds requires continuous WAL archiving; RPO = 0 requires synchronous quorum commits (e.g., Multi-AZ sync standby or Spanner/CockroachDB Raft).</p>
+        </div>
+        <div class="mini-card">
+          <h4>RTO (Downtime Budget)</h4>
+          <p>Driven by how fast you can provision compute, stream/hydrate data, replay WAL, update DNS/connection strings, and validate health checks. Restoring a 5 TB backup from cold S3 takes hours; promoting a warm standby takes under 2 minutes!</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Point-in-Time Recovery (PITR): Rewinding an Accidental <code>DROP TABLE</code></h2>
+      <p>
+        High availability replicas protect against hardware failure, NOT human mistakes. If a broken migration runs
+        <code>DROP TABLE billing_ledger;</code> at <code>14:23:11 UTC</code>, your Multi-AZ standby drops the table 2 milliseconds later.
+        <strong>Point-in-Time Recovery (PITR)</strong> saves the company:
+      </p>
+<pre><code># Step 1: Identify exact timestamp or transaction ID (XID) just BEFORE the bad DDL
+# (from pgaudit logs or pg_waldump) -> Target: 2026-08-14 14:23:10.000+00
+
+# Step 2: Restore the latest physical base backup BEFORE 14:23:10 into a fresh recovery cluster
+pgbackrest --stanza=orders-prod \
+  --type=time \
+  --target="2026-08-14 14:23:10+00" \
+  --target-action=pause \
+  restore
+
+# Step 3: PostgreSQL replays archived WAL segments sequentially from the base backup
+# and PAUSES cleanly right at 14:23:10 UTC (1 second before DROP TABLE!)
+
+# Step 4: Connect in read-only mode to verify billing_ledger is intact!
+SELECT count(*), max(created_at) FROM billing_ledger;
+
+# Step 5: Either promote this instance (SELECT pg_wal_replay_resume() / promote)
+# OR pg_dump just the recovered billing_ledger table back into live production!</code></pre>
+      <div class="success-box">
+        <strong>Pro Tip — Always Use <code>recovery_target_action = 'pause'</code>:</strong> Pausing at the target timestamp lets you
+        inspect the recovered rows before promoting. If you overshot by 5 seconds, you know immediately instead of accidentally creating
+        a diverging timeline!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Cross-Region Disaster Recovery Topologies</h2>
+      <p>Lower RPO and RTO always trade off against cloud cost and operational complexity. Pick the tier that matches actual business impact:</p>
+      <table>
+        <thead>
+          <tr><th>DR Topology</th><th>Typical RPO</th><th>Typical RTO</th><th>Relative Cost</th><th>How It Works</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Backup &amp; Restore</strong></td>
+            <td>5 min – 24 hrs</td>
+            <td>1 – 12 hours</td>
+            <td>$ (Lowest)</td>
+            <td>Cross-region encrypted backups + WAL archive in S3/GCS. Provision DB via Terraform/IaC only when disaster strikes.</td>
+          </tr>
+          <tr>
+            <td><strong>Pilot Light</strong></td>
+            <td>1 – 15 min</td>
+            <td>15 – 45 min</td>
+            <td>$$</td>
+            <td>Minimal replicated core DB stays running continuously in DR region; app servers stay off until failover scales them up.</td>
+          </tr>
+          <tr>
+            <td><strong>Warm Standby</strong></td>
+            <td>&lt; 1 – 60 sec</td>
+            <td>2 – 10 min</td>
+            <td>$$$</td>
+            <td>Scaled-down live replica + app tier already running in DR region; promote replica, scale out pods, and flip Route 53 DNS.</td>
+          </tr>
+          <tr>
+            <td><strong>Multi-Region Active-Active</strong></td>
+            <td>0 – &lt; 1 sec</td>
+            <td>&lt; 30 sec</td>
+            <td>$$$$ (Highest)</td>
+            <td>Distributed SQL (CockroachDB, Spanner) or conflict-free multi-primary clusters serve live reads/writes from multiple regions simultaneously.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>4. Why "An Untested Backup Is Not a Backup" &amp; Automated Restore Drills</h2>
+      <p>
+        Countless teams discover during a real Sev-1 outage that their backups have been silently failing for 4 months:
+        corrupted WAL segments, an expired KMS key policy blocking the DR region from decrypting, missing tablespace paths,
+        or a restore that takes 14 hours instead of their promised 30-minute RTO.
+      </p>
+      <div class="danger-box">
+        <strong>Common Silent Backup Killers:</strong>
+        (1) WAL archiving silently stalls and fills local disk or leaves a 1-segment gap (breaking the entire PITR chain!).
+        (2) Cross-region backup encrypted with a KMS key that does not exist or lacks decrypt grants in the DR region.
+        (3) Schema migrations drop or rename tables without updating restore validation queries.
+      </div>
+      <h3>Automated Quarterly (or Weekly) Restore Drill Pipeline</h3>
+      <ul>
+        <li><strong>Automated Ephemeral Restore Job:</strong> Spin up an isolated temporary instance in the DR region, pull the latest base backup + WAL from immutable storage, and replay to <code>now() - 10 minutes</code>.</li>
+        <li><strong>Integrity &amp; Smoke Verification:</strong> Run PostgreSQL <code>amcheck</code> / row-count &amp; checksum assertions on critical tables and verify app migrations/queries execute cleanly.</li>
+        <li><strong>Measure Actual RTO/RPO:</strong> Emit Prometheus metrics (<code>backup_restore_duration_seconds</code>, <code>backup_last_verified_timestamp</code>) and alert PagerDuty if verification hasn't succeeded in 7 days or exceeded the RTO SLA!</li>
+        <li><strong>Human GameDay:</strong> Twice a year, practice full failover runbooks (including promoting standby, rotating connection endpoints, and failing back safely without split-brain).</li>
+      </ul>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: RPO / RTO Architecture Planner</h3>
+        <span class="lab-tag">DR Topology Advisor</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Select your business downtime budget (RTO), maximum tolerable data loss (RPO), and primary threat scenario to generate
+        the recommended DR architecture and runbook checklist.
+      </p>
+      <div class="controls">
+        <label>Target RPO (Max Data Loss)
+          <select id="drRpo">
+            <option value="24h">Up to 24 hours (Internal / Batch)</option>
+            <option value="5m" selected>1 to 5 minutes (Standard SaaS)</option>
+            <option value="10s">Under 10 seconds (E-Commerce / Payments)</option>
+            <option value="0">Zero Data Loss (Core Banking / Ledger)</option>
+          </select>
+        </label>
+        <label>Target RTO (Max Downtime)
+          <select id="drRto">
+            <option value="8h">4 to 8 hours</option>
+            <option value="30m" selected>15 to 30 minutes</option>
+            <option value="5m">2 to 5 minutes</option>
+            <option value="30s">Under 30 seconds</option>
+          </select>
+        </label>
+        <label>Failure Scenario to Simulate
+          <select id="drFail">
+            <option value="drop_table" selected>Accidental DROP TABLE / Bad Migration</option>
+            <option value="az_loss">Single Availability Zone Outage</option>
+            <option value="region_loss">Full Cloud Region Outage</option>
+            <option value="ransomware">Compromised Prod Admin / Ransomware</option>
+          </select>
+        </label>
+        <button class="btn" id="drBtn" type="button">Generate DR Plan</button>
+      </div>
+      <div class="output-box" id="drOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="4.%20backupStrategiesLogicalPhysicalWalArchivingAnd32110Rule.html">← Lesson 04: Backup Strategies</a>
+      <a href="6.%20auditLoggingImmutableTrailsHashChainsAndAnomalyDetection.html">Next: Lesson 06 — Audit Logging &amp; Hash Chains →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const rpoEl = document.getElementById("drRpo");
+      const rtoEl = document.getElementById("drRto");
+      const failEl = document.getElementById("drFail");
+      const outEl = document.getElementById("drOut");
+      const btn = document.getElementById("drBtn");
+
+      function plan() {
+        const rpo = rpoEl.value;
+        const rto = rtoEl.value;
+        const fail = failEl.value;
+
+        let topo = "Backup & Restore (Cross-Region S3 + IaC)";
+        let cost = "$ (Low)";
+        if (rpo === "0" || rto === "30s") {
+          topo = "Multi-Region Active-Active (Distributed Raft SQL: Spanner / CockroachDB / Sync Quorum)";
+          cost = "$$$$ (Very High — cross-region consensus latency on writes)";
+        } else if (rpo === "10s" || rto === "5m") {
+          topo = "Cross-Region Warm Standby (Async Streaming Replica + Scaled-Down App Tier)";
+          cost = "$$$ (High — continuous standby compute + replication bandwidth)";
+        } else if (rpo === "5m" || rto === "30m") {
+          topo = "Pilot Light (Always-On Replicated DB in DR Region + On-Demand App Scale-Up) + Continuous WAL PITR";
+          cost = "$$ (Moderate — best cost/resilience balance for most SaaS)";
+        }
+
+        const scenarioGuides = {
+          drop_table: [
+            "SCENARIO RUNBOOK: Accidental DROP TABLE / Corrupting Migration",
+            "1. Notice: Streaming replicas ALREADY replicated the DROP! Do NOT fail over to replica.",
+            "2. Check pgaudit / migration logs to find the exact second BEFORE the bad DDL.",
+            "3. Trigger PITR restore into a parallel recovery DB with recovery_target_action='pause'.",
+            "4. Verify table integrity, then extract/re-import the table or cut traffic over cleanly."
+          ],
+          az_loss: [
+            "SCENARIO RUNBOOK: Single Availability Zone Outage",
+            "1. Multi-AZ synchronous standby automatically promotes in 30–60 seconds (RPO = 0).",
+            "2. DNS / RDS Proxy routes app connections to the new primary transparently.",
+            "3. Monitor connection pool reconnect storms and verify WAL archiving resumes on new primary."
+          ],
+          region_loss: [
+            "SCENARIO RUNBOOK: Full Cloud Region Outage",
+            "1. Confirm primary region is unreachable and fence old primary to prevent split-brain writes.",
+            "2. Promote cross-region DR standby (or restore latest snapshot + WAL in DR region).",
+            "3. Verify DR KMS keys decrypt fields, scale app compute, and switch Global DNS / Route 53."
+          ],
+          ransomware: [
+            "SCENARIO RUNBOOK: Compromised Prod Admin / Ransomware",
+            "1. Immediately revoke compromised IAM sessions/roles and isolate affected VPCs.",
+            "2. Provision a brand-new clean cloud account (do NOT restore into the compromised account!).",
+            "3. Pull immutable base backup + WAL from the air-gapped S3 Object Lock vault and run PITR to pre-intrusion timestamp."
+          ]
+        };
+
+        outEl.textContent = [
+          "=== DISASTER RECOVERY ARCHITECTURE PLAN ===",
+          "Selected SLA         : RPO <= " + rpo + "  |  RTO <= " + rto,
+          "Recommended Topology : " + topo,
+          "Estimated Cost Tier  : " + cost,
+          "Verification Cadence : Automated weekly PITR restore smoke test + quarterly full failover GameDay",
+          "",
+          ...(scenarioGuides[fail] || [])
+        ].join("\n");
+      }
+
+      btn.addEventListener("click", plan);
+      [rpoEl, rtoEl, failEl].forEach(el => el.addEventListener("change", plan));
+      plan();
+    })();
+  </script>
+</body>
+</html>

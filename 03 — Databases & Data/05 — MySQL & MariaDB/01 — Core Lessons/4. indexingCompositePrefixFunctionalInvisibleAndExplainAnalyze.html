@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 04 — Indexing, Functional &amp; Invisible Indexes, Histograms &amp; EXPLAIN ANALYZE</title>
+  <link rel="stylesheet" href="mysql-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 05 — MySQL &amp; MariaDB Hub</span>
+      <span class="topbar-badge">Lesson 04 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="3.%20dataTypesUtf8mb4CollationsStrictModeJsonAndGeneratedCols.html">← Lesson 03</a>
+      <a href="../index.html">Hub</a>
+      <a href="5.%20innodbLockingRecordGapNextKeyLocksRepeatableReadAndDeadlocks.html">Next: InnoDB Locking &amp; Deadlocks →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 04 · Query Optimization &amp; Execution Plans</span>
+      <h1>Indexing Mastery: Composite, Prefix, Functional, Invisible Indexes &amp; <code>EXPLAIN ANALYZE</code></h1>
+      <p>
+        Great indexing turns a 12-second CPU-pegging full table scan into a 0.4 ms B+Tree lookup. Bad indexing silently
+        doubles your write amplification and still gets ignored by the optimizer. Master the <strong>Leftmost Prefix Rule</strong>,
+        covering indexes, functional &amp; invisible indexes, optimizer histograms, and reading <code>EXPLAIN FORMAT=TREE</code>
+        and <code>EXPLAIN ANALYZE</code> like a Principal DBA.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. The Leftmost Prefix Rule &amp; Composite Index Column Order (Equality → Range → Sort)</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        An index on <code>(tenant_id, status, created_at)</code> is sorted first by <code>tenant_id</code>, then within each
+        tenant by <code>status</code>, and finally within each status by <code>created_at</code>. You can quickly look up
+        <code>(tenant_id)</code>, <code>(tenant_id, status)</code>, or <code>(tenant_id, status, created_at)</code>.
+        You CANNOT jump straight to <code>status = 'paid'</code> without <code>tenant_id</code> (unless the optimizer
+        triggers an Index Skip Scan on very low cardinality), AND once a <strong>range condition</strong>
+        (<code>&gt;</code>, <code>&lt;</code>, <code>BETWEEN</code>) appears, columns to its right can no longer narrow the B+Tree search!
+      </div>
+      <pre><code>-- Golden composite index order: Equality columns FIRST, Range/Sort column LAST
+CREATE INDEX idx_orders_tenant_status_created
+  ON orders (tenant_id, status, created_at DESC);
+
+-- FAST: Equality on tenant_id + status, range + ordered scan on created_at (NO filesort!)
+SELECT order_id, total_cents
+FROM orders
+WHERE tenant_id = 7 AND status = 'paid' AND created_at &gt;= '2026-01-01'
+ORDER BY created_at DESC
+LIMIT 25;
+
+-- BROKEN: Wrapping indexed column in a function disables the standard index!
+-- BAD:  WHERE YEAR(created_at) = 2026
+-- GOOD: WHERE created_at &gt;= '2026-01-01' AND created_at &lt; '2027-01-01'</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Specialized Modern Index Types in MySQL 8.4 &amp; MariaDB 11.4</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Covering Index</h4>
+          <p>Includes all columns needed by <code>WHERE</code>, <code>ORDER BY</code>, and <code>SELECT</code>. InnoDB skips the Clustered PK lookup completely (shows <code>Using index</code> in <code>EXPLAIN</code>). Remember: PK columns are already appended automatically to every InnoDB secondary index!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Prefix Index (<code>INDEX (url(64))</code>)</h4>
+          <p>Indexes only the first N characters of a long <code>VARCHAR</code>/<code>TEXT</code> column to save Buffer Pool RAM. Pick N where <code>COUNT(DISTINCT LEFT(col, N)) / COUNT(*)</code> approaches full selectivity. Caveat: cannot satisfy <code>ORDER BY</code> or covering scans.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Functional / Expression Index (MySQL 8.0/8.4)</h4>
+          <p>Note the double parentheses: <code>ALTER TABLE users ADD UNIQUE INDEX uq_email_lower ((LOWER(email)));</code>. Lets case-sensitive or JSON/date expressions use a B+Tree index directly. (In MariaDB 11.4, add an indexed <code>VIRTUAL</code> generated column for identical behavior!)</p>
+        </div>
+        <div class="mini-card">
+          <h4>Invisible / Ignored Indexes (Zero-Risk Drop!)</h4>
+          <p>Before running <code>DROP INDEX</code> on a 100 GB production table, run <code>ALTER TABLE orders ALTER INDEX idx_old INVISIBLE;</code> (MariaDB: <code>IGNORED</code>). InnoDB still maintains it while the optimizer ignores it. If latency spikes, flip back to <code>VISIBLE</code> in 10 milliseconds instead of waiting 4 hours to rebuild!</p>
+        </div>
+      </div>
+      <h3>Optimizer Histograms (Non-Indexed Column Selectivity)</h3>
+      <p>
+        Indexes cost RAM and write I/O. When a column is skewed (e.g., 99% of orders have <code>status = 'completed'</code>
+        and 1% are <code>'disputed'</code>), creating a <strong>Histogram</strong> gives the optimizer exact value-distribution
+        statistics without maintaining a B+Tree:
+      </p>
+      <pre><code>-- Build an Equi-Height / Singleton histogram (MySQL 8.4)
+ANALYZE TABLE orders UPDATE HISTOGRAM ON status, country_code WITH 64 BUCKETS;
+
+-- Inspect stored histogram metadata
+SELECT TABLE_NAME, COLUMN_NAME, HISTOGRAM-&gt;&gt;'$.histogram-type' AS hist_type
+FROM information_schema.COLUMN_STATISTICS;</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Decoding <code>EXPLAIN</code>, <code>EXPLAIN FORMAT=TREE</code> &amp; <code>EXPLAIN ANALYZE</code></h2>
+      <p>
+        Classic tabular <code>EXPLAIN</code> shows the optimizer's <em>estimate</em>. <strong><code>EXPLAIN ANALYZE</code></strong>
+        actually executes the query and prints <strong>actual rows, actual loops, and actual milliseconds</strong> at every tree node!
+      </p>
+      <table>
+        <thead>
+          <tr><th><code>type</code> (Best → Worst)</th><th>Meaning</th><th>Action Needed?</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>const</code> / <code>system</code></td><td>Single-row lookup via Primary Key or Unique Index constant.</td><td>Optimal (sub-millisecond).</td></tr>
+          <tr><td><code>eq_ref</code></td><td>Exact 1-to-1 join lookup using Primary Key or Unique Index on joined table.</td><td>Optimal for joins.</td></tr>
+          <tr><td><code>ref</code></td><td>Non-unique index lookup matching a constant or join column.</td><td>Good — verify low row count.</td></tr>
+          <tr><td><code>range</code></td><td>Bounded B+Tree slice (<code>&gt;</code>, <code>&lt;</code>, <code>BETWEEN</code>, <code>IN</code>).</td><td>Good — watch wide ranges.</td></tr>
+          <tr><td><code>index</code></td><td><strong>Full Index Scan</strong> — reads every leaf of the secondary index from start to end!</td><td>Warning: better than <code>ALL</code> only if covering, still O(N).</td></tr>
+          <tr><td><code>ALL</code></td><td><strong>Full Table Scan</strong> — reads every 16 KB page of the Clustered Index!</td><td>Danger on large tables — add/fix index immediately.</td></tr>
+        </tbody>
+      </table>
+      <h3>Critical <code>Extra</code> Flags to Spot Instantly</h3>
+      <ul>
+        <li><code>Using index</code> — <strong>Great!</strong> Pure Covering Index scan; zero Clustered PK double lookups.</li>
+        <li><code>Using index condition</code> — <strong>Good!</strong> Index Condition Pushdown (ICP) filters secondary index predicates inside InnoDB before touching the Clustered PK.</li>
+        <li><code>Using filesort</code> — <strong>Warning!</strong> MySQL could not use index order for <code>ORDER BY</code> and had to sort rows in memory (<code>sort_buffer_size</code>) or spill to disk.</li>
+        <li><code>Using temporary</code> — <strong>Warning!</strong> MySQL created an internal TempTable (or disk Aria/InnoDB temp table) for <code>GROUP BY</code>, <code>DISTINCT</code>, or derived tables.</li>
+      </ul>
+      <pre><code>EXPLAIN ANALYZE
+SELECT o.order_id, o.total_cents
+FROM orders o
+WHERE o.tenant_id = 7 AND o.status = 'paid'
+ORDER BY o.created_at DESC
+LIMIT 20;
+
+-- Sample EXPLAIN ANALYZE output (compare estimated vs actual!):
+-&gt; Limit: 20 row(s)  (cost=14.20 rows=20) (actual time=0.082..0.115 rows=20 loops=1)
+    -&gt; Index lookup on o using idx_orders_tenant_status_created (tenant_id=7, status='paid')
+       (cost=14.20 rows=180) (actual time=0.079..0.109 rows=20 loops=1)</code></pre>
+      <div class="warn-box">
+        <strong>Caution with <code>EXPLAIN ANALYZE</code> in Production:</strong> Because <code>EXPLAIN ANALYZE</code> genuinely
+        executes the query, running it on an unindexed 50M-row query will consume real CPU/I/O, and running it on a
+        write/DML query (MySQL 8.0.19+/8.4 supports <code>EXPLAIN ANALYZE</code> on SELECT; MariaDB <code>ANALYZE</code> executes DML too!)
+        should be wrapped or tested on a replica first.
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: <code>EXPLAIN</code> Access Type &amp; Extra Flag Diagnoser</h3>
+        <span class="lab-tag">Optimizer Triage</span>
+      </div>
+      <div class="controls">
+        <label>EXPLAIN <code>type</code>
+          <select id="expType">
+            <option value="ALL" selected>ALL (Full Table Scan)</option>
+            <option value="index">index (Full Index Scan)</option>
+            <option value="range">range (B+Tree Range Slice)</option>
+            <option value="ref">ref (Non-Unique Key Lookup)</option>
+            <option value="eq_ref">eq_ref (Unique Join Lookup)</option>
+            <option value="const">const (Single PK / Unique Match)</option>
+          </select>
+        </label>
+        <label>EXPLAIN <code>Extra</code> Flag
+          <select id="expExtra">
+            <option value="filesort" selected>Using where; Using filesort</option>
+            <option value="temp">Using temporary; Using filesort</option>
+            <option value="covering">Using index</option>
+            <option value="icp">Using index condition</option>
+            <option value="none">(none / clean lookup)</option>
+          </select>
+        </label>
+        <label>Estimated Rows Scanned
+          <input id="expRows" type="number" min="1" max="50000000" value="450000" />
+        </label>
+        <button class="btn" id="runExp" type="button">Diagnose Execution Plan</button>
+      </div>
+      <div class="output-box" id="expOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="3.%20dataTypesUtf8mb4CollationsStrictModeJsonAndGeneratedCols.html">← Lesson 03: Data Types &amp; utf8mb4</a>
+      <a href="5.%20innodbLockingRecordGapNextKeyLocksRepeatableReadAndDeadlocks.html">Lesson 05: InnoDB Locking &amp; Deadlocks →</a>
+    </footer>
+  </main>
+
+  <script>
+    function diagnoseExplain() {
+      var t = document.getElementById("expType").value;
+      var ex = document.getElementById("expExtra").value;
+      var rows = Math.max(1, Number(document.getElementById("expRows").value) || 1);
+
+      var sev, meaning, fix;
+      if (t === "ALL") {
+        sev = rows > 10000 ? "CRITICAL (P1 latency & Buffer Pool eviction risk)" : "MODERATE (acceptable only on tiny lookup tables)";
+        meaning = "InnoDB reads every 16 KB leaf page of the Clustered Primary Key from start to finish.";
+        fix = "Add a composite B+Tree index matching leading WHERE equality columns, eliminate functions on indexed columns (or use Functional Index), and verify collation match.";
+      } else if (t === "index") {
+        sev = rows > 50000 ? "HIGH (O(N) full secondary index scan)" : "LOW-MODERATE";
+        meaning = "Reads every leaf entry of a secondary index instead of jumping to a prefix.";
+        fix = "Check if your WHERE skipped the leftmost column of the composite index; reorder columns so high-selectivity equality predicates come first.";
+      } else if (t === "range") {
+        sev = rows > 100000 ? "MODERATE (wide range scan)" : "HEALTHY";
+        meaning = "Traverses a bounded B+Tree slice (>, <, BETWEEN, IN).";
+        fix = "Keep range columns AFTER equality columns in composite indexes; switch deep OFFSET pagination to keyset (cursor) pagination.";
+      } else if (t === "ref") {
+        sev = rows > 50000 ? "MODERATE (low-selectivity key)" : "HEALTHY";
+        meaning = "Looks up matching rows via a non-unique secondary index.";
+        fix = "If SELECT columns trigger heavy bookmark lookups, expand into a Covering Index or check histogram statistics.";
+      } else if (t === "eq_ref") {
+        sev = "OPTIMAL";
+        meaning = "At most one matching row fetched via PK or UNIQUE index per outer join row.";
+        fix = "No index fix needed — verify join buffer and outer driving table size.";
+      } else {
+        sev = "OPTIMAL";
+        meaning = "Direct O(log N) single-row lookup via PRIMARY KEY or UNIQUE index.";
+        fix = "Peak InnoDB efficiency.";
+      }
+
+      var extraNote = "";
+      if (ex === "filesort") {
+        extraNote = "Using filesort: Align your composite index tail with ORDER BY (matching ASC/DESC direction) so InnoDB reads rows already sorted.";
+      } else if (ex === "temp") {
+        extraNote = "Using temporary + filesort: Align GROUP BY/ORDER BY with an index, avoid SELECT * with large TEXT/BLOB columns that force on-disk temp tables.";
+      } else if (ex === "covering") {
+        extraNote = "Using index: Covering Index hit! Zero Clustered Primary Key double lookups.";
+      } else if (ex === "icp") {
+        extraNote = "Using index condition: Index Condition Pushdown (ICP) active — filtering extra index columns inside InnoDB before touching Clustered PK.";
+      } else {
+        extraNote = "Clean access path with no extra sort/temp spill.";
+      }
+
+      document.getElementById("expOut").textContent =
+        "SEVERITY       : " + sev + "\n" +
+        "ACCESS TYPE    : " + t + " (est. " + rows.toLocaleString() + " rows)\n" +
+        "WHAT HAPPENS   : " + meaning + "\n" +
+        "EXTRA ANALYSIS : " + extraNote + "\n" +
+        "NEXT ACTION    : " + fix;
+    }
+    document.getElementById("runExp").addEventListener("click", diagnoseExplain);
+    diagnoseExplain();
+  </script>
+</body>
+</html>

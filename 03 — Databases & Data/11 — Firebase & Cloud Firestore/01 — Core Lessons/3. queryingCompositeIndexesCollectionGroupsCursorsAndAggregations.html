@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 03 — Querying, Composite Indexes, Collection Groups, Cursors &amp; Aggregations</title>
+  <link rel="stylesheet" href="firestore-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 11 — Firebase &amp; Cloud Firestore</span>
+      <span class="topbar-badge">Lesson 03 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="2.%20nosqlDataModelingSubcollectionsDenormalizationAndLimits.html">← Lesson 02</a>
+      <a href="../index.html">Hub</a>
+      <a href="4.%20atomicWritesBatchesTransactionsAndDistributedCounters.html">Next: Atomic Writes &amp; Transactions →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 03 · Index-Guaranteed Performance at Any Scale</span>
+      <h1>Querying, Composite Indexes, Collection Groups, Cursors &amp; Server Aggregations</h1>
+      <p>
+        Cloud Firestore makes one extraordinary performance promise: <strong>every single query is backed by an index</strong>.
+        Because Firestore refuses to perform full collection scans, reading 20 matching documents takes the exact same
+        milliseconds whether your collection has <strong>100 documents or 100,000,000 documents</strong> — latency
+        scales strictly with the <strong>result set size</strong>, never collection size!
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Index-Backed Query Performance Guarantees</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        In SQL, if you forget an index, the database happily walks every row of a 50-million-row table until your CPU
+        melts. Firestore acts like a strict head librarian: if a sorted index shelf doesn't already exist for your
+        exact filter + sort combination, Firestore <strong>refuses the query immediately</strong> and hands you the
+        exact error link + JSON definition to build that composite index first.
+      </div>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Automatic Single-Field Indexes</h4>
+          <p>Created automatically for every non-exempt top-level &amp; map field (ascending, descending, and array-contains). Powers single-field filters, equality chains (<code>where("a", "==", 1)</code> + <code>where("b", "==", 2)</code> via zig-zag merge-join!), and single-field <code>orderBy</code>.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Composite Indexes (<code>firestore.indexes.json</code>)</h4>
+          <p>Required whenever you combine an equality/<code>in</code> filter with a range/inequality filter or <code>orderBy</code> on another field, run multi-field inequalities, or run Collection Group queries. Always version-control them in <code>firestore.indexes.json</code> and deploy via <code>firebase deploy --only firestore:indexes</code>!</p>
+        </div>
+      </div>
+
+      <h3>Example <code>firestore.indexes.json</code> (Version-Controlled in Git)</h3>
+      <pre><code>{
+  "indexes": [
+    {
+      "collectionGroup": "orders",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "tenantId", "order": "ASCENDING" },
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "comments",
+      "queryScope": "COLLECTION_GROUP",
+      "fields": [
+        { "fieldPath": "authorUid", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    }
+  ],
+  "fieldOverrides": [
+    {
+      "collectionGroup": "articles",
+      "fieldPath": "rawHtmlBody",
+      "indexes": []
+    }
+  ]
+}</code></pre>
+      <div class="success-box">
+        <strong>Index Exemptions Save Storage &amp; Write Costs:</strong> Notice <code>fieldOverrides</code> above with
+        <code>"indexes": []</code>! Exempting large unqueried fields (HTML bodies, long transcripts, big metadata maps)
+        shrinks your index storage bill AND prevents hitting the 40,000-index-entry-per-document limit.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Modern Filters: Multi-Field Inequalities, <code>in</code>, <code>array-contains</code> &amp; <code>OR</code></h2>
+      <p>
+        Firestore has significantly expanded its query engine beyond its early single-inequality era, while retaining
+        strict index-backed limits to preserve predictable latency:
+      </p>
+      <table>
+        <thead>
+          <tr><th>Operator / Feature</th><th>Rules &amp; Hard Limits</th><th>Production Example</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Multi-Field Inequalities</strong><br>(<code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>!=</code>)</td>
+            <td>Modern Firestore supports range/inequality filters on <strong>multiple fields</strong> in a single query! Requires a matching composite index; put the most selective inequality field first in the index to avoid scanning too many index entries.</td>
+            <td><code>where("price", "&lt;=", 200)</code> + <code>where("rating", "&gt;=", 4.5)</code></td>
+          </tr>
+          <tr>
+            <td><strong><code>array-contains</code></strong></td>
+            <td>Matches documents where an array field contains a specific scalar element. Max <strong>1</strong> <code>array-contains</code> or <code>array-contains-any</code> clause per query.</td>
+            <td><code>where("tags", "array-contains", "typescript")</code></td>
+          </tr>
+          <tr>
+            <td><strong><code>in</code> / <code>array-contains-any</code></strong></td>
+            <td>Logical OR over up to <strong>30 values</strong> (expanded from 10). Under the hood, Firestore expands into disjunctive index scans.</td>
+            <td><code>where("status", "in", ["pending", "processing"])</code></td>
+          </tr>
+          <tr>
+            <td><strong><code>not-in</code></strong></td>
+            <td>Up to <strong>10 values</strong>. Note: documents missing the field entirely are NOT returned!</td>
+            <td><code>where("tier", "not-in", ["banned", "deleted"])</code></td>
+          </tr>
+          <tr>
+            <td><strong>Composite <code>or()</code> &amp; <code>and()</code></strong></td>
+            <td>Logical disjunction across different fields! Total disjunctive combinations (DNF expansion across <code>or()</code>, <code>in</code>, <code>array-contains-any</code>) cannot exceed <strong>30</strong>.</td>
+            <td><code>or(where("ownerUid", "==", uid), where("visibility", "==", "public"))</code></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Modern Modular SDK Query: <code>or()</code> + Multi-Field Range + Collection Group</h3>
+      <pre><code>import {
+  collection, collectionGroup, query, where, and, or, orderBy, limit, getDocs
+} from "firebase/firestore";
+
+// 1) Logical OR combined with AND
+const feedQuery = query(
+  collection(db, "posts"),
+  and(
+    where("archived", "==", false),
+    or(
+      where("authorUid", "==", currentUid),
+      where("visibility", "==", "public")
+    )
+  ),
+  orderBy("publishedAt", "desc"),
+  limit(20)
+);
+
+// 2) Collection Group Query: searches EVERY subcollection named "invoices" across all orgs!
+const overdueInvoices = query(
+  collectionGroup(db, "invoices"),
+  where("status", "==", "overdue"),
+  where("amountCents", "&gt;=", 50000),
+  orderBy("amountCents", "desc"),
+  limit(25)
+);
+const snap = await getDocs(overdueInvoices);</code></pre>
+      <div class="warn-box">
+        <strong>Collection Group Gotcha:</strong> A <code>collectionGroup("comments")</code> query matches
+        <strong>EVERY</strong> collection or subcollection named <code>comments</code> anywhere in the entire database
+        (e.g. both <code>posts/p1/comments</code> AND <code>tickets/t9/comments</code>!). Use unique subcollection names
+        or a discriminator field (<code>parentType: "post"</code>) AND remember you must create a
+        <code>COLLECTION_GROUP</code>-scoped index (even for single fields!).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Cursor Pagination (<code>startAfter</code>) — NEVER Use <code>offset()</code></h2>
+      <p>
+        Developers coming from SQL instinctively reach for <code>offset(1000)</code> for page 50. In Cloud Firestore,
+        <strong><code>offset(N)</code> is a catastrophic billing &amp; latency trap</strong>: Firestore physically
+        reads and discards all <code>N</code> skipped documents and <strong>bills you for every skipped document as a read</strong>!
+      </p>
+      <div class="danger-box">
+        <strong>The <code>offset()</code> Billing Bomb:</strong> Paginating 20 items per page through 10,000 records
+        using <code>offset()</code> costs <code>20 + 40 + 60 + ... + 10,000 = 2,505,000</code> billed reads! Using
+        <strong>cursor pagination</strong> (<code>startAfter(lastVisibleDoc)</code>) costs ONLY <strong>10,000 reads</strong> — a <strong>250x cost reduction</strong>!
+      </div>
+
+      <pre><code>import { collection, query, orderBy, limit, startAfter, getDocs } from "firebase/firestore";
+
+// Production Keyset / Cursor Pagination with deterministic tie-breaker
+async function fetchOrdersPage(tenantId, lastDocSnapshot = null, pageSize = 25) {
+  const constraints = [
+    where("tenantId", "==", tenantId),
+    orderBy("createdAt", "desc"),
+    orderBy("__name__", "desc"), // Deterministic tie-breaker for identical timestamps!
+    limit(pageSize)
+  ];
+
+  if (lastDocSnapshot) {
+    constraints.push(startAfter(lastDocSnapshot));
+  }
+
+  const snap = await getDocs(query(collection(db, "orders"), ...constraints));
+  return {
+    items: snap.docs.map(d =&gt; ({ id: d.id, ...d.data() })),
+    nextCursor: snap.docs[snap.docs.length - 1] ?? null,
+    hasMore: snap.docs.length === pageSize
+  };
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Server-Side Aggregations: <code>count()</code>, <code>sum()</code> &amp; <code>average()</code></h2>
+      <p>
+        Before server-side aggregations, counting 50,000 orders forced you either to maintain fragile trigger counters
+        or download 50,000 documents (50,000 reads!). Firestore now computes <code>count()</code>, <code>sum()</code>,
+        and <code>average()</code> directly inside the index on Google's servers!
+      </p>
+      <ul>
+        <li><strong>Billing Advantage:</strong> Server-side aggregations charge <strong>1 document read per 1,000 index entries matched</strong> (minimum 1 read per query)! Counting 50,000 documents costs just <strong>50 reads</strong> instead of 50,000 — a <strong>1,000x savings</strong>!</li>
+        <li><strong>Zero Document Bandwidth:</strong> Only the tiny numeric summary travels over the wire; document bodies are never downloaded.</li>
+        <li><strong>Trade-off:</strong> Aggregations are <em>one-time</em> queries (not realtime <code>onSnapshot</code> listeners). For realtime high-write badge counts, pair with a Sharded Counter (Lesson 04).</li>
+      </ul>
+
+      <pre><code>import {
+  collection, query, where,
+  getCountFromServer, getAggregateFromServer, sum, average, count
+} from "firebase/firestore";
+
+const q = query(collection(db, "orders"), where("tenantId", "==", "acme"), where("status", "==", "paid"));
+
+// Fast count-only helper
+const countSnap = await getCountFromServer(q);
+console.log("Total paid orders:", countSnap.data().count);
+
+// Combined count + sum + average in a single server round-trip
+const aggSnap = await getAggregateFromServer(q, {
+  totalOrders: count(),
+  totalRevenueCents: sum("amountCents"),
+  avgOrderCents: average("amountCents")
+});
+console.log(aggSnap.data());</code></pre>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Firestore Query &amp; Index Validator</h3>
+        <span class="lab-tag">Index &amp; Limit Checker</span>
+      </div>
+      <p>Configure a Firestore query to verify whether it is valid, which index type it needs, and what <code>firestore.indexes.json</code> definition is required.</p>
+      <div class="controls">
+        <label>Scope
+          <select id="qScope">
+            <option value="COLLECTION" selected>Single Collection (orders)</option>
+            <option value="COLLECTION_GROUP">Collection Group (invoices)</option>
+          </select>
+        </label>
+        <label>Filter Pattern
+          <select id="qPattern">
+            <option value="eq_order" selected>Equality (tenantId ==) + orderBy(createdAt desc)</option>
+            <option value="multi_ineq">Multi-Field Inequality (price &lt;= 200 AND rating &gt;= 4.5)</option>
+            <option value="double_arr">Two array-contains clauses on different fields</option>
+            <option value="or_small">or(ownerUid == u1, visibility == "public")</option>
+            <option value="in_huge">where("category", "in", [35 values...])</option>
+            <option value="offset_bad">Pagination with offset(5000) + limit(20)</option>
+          </select>
+        </label>
+        <button class="btn" id="validateQBtn" type="button">Validate Query &amp; Generate Index</button>
+      </div>
+      <div class="output-box" id="qValOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="2.%20nosqlDataModelingSubcollectionsDenormalizationAndLimits.html">← Lesson 02: Data Modeling &amp; Limits</a>
+      <a href="4.%20atomicWritesBatchesTransactionsAndDistributedCounters.html">Next: Lesson 04 — Atomic Writes, Batches &amp; Transactions →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var scopeEl = document.getElementById("qScope");
+      var patEl = document.getElementById("qPattern");
+      var out = document.getElementById("qValOut");
+
+      function validate() {
+        var scope = scopeEl.value;
+        var pat = patEl.value;
+        var col = scope === "COLLECTION_GROUP" ? "invoices" : "orders";
+        var lines = [];
+
+        if (pat === "double_arr") {
+          lines.push("STATUS: INVALID QUERY (Rejected by Firestore Engine)");
+          lines.push("---------------------------------------------------");
+          lines.push("Error: Firestore allows AT MOST ONE array-contains or array-contains-any clause per query.");
+          lines.push("Fix: Either store a map field (e.g. tagsMap.typescript == true AND rolesMap.editor == true)");
+          lines.push("or filter the most selective array in Firestore and post-filter the tiny result set.");
+        } else if (pat === "in_huge") {
+          lines.push("STATUS: INVALID QUERY (Exceeds 30-Disjunction Hard Limit)");
+          lines.push("---------------------------------------------------------");
+          lines.push("Error: 'in' and 'array-contains-any' support a maximum of 30 comparison values (35 supplied).");
+          lines.push("Fix: Chunk the 35 values into 2 parallel queries (30 + 5) and merge results in memory,");
+          lines.push("or model a higher-level categoryGroup field to filter with a single equality clause.");
+        } else if (pat === "offset_bad") {
+          lines.push("STATUS: VALID SYNTAX — CRITICAL BILLING ANTI-PATTERN!");
+          lines.push("-----------------------------------------------------");
+          lines.push("Cost Impact: offset(5000) + limit(20) bills you for 5,020 DOCUMENT READS every page load!");
+          lines.push("Fix: Replace offset() with cursor pagination using startAfter(lastDocSnapshot).");
+          lines.push("Cost After Fix: 20 document reads (251x cheaper and O(1) fast!).");
+        } else if (pat === "eq_order") {
+          lines.push("STATUS: VALID — REQUIRES COMPOSITE INDEX (" + scope + ")");
+          lines.push("--------------------------------------------------------");
+          lines.push("Why: Combining an equality filter on 'tenantId' with orderBy on 'createdAt' needs a composite index.");
+          lines.push("");
+          lines.push(JSON.stringify({
+            collectionGroup: col,
+            queryScope: scope,
+            fields: [
+              { fieldPath: "tenantId", order: "ASCENDING" },
+              { fieldPath: "createdAt", order: "DESCENDING" }
+            ]
+          }, null, 2));
+        } else if (pat === "multi_ineq") {
+          lines.push("STATUS: VALID (Modern Firestore) — REQUIRES COMPOSITE INDEX (" + scope + ")");
+          lines.push("-------------------------------------------------------------------------");
+          lines.push("Why: Modern Firestore supports range/inequality filters across multiple fields.");
+          lines.push("Tuning Rule: Place the MOST SELECTIVE inequality field first in the composite index");
+          lines.push("to minimize index-entry scanning and maximize latency performance.");
+          lines.push("");
+          lines.push(JSON.stringify({
+            collectionGroup: col,
+            queryScope: scope,
+            fields: [
+              { fieldPath: "price", order: "ASCENDING" },
+              { fieldPath: "rating", order: "ASCENDING" }
+            ]
+          }, null, 2));
+        } else if (pat === "or_small") {
+          lines.push("STATUS: VALID — DISJUNCTIVE OR QUERY (2 of 30 max branches)");
+          lines.push("-----------------------------------------------------------");
+          if (scope === "COLLECTION_GROUP") {
+            lines.push("Index Note: COLLECTION_GROUP scope requires explicit single-field or composite");
+            lines.push("COLLECTION_GROUP indexes on BOTH 'ownerUid' and 'visibility'.");
+          } else {
+            lines.push("Index Note: Automatic single-field indexes cover both branches cleanly (no extra composite");
+            lines.push("index needed unless you also add an orderBy() on a third field like createdAt!).");
+          }
+          lines.push("Security Rules Tip: Make sure your Security Rules explicitly allow BOTH branches of the OR!");
+        }
+
+        out.textContent = lines.join("\n");
+      }
+
+      document.getElementById("validateQBtn").addEventListener("click", validate);
+      validate();
+    })();
+  </script>
+</body>
+</html>

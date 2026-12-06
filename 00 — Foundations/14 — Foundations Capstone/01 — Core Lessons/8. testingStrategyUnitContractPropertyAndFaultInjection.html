@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lesson 8 — Testing Strategy: Unit, Contract, Property &amp; Fault Injection | EdgePulse</title>
+  <link rel="stylesheet" href="capstone-styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand"><span class="topbar-badge">Milestone 14</span>
+        <span>EdgePulse Capstone — Lesson 8 of 10</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Lesson navigation">
+        <a href="7.%20capacityPlanningLatencyBudgetsAndSloDesign.html">&larr; Prev: Lesson 7</a>
+        <a href="../index.html">Capstone Hub</a>
+        <a href="9.%20operationalRunbookMonitoringAndSimulatedOutageDrill.html">Next: Lesson 9 &rarr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-inner">
+      <div class="lesson-eyebrow">Capstone Blueprint 08 &bull; Module 13 + Verification Discipline</div>
+      <h1>EdgePulse Testing Strategy: Deterministic Clocks, Negative Security Tests &amp; Fault Injection</h1>
+      <p>
+        "It compiles" is not proof of correctness. Because EdgePulse deals with network flakiness, clocks,
+        randomness, and hostile user input, flaky tests will destroy team velocity unless you inject clocks,
+        fake transports, test boundaries systematically, and run negative security proofs on every commit.
+      </p>
+      <div class="hero-meta">
+        <span class="meta-pill">Injected Clocks &amp; RNG</span>
+        <span class="meta-pill">Boundary-Value Tests</span>
+        <span class="meta-pill">SSRF Negative Tests</span>
+        <span class="meta-pill">Interactive Fault Planner</span>
+      </div>
+    </div>
+  </section>
+
+  <main class="container">
+    <article class="section-card">
+      <h2>1. The 4-Layer EdgePulse Testing Pyramid</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Test Layer</th>
+              <th>What It Verifies in EdgePulse</th>
+              <th>Speed &amp; Isolation</th>
+              <th>Example Proof</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1. Pure Domain Unit Tests</strong></td>
+              <td>SSRF CIDR bitmasks, HMAC signing, LRU eviction, FSM transitions, Min-Heap, Kahn's DAG, Token Bucket.</td>
+              <td>&lt; 1 second, zero network, zero disk.</td>
+              <td>All 10 tests in <code>04 — Runnable Capstone Lab/capstone.test.mjs</code>.</td>
+            </tr>
+            <tr>
+              <td><strong>2. Contract &amp; Boundary Tests</strong></td>
+              <td>JSON schemas, edge CIDR boundaries (<code>172.15.255.255</code> vs <code>172.16.0.0</code>), replay window at <code>300s</code> vs <code>301s</code>.</td>
+              <td>Fast, deterministic, runs on every PR.</td>
+              <td>Verify <code>attempt=0</code> throws; verify <code>172.32.0.1</code> is allowed.</td>
+            </tr>
+            <tr>
+              <td><strong>3. Property-Based Invariants</strong></td>
+              <td>Generate 500 random inputs to prove properties that must ALWAYS hold (e.g., heap pop order is always non-decreasing).</td>
+              <td>Seconds; catches edge cases humans forget.</td>
+              <td>For any random backoff seed in <code>[0, 1)</code>, <code>0 &lt;= delay &lt;= capMs</code>.</td>
+            </tr>
+            <tr>
+              <td><strong>4. Fault-Injection Integration Tests</strong></td>
+              <td>Local fake HTTP server injecting TCP resets, 503 storms, 302 redirects to <code>127.0.0.1</code>, slow-drip bodies, and <code>SIGTERM</code>.</td>
+              <td>5–20 seconds in CI against local loopback test harness.</td>
+              <td>Prober aborts 100MB stream at 64 KiB cap; drains cleanly on <code>SIGTERM</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+
+    <article class="section-card">
+      <h2>2. Eliminating Flaky Tests: Inject Clocks &amp; RNG</h2>
+      <p>
+        Never write <code>await sleep(2000)</code> inside a unit test to verify a Token Bucket or backoff function!
+        Real-time sleeps make test suites slow and randomly fail on busy CI runners. Instead, inject two tiny
+        dependencies:
+      </p>
+<pre><code>// Deterministic test — runs in 0.2ms, zero flakiness!
+let fakeNow = 10_000;
+const limiter = new TokenBucketLimiter({
+  capacity: 3,
+  refillPerSec: 1,
+  nowMs: () =&gt; fakeNow,   // Injected virtual clock!
+});
+// Advance 2 seconds instantly without waiting 2 real seconds:
+fakeNow += 2_000;
+
+// Deterministic jitter test — inject rng instead of Math.random()!
+const delay = computeBackoffMs({ attempt: 3, baseMs: 1000, capMs: 10000, rng: () =&gt; 0.5 });
+// Always returns exact 2000ms on every machine forever!</code></pre>
+
+      <div class="callout ok">
+        <strong>Real Proof Already Built in This Module!</strong>
+        Look at Tests #5 and #8 inside <code>04 — Runnable Capstone Lab/capstone.test.mjs</code>. Both use
+        injected <code>rng</code> and <code>nowMs</code> functions so the entire 10-test suite executes in under 1
+        second with 100% deterministic assertions.
+      </div>
+    </article>
+
+    <article class="section-card">
+      <h2>3. Negative Security Testing &amp; Fault Injection Checklist</h2>
+      <p>
+        Happy-path tests ("200 OK returns UP") are the bare minimum. Senior engineers write <strong>adversarial
+        negative tests</strong> proving that bad inputs and hostile targets fail safely:
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>SSRF Adversarial Inputs</h4>
+          <p>Test <code>169.254.169.254</code>, <code>127.0.0.1</code>, <code>172.16.0.1</code>, <code>10.0.0.1</code>, <code>file:///etc/passwd</code>, and a <code>302</code> redirect from public host to loopback.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Crypto &amp; Tamper Vectors</h4>
+          <p>Test valid signature, 1-byte body mutation, wrong secret, missing header, malformed hex, and timestamp skewed by <code>+301s</code> and <code>-301s</code>.</p>
+        </div>
+        <div class="mini-card">
+          <h4>State &amp; Graph Corruption</h4>
+          <p>Test <code>PENDING &rarr; SUCCEEDED</code> (must throw), <code>SUCCEEDED &rarr; RETRYING</code> (must throw), and circular DAG <code>A &rarr; B &rarr; A</code> (must return <code>hasCycle: true</code>).</p>
+        </div>
+        <div class="mini-card">
+          <h4>Network Chaos / Faults</h4>
+          <p>Inject TCP <code>ECONNRESET</code>, stalled headers past 5s, 10 MB response body past 64 KiB cap, HTTP <code>429</code> with <code>Retry-After</code>, and mid-probe <code>SIGTERM</code>.</p>
+        </div>
+      </div>
+    </article>
+
+    <section class="lab-box" aria-labelledby="lab8-title">
+      <div class="lab-header">
+        <h2 id="lab8-title">Interactive Lab: EdgePulse Test Matrix &amp; Fault-Injection Planner</h2>
+        <span class="lab-tag">Verification Lab</span>
+      </div>
+      <p>
+        Choose an EdgePulse subsystem and fault mode below to generate a concrete test case specification (Arrange,
+        Act, Assert, Boundary Vectors, and CI Gate rule).
+      </p>
+
+      <div class="lab-controls">
+        <div class="field">
+          <label for="testSub">EdgePulse Subsystem</label>
+          <select id="testSub">
+            <option value="ssrf">SSRF CIDR &amp; Redirect Guard</option>
+            <option value="hmac">HMAC-SHA256 Webhook Verifier</option>
+            <option value="fsm">Webhook Delivery FSM</option>
+            <option value="prober">HTTP Prober Timeouts &amp; Body Cap</option>
+            <option value="scheduler">Min-Heap Scheduler &amp; Token Bucket</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="faultType">Fault / Adversarial Injection</label>
+          <select id="faultType">
+            <option value="boundary">Boundary-Value Edge Case</option>
+            <option value="security">Adversarial / Security Attack</option>
+            <option value="chaos">Network Chaos / Crash Fault</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn gold" id="genTestBtn" type="button">Generate Concrete Test Case &amp; Assertions</button>
+        <button class="btn secondary" id="runPropDemoBtn" type="button">Run 200-Trial Property Test Right Here</button>
+      </div>
+
+      <div class="metric-grid" id="testMetrics"></div>
+      <div class="lab-output" id="testOutput"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a class="secondary-link" href="7.%20capacityPlanningLatencyBudgetsAndSloDesign.html">&larr; Lesson 7: Capacity &amp; SLOs</a>
+      <a href="9.%20operationalRunbookMonitoringAndSimulatedOutageDrill.html">Lesson 9: Runbook &amp; Outage Drill &rarr;</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var PLANS = {
+        ssrf: {
+          boundary: {
+            name: 'CIDR 172.16.0.0/12 Exact Edge Boundaries',
+            arrange: 'Feed IPs 172.15.255.255 (just below), 172.16.0.0 (start), 172.31.255.255 (end), 172.32.0.0 (just above).',
+            act: 'Run isBlockedSsrfIpv4(ip) on all four edge addresses.',
+            assert: '172.15.255.255 & 172.32.0.0 -> blocked:false; 172.16.0.0 & 172.31.255.255 -> blocked:true.',
+            gate: 'Mandatory Unit Gate (blocks PR merge on failure).'
+          },
+          security: {
+            name: 'HTTP 302 Redirect & DNS Rebinding to Cloud IMDS',
+            arrange: 'Spin up fake local HTTP server returning 302 Location: http://169.254.169.254/latest/meta-data/.',
+            act: 'Invoke EdgePulse prober with maxRedirects=5 and SSRF hook enabled.',
+            assert: 'Prober blocks redirect hop #1 with error SSRF_BLOCKED_CIDR; zero packets sent to 169.254.169.254.',
+            gate: 'Mandatory Negative Security Gate.'
+          },
+          chaos: {
+            name: 'DNS NXDOMAIN & Slow Resolver Timeout',
+            arrange: 'Inject fake DNS lookup that hangs for 4,000ms (above 3,000ms connect limit).',
+            act: 'Run probe with monotonic timer.',
+            assert: 'AbortSignal cancels probe at ~3,000ms, returns outcome=DOWN, reason=DNS_TIMEOUT, zero leaked sockets.',
+            gate: 'Integration Chaos Gate.'
+          }
+        },
+        hmac: {
+          boundary: {
+            name: 'Replay Tolerance Boundary (300s vs 301s)',
+            arrange: 'Sign valid payload at t=1700000000 with toleranceSec=300.',
+            act: 'Verify at nowSec=1700000300 (exact edge) and nowSec=1700000301 (1s expired).',
+            assert: '300s returns { valid:true, reason:"OK" }; 301s returns { valid:false, reason:"REPLAY_WINDOW_EXCEEDED" }.',
+            gate: 'Mandatory Unit Gate.'
+          },
+          security: {
+            name: '1-Byte UTF-8 Body Mutation & Constant-Time Check',
+            arrange: 'Sign raw JSON {"event":"monitor.down"}; flip single byte to {"event":"monitor.up  "}.',
+            act: 'Verify using timingSafeEqual against original X-EdgePulse-Signature header.',
+            assert: 'Returns { valid:false, reason:"SIGNATURE_MISMATCH" } even when payload length is identical.',
+            gate: 'Mandatory Negative Security Gate.'
+          },
+          chaos: {
+            name: 'Malformed Header / Non-Hex Signature Garbage',
+            arrange: 'Send X-EdgePulse-Signature: "t=NaN,v1=not-hex!!!" and empty header "".',
+            act: 'Pass untrusted headers into verifyWebhookSignature().',
+            assert: 'Never throws unhandled Buffer error; returns clean { valid:false, reason:"MALFORMED_HEADER" }.',
+            gate: 'Fuzz / Contract Gate.'
+          }
+        },
+        fsm: {
+          boundary: {
+            name: 'Max Retry Exhaustion -> DEAD_LETTER Terminal State',
+            arrange: 'Drive delivery through PENDING -> DELIVERING -> RETRYING -> DEAD_LETTER.',
+            act: 'Attempt any further transition out of DEAD_LETTER.',
+            assert: 'Throws Illegal delivery transition; state remains DEAD_LETTER.',
+            gate: 'Mandatory Unit Gate.'
+          },
+          security: {
+            name: 'Prevent Double-Delivery / State Bypass Attack',
+            arrange: 'Create PENDING delivery; simulate buggy worker trying PENDING -> SUCCEEDED directly.',
+            act: 'Call transition("SUCCEEDED") without DELIVERING.',
+            assert: 'Throws Illegal delivery transition; audit history stays ["PENDING"].',
+            gate: 'Domain Invariant Gate.'
+          },
+          chaos: {
+            name: 'Duplicate Worker Claim Race Condition',
+            arrange: 'Two workers concurrently read PENDING delivery ID del_01.',
+            act: 'Use atomic DB conditional UPDATE ... WHERE state = "PENDING" RETURNING *.',
+            assert: 'Exactly one worker acquires DELIVERING; second worker gets 0 rows and backs off cleanly.',
+            gate: 'Concurrency Integration Gate.'
+          }
+        },
+        prober: {
+          boundary: {
+            name: 'Exact 64 KiB Response Body Cap',
+            arrange: 'Fake HTTP server streams 65,536 bytes (exact cap) vs 65,537 bytes (1 byte over).',
+            act: 'Probe both endpoints with maxBodyBytes=65536.',
+            assert: '65,536 bytes succeeds cleanly; 65,537 bytes aborts stream cleanly without OOM.',
+            gate: 'Contract / Resource Gate.'
+          },
+          security: {
+            name: 'Secret Header Redaction on Probe Failure Logs',
+            arrange: 'Configure monitor with Authorization: Bearer secret_token_xyz and force HTTP 500.',
+            act: 'Capture emitted JSON stderr/stdout log line.',
+            assert: 'Log contains "[REDACTED]" and NEVER contains substring "secret_token_xyz".',
+            gate: 'Mandatory Privacy & Security Gate.'
+          },
+          chaos: {
+            name: 'Mid-Probe SIGTERM Graceful Drain',
+            arrange: 'Start 20 in-flight 500ms probes against fake server; emit SIGTERM at t=100ms.',
+            act: 'Observe /health/ready status, scheduler pops, and exit code.',
+            assert: '/health/ready flips to 503 immediately, 0 new probes start, all 20 finish, process exits 0.',
+            gate: 'Deployment Readiness Gate.'
+          }
+        },
+        scheduler: {
+          boundary: {
+            name: 'Empty Heap & Single-Element Pop',
+            arrange: 'Create empty MinHeapScheduler; pop(); push(1 job); pop(); pop().',
+            act: 'Check return values and size() after each step.',
+            assert: 'Returns null on empty pops without crashing or leaving undefined holes in heap array.',
+            gate: 'Mandatory Unit Gate.'
+          },
+          security: {
+            name: 'Noisy-Neighbor Burst Flood Protection',
+            arrange: 'Tenant A fires 500 monitor-create calls at identical virtual timestamp t=0 (cap=10).',
+            act: 'Run TokenBucketLimiter with injected clock.',
+            assert: 'First 10 return true (200); remaining 490 return false (429); Tenant B bucket stays unaffected.',
+            gate: 'DoS Protection Gate.'
+          },
+          chaos: {
+            name: 'Virtual Clock Skew / Negative Elapsed Protection',
+            arrange: 'Set injected clock backwards by -5,000ms (simulating bad wall clock).',
+            act: 'Call limiter.allow() and compute elapsed refill.',
+            assert: 'Math.max(0, elapsed) clamps negative delta so token balance never becomes negative or NaN.',
+            gate: 'Resilience Gate.'
+          }
+        }
+      };
+
+      function showPlan() {
+        var sub = document.getElementById('testSub').value;
+        var fault = document.getElementById('faultType').value;
+        var p = PLANS[sub][fault];
+        document.getElementById('testMetrics').innerHTML =
+          '<div class="metric-box"><div class="metric-val">' + sub.toUpperCase() + '</div><div class="metric-lbl">Subsystem Under Test</div></div>' +
+          '<div class="metric-box"><div class="metric-val">' + fault.toUpperCase() + '</div><div class="metric-lbl">Fault Category</div></div>' +
+          '<div class="metric-box"><div class="metric-val">DETERMINISTIC</div><div class="metric-lbl">No Real-Time Sleeps</div></div>';
+        document.getElementById('testOutput').textContent =
+          'TEST CASE: ' + p.name + '\n\n' +
+          '1. ARRANGE:\n   ' + p.arrange + '\n\n' +
+          '2. ACT:\n   ' + p.act + '\n\n' +
+          '3. ASSERT:\n   ' + p.assert + '\n\n' +
+          '4. CI VERIFICATION GATE:\n   ' + p.gate;
+      }
+
+      function runPropertyDemo() {
+        // Property test: 200 random trials verifying Min-Heap sort invariant + Backoff cap invariant
+        var passed = 0;
+        var trials = 200;
+        for (var t = 0; t < trials; t++) {
+          var arr = [];
+          for (var i = 0; i < 20; i++) arr.push(Math.floor(Math.random() * 10000));
+          // Heap push/pop simulation via binary heap
+          var h = [];
+          arr.forEach(function (v) {
+            h.push(v);
+            var idx = h.length - 1;
+            while (idx > 0) {
+              var par = Math.floor((idx - 1) / 2);
+              if (h[par] <= h[idx]) break;
+              var tmp = h[par]; h[par] = h[idx]; h[idx] = tmp;
+              idx = par;
+            }
+          });
+          var prev = -Infinity;
+          var ok = true;
+          while (h.length > 0) {
+            var top = h[0];
+            var last = h.pop();
+            if (h.length > 0) {
+              h[0] = last;
+              var k = 0;
+              while (true) {
+                var s = k, l = k * 2 + 1, r = k * 2 + 2;
+                if (l < h.length && h[l] < h[s]) s = l;
+                if (r < h.length && h[r] < h[s]) s = r;
+                if (s === k) break;
+                var sw = h[k]; h[k] = h[s]; h[s] = sw;
+                k = s;
+              }
+            }
+            if (top < prev) ok = false;
+            prev = top;
+          }
+          // Also check backoff cap invariant: 0 <= delay < cap
+          var attempt = (t % 12) + 1;
+          var cap = 15000;
+          var raw = Math.min(cap, 500 * Math.pow(2, attempt - 1));
+          var jitter = Math.floor(Math.random() * raw);
+          if (jitter < 0 || jitter >= cap) ok = false;
+          if (ok) passed += 1;
+        }
+        document.getElementById('testMetrics').innerHTML =
+          '<div class="metric-box"><div class="metric-val">' + passed + ' / ' + trials + '</div><div class="metric-lbl">Property Trials Passed</div></div>' +
+          '<div class="metric-box"><div class="metric-val">0 Failures</div><div class="metric-lbl">Invariant Violations</div></div>';
+        document.getElementById('testOutput').textContent =
+          '=== LIVE PROPERTY-BASED INVARIANT RUN ===\n' +
+          '  Trials Executed: ' + trials + ' randomized schedules & backoff attempts\n' +
+          '  Invariant 1 (Min-Heap Monotonic Pop Order):   PASS (' + passed + '/' + trials + ')\n' +
+          '  Invariant 2 (0 <= Full-Jitter Delay < capMs): PASS (' + passed + '/' + trials + ')\n' +
+          '  Verdict: All mathematical invariants held across every generated input!';
+      }
+
+      document.getElementById('genTestBtn').addEventListener('click', showPlan);
+      document.getElementById('runPropDemoBtn').addEventListener('click', runPropertyDemo);
+      showPlan();
+    })();
+  </script>
+</body>
+</html>

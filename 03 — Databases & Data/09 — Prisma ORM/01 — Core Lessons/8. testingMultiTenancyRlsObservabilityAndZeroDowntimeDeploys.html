@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Testing, Multi-Tenancy RLS, Observability &amp; Zero-Downtime Deploys</title>
+  <link rel="stylesheet" href="prisma-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span>▲ 09 — Prisma ORM Hub</span>
+      <span class="topbar-badge">Lesson 08 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="7.%20performanceServerlessColdStartsRelationJoinsAndConnectionPools.html">← Prev</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-prisma-challenges.html">Next: Interactive Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Enterprise Verification, Isolation &amp; Operations</span>
+      <h1>Integration Testing, Multi-Tenant Postgres RLS, Observability &amp; Zero-Downtime Deploys</h1>
+      <p>
+        Shipping Prisma in high-stakes SaaS demands four final pillars: testing against real PostgreSQL with
+        <strong>Testcontainers</strong> (not brittle mocks), enforcing cryptographic-grade multi-tenant isolation via
+        <strong>PostgreSQL Row-Level Security (RLS)</strong> + <code>$extends</code> + <code>SET LOCAL</code>,
+        wiring query telemetry &amp; <strong>OpenTelemetry</strong> spans, and executing zero-downtime
+        <strong>Expand-and-Contract</strong> schema migrations.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Integration Testing Against Real Databases (Testcontainers &amp; Isolated Schemas)</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        Mocking <code>prisma.order.create</code> only verifies that your code called a mock function — it never tests
+        unique constraints, foreign key cascades, partial indexes, <code>Decimal</code> rounding, RLS policies, or
+        interactive transaction rollbacks. Running fast integration tests against an ephemeral PostgreSQL container
+        (via <strong>Testcontainers</strong>) or per-worker Postgres schemas catches real database bugs in CI!
+      </div>
+<pre><code>// test/setup-db.ts — Ephemeral Postgres per test worker using isolated schema + migrate deploy
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import { Pool } from "pg";
+import { PrismaPg } from "@prisma/adapter-pg";
+import { PrismaClient } from "../generated/prisma/client";
+
+export async function createIsolatedTestDb(baseUrl: string) {
+  const schemaName = "test_" + crypto.randomUUID().replace(/-/g, "");
+  const testUrl = baseUrl + "?schema=" + schemaName;
+
+  // Apply real SQL migrations (including custom CHECK constraints &amp; RLS!) to isolated schema
+  execFileSync("npx", ["prisma", "migrate", "deploy"], {
+    env: { ...process.env, DATABASE_URL: testUrl, DIRECT_URL: testUrl },
+    stdio: "pipe",
+  });
+
+  const pool = new Pool({ connectionString: testUrl });
+  const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
+
+  return {
+    prisma,
+    async teardown() {
+      await prisma.$executeRawUnsafe('DROP SCHEMA IF EXISTS "' + schemaName + '" CASCADE');
+      await prisma.$disconnect();
+      await pool.end();
+    },
+  };
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Bulletproof Multi-Tenant Isolation with Postgres RLS + <code>$extends</code></h2>
+      <p>
+        Relying solely on developers remembering <code>where: { tenantId }</code> in every Prisma query guarantees an
+        eventual cross-tenant data leak. Instead, make PostgreSQL itself enforce tenant boundaries using
+        <strong>Row-Level Security (RLS)</strong> paired with a Prisma <code>$extends</code> transaction wrapper that sets
+        <code>SET LOCAL app.tenant_id</code> inside every transaction!
+      </p>
+<pre><code>-- Step 1: Custom SQL in Prisma migration (enforced by Postgres kernel!)
+ALTER TABLE "invoices" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "invoices" FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY "tenant_isolation_policy" ON "invoices"
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);</code></pre>
+<pre><code>// Step 2: Prisma Client Extension scoped per authenticated request
+export function forTenant(tenantId: string) {
+  return prisma.$extends({
+    name: "tenantRLS",
+    query: {
+      $allModels: {
+        async $allOperations({ args, query }) {
+          // Wrap every operation in an interactive transaction + SET LOCAL!
+          // SET LOCAL automatically clears at COMMIT/ROLLBACK — 100% PgBouncer-safe!
+          const [, result] = await prisma.$transaction([
+            prisma.$executeRaw&#96;SELECT set_config('app.tenant_id', ${tenantId}, true)&#96;,
+            query(args),
+          ]);
+          return result;
+        },
+      },
+    },
+  });
+}</code></pre>
+      <div class="danger-box">
+        <strong>Two Mandatory RLS Security Rules:</strong>
+        (1) The runtime app database role MUST NOT be a PostgreSQL <code>SUPERUSER</code> or have <code>BYPASSRLS</code>
+        (superusers silently bypass RLS policies!). Keep a separate privileged role for <code>DIRECT_URL</code> migrations
+        and a least-privilege role for runtime <code>DATABASE_URL</code>.
+        (2) ALWAYS use <code>set_config('app.tenant_id', $1, true)</code> (transaction-local <code>is_local = true</code>),
+        NEVER session-level <code>SET</code>, so pooled connections never leak Tenant A's context into Tenant B's next request!
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Observability: Query Event Logging &amp; OpenTelemetry Tracing</h2>
+      <p>
+        Never enable verbose stdout query logging blindly in production (it prints PII parameters and floods log pipelines).
+        Subscribe to Prisma's structured <code>$on("query")</code> event to flag slow queries above a threshold (e.g., &gt; 200 ms)
+        and attach <code>@prisma/instrumentation</code> to OpenTelemetry for distributed request-to-SQL flamegraphs.
+      </p>
+<pre><code>// Structured slow-query detector (log duration + SQL template, redact params!)
+const prisma = new PrismaClient({
+  adapter,
+  log: [
+    { emit: "event", level: "query" },
+    { emit: "stdout", level: "warn" },
+    { emit: "stdout", level: "error" },
+  ],
+});
+
+prisma.$on("query", (e) =&gt; {
+  if (e.duration &gt; 200) {
+    logger.warn({
+      msg: "slow_prisma_query",
+      durationMs: e.duration,
+      query: e.query,      // SQL with $1/$2 placeholders (safe!)
+      // Do NOT log e.params in production (contains PII, emails, tokens!)
+    });
+  }
+});</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Zero-Downtime Deployments: Expand-and-Contract with Prisma Migrate</h2>
+      <p>
+        During a rolling Kubernetes or Vercel deploy, <strong>v1 (old app code)</strong> and <strong>v2 (new app code)</strong>
+        run simultaneously against the SAME database for several minutes! A destructive migration like renaming
+        <code>full_name</code> to <code>display_name</code> in one PR immediately crashes every running v1 pod.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Phase</th><th>Database Migration (Prisma Migrate)</th><th>Application Code Deployed</th><th>Why Zero-Downtime Holds</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1. Expand</strong></td>
+            <td>Add nullable <code>display_name TEXT NULL</code> column (no table rewrite lock!).</td>
+            <td>v2 dual-writes BOTH <code>full_name</code> and <code>display_name</code>; reads fallback <code>display_name ?? full_name</code>.</td>
+            <td>v1 ignores the new nullable column and continues working seamlessly.</td>
+          </tr>
+          <tr>
+            <td><strong>2. Backfill</strong></td>
+            <td>Run batched background script (1,000 rows/chunk) copying <code>full_name -&gt; display_name</code> where NULL.</td>
+            <td>Switch reads cleanly to <code>display_name</code>.</td>
+            <td>Small batched updates avoid long table locks and WAL spikes.</td>
+          </tr>
+          <tr>
+            <td><strong>3. Harden</strong></td>
+            <td>Add <code>NOT NULL</code> constraint safely (<code>ADD CHECK ... NOT VALID</code> then <code>VALIDATE CONSTRAINT</code>).</td>
+            <td>v3 stops reading/writing legacy <code>full_name</code> column.</td>
+            <td><code>NOT VALID</code> + <code>VALIDATE</code> avoids holding an <code>ACCESS EXCLUSIVE</code> lock during table scan!</td>
+          </tr>
+          <tr>
+            <td><strong>4. Contract</strong></td>
+            <td>Once zero v1/v2 pods remain, drop legacy <code>full_name</code> column in a final migration.</td>
+            <td>Clean schema and clean codebase.</td>
+            <td>Zero errors during rollout AND clean rollback path at every step!</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Multi-Tenant RLS + Prisma Execution Flow Simulator</h3>
+        <span class="lab-tag">RLS Security Simulator</span>
+      </div>
+      <div class="controls">
+        <label>Authenticated Request Tenant
+          <select id="rlsReqTenant">
+            <option value="tenant_acme">Tenant A (Acme Corp — uuid: 1111...)</option>
+            <option value="tenant_globex">Tenant B (Globex Ltd — uuid: 2222...)</option>
+          </select>
+        </label>
+        <label>Developer Query (Simulated Missing WHERE Filter!)
+          <select id="rlsQuery">
+            <option value="all_invoices">db.invoice.findMany()  // Developer forgot WHERE tenantId!</option>
+            <option value="cross_id">db.invoice.findUnique({ where: { id: "inv_globex_99" } })</option>
+            <option value="spoof_insert">db.invoice.create({ data: { tenantId: "tenant_globex", amount: 999 } })</option>
+          </select>
+        </label>
+        <label>DB Role Privilege
+          <select id="rlsRole">
+            <option value="app_user">app_runtime (NOBYPASSRLS — Safe)</option>
+            <option value="superuser">postgres (SUPERUSER / BYPASSRLS — Misconfigured!)</option>
+          </select>
+        </label>
+        <button class="btn" id="runRlsBtn" type="button">Simulate Request Through Postgres RLS</button>
+      </div>
+      <div class="output-box" id="rlsOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20performanceServerlessColdStartsRelationJoinsAndConnectionPools.html">← Lesson 07: Performance, Joins &amp; Pooling</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-prisma-challenges.html">Open Interactive Prisma Arcade →</a>
+    </footer>
+  </main>
+
+  <script>
+    function simulateRls() {
+      const tenant = document.getElementById("rlsReqTenant").value;
+      const query = document.getElementById("rlsQuery").value;
+      const role = document.getElementById("rlsRole").value;
+      const tenantUuid = tenant === "tenant_acme"
+        ? "11111111-1111-4111-8111-111111111111"
+        : "22222222-2222-4222-8222-222222222222";
+
+      const sampleRows = [
+        { id: "inv_acme_01", tenant: "tenant_acme", amount: "$450.00" },
+        { id: "inv_acme_02", tenant: "tenant_acme", amount: "$120.00" },
+        { id: "inv_globex_99", tenant: "tenant_globex", amount: "$9,800.00" }
+      ];
+
+      const lines = [
+        "1) BEGIN TRANSACTION (via Prisma $extends)",
+        "2) SELECT set_config('app.tenant_id', '" + tenantUuid + "', true);  -- Transaction-local!",
+        "3) Active Postgres Role: " + role,
+        ""
+      ];
+
+      if (role === "superuser") {
+        lines.push("[CRITICAL SECURITY BREACH — BYPASSRLS ACTIVE!]");
+        lines.push("Because the runtime DB role is SUPERUSER/BYPASSRLS, PostgreSQL IGNORES all RLS policies!");
+        if (query === "all_invoices") {
+          lines.push("Returned ALL 3 rows across BOTH tenants (Acme + Globex leaked!):");
+          lines.push(JSON.stringify(sampleRows, null, 2));
+        } else if (query === "cross_id") {
+          lines.push("Returned Globex's private invoice inv_globex_99 ($9,800.00) even if caller was Acme!");
+        } else {
+          lines.push("INSERT SUCCEEDED! Caller forged a row into tenant_globex!");
+        }
+        lines.push("\nFIX: Create a dedicated least-privilege role 'app_runtime' with NOSUPERUSER NOBYPASSRLS!");
+      } else {
+        lines.push("[RLS ENFORCED BY POSTGRES KERNEL]");
+        if (query === "all_invoices") {
+          const allowed = sampleRows.filter(function (r) { return r.tenant === tenant; });
+          lines.push("Even though the developer forgot WHERE tenantId, Postgres USING policy filtered automatically:");
+          lines.push(JSON.stringify(allowed, null, 2));
+        } else if (query === "cross_id") {
+          if (tenant === "tenant_acme") {
+            lines.push("Result: null (0 rows). Postgres USING policy hid inv_globex_99 completely — zero cross-tenant leak!");
+          } else {
+            lines.push("Result: { id: 'inv_globex_99', tenant: 'tenant_globex', amount: '$9,800.00' } (Authorized owner).");
+          }
+        } else {
+          if (tenant === "tenant_acme") {
+            lines.push("Result: ERROR 42501 — new row violates row-level security policy (WITH CHECK) for table \"invoices\"!");
+            lines.push("Postgres blocked the forged cross-tenant write and rolled back cleanly.");
+          } else {
+            lines.push("Result: INSERT succeeded (tenantId matches authenticated tenant_globex).");
+          }
+        }
+        lines.push("\n4) COMMIT / ROLLBACK -> app.tenant_id cleared automatically (PgBouncer-safe!).");
+      }
+
+      document.getElementById("rlsOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runRlsBtn").addEventListener("click", simulateRls);
+    document.getElementById("rlsReqTenant").addEventListener("change", simulateRls);
+    document.getElementById("rlsQuery").addEventListener("change", simulateRls);
+    document.getElementById("rlsRole").addEventListener("change", simulateRls);
+    simulateRls();
+  </script>
+</body>
+</html>

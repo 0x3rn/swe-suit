@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 08 — Database Evolution: Monolith to Scale &amp; Migration Strategy</title>
+  <link rel="stylesheet" href="db-map-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 00 — Database &amp; Data Architecture Map</span>
+      <span class="topbar-badge">Lesson 08 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="7.%20track03CurriculumRoadmapAndMasteryMatrix.html">← Lesson 07</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-db-map-challenges.html">Practice Arcade →</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Scaling Without Premature Distribution</span>
+      <h1>Database Evolution: Monolith to Hyper-Scale &amp; Zero-Downtime Migrations</h1>
+      <p>
+        Teams rarely fail because their database could not scale—they fail because they jump straight to Stage 8 (sharding)
+        when Stage 1 (a missing composite index) would have dropped CPU from 95% to 6% in ten minutes. Master the
+        <strong>8-stage evolutionary scaling ladder</strong> and safe <strong>expand-and-contract</strong> migrations.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: The 8-Stage Evolutionary Scaling Ladder</h2>
+      <div class="analogy">
+        <strong>Evolutionary Scaling Sequence:</strong> Scale stateful databases incrementally before introducing operational complexity: index optimization and query tuning first, followed by vertical scaling, connection pooling, caching, read replicas, table partitioning, CDC/CQRS separation, and horizontal sharding only when single-node limits are reached.
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Stage</th>
+            <th>Technique</th>
+            <th>Primary Bottleneck Solved</th>
+            <th>Operational Complexity</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Stage 1</strong></td>
+            <td><strong>Indexing, N+1 Elimination &amp; Query Tuning</strong></td>
+            <td>Sequential scans, bad plans, missing composite indexes, chatty ORM loops.</td>
+            <td>Very Low (Often 10x–100x instant gain!)</td>
+          </tr>
+          <tr>
+            <td><strong>Stage 2</strong></td>
+            <td><strong>Vertical Scaling (Scale-Up)</strong></td>
+            <td>Working set &gt; RAM, saturated vCPUs, slow EBS/NVMe IOPS. Modern cloud DBs scale to 128+ vCPU &amp; 1 TB+ RAM.</td>
+            <td>Very Low (Minutes via managed resize)</td>
+          </tr>
+          <tr>
+            <td><strong>Stage 3</strong></td>
+            <td><strong>Connection Pooling (PgBouncer / Proxy)</strong></td>
+            <td>Serverless or microservice fleets exhausting <code>max_connections</code> and thrashing OS context switches.</td>
+            <td>Low</td>
+          </tr>
+          <tr>
+            <td><strong>Stage 4</strong></td>
+            <td><strong>Application Caching (Redis / CDN)</strong></td>
+            <td>Repeated identical reads (catalogs, configs, auth sessions) and hot-key fan-out.</td>
+            <td>Moderate (Invalidation &amp; stampede protection)</td>
+          </tr>
+          <tr>
+            <td><strong>Stage 5</strong></td>
+            <td><strong>Read Replicas</strong></td>
+            <td>Read-heavy traffic (&gt; 80% reads) and heavy reporting queries saturating the primary writer.</td>
+            <td>Moderate (Must handle replication lag &amp; read-your-writes)</td>
+          </tr>
+          <tr>
+            <td><strong>Stage 6</strong></td>
+            <td><strong>Table Partitioning (Declarative)</strong></td>
+            <td>Massive tables (&gt; 100 GB) suffering slow <code>VACUUM</code>, bloated indexes, and slow retention deletes.</td>
+            <td>Moderate (Partition key must appear in queries)</td>
+          </tr>
+          <tr>
+            <td><strong>Stage 7</strong></td>
+            <td><strong>Functional Split &amp; CQRS / CDC</strong></td>
+            <td>Distinct bounded domains (e.g., Analytics, Search, Audit Logs) competing with core OLTP transactions.</td>
+            <td>High (Outbox/CDC pipelines + eventual consistency)</td>
+          </tr>
+          <tr>
+            <td><strong>Stage 8</strong></td>
+            <td><strong>Horizontal Sharding (Vitess / Citus / App Shards)</strong></td>
+            <td>Single primary write throughput or storage limit truly maxed out (&gt; 50k–100k sustained writes/sec or &gt; 10+ TB hot OLTP).</td>
+            <td>Very High (No cheap cross-shard joins/ACID, resharding ops)</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Zero-Downtime Migration Pattern: Expand-and-Contract</h2>
+      <p>
+        Running <code>ALTER TABLE users RENAME COLUMN name TO full_name</code> or adding a <code>NOT NULL</code> constraint
+        with a full-table scan locks production tables and breaks rolling deployments where old and new app pods run simultaneously.
+        Production teams use the 4-phase <strong>Expand-and-Contract</strong> (Parallel Change) strategy:
+      </p>
+      <pre><code>-- PHASE 1 (EXPAND): Add new nullable column &amp; create index CONCURRENTLY (zero write lock!)
+ALTER TABLE invoices ADD COLUMN customer_ref TEXT;
+CREATE INDEX CONCURRENTLY idx_invoices_customer_ref ON invoices (customer_ref);
+
+-- PHASE 2 (DUAL-WRITE &amp; BACKFILL): Deploy app writing to BOTH old &amp; new columns.
+-- Backfill historical rows in small throttled batches (e.g., 5,000 rows/tx) to avoid WAL spikes!
+UPDATE invoices SET customer_ref = legacy_ref
+WHERE id BETWEEN 100001 AND 105000 AND customer_ref IS NULL;
+
+-- PHASE 3 (VALIDATE WITHOUT LOCKING WRITES): Add NOT VALID check, then validate online
+ALTER TABLE invoices ADD CONSTRAINT chk_customer_ref_not_null
+  CHECK (customer_ref IS NOT NULL) NOT VALID;
+ALTER TABLE invoices VALIDATE CONSTRAINT chk_customer_ref_not_null; -- Takes SHARE UPDATE EXCLUSIVE (allows reads/writes!)
+
+-- PHASE 4 (CONTRACT): Switch all reads to customer_ref, deploy, then drop legacy_ref in a later release.
+ALTER TABLE invoices DROP COLUMN legacy_ref;</code></pre>
+
+      <div class="danger-box">
+        <strong>PostgreSQL Lock Queue Disaster:</strong>
+        Even a tiny <code>ALTER TABLE</code> that needs an <code>ACCESS EXCLUSIVE</code> lock for 2 milliseconds can take down
+        your entire API if a 60-second analytical query is currently holding a read lock on that table—because EVERY new query
+        queues up behind the waiting <code>ALTER TABLE</code>! Always set <code>SET lock_timeout = '2s';</code> inside migration scripts
+        and retry safely rather than blocking production traffic.
+      </div>
+      <div class="success-box">
+        <strong>Vertical Scaling Reality Check:</strong>
+        Stack Overflow, Shopify (for years before pod sharding), Basecamp, and GitHub scaled to tens of millions of users on
+        relentless query tuning, caching, and big vertical machines long before touching sharding. Exhaust Stages 1–6 first!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Evolutionary Scaling Stage Advisor</h3>
+        <span class="lab-tag">Bottleneck Diagnostics</span>
+      </div>
+      <p>Describe your current production symptom and scale metrics to find the exact next stage on the scaling ladder (without over-engineering).</p>
+      <div class="controls">
+        <label>Observed Primary Symptom
+          <select id="scSymptom">
+            <option value="slow_cpu" selected>High DB CPU (85%+) with slow API queries</option>
+            <option value="conn_err">Errors: "too many clients / connection pool exhausted"</option>
+            <option value="hot_reads">Same popular pages/profiles queried 15,000 times/sec</option>
+            <option value="report_lag">BI / admin dashboards freezing live checkout queries</option>
+            <option value="huge_table">Single 800 GB events table slowing VACUUM &amp; 90-day purges</option>
+            <option value="write_ceiling">Primary NVMe &amp; CPU saturated at 65,000+ writes/sec after tuning</option>
+          </select>
+        </label>
+        <label>Already Indexed &amp; Audited <code>pg_stat_statements</code>?
+          <select id="scTuned">
+            <option value="no">No — Haven't profiled queries or indexes yet</option>
+            <option value="yes" selected>Yes — Top queries use clean index scans</option>
+          </select>
+        </label>
+        <label>Current Primary Instance Size
+          <select id="scSize">
+            <option value="small" selected>Small (2–8 vCPU, 8–32 GB RAM)</option>
+            <option value="medium">Medium (16–32 vCPU, 64–128 GB RAM)</option>
+            <option value="xlarge">Maxed Vertical (64–128 vCPU, 512 GB+ RAM)</option>
+          </select>
+        </label>
+        <button class="btn" id="runScale" type="button">Diagnose Next Scaling Stage</button>
+      </div>
+      <div class="output-box" id="scaleOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="7.%20track03CurriculumRoadmapAndMasteryMatrix.html">← Lesson 07: Track 03 Roadmap</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-db-map-challenges.html">Next: Interactive Architecture Arcade →</a>
+    </footer>
+  </main>
+
+  <script>
+    function renderScalingAdvisor() {
+      const symptom = document.getElementById("scSymptom").value;
+      const tuned = document.getElementById("scTuned").value;
+      const size = document.getElementById("scSize").value;
+
+      let stage = "";
+      let action = "";
+      let avoid = "";
+
+      if (tuned === "no" && symptom !== "conn_err") {
+        stage = "STAGE 1 — Indexing, N+1 Elimination & Query Tuning (Do This FIRST!)";
+        action = "Run pg_stat_statements + EXPLAIN (ANALYZE, BUFFERS). Fix missing composite indexes, remove N+1 loops, and eliminate sequential scans before spending money on extra infrastructure.";
+        avoid = "Do NOT add read replicas, caching, or sharding to hide unindexed queries!";
+      } else if (symptom === "conn_err") {
+        stage = "STAGE 3 — Connection Pooling (PgBouncer / Supavisor / RDS Proxy)";
+        action = "Deploy transaction-mode pooling so thousands of app/serverless workers multiplex onto 30–100 active DB backends, and cap per-pod pool sizes.";
+        avoid = "Do NOT blindly crank max_connections to 5,000—OS context-switching and RAM overhead will crash the primary.";
+      } else if (symptom === "slow_cpu" && size === "small") {
+        stage = "STAGE 2 — Vertical Scaling (Scale-Up CPU & RAM)";
+        action = "Upgrade to a larger instance so the active working set fits inside RAM buffer pool with headroom. Easiest, lowest-risk win.";
+        avoid = "Do NOT jump to microservices or sharding when you are still on an 8-vCPU box!";
+      } else if (symptom === "hot_reads") {
+        stage = "STAGE 4 & 5 — Redis Caching + Read Replicas";
+        action = "Put Redis cache-aside (with TTL + stampede lock) in front of hot read keys, and offload remaining read traffic to a read replica.";
+        avoid = "Do NOT route read-your-own-writes immediately to async replicas without lag-aware session pinning.";
+      } else if (symptom === "report_lag") {
+        stage = "STAGE 5 & 7 — Dedicated Analytics Replica or CDC -> Columnar OLAP";
+        action = "Immediately move BI queries to an isolated read replica; as volume crosses hundreds of GBs, stream changes via CDC into ClickHouse/BigQuery/DuckDB.";
+        avoid = "Never allow unbounded ad-hoc BI tools to connect directly to the transactional primary.";
+      } else if (symptom === "huge_table") {
+        stage = "STAGE 6 — Declarative Time/Range Partitioning";
+        action = "Partition the table by month/day so hot indexes fit in RAM, VACUUM stays fast, and 90-day retention becomes an instant DROP TABLE partition instead of a giant DELETE.";
+        avoid = "Do NOT create 50,000 tiny partitions—keep active partitions reasonable (tens to low hundreds) so query planning stays fast.";
+      } else if (symptom === "write_ceiling" && size === "xlarge") {
+        stage = "STAGE 7 & 8 — Functional Domain Split -> Horizontal Sharding (Citus / Vitess)";
+        action = "First split independent high-write bounded domains (e.g., telemetry/audit) to their own cluster. If one single domain still saturates a 128-vCPU primary, shard by tenant_id or customer_id.";
+        avoid = "Choose a shard key that aligns with 95%+ of queries; cross-shard distributed transactions destroy tail latency.";
+      } else {
+        stage = "STAGE 2 & 5 — Vertical Scale-Up + Read Replicas";
+        action = "Scale vertical compute/IOPS first (you still have vertical headroom), trim unused write-slowing indexes, and separate read workloads onto replicas.";
+        avoid = "Avoid premature horizontal sharding until a single tuned max-tier primary is genuinely exhausted.";
+      }
+
+      document.getElementById("scaleOut").textContent = [
+        "EVOLUTIONARY SCALING DIAGNOSIS",
+        "==============================",
+        "Recommended Stage : " + stage,
+        "Immediate Action  : " + action,
+        "Anti-Pattern Guard: " + avoid
+      ].join("\n");
+    }
+
+    document.getElementById("runScale").addEventListener("click", renderScalingAdvisor);
+    ["scSymptom", "scTuned", "scSize"].forEach(function (id) {
+      document.getElementById(id).addEventListener("change", renderScalingAdvisor);
+    });
+    renderScalingAdvisor();
+  </script>
+</body>
+</html>

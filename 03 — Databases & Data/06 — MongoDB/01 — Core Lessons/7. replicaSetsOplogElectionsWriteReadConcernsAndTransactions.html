@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Replica Sets, Oplog, Elections, Write/Read Concerns &amp; ACID Transactions</title>
+  <link rel="stylesheet" href="mongodb-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 06 — MongoDB Mastery Hub</span>
+      <span class="topbar-badge">Lesson 07 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="../index.html">Hub</a>
+      <a href="6.%20queryProfilingExplainExecutionStatsCoveredQueriesAndLimits.html">← Prev: Explain &amp; Profiling</a>
+      <a href="8.%20shardingShardKeysChangeStreamsTimeSeriesAndVectorSearch.html">Next: Sharding &amp; Vector Search →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-mongodb-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · High Availability, Consensus &amp; Distributed Guarantees</span>
+      <h1>Replica Sets, Oplog, Raft Elections, Write/Read Concerns &amp; Multi-Document ACID Transactions</h1>
+      <p>
+        Production MongoDB never runs on a single server. A <strong>Replica Set</strong> delivers automatic failover,
+        zero-data-loss durability, and tunable consistency across nodes. Master Primary/Secondary/Arbiter roles,
+        Oplog replication, Raft-like elections, Write &amp; Read Concerns, Read Preferences, and when to use
+        Multi-Document ACID Transactions versus single-document atomicity.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Core Concept: Replica Set Roles, Oplog &amp; Raft-Like Elections</h2>
+      <div class="analogy">
+        <strong>Concept Overview:</strong>
+        The <strong>Primary</strong> is the sole judge who accepts all write orders and records every single mutation as
+        an idempotent entry in a rolling ledger called the <strong>Oplog</strong> (<code>local.oplog.rs</code>).
+        <strong>Secondaries</strong> continuously tail that Oplog asynchronously and replay every entry in exact order so
+        their datasets stay synchronized. If the Primary suffers a heart attack (misses heartbeats for
+        <code>electionTimeoutMillis</code>, default 10 seconds), the remaining members hold a <strong>Raft-like
+        majority election</strong> (<code>floor(N / 2) + 1</code> votes) to promote the most up-to-date Secondary to
+        Primary — automatically restoring writes in seconds!
+      </div>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Primary (1 Node)</h4>
+          <p>Accepts all client writes and writes idempotent operations to its <code>local.oplog.rs</code> capped collection.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Secondaries (2+ Nodes)</h4>
+          <p>Replicate the Oplog asynchronously, maintain full copies of data, vote in elections, and can serve optional read scaling or analytics (Hidden/Priority-0).</p>
+        </div>
+        <div class="mini-card">
+          <h4>Arbiter (Vote-Only — Avoid!)</h4>
+          <p>Holds <strong>zero data</strong> and exists only to break ties in 3-node PSA sets. <strong>Production warning:</strong> If the lone Secondary goes down in PSA, <code>w: "majority"</code> writes stall and WiredTiger cache pressure builds up! Always prefer <strong>PSS (3 data-bearing nodes)</strong>.</p>
+        </div>
+      </div>
+
+      <div class="warn-box">
+        <strong>Always Deploy an Odd Number of Voting Members (3, 5, or 7):</strong> A 4-node replica set still needs 3
+        votes for a majority (tolerates only 1 failure — identical fault tolerance to 3 nodes, yet worse split-brain tie
+        risk!). A 3-node PSS set tolerates 1 node loss; a 5-node set tolerates 2 simultaneous node failures.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Write Concerns, Read Concerns &amp; Read Preferences</h2>
+      <p>
+        MongoDB lets you tune consistency vs latency per-cluster, per-collection, or per-operation using three orthogonal
+        knobs:
+      </p>
+
+      <h3>A. Write Concerns (Durability Guarantee)</h3>
+      <table>
+        <thead>
+          <tr><th>Write Concern</th><th>When Ack Returns</th><th>Rollback Risk on Primary Crash?</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>w: "majority"</code> (Default in 5.0+)</td>
+            <td>After write is applied on Primary AND replicated to a <strong>majority</strong> of voting data-bearing nodes.</td>
+            <td><strong>ZERO rollback!</strong> Committed writes survive Primary crashes &amp; elections.</td>
+          </tr>
+          <tr>
+            <td><code>w: 1</code></td>
+            <td>Immediately after Primary applies the write in memory (before secondaries replicate it).</td>
+            <td><strong>YES!</strong> If Primary crashes before replication, the new Primary will roll back that acknowledged write when the old Primary rejoins.</td>
+          </tr>
+          <tr>
+            <td><code>j: true</code> (combine with <code>w: "majority"</code>)</td>
+            <td>Waits until the write is flushed to the on-disk <strong>WiredTiger Journal</strong> on the required nodes.</td>
+            <td>Survives even simultaneous power loss across nodes!</td>
+          </tr>
+          <tr>
+            <td><code>w: 0</code></td>
+            <td>Fire-and-forget — does not wait for any server ack.</td>
+            <td>High data-loss risk — only for disposable telemetry/clickstream metrics.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>B. Read Concerns &amp; Read Preferences</h3>
+      <table>
+        <thead>
+          <tr><th>Read Concern</th><th>Consistency Guarantee</th><th>Best Use Case</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>"local"</code> (Default)</td>
+            <td>Returns the node's latest data (even if not yet majority-committed — could later roll back!).</td>
+            <td>Fast general reads where rare rollback visibility is acceptable.</td>
+          </tr>
+          <tr>
+            <td><code>"majority"</code></td>
+            <td>Returns ONLY data committed by a majority of nodes — <strong>guaranteed never to roll back</strong>.</td>
+            <td>Financial balances, order states, and any workflow that must never read dirty uncommitted state.</td>
+          </tr>
+          <tr>
+            <td><code>"linearizable"</code></td>
+            <td>Strongest single-document read: confirms with a majority at read time that Primary is not partitioned before returning.</td>
+            <td>Strict real-time distributed locks/leader checks on Primary (high latency — use sparingly!).</td>
+          </tr>
+          <tr>
+            <td><code>"snapshot"</code></td>
+            <td>Reads a consistent point-in-time majority-committed snapshot across multiple documents/collections.</td>
+            <td><strong>Multi-Document ACID Transactions</strong> and consistent analytical snapshots.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="danger-box">
+        <strong>Read Preference Trap (<code>secondaryPreferred</code>):</strong> Routing reads to Secondaries sounds
+        like "free read scaling," but remember: (1) Secondaries lag asynchronously behind Primary (so users may not see
+        their own just-saved edits unless you enable <strong>Causal Consistency</strong> sessions), and (2) if a
+        Secondary crashes, all that read traffic slams straight into your Primary, potentially triggering a cascading
+        outage! Use <code>primary</code> by default; reserve <code>secondary</code> for isolated analytics/BI nodes.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Multi-Document ACID Transactions vs Single-Document Atomicity</h2>
+      <p>
+        Since MongoDB 4.0 (replica sets) and 4.2 (sharded clusters), MongoDB supports full <strong>Multi-Document
+        Snapshot-Isolated ACID Transactions</strong>. However, the golden rule of MongoDB engineering still stands:
+        <strong>design your schema for single-document atomicity first</strong>, and reserve multi-document transactions
+        for operations that genuinely must update two separate entities atomically (such as transferring money between
+        two bank accounts).
+      </p>
+      <pre><code>// Node.js MongoDB Driver: Safe Multi-Document ACID Transaction with automatic retry (withTransaction)
+const session = client.startSession();
+try {
+  await session.withTransaction(async () =&gt; {
+    const accounts = client.db("bank").collection("accounts");
+
+    // 1. Debit source account (enforces non-negative balance invariant!)
+    const debit = await accounts.updateOne(
+      { _id: fromAccountId, balance: { $gte: amount } },
+      { $inc: { balance: Decimal128.fromString("-" + amount) } },
+      { session }
+    );
+    if (debit.modifiedCount !== 1) {
+      throw new Error("Insufficient funds");
+    }
+
+    // 2. Credit destination account inside the exact same ACID transaction
+    await accounts.updateOne(
+      { _id: toAccountId },
+      { $inc: { balance: Decimal128.fromString(amount) } },
+      { session }
+    );
+  }, {
+    readConcern: { level: "snapshot" },
+    writeConcern: { w: "majority", j: true },
+    readPreference: "primary"
+  });
+} finally {
+  await session.endSession();
+}</code></pre>
+
+      <div class="success-box">
+        <strong>Production Transaction Limits &amp; Best Practices:</strong>
+        Keep transactions short (&lt; 1 second — default hard lifetime limit is <code>transactionLifetimeLimitSeconds: 60</code>),
+        never perform external HTTP/Stripe calls inside an open transaction, always pass <code>{ session }</code> to
+        every single read/write inside the callback, and use <code>session.withTransaction()</code> so transient
+        <code>TransientTransactionError</code> / write conflicts retry cleanly!
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Write/Read Concern &amp; Failover Tradeoff Simulator</h3>
+        <span class="lab-tag">Distributed Systems Lab</span>
+      </div>
+      <p>Simulate a sudden <strong>Primary crash during peak writes</strong> under different replica set topologies, Write Concerns, Read Concerns, and Read Preferences.</p>
+      <div class="controls">
+        <label>Replica Set Topology
+          <select id="topoSel">
+            <option value="pss" selected>3-Node PSS (1 Primary + 2 Secondaries)</option>
+            <option value="psa">3-Node PSA (1 Primary + 1 Secondary + 1 Arbiter)</option>
+            <option value="5node">5-Node PSSSS (1 Primary + 4 Secondaries)</option>
+          </select>
+        </label>
+        <label>Write Concern
+          <select id="wcSel">
+            <option value="majority_j" selected>w: "majority", j: true</option>
+            <option value="majority">w: "majority", j: false</option>
+            <option value="w1">w: 1, j: false</option>
+            <option value="w0">w: 0 (Unacknowledged)</option>
+          </select>
+        </label>
+        <label>Read Concern
+          <select id="rcSel">
+            <option value="majority" selected>majority</option>
+            <option value="local">local</option>
+            <option value="linearizable">linearizable</option>
+          </select>
+        </label>
+        <label>Read Preference
+          <select id="rpSel">
+            <option value="primary" selected>primary</option>
+            <option value="secondaryPreferred">secondaryPreferred</option>
+          </select>
+        </label>
+        <button class="btn" id="simFailBtn" type="button">Simulate Primary Crash</button>
+      </div>
+      <div class="output-box" id="rsOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20queryProfilingExplainExecutionStatsCoveredQueriesAndLimits.html">← Lesson 06: Explain &amp; Profiling</a>
+      <a href="8.%20shardingShardKeysChangeStreamsTimeSeriesAndVectorSearch.html">Lesson 08: Sharding, Change Streams &amp; Vector Search →</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      function simulate() {
+        const topo = document.getElementById("topoSel").value;
+        const wc = document.getElementById("wcSel").value;
+        const rc = document.getElementById("rcSel").value;
+        const rp = document.getElementById("rpSel").value;
+
+        let rollbackRisk = "";
+        let writeLatency = "";
+        let staleRisk = "";
+        let topoNote = "";
+        let verdict = "";
+
+        if (wc === "majority_j") {
+          rollbackRisk = "NONE (0%) — Write replicated to majority AND flushed to WiredTiger journal before ack.";
+          writeLatency = "Moderate (+1 network RTT + journal fsync, typically 3–12 ms in same region).";
+        } else if (wc === "majority") {
+          rollbackRisk = "NONE on single-node crash (survives Primary failure; small window only if ALL nodes lose power simultaneously).";
+          writeLatency = "Low-Moderate (+1 network RTT to majority secondary, typically 2–6 ms).";
+        } else if (wc === "w1") {
+          rollbackRisk = "HIGH! Primary acknowledged before Secondaries copied the Oplog — acknowledged writes WILL ROLL BACK on failover!";
+          writeLatency = "Lowest (< 1–2 ms), at the expense of durability.";
+        } else {
+          rollbackRisk = "SEVERE — Client never checks if the write even reached Primary!";
+          writeLatency = "Fire-and-forget (< 0.5 ms).";
+        }
+
+        if (rc === "linearizable" && rp !== "primary") {
+          staleRisk = "INVALID CONFIG! readConcern 'linearizable' ONLY works with readPreference 'primary' (MongoDB throws an error on secondaries).";
+        } else if (rp === "secondaryPreferred") {
+          staleRisk = "STALE READ POSSIBLE — Asynchronous Oplog lag means users may read older data unless Causal Consistency sessions are enabled.";
+        } else if (rc === "local") {
+          staleRisk = "DIRTY READ POSSIBLE on failover — 'local' can return writes not yet majority-committed that later get rolled back.";
+        } else if (rc === "linearizable") {
+          staleRisk = "ZERO STALE READS — Real-time linearizable guarantee, but pays majority round-trip latency on EVERY read!";
+        } else {
+          staleRisk = "SAFE — Reads latest majority-committed state from Primary (never reads rolled-back writes).";
+        }
+
+        if (topo === "psa") {
+          topoNote = "PSA HAZARD: With only 1 data-bearing Secondary, losing that Secondary halts ALL w:'majority' writes and causes WiredTiger cache pressure!";
+        } else if (topo === "5node") {
+          topoNote = "HIGH RESILIENCE: 5-node cluster tolerates up to 2 simultaneous node failures while maintaining majority quorum (3 votes).";
+        } else {
+          topoNote = "PRODUCTION STANDARD: 3-node PSS tolerates 1 full node/AZ failure with automatic Raft failover in ~2–10s.";
+        }
+
+        if (rc === "linearizable" && rp !== "primary") {
+          verdict = "CONFIGURATION ERROR — Switch Read Preference to 'primary' when using linearizable reads.";
+        } else if (topo === "psa" && (wc === "majority" || wc === "majority_j")) {
+          verdict = "RISKY TOPOLOGY — Replace Arbiter with a real Secondary (PSS) so w:'majority' stays available during maintenance/outages.";
+        } else if ((wc === "majority_j" || wc === "majority") && rc === "majority" && rp === "primary") {
+          verdict = "GOLD STANDARD FOR OLTP & FINANCIAL DATA — Zero rollbacks, no dirty reads, clean Raft failover.";
+        } else if (wc === "w1" || wc === "w0") {
+          verdict = "NON-CRITICAL WORKLOADS ONLY (logs/caches) — Never use w:1 or w:0 for payments, orders, or user auth!";
+        } else {
+          verdict = "BALANCED TRADEOFF — Monitor replication lag and enable Causal Consistency if serving read-after-write flows.";
+        }
+
+        document.getElementById("rsOut").textContent = [
+          "=== Primary Crash & Failover Simulation ===",
+          "Topology           : " + topo.toUpperCase(),
+          "Write / Read Setup : " + wc + "  |  readConcern=" + rc + "  |  readPref=" + rp,
+          "",
+          "Durability/Rollback: " + rollbackRisk,
+          "Write Latency Cost : " + writeLatency,
+          "Read Consistency   : " + staleRisk,
+          "Cluster Resilience : " + topoNote,
+          "",
+          "Production Verdict : " + verdict
+        ].join("\n");
+      }
+
+      ["topoSel", "wcSel", "rcSel", "rpSel"].forEach(function (id) {
+        document.getElementById(id).addEventListener("change", simulate);
+      });
+      document.getElementById("simFailBtn").addEventListener("click", simulate);
+      simulate();
+    })();
+  </script>
+</body>
+</html>

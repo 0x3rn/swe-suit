@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 07 — Persistence (RDB, AOF, Hybrid), Memory Optimization &amp; Big-Key Forensics</title>
+  <link rel="stylesheet" href="redis-styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html"><span> 07 — Redis &amp; Valkey Hub</span>
+      <span class="topbar-badge">Lesson 07 / 08</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="6.%20pipeliningTransactionsLuaScriptingAndDistributedLocks.html">← Lesson 06</a>
+      <a href="../index.html">Hub</a>
+      <a href="8.%20highAvailabilityReplicationSentinelClusterHashSlotsAndAcl.html">Next: HA, Sentinel, Cluster &amp; ACL →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-redis-challenges.html">Arcade</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="hero-eyebrow">Lesson 07 · Durability, RAM Efficiency &amp; Production Forensics</span>
+      <h1>Persistence (RDB, AOF, Hybrid), Memory Optimization &amp; Big-Key Forensics</h1>
+      <p>
+        In-memory does NOT have to mean ephemeral. Understand <strong>RDB</strong> copy-on-write <code>fork()</code> snapshots,
+        <strong>AOF</strong> durability modes (<code>always</code> / <code>everysec</code> / <code>no</code>) &amp; Multi-Part AOF rewrites,
+        <strong>Hybrid RDB+AOF</strong> preambles, why <code>KEYS *</code> freezes production (use <code>SCAN</code>!),
+        async <code>UNLINK</code> vs blocking <code>DEL</code>, and <strong>Big-Key &amp; Hot-Key forensics</strong>.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>1. Point-in-Time RDB Snapshots vs. Append-Only File (AOF)</h2>
+      <div class="analogy">
+        <strong>Durability Modes:</strong> RDB creates compact fork-based snapshots for fast restarts at the cost of minute-scale RPO; AOF logs every write sequentially for 1-second RPO (<code>everysec</code>) with slower replay; Hybrid Persistence (default) combines an RDB snapshot header with a trailing AOF delta.
+      </div>
+      <table>
+        <thead>
+          <tr><th>Persistence Mode</th><th>How It Works</th><th>RPO (Max Data Loss)</th><th>Recovery Speed</th><th>Production Trade-off</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>RDB Only</strong><br>(<code>BGSAVE</code>)</td>
+            <td><code>fork()</code> child writes compact binary <code>dump.rdb</code>.</td>
+            <td>Minutes (since last snapshot)</td>
+            <td><strong>Fastest</strong></td>
+            <td><strong>Copy-on-Write (CoW) RAM spike</strong> during heavy writes while child snapshots (up to 2x RAM in worst case!).</td>
+          </tr>
+          <tr>
+            <td><strong>AOF (<code>always</code>)</strong></td>
+            <td><code>fsync()</code> on EVERY write command.</td>
+            <td>~0 commands</td>
+            <td>Slow (unless Hybrid)</td>
+            <td>Crushes throughput (turns RAM speed into disk fsync speed). Rarely used.</td>
+          </tr>
+          <tr>
+            <td><strong>AOF (<code>everysec</code>)</strong></td>
+            <td>Background thread calls <code>fsync()</code> once per second.</td>
+            <td><strong>&le; 1 second</strong> (up to 2s if disk stalls)</td>
+            <td>Fast with Hybrid preamble</td>
+            <td><strong>Production sweet spot</strong> for durability + speed.</td>
+          </tr>
+          <tr>
+            <td><strong>AOF (<code>no</code>)</strong></td>
+            <td>Lets OS kernel flush buffers (~30s).</td>
+            <td>Up to ~30 seconds</td>
+            <td>Fast with Hybrid preamble</td>
+            <td>Fastest AOF writes, weakest crash safety.</td>
+          </tr>
+          <tr>
+            <td><strong>Hybrid (RDB + AOF)</strong><br>(<code>aof-use-rdb-preamble yes</code>)</td>
+            <td>AOF rewrite writes RDB binary base + incremental AOF tail (Multi-Part AOF since Redis 7).</td>
+            <td><strong>&le; 1 second</strong></td>
+            <td><strong>Fast!</strong></td>
+            <td><strong>Recommended default</strong> whenever Redis stores durable state (streams, queues, sessions).</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="warn-box">
+        <strong>Why <code>BGSAVE</code> &amp; <code>BGREWRITEAOF</code> Can OOM-Kill Your Host:</strong>
+        Linux <code>fork()</code> uses Copy-on-Write (CoW) memory pages. If Redis uses 12 GB RAM and writes mutate 50% of pages during a 30-second snapshot, the OS duplicates those 6 GB of dirty pages → 18 GB total RAM! Always provision <strong>30–50% RAM headroom</strong>, disable Linux Transparent Huge Pages (<code>THP = never</code> — huge 2 MB pages amplify CoW bloat 512x!), and set <code>vm.overcommit_memory = 1</code>.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Production Commands: Never Freeze the Event Loop</h2>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4><code>KEYS *</code> (FORBIDDEN) vs <code>SCAN</code></h4>
+          <p><code>KEYS user:*</code> scans ALL 20 million keys in one uninterrupted O(N) block — freezing every single request for seconds! Use cursor-based <strong><code>SCAN 0 MATCH user:* COUNT 200</code></strong> (or <code>HSCAN</code>/<code>SSCAN</code>/<code>ZSCAN</code>), which does tiny bounded O(1) work per step.</p>
+        </div>
+        <div class="mini-card">
+          <h4><code>DEL</code> (Blocking) vs <code>UNLINK</code> (Async)</h4>
+          <p>Running <code>DEL</code> on a 1-million-element Hash or Set frees all 1M allocations synchronously on the main thread (causing a multi-hundred-ms latency spike!). <strong><code>UNLINK key</code></strong> detaches the key in O(1) and frees memory asynchronously on a background lazyfree thread!</p>
+        </div>
+      </div>
+
+      <pre><code># 1) Hybrid Persistence + Lazy Freeing in redis.conf
+appendonly yes
+appendfsync everysec
+aof-use-rdb-preamble yes
+lazyfree-lazy-eviction yes
+lazyfree-lazy-expire yes
+lazyfree-lazy-server-del yes
+replica-lazy-flush yes
+
+# 2) Safe incremental key iteration (NEVER run KEYS * in production!)
+SCAN 0 MATCH "session:*" COUNT 200
+
+# 3) Non-blocking deletion of a large key
+UNLINK huge_leaderboard_2025
+
+# 4) Inspect exact memory &amp; compact internal encoding (listpack vs hashtable)
+MEMORY USAGE user:42:profile SAMPLES 0
+OBJECT ENCODING user:42:profile         # "listpack" (compact!) vs "hashtable"
+INFO memory                              # Check mem_fragmentation_ratio!</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Big-Key &amp; Hot-Key Forensics + Memory Optimization</h2>
+      <p>
+        Even on a 64 GB Redis Cluster, a single <strong>Big Key</strong> (e.g., a 50 MB JSON string or 2M-member Set) or a single <strong>Hot Key</strong> (e.g., 150,000 RPS hitting one viral celebrity profile key on one shard) can bring down your entire cluster!
+      </p>
+      <pre><code># Run built-in Redis CLI forensic scans (add -i 0.1 to sleep 100ms per 100 ops and protect latency!)
+redis-cli --bigkeys -i 0.1
+redis-cli --memkeys -i 0.1
+redis-cli --hotkeys -i 0.1              # Requires maxmemory-policy set to LFU (allkeys-lfu / volatile-lfu)
+
+# Inspect slow commands (&gt; 10ms by default via slowlog-log-slower-than 10000)
+redis-cli SLOWLOG GET 15</code></pre>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h4>Fixing Big Keys</h4>
+          <p>Split giant strings/collections into smaller sharded sub-keys (e.g., <code>followers:u1:bucket:0..99</code>), compress large text values (zstd/lz4) in the app, cap Streams with <code>MAXLEN ~</code>, and always remove them with <code>UNLINK</code>.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Fixing Hot Keys</h4>
+          <p>(1) Add a short-TTL <strong>L1 in-process local cache</strong> (or RESP3 Client-Side Caching) in app pods. (2) Replicate hot read keys across shards via random suffix (<code>hot:sku1:copy:0..7</code>) so reads spread across all cluster primaries!</p>
+        </div>
+        <div class="mini-card">
+          <h4>Memory Fragmentation &amp; Packing</h4>
+          <p>Check <code>mem_fragmentation_ratio</code> in <code>INFO memory</code>: &gt; 1.5 indicates fragmentation (enable <code>activedefrag yes</code>); &lt; 1.0 means OS is <strong>swapping to disk</strong> (catastrophic latency!). Pack tiny objects into <code>HASH</code> keys under <code>hash-max-listpack-entries 512</code> to cut RAM by 3x–5x.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="lab-panel">
+      <div class="lab-header">
+        <h3 class="lab-title">Interactive Lab: Persistence, RPO &amp; CoW Memory Advisor</h3>
+        <span class="lab-tag">Durability &amp; Sizing Calculator</span>
+      </div>
+      <p style="margin-top:0;color:var(--text-muted);font-size:0.93rem;">
+        Enter your dataset size, write intensity, and data-loss tolerance to generate the exact <code>redis.conf</code> persistence settings and safe RAM provisioning target (accounting for Copy-on-Write spikes).
+      </p>
+      <div class="controls">
+        <label>Workload Type
+          <select id="perRole">
+            <option value="pure_cache">Pure Ephemeral Cache (DB is source of truth)</option>
+            <option value="sessions_streams" selected>Sessions, Rate Limits, Streams &amp; Queues</option>
+            <option value="strict_ledger">Strict Zero-Loss Operational Store</option>
+          </select>
+        </label>
+        <label>Active Dataset Size (GB)
+          <input id="perGb" type="number" min="1" max="512" value="16" />
+        </label>
+        <label>Write Churn During Snapshot
+          <select id="perChurn">
+            <option value="low">Low (&lt; 15% keys mutated during fork)</option>
+            <option value="medium" selected>Medium (~35% keys mutated during fork)</option>
+            <option value="high">Heavy Write Storm (~70% pages dirtied)</option>
+          </select>
+        </label>
+        <button class="btn" id="runPerLab" type="button">Calculate Persistence Plan</button>
+      </div>
+      <div class="output-box" id="perOut"></div>
+    </section>
+
+    <footer class="lesson-footer">
+      <a href="6.%20pipeliningTransactionsLuaScriptingAndDistributedLocks.html">← Lesson 06: Pipelining, Lua &amp; Locks</a>
+      <a href="8.%20highAvailabilityReplicationSentinelClusterHashSlotsAndAcl.html">Lesson 08: HA, Sentinel, Cluster &amp; ACL →</a>
+    </footer>
+  </main>
+
+  <script>
+    function calcPersistence() {
+      var role = document.getElementById("perRole").value;
+      var gb = Math.max(1, parseFloat(document.getElementById("perGb").value) || 16);
+      var churn = document.getElementById("perChurn").value;
+
+      var cowFactor = churn === "low" ? 0.2 : (churn === "medium" ? 0.45 : 0.85);
+      var configLines = [];
+      var rpo = "";
+      var needsFork = true;
+
+      if (role === "pure_cache") {
+        needsFork = false;
+        rpo = "Full cache cold-start on node loss (rebuilt lazily from PostgreSQL)";
+        configLines = [
+          "save \"\"                     # Disable RDB fork snapshots (zero CoW spikes!)",
+          "appendonly no               # Disable AOF",
+          "maxmemory-policy allkeys-lfu"
+        ];
+      } else if (role === "sessions_streams") {
+        rpo = "<= 1 second (AOF everysec + fast RDB preamble recovery)";
+        configLines = [
+          "appendonly yes",
+          "appendfsync everysec",
+          "aof-use-rdb-preamble yes    # Hybrid RDB+AOF!",
+          "maxmemory-policy noeviction",
+          "lazyfree-lazy-expire yes",
+          "lazyfree-lazy-server-del yes"
+        ];
+      } else {
+        rpo = "~0 commands (appendfsync always — WARNING: verify NVMe IOPS!)";
+        configLines = [
+          "appendonly yes",
+          "appendfsync always",
+          "aof-use-rdb-preamble yes",
+          "min-replicas-to-write 1",
+          "min-replicas-max-lag 5",
+          "maxmemory-policy noeviction"
+        ];
+      }
+
+      var peakCowGb = needsFork ? (gb * (1 + cowFactor)) : gb;
+      var recommendedRamGb = Math.ceil(peakCowGb * 1.25);
+
+      var lines = [
+        "=== Redis Persistence & RAM Sizing Blueprint ===",
+        "Dataset Size          : " + gb + " GB",
+        "Expected RPO          : " + rpo,
+        "Peak Fork CoW RAM     : " + peakCowGb.toFixed(1) + " GB" + (needsFork ? " (includes +" + Math.round(cowFactor * 100) + "% dirty-page duplication)" : " (no fork snapshots)"),
+        "Recommended Host RAM  : " + recommendedRamGb + " GB (with 25% OS + buffer safety margin)",
+        "Linux Kernel Must-Haves: THP=never, vm.overcommit_memory=1, swap disabled",
+        "",
+        "Recommended redis.conf:",
+        configLines.join("\n")
+      ];
+      document.getElementById("perOut").textContent = lines.join("\n");
+    }
+
+    document.getElementById("runPerLab").addEventListener("click", calcPersistence);
+    document.getElementById("perRole").addEventListener("change", calcPersistence);
+    document.getElementById("perChurn").addEventListener("change", calcPersistence);
+    calcPersistence();
+  </script>
+</body>
+</html>
