@@ -87,6 +87,8 @@ export function ModuleReader({
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const cleanupObserverRef = useRef<(() => void) | null>(null);
+  const targetRef = useRef(target);
+  targetRef.current = target;
 
   const progress = useSyncExternalStore(subscribeProgress, readProgress, () => EMPTY_PROGRESS);
 
@@ -191,12 +193,13 @@ export function ModuleReader({
 
       // 2. Sync inner iframe navigation back to React state + URL bar (fixes Lesson 2 desync)
       const currentNorm = normalizePathForMatch(win.location.pathname);
+      const currentTarget = targetRef.current;
       const matchedLessonIdx = mod.lessons.findIndex((l) => normalizePathForMatch(l.url) === currentNorm);
-      if (matchedLessonIdx !== -1 && (target.kind !== "lesson" || target.index !== matchedLessonIdx)) {
+      if (matchedLessonIdx !== -1 && (currentTarget.kind !== "lesson" || currentTarget.index !== matchedLessonIdx)) {
         navigateToTarget({ kind: "lesson", index: matchedLessonIdx }, true);
-      } else if (mod.arcade && normalizePathForMatch(mod.arcade.url) === currentNorm && target.kind !== "arcade") {
+      } else if (mod.arcade && normalizePathForMatch(mod.arcade.url) === currentNorm && currentTarget.kind !== "arcade") {
         navigateToTarget({ kind: "arcade" }, true);
-      } else if (mod.hubUrl && normalizePathForMatch(mod.hubUrl) === currentNorm && target.kind !== "hub") {
+      } else if (mod.hubUrl && normalizePathForMatch(mod.hubUrl) === currentNorm && currentTarget.kind !== "hub") {
         navigateToTarget({ kind: "syllabus" }, true);
       }
 
@@ -242,7 +245,7 @@ export function ModuleReader({
       doc.addEventListener("click", onInnerClick);
 
       const detachSnippets =
-        target.kind === "lesson" || target.kind === "hub"
+        currentTarget.kind === "lesson" || currentTarget.kind === "hub"
           ? attachLessonSnippetRunners(doc, {
               modSlug: mod.slug,
               trackSlug: track.slug,
@@ -261,7 +264,7 @@ export function ModuleReader({
     } catch {
       setIframeHeight(920);
     }
-  }, [mod.arcade, mod.hubUrl, mod.lessons, mod.slug, navigateToTarget, target, track.slug]);
+  }, [mod.arcade, mod.hubUrl, mod.lessons, mod.slug, navigateToTarget, track.slug]);
 
   // Also attach native load + fallback timer after hydration/url swap so #suite-reader-override never misses
   useEffect(() => {

@@ -564,13 +564,13 @@ finally:
 
 /**
  * Enhances <pre> code blocks inside an already loaded lesson iframe Document with Copy + Run buttons.
+ * Uses document-level event delegation so re-running attachment after load/hydration never orphans buttons.
  */
 export function attachLessonSnippetRunners(
   doc: Document,
   ctx: { modSlug: string; trackSlug: string; onHeightChange?: () => void }
 ): () => void {
   const preList = Array.from(doc.querySelectorAll("pre"));
-  const handlers: Array<() => void> = [];
 
   for (const pre of preList) {
     // Skip <pre> inside nested console/output drawers or already wrapped blocks
@@ -588,6 +588,7 @@ export function attachLessonSnippetRunners(
 
     const wrap = doc.createElement("div");
     wrap.className = "se-snippet-wrap";
+    wrap.setAttribute("data-se-kind", meta.kind);
 
     const bar = doc.createElement("div");
     bar.className = "se-snippet-bar";
@@ -604,126 +605,15 @@ export function attachLessonSnippetRunners(
     copyBtn.type = "button";
     copyBtn.className = "se-snippet-btn se-snippet-copy";
     copyBtn.textContent = "Copy";
-    const onCopy = () => {
-      void navigator.clipboard?.writeText(rawCode).catch(() => {});
-      copyBtn.textContent = "Copied";
-      window.setTimeout(() => {
-        copyBtn.textContent = "Copy";
-      }, 1400);
-    };
-    copyBtn.addEventListener("click", onCopy);
-    handlers.push(() => copyBtn.removeEventListener("click", onCopy));
     actions.appendChild(copyBtn);
 
-    let outputBox: HTMLDivElement | null = null;
     if (meta.runnable) {
       const runBtn = doc.createElement("button");
       runBtn.type = "button";
       runBtn.className = "se-snippet-btn se-snippet-run";
+      runBtn.setAttribute("data-default-label", meta.buttonLabel);
       runBtn.textContent = meta.buttonLabel;
       actions.appendChild(runBtn);
-
-      const onRun = async () => {
-        if (!outputBox) {
-          outputBox = doc.createElement("div");
-          outputBox.className = "se-snippet-output";
-          wrap.appendChild(outputBox);
-        }
-        outputBox.innerHTML = "";
-
-        if (meta.kind === "html" || meta.kind === "css") {
-          const previewDoc = meta.kind === "html" ? buildHtmlPreviewDoc(rawCode) : buildCssPreviewDoc(rawCode);
-          const frame = doc.createElement("iframe");
-          frame.className = "se-snippet-frame";
-          frame.setAttribute("sandbox", "allow-scripts");
-          frame.addEventListener("load", () => {
-            try {
-              const h = frame.contentDocument?.documentElement?.scrollHeight || 0;
-              if (h > 0) frame.style.height = `${Math.max(140, Math.min(420, h + 16))}px`;
-            } catch {}
-            ctx.onHeightChange?.();
-          });
-          frame.srcdoc = previewDoc;
-          outputBox.appendChild(frame);
-          ctx.onHeightChange?.();
-          return;
-        }
-
-        if (meta.kind === "jsx") {
-          const built = buildJsxPreviewDoc(rawCode);
-          if (!built.ok) {
-            const errPre = doc.createElement("pre");
-            errPre.className = "se-snippet-log se-snippet-log-error";
-            errPre.textContent = built.error;
-            outputBox.appendChild(errPre);
-          } else {
-            const frame = doc.createElement("iframe");
-            frame.className = "se-snippet-frame";
-            frame.setAttribute("sandbox", "allow-scripts");
-            frame.addEventListener("load", () => {
-              window.setTimeout(() => {
-                ctx.onHeightChange?.();
-              }, 350);
-            });
-            frame.srcdoc = built.srcDoc;
-            outputBox.appendChild(frame);
-          }
-          ctx.onHeightChange?.();
-          return;
-        }
-
-        if (meta.kind === "python") {
-          runBtn.disabled = true;
-          runBtn.textContent = "Running...";
-          const loadingNote = doc.createElement("div");
-          loadingNote.className = "se-snippet-note";
-          loadingNote.textContent = "Running Python 3...";
-          outputBox.appendChild(loadingNote);
-          ctx.onHeightChange?.();
-
-          const res = await runPythonSnippet(rawCode);
-          outputBox.innerHTML = "";
-          const outPre = doc.createElement("pre");
-          outPre.className = res.isError ? "se-snippet-log se-snippet-log-error" : "se-snippet-log";
-          outPre.textContent = res.text;
-          outputBox.appendChild(outPre);
-          runBtn.disabled = false;
-          runBtn.textContent = meta.buttonLabel;
-          ctx.onHeightChange?.();
-          return;
-        }
-
-        if (meta.kind === "js" || meta.kind === "ts") {
-          runBtn.disabled = true;
-          runBtn.textContent = "Running...";
-          const outPre = doc.createElement("pre");
-          outPre.className = "se-snippet-log";
-          outputBox.appendChild(outPre);
-
-          const res = await runJsOrTsSnippet(rawCode, meta.kind, (text, level) => {
-            const lineEl = doc.createElement("div");
-            if (level === "error") lineEl.className = "se-snippet-log-error";
-            else if (level === "warn") lineEl.className = "se-snippet-log-warn";
-            lineEl.textContent = text;
-            outPre.appendChild(lineEl);
-            ctx.onHeightChange?.();
-          });
-
-          if (res.note && outPre.childElementCount === 0) {
-            const noteEl = doc.createElement("div");
-            noteEl.className = "se-snippet-note";
-            noteEl.textContent = res.note;
-            outputBox.innerHTML = "";
-            outputBox.appendChild(noteEl);
-          }
-          runBtn.disabled = false;
-          runBtn.textContent = meta.buttonLabel;
-          ctx.onHeightChange?.();
-        }
-      };
-
-      runBtn.addEventListener("click", onRun);
-      handlers.push(() => runBtn.removeEventListener("click", onRun));
     }
 
     bar.appendChild(actions);
@@ -732,7 +622,147 @@ export function attachLessonSnippetRunners(
     wrap.appendChild(pre);
   }
 
+  const onDocClick = async (event: Event) => {
+    const targetEl = event.target as HTMLElement | null;
+    if (!targetEl) return;
+
+    const copyBtn = targetEl.closest(".se-snippet-copy") as HTMLButtonElement | null;
+    if (copyBtn) {
+      const wrap = copyBtn.closest(".se-snippet-wrap");
+      const pre = wrap?.querySelector(":scope > pre");
+      const codeEl = pre?.querySelector("code");
+      const rawCode = (codeEl ? codeEl.textContent : pre?.textContent) || "";
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(rawCode).catch(() => {});
+      }
+      copyBtn.textContent = "Copied";
+      window.setTimeout(() => {
+        copyBtn.textContent = "Copy";
+      }, 1400);
+      return;
+    }
+
+    const runBtn = targetEl.closest(".se-snippet-run") as HTMLButtonElement | null;
+    if (!runBtn) return;
+
+    const wrap = runBtn.closest(".se-snippet-wrap");
+    const pre = wrap?.querySelector(":scope > pre");
+    if (!wrap || !pre) return;
+
+    const codeEl = pre.querySelector("code");
+    const rawCode = (codeEl ? codeEl.textContent : pre.textContent) || "";
+    const meta = classifyLessonSnippet(rawCode, {
+      className: codeEl?.className || pre.className,
+      dataLang: pre.getAttribute("data-lang") || undefined,
+      modSlug: ctx.modSlug,
+      trackSlug: ctx.trackSlug,
+    });
+    if (!meta.runnable) return;
+
+    const defaultLabel = runBtn.getAttribute("data-default-label") || meta.buttonLabel;
+
+    let outputBox = wrap.querySelector(":scope > .se-snippet-output") as HTMLDivElement | null;
+    if (!outputBox) {
+      outputBox = doc.createElement("div");
+      outputBox.className = "se-snippet-output";
+      wrap.appendChild(outputBox);
+    }
+    outputBox.innerHTML = "";
+
+    if (meta.kind === "html" || meta.kind === "css") {
+      const previewDoc = meta.kind === "html" ? buildHtmlPreviewDoc(rawCode) : buildCssPreviewDoc(rawCode);
+      const frame = doc.createElement("iframe");
+      frame.className = "se-snippet-frame";
+      frame.setAttribute("sandbox", "allow-scripts");
+      frame.addEventListener("load", () => {
+        try {
+          const h = frame.contentDocument?.documentElement?.scrollHeight || 0;
+          if (h > 0) frame.style.height = `${Math.max(140, Math.min(420, h + 16))}px`;
+        } catch {}
+        ctx.onHeightChange?.();
+      });
+      frame.srcdoc = previewDoc;
+      outputBox.appendChild(frame);
+      ctx.onHeightChange?.();
+      return;
+    }
+
+    if (meta.kind === "jsx") {
+      const built = buildJsxPreviewDoc(rawCode);
+      if (!built.ok) {
+        const errPre = doc.createElement("pre");
+        errPre.className = "se-snippet-log se-snippet-log-error";
+        errPre.textContent = built.error;
+        outputBox.appendChild(errPre);
+      } else {
+        const frame = doc.createElement("iframe");
+        frame.className = "se-snippet-frame";
+        frame.setAttribute("sandbox", "allow-scripts");
+        frame.addEventListener("load", () => {
+          window.setTimeout(() => {
+            ctx.onHeightChange?.();
+          }, 350);
+        });
+        frame.srcdoc = built.srcDoc;
+        outputBox.appendChild(frame);
+      }
+      ctx.onHeightChange?.();
+      return;
+    }
+
+    if (meta.kind === "python") {
+      runBtn.disabled = true;
+      runBtn.textContent = "Running...";
+      const loadingNote = doc.createElement("div");
+      loadingNote.className = "se-snippet-note";
+      loadingNote.textContent = "Running Python 3...";
+      outputBox.appendChild(loadingNote);
+      ctx.onHeightChange?.();
+
+      const res = await runPythonSnippet(rawCode);
+      outputBox.innerHTML = "";
+      const outPre = doc.createElement("pre");
+      outPre.className = res.isError ? "se-snippet-log se-snippet-log-error" : "se-snippet-log";
+      outPre.textContent = res.text;
+      outputBox.appendChild(outPre);
+      runBtn.disabled = false;
+      runBtn.textContent = defaultLabel;
+      ctx.onHeightChange?.();
+      return;
+    }
+
+    if (meta.kind === "js" || meta.kind === "ts") {
+      runBtn.disabled = true;
+      runBtn.textContent = "Running...";
+      const outPre = doc.createElement("pre");
+      outPre.className = "se-snippet-log";
+      outputBox.appendChild(outPre);
+
+      const res = await runJsOrTsSnippet(rawCode, meta.kind, (text, level) => {
+        const lineEl = doc.createElement("div");
+        if (level === "error") lineEl.className = "se-snippet-log-error";
+        else if (level === "warn") lineEl.className = "se-snippet-log-warn";
+        lineEl.textContent = text;
+        outPre.appendChild(lineEl);
+        ctx.onHeightChange?.();
+      });
+
+      if (res.note && outPre.childElementCount === 0) {
+        const noteEl = doc.createElement("div");
+        noteEl.className = "se-snippet-note";
+        noteEl.textContent = res.note;
+        outputBox.innerHTML = "";
+        outputBox.appendChild(noteEl);
+      }
+      runBtn.disabled = false;
+      runBtn.textContent = defaultLabel;
+      ctx.onHeightChange?.();
+    }
+  };
+
+  doc.addEventListener("click", onDocClick);
+
   return () => {
-    for (const off of handlers) off();
+    doc.removeEventListener("click", onDocClick);
   };
 }
