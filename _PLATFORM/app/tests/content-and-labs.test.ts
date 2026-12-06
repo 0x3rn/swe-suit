@@ -39,6 +39,20 @@ describe("Software Engineering Suite Content Index & Labs", () => {
     expect(found?.mod.status).toBe("ready");
     expect(found?.mod.lessonCount).toBe(12);
     expect(found?.mod.qaCount).toBe(200);
+
+    for (const [slug, minLessons] of [
+      ["03-javascript", 24],
+      ["04-typescript", 12],
+      ["05-react", 12],
+      ["06-next-js", 12],
+      ["07-tailwind-css", 9],
+    ] as const) {
+      const fe = getModuleBySlug("01-frontend", slug);
+      expect(fe).toBeDefined();
+      expect(fe?.mod.lessonCount).toBeGreaterThanOrEqual(minLessons);
+      expect(fe?.mod.qaCount).toBe(200);
+      expect(fe?.mod.hasArcade).toBe(true);
+    }
   });
 
   it("ships valid Tier A and Tier B runnable lab manifests", () => {

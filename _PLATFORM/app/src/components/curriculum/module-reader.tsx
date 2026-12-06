@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import type { ModuleEntry, TrackEntry } from "@/lib/content";
 import { READER_OVERRIDE_CSS } from "@/components/curriculum/reader-override-css";
+import { attachLessonSnippetRunners } from "@/lib/curriculum/snippet-runner";
 import {
   EMPTY_PROGRESS,
   readProgress,
@@ -240,17 +241,27 @@ export function ModuleReader({
       };
       doc.addEventListener("click", onInnerClick);
 
+      const detachSnippets =
+        target.kind === "lesson" || target.kind === "hub"
+          ? attachLessonSnippetRunners(doc, {
+              modSlug: mod.slug,
+              trackSlug: track.slug,
+              onHeightChange: measure,
+            })
+          : () => {};
+
       cleanupObserverRef.current = () => {
         window.clearTimeout(t1);
         window.clearTimeout(t2);
         window.cancelAnimationFrame(rafId);
         ro?.disconnect();
         doc.removeEventListener("click", onInnerClick);
+        detachSnippets();
       };
     } catch {
       setIframeHeight(920);
     }
-  }, [mod.arcade, mod.hubUrl, mod.lessons, navigateToTarget, target]);
+  }, [mod.arcade, mod.hubUrl, mod.lessons, mod.slug, navigateToTarget, target, track.slug]);
 
   // Also attach native load + fallback timer after hydration/url swap so #suite-reader-override never misses
   useEffect(() => {

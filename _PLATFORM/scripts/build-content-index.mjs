@@ -13,12 +13,26 @@
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import {
+  buildReactArcadeHtml,
+  cleanMojibake,
+  parseCommentInterviewQuestions,
+  renderCodeLessonHtml,
+  renderJsxLessonHtml,
+  renderNextJsLessonHtml,
+} from "./lib/source-lesson-parser.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLATFORM_DIR = path.resolve(__dirname, "..");
 const SUITE_ROOT = path.resolve(PLATFORM_DIR, "..");
 const APP_DIR = path.join(PLATFORM_DIR, "app");
+const appRequire = createRequire(path.join(APP_DIR, "package.json"));
+const { transform: sucraseTransform } = appRequire("sucrase");
+const React = appRequire("react");
+const ReactJsxRuntime = appRequire("react/jsx-runtime");
+const ReactDOMServer = appRequire("react-dom/server");
 const GENERATED_DIR = path.join(APP_DIR, "src", "generated");
 const PUBLIC_DATA_DIR = path.join(APP_DIR, "public", "data");
 const PUBLIC_CONTENT_DIR = path.join(APP_DIR, "public", "content");
@@ -83,6 +97,36 @@ function extractHtmlTitle(filePath, fallbackName) {
   return fallbackName.replace(/\.html$/i, "");
 }
 
+function evaluateTsOrJsModule(filePath) {
+  const raw = fs.readFileSync(filePath, "utf8");
+  const transformed = sucraseTransform(raw, {
+    transforms: ["typescript", "jsx", "imports"],
+    jsxRuntime: "automatic",
+    production: true,
+  });
+  const localRequire = (spec) => {
+    if (spec.startsWith("./") || spec.startsWith("../")) {
+      const base = path.resolve(path.dirname(filePath), spec);
+      for (const candidate of [base, `${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.jsx`]) {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return evaluateTsOrJsModule(candidate);
+        }
+      }
+    }
+    return {};
+  };
+  const sb = {
+    module: { exports: {} },
+    exports: {},
+    require: Object.assign(localRequire, { main: null }),
+    console: { log: () => {}, warn: () => {}, error: () => {}, info: () => {} },
+    process: { argv: [] },
+  };
+  sb.exports = sb.module.exports;
+  vm.runInNewContext(transformed.code, sb, { timeout: 2500 });
+  return sb.module.exports && Object.keys(sb.module.exports).length > 0 ? sb.module.exports : sb.exports;
+}
+
 function loadInterviewFile(filePath) {
   const code = fs.readFileSync(filePath, "utf8");
   const makeSandbox = () => ({
@@ -92,8 +136,7 @@ function loadInterviewFile(filePath) {
     console: { log: () => {}, warn: () => {}, error: () => {}, info: () => {} },
     process: { argv: [] },
   });
-  const extractArr = (sb) => {
-    const exported = sb.module.exports;
+  const extractArr = (exported) => {
     if (Array.isArray(exported)) return exported;
     if (exported && typeof exported === "object") {
       for (const val of Object.values(exported)) {
@@ -103,10 +146,15 @@ function loadInterviewFile(filePath) {
     return null;
   };
   try {
+    const exported = evaluateTsOrJsModule(filePath);
+    const found = extractArr(exported);
+    if (found && found.length > 0) return found;
+  } catch {}
+  try {
     const sb = makeSandbox();
     vm.runInNewContext(code, sb, { timeout: 1500 });
-    const found = extractArr(sb);
-    if (found) return found;
+    const found = extractArr(sb.module.exports);
+    if (found && found.length > 0) return found;
   } catch {}
   try {
     const cleaned = code.replace(/export\s+default\s+/g, "module.exports = ").replace(/export\s+const\s+/g, "const ");
@@ -114,9 +162,12 @@ function loadInterviewFile(filePath) {
     const suffix = varMatch ? `\nmodule.exports = ${varMatch[1]};` : "";
     const sb2 = makeSandbox();
     vm.runInNewContext(cleaned + suffix, sb2, { timeout: 1500 });
-    const found = extractArr(sb2);
-    if (found) return found;
+    const found = extractArr(sb2.module.exports);
+    if (found && found.length > 0) return found;
   } catch {}
+
+  const commentItems = parseCommentInterviewQuestions(code);
+  if (commentItems.length > 0) return commentItems;
   return [];
 }
 
@@ -175,50 +226,26 @@ function humanTitleFromFileName(fileName) {
   return num ? `Lesson ${num}: ${title}` : title;
 }
 
-function buildGeneratedSourceLessonHtml({ trackTitle, modTitle, title, ext, source }) {
-  const escaped = escapeHtml(source);
-  const langLabel = ext.replace(/^\./, "").toUpperCase();
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${escapeHtml(title)}</title>
-  <style>
-    body { margin: 0; font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #ffffff; color: #171614; line-height: 1.7; }
-    .container { max-width: 820px; margin: 0 auto; padding: 24px; }
-    .hero { border-bottom: 1px solid #e6e2da; padding-bottom: 20px; margin-bottom: 24px; }
-    .hero-kicker { display: block; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #1e3a5f; margin-bottom: 8px; }
-    h1 { font-family: "Newsreader", Georgia, serif; font-size: clamp(1.7rem, 3vw, 2.3rem); margin: 0 0 10px; line-height: 1.2; color: #171614; }
-    .hero p { color: #575249; margin: 0 0 14px; }
-    .meta-row { display: flex; flex-wrap: wrap; gap: 8px; }
-    .meta-chip { background: #f3f1ec; color: #3d3932; border: 1px solid #e6e2da; border-radius: 6px; padding: 3px 9px; font-size: 0.78rem; font-weight: 600; }
-    .card { background: #ffffff; border: 1px solid #e6e2da; border-radius: 10px; padding: 20px 22px; }
-    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
-    .card-head h2 { margin: 0; font-family: "Newsreader", Georgia, serif; font-size: 1.3rem; color: #171614; }
-    pre { background: #171614; color: #f3f1ec; border: 1px solid #26231f; border-radius: 8px; padding: 16px 18px; overflow-x: auto; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.875rem; line-height: 1.6; }
-  </style>
-</head>
-<body>
-  <main class="container">
-    <header class="hero">
-      <span class="hero-kicker">${escapeHtml(trackTitle)} &bull; ${escapeHtml(modTitle)}</span>
-      <h1>${escapeHtml(title)}</h1>
-      <p>Annotated ${escapeHtml(langLabel)} lesson walkthrough with inline engineering explanations and runnable examples.</p>
-      <div class="meta-row">
-        <span class="meta-chip">${escapeHtml(langLabel)} Lesson</span>
-        <span class="meta-chip">Interactive Reading Mode</span>
-      </div>
-    </header>
-    <section class="card">
-      <div class="card-head">
-        <h2>Annotated Code Walkthrough</h2>
-      </div>
-      <pre><code>${escaped}</code></pre>
-    </section>
-  </main>
-</body>
-</html>`;
+function generateLessonHtmlFromSource({ trackTitle, modTitle, title, ext, sourceCode }) {
+  const lowerExt = ext.toLowerCase();
+  if (lowerExt === ".jsx" || lowerExt === ".tsx") {
+    try {
+      const jsxHtml = renderJsxLessonHtml({
+        trackTitle,
+        modTitle,
+        title,
+        sourceCode,
+        sucraseTransform,
+        React,
+        ReactJsxRuntime,
+        ReactDOMServer,
+      });
+      if (jsxHtml) return jsxHtml;
+    } catch (err) {
+      console.warn(`[build-content-index] Fallback for ${title}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return renderCodeLessonHtml({ trackTitle, modTitle, title, ext, sourceText: sourceCode });
 }
 
 function main() {
@@ -312,11 +339,11 @@ function main() {
             };
           }
         } else if (lower.includes("interview") || lower.startsWith("03")) {
-          const jsFiles = fs
+          const qaFiles = fs
             .readdirSync(subPath)
-            .filter((f) => f.toLowerCase().endsWith(".js"))
+            .filter((f) => /\.(js|ts)$/i.test(f))
             .sort(sortNaturally);
-          for (const jf of jsFiles) {
+          for (const jf of qaFiles) {
             const items = loadInterviewFile(path.join(subPath, jf));
             const level = /adv|senior/i.test(jf) ? "Advanced" : "Core";
             for (const q of items) {
@@ -334,8 +361,8 @@ function main() {
                 moduleTitle: modTitle,
                 level,
                 category: q.category || q.topic || modTitle,
-                question: String(question).trim(),
-                answer: String(answer).trim(),
+                question: cleanMojibake(String(question)).trim(),
+                answer: cleanMojibake(String(answer)).trim(),
               });
             }
           }
@@ -353,33 +380,35 @@ function main() {
             };
           }
         } else if (lower === "src") {
-          const nestedInterview = path.join(subPath, "interview");
-          if (fs.existsSync(nestedInterview) && fs.statSync(nestedInterview).isDirectory()) {
-            const jsFiles = fs
-              .readdirSync(nestedInterview)
-              .filter((f) => f.toLowerCase().endsWith(".js"))
-              .sort(sortNaturally);
-            for (const jf of jsFiles) {
-              const items = loadInterviewFile(path.join(nestedInterview, jf));
-              const level = /adv|senior/i.test(jf) ? "Advanced" : "Core";
-              for (const q of items) {
-                const question = q.question || q.q || q.prompt;
-                const answer = q.answer || q.a || q.explanation;
-                if (!question || !answer) continue;
-                globalQaSeq++;
-                moduleQaCount++;
-                trackQaCount++;
-                interviewItems.push({
-                  id: globalQaSeq,
-                  trackSlug,
-                  trackTitle,
-                  moduleSlug: modSlug,
-                  moduleTitle: modTitle,
-                  level,
-                  category: q.category || q.topic || modTitle,
-                  question: String(question).trim(),
-                  answer: String(answer).trim(),
-                });
+          for (const nestedName of ["interview", "content"]) {
+            const nestedInterview = path.join(subPath, nestedName);
+            if (fs.existsSync(nestedInterview) && fs.statSync(nestedInterview).isDirectory()) {
+              const qaFiles = fs
+                .readdirSync(nestedInterview)
+                .filter((f) => /\.(js|ts)$/i.test(f) && (nestedName === "interview" || /interview/i.test(f)))
+                .sort(sortNaturally);
+              for (const jf of qaFiles) {
+                const items = loadInterviewFile(path.join(nestedInterview, jf));
+                const level = /adv|senior/i.test(jf) ? "Advanced" : "Core";
+                for (const q of items) {
+                  const question = q.question || q.q || q.prompt;
+                  const answer = q.answer || q.a || q.explanation;
+                  if (!question || !answer) continue;
+                  globalQaSeq++;
+                  moduleQaCount++;
+                  trackQaCount++;
+                  interviewItems.push({
+                    id: globalQaSeq,
+                    trackSlug,
+                    trackTitle,
+                    moduleSlug: modSlug,
+                    moduleTitle: modTitle,
+                    level,
+                    category: q.category || q.topic || modTitle,
+                    question: cleanMojibake(String(question)).trim(),
+                    answer: cleanMojibake(String(answer)).trim(),
+                  });
+                }
               }
             }
           }
@@ -402,8 +431,9 @@ function main() {
         }
       }
 
-      // Fallback 2: code-based lessons (.js / .ts / .jsx / .tsx) in 01 — Core Lessons or src/lessons
+      // Fallback 2: code-based lessons (.js / .ts / .jsx / .tsx) in 01 — Core Lessons, src/lessons, or src/content/lessons.ts
       const pendingGeneratedLessons = [];
+      let pendingGeneratedArcade = null;
       if (lessons.length === 0) {
         const codeDirs = [];
         for (const entry of entries) {
@@ -433,12 +463,12 @@ function main() {
           const title = humanTitleFromFileName(sf.name);
           const slug = slugify(sf.name.replace(/\.(js|ts|jsx|tsx)$/i, ""));
           const outName = `${slug}.html`;
-          const html = buildGeneratedSourceLessonHtml({
+          const html = generateLessonHtmlFromSource({
             trackTitle,
             modTitle,
             title,
             ext,
-            source: fs.readFileSync(full, "utf8"),
+            sourceCode: fs.readFileSync(full, "utf8"),
           });
           pendingGeneratedLessons.push({ outName, html });
           lessons.push({
@@ -447,6 +477,57 @@ function main() {
             title,
             url: `/content/${trackSlug}/${modSlug}/generated-lessons/${outName}`,
           });
+        }
+
+        // Structured TypeScript lessons array (e.g. Next.js src/content/lessons.ts)
+        if (lessons.length === 0) {
+          const contentLessonsFile = path.join(modPath, "src", "content", "lessons.ts");
+          if (fs.existsSync(contentLessonsFile)) {
+            try {
+              const exported = evaluateTsOrJsModule(contentLessonsFile);
+              const lessonArr = Array.isArray(exported?.allLessons)
+                ? exported.allLessons
+                : Array.isArray(exported?.default)
+                  ? exported.default
+                  : null;
+              if (lessonArr && lessonArr.length > 0) {
+                for (const item of lessonArr) {
+                  const numStr = String(item.number ?? lessons.length + 1).padStart(2, "0");
+                  const slug = slugify(`${numStr}-${item.slug || item.title}`);
+                  const title = `Lesson ${item.number}: ${item.title}`;
+                  const outName = `${slug}.html`;
+                  const html = renderNextJsLessonHtml({ trackTitle, modTitle, lesson: item });
+                  pendingGeneratedLessons.push({ outName, html });
+                  lessons.push({
+                    slug,
+                    fileName: outName,
+                    title,
+                    url: `/content/${trackSlug}/${modSlug}/generated-lessons/${outName}`,
+                  });
+                }
+              }
+            } catch (err) {
+              console.warn(`[build-content-index] Failed structured lessons in ${modSlug}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+        }
+      }
+
+      // Generate interactive React JSX challenge arcade when src/challenges/ReactChallenges.jsx exists and no static HTML arcade was found
+      if (!arcade) {
+        const reactChallengesPath = path.join(modPath, "src", "challenges", "ReactChallenges.jsx");
+        if (fs.existsSync(reactChallengesPath)) {
+          const outName = "react-challenges.html";
+          const html = buildReactArcadeHtml({
+            title: `${modTitle} Practice Challenges & Quiz`,
+            sourceCode: fs.readFileSync(reactChallengesPath, "utf8"),
+            sucraseTransform,
+          });
+          pendingGeneratedArcade = { outName, html };
+          arcade = {
+            title: `${modTitle} Practice Challenges & Quiz`,
+            url: `/content/${trackSlug}/${modSlug}/generated-arcade/${outName}`,
+          };
         }
       }
 
@@ -465,6 +546,11 @@ function main() {
           for (const gl of pendingGeneratedLessons) {
             fs.writeFileSync(path.join(genDir, gl.outName), gl.html, "utf8");
           }
+        }
+        if (pendingGeneratedArcade) {
+          const arcDir = path.join(destModDir, "generated-arcade");
+          fs.mkdirSync(arcDir, { recursive: true });
+          fs.writeFileSync(path.join(arcDir, pendingGeneratedArcade.outName), pendingGeneratedArcade.html, "utf8");
         }
       }
 

@@ -680,6 +680,126 @@ html.in-suite-reader tbody tr:hover {
   background: #f3f1ec !important;
 }
 
+/* Inline Runnable Lesson Snippet Bar & Output Panel */
+html.in-suite-reader .se-snippet-wrap {
+  border: 1px solid #26231f !important;
+  border-radius: 8px !important;
+  overflow: hidden !important;
+  margin: 14px 0 18px 0 !important;
+  background: #171614 !important;
+}
+
+html.in-suite-reader .se-snippet-bar {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+  padding: 7px 12px !important;
+  background: #26231f !important;
+  border-bottom: 1px solid #3d3932 !important;
+}
+
+html.in-suite-reader .se-snippet-badge {
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  color: #d2ccc0 !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.04em !important;
+}
+
+html.in-suite-reader .se-snippet-actions {
+  display: flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+}
+
+html.in-suite-reader .se-snippet-btn {
+  min-height: 28px !important;
+  padding: 3px 10px !important;
+  border-radius: 5px !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  cursor: pointer !important;
+  line-height: 1.2 !important;
+  border: 1px solid #4f4b43 !important;
+  background: #171614 !important;
+  color: #f3f1ec !important;
+}
+
+html.in-suite-reader .se-snippet-btn:hover {
+  background: #3d3932 !important;
+}
+
+html.in-suite-reader .se-snippet-btn.se-snippet-run {
+  background: #1e3a5f !important;
+  border-color: #2c4f7c !important;
+  color: #ffffff !important;
+}
+
+html.in-suite-reader .se-snippet-btn.se-snippet-run:hover {
+  background: #162c49 !important;
+}
+
+html.in-suite-reader .se-snippet-btn:disabled {
+  opacity: 0.65 !important;
+  cursor: wait !important;
+}
+
+html.in-suite-reader .se-snippet-wrap > pre {
+  margin: 0 !important;
+  border: none !important;
+  border-radius: 0 !important;
+}
+
+html.in-suite-reader .se-snippet-output {
+  background: #faf9f7 !important;
+  border-top: 1px solid #d2ccc0 !important;
+  padding: 12px 14px !important;
+  color: #171614 !important;
+}
+
+html.in-suite-reader .se-snippet-output pre.se-snippet-log {
+  background: #ffffff !important;
+  color: #171614 !important;
+  border: 1px solid #e6e2da !important;
+  border-radius: 6px !important;
+  padding: 10px 12px !important;
+  margin: 0 !important;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace !important;
+  font-size: 12.5px !important;
+  line-height: 1.5 !important;
+  white-space: pre-wrap !important;
+  max-height: 260px !important;
+  overflow-y: auto !important;
+}
+
+html.in-suite-reader .se-snippet-output .se-snippet-log-error {
+  color: #991b1b !important;
+}
+
+html.in-suite-reader .se-snippet-output .se-snippet-log-warn {
+  color: #92400e !important;
+}
+
+html.in-suite-reader .se-snippet-output .se-snippet-note {
+  font-size: 13px !important;
+  color: #3d3932 !important;
+  background: #ffffff !important;
+  border: 1px solid #e6e2da !important;
+  border-radius: 6px !important;
+  padding: 10px 12px !important;
+}
+
+html.in-suite-reader .se-snippet-output iframe.se-snippet-frame {
+  width: 100% !important;
+  min-height: 180px !important;
+  border: 1px solid #d2ccc0 !important;
+  border-radius: 6px !important;
+  background: #ffffff !important;
+  display: block !important;
+}
+
 @media (max-width: 680px) {
   html.in-suite-reader main.container,
   html.in-suite-reader .container {
