@@ -5,11 +5,9 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   BookOpen,
-  CloudCheck,
   Code2,
   Compass,
   HelpCircle,
-  Home,
   LayoutDashboard,
   LogIn,
   LogOut,
@@ -75,13 +73,14 @@ const PRACTICE_NAV = [
     icon: HelpCircle,
     match: (p: string) => p === "/practice" || p.startsWith("/practice/"),
   },
-  {
-    href: "/",
-    label: "Home",
-    icon: Home,
-    match: (p: string) => p === "/",
-  },
 ];
+
+function getUserInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "U";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
 
 const MOBILE_TABS = [
   { href: "/dashboard", label: "Overview", icon: LayoutDashboard, match: (p: string) => p === "/dashboard" },
@@ -231,23 +230,16 @@ export function WorkspaceShell({
           collapsed ? "w-[68px]" : "w-[244px]"
         }`}
       >
-        <div className="h-15 border-b border-[var(--neutral-200)] px-3 flex items-center justify-between gap-2">
+        <div className={`h-15 border-b border-[var(--neutral-200)] px-4 flex items-center ${collapsed ? "justify-center" : ""}`}>
           <Link
             href="/dashboard"
-            className="inline-flex items-center gap-2 text-base font-semibold text-[var(--neutral-900)] min-w-0"
+            className="inline-flex items-center gap-2.5 text-base font-semibold text-[var(--neutral-900)] min-w-0"
             style={{ fontFamily: "var(--font-serif)" }}
+            title={SITE.name}
           >
             <SuiteMark className="w-5 h-5 text-[var(--accent-600)] shrink-0" />
             {!collapsed && <span className="truncate">{SITE.shortName}</span>}
           </Link>
-          <button
-            type="button"
-            onClick={toggleCollapsed}
-            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-            className="p-1.5 rounded-[var(--radius-sm)] text-[var(--neutral-500)] hover:bg-[var(--neutral-100)] hover:text-[var(--neutral-900)]"
-          >
-            {collapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
-          </button>
         </div>
 
         <div className="flex-1 overflow-y-auto p-3 space-y-6">
@@ -255,48 +247,63 @@ export function WorkspaceShell({
           {renderLinks("Practice & Sandbox", PRACTICE_NAV, collapsed)}
         </div>
 
-        {!collapsed && (
-          <div className="p-3 border-t border-[var(--neutral-200)]">
-            {user ? (
-              <div className="rounded-[var(--radius-sm)] bg-[var(--neutral-50)] border border-[var(--neutral-200)] px-3 py-2.5 text-xs space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-[var(--neutral-900)] truncate">{user.name}</span>
-                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--success-text)] shrink-0">
-                    <CloudCheck className="w-3.5 h-3.5" />
-                    Synced
-                  </span>
+        <div className="p-3 border-t border-[var(--neutral-200)]">
+          {user ? (
+            collapsed ? (
+              <div className="flex flex-col items-center gap-2">
+                <div
+                  title={user.name}
+                  className="w-8 h-8 rounded-full bg-[var(--accent-100)] text-[var(--accent-600)] text-xs font-semibold flex items-center justify-center"
+                >
+                  {getUserInitials(user.name)}
                 </div>
-                <p className="text-[var(--neutral-500)] truncate">{user.email}</p>
                 <button
                   type="button"
                   disabled={signingOut}
                   onClick={handleSignOut}
-                  className="w-full min-h-[32px] px-2.5 rounded-[var(--radius-sm)] border border-[var(--neutral-300)] bg-white hover:bg-[var(--neutral-100)] text-[var(--neutral-800)] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  aria-label="Sign out"
+                  title="Sign out"
+                  className="p-2 rounded-[var(--radius-sm)] text-[var(--neutral-600)] hover:bg-[var(--neutral-100)] hover:text-[var(--neutral-900)] cursor-pointer"
                 >
-                  <LogOut className="w-3.5 h-3.5" />
-                  <span>{signingOut ? "Signing out..." : "Sign out"}</span>
+                  <LogOut className="w-4 h-4" />
                 </button>
               </div>
             ) : (
-              <div className="rounded-[var(--radius-sm)] bg-[var(--neutral-50)] border border-[var(--neutral-200)] px-3 py-2.5 text-xs text-[var(--neutral-600)] space-y-2">
-                <div className="flex items-center gap-1.5 font-semibold text-[var(--neutral-800)]">
-                  <BookOpen className="w-3.5 h-3.5 text-[var(--accent-600)]" />
-                  <span>Save progress</span>
+              <div className="flex items-center justify-between gap-2 px-1 py-0.5">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-full bg-[var(--accent-100)] text-[var(--accent-600)] text-xs font-semibold flex items-center justify-center shrink-0">
+                    {getUserInitials(user.name)}
+                  </div>
+                  <span className="text-sm font-medium text-[var(--neutral-900)] truncate">{user.name}</span>
                 </div>
-                <p className="leading-relaxed">
-                  Progress saves on this device. Sign in to sync across browsers.
-                </p>
-                <Link
-                  href="/sign-in"
-                  className="w-full min-h-[32px] px-2.5 rounded-[var(--radius-sm)] bg-[var(--accent-600)] hover:bg-[var(--accent-700)] text-white font-semibold inline-flex items-center justify-center gap-1.5"
+                <button
+                  type="button"
+                  disabled={signingOut}
+                  onClick={handleSignOut}
+                  aria-label="Sign out"
+                  title="Sign out"
+                  className="p-2 rounded-[var(--radius-sm)] text-[var(--neutral-600)] hover:bg-[var(--neutral-100)] hover:text-[var(--neutral-900)] shrink-0 cursor-pointer"
                 >
-                  <LogIn className="w-3.5 h-3.5" />
-                  <span>Sign in or register</span>
-                </Link>
+                  <LogOut className="w-4 h-4" />
+                </button>
               </div>
-            )}
-          </div>
-        )}
+            )
+          ) : !collapsed ? (
+            <div className="space-y-2 text-xs text-[var(--neutral-600)]">
+              <div className="flex items-center gap-1.5 font-semibold text-[var(--neutral-800)]">
+                <BookOpen className="w-3.5 h-3.5 text-[var(--accent-600)]" />
+                <span>Sign in</span>
+              </div>
+              <Link
+                href="/sign-in"
+                className="w-full min-h-[34px] px-2.5 rounded-[var(--radius-sm)] bg-[var(--accent-600)] hover:bg-[var(--accent-700)] text-white font-semibold inline-flex items-center justify-center gap-1.5"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Sign in or register</span>
+              </Link>
+            </div>
+          ) : null}
+        </div>
       </aside>
 
       {/* Mobile slide-over drawer */}
@@ -334,6 +341,15 @@ export function WorkspaceShell({
       <div className="flex-1 flex flex-col min-w-0">
         <header className="sticky top-0 z-30 h-15 border-b border-[var(--neutral-200)] bg-white px-4 sm:px-6 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <button
+              type="button"
+              onClick={toggleCollapsed}
+              aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+              title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+              className="hidden lg:inline-flex min-h-[38px] min-w-[38px] items-center justify-center rounded-[var(--radius-sm)] border border-[var(--neutral-200)] bg-white text-[var(--neutral-700)] hover:bg-[var(--neutral-100)] hover:text-[var(--neutral-900)] shrink-0 cursor-pointer"
+            >
+              {collapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
+            </button>
             <button
               type="button"
               onClick={() => setMobileOpen(true)}

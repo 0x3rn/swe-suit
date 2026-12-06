@@ -501,7 +501,7 @@ function TodoApp() {
             />
             <span style={{ 
               textDecoration: todo.completed ? "line-through" : "none", 
-              color: todo.completed ? "#999" : "#000",
+              color: todo.completed ? "#575249" : "#171614",
               flexGrow: 1
             }}>
               {todo.text}

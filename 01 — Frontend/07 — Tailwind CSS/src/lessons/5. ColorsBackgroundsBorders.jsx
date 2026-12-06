@@ -49,6 +49,12 @@ export default function LessonFive() {
           and Tailwind v4 adds native angles (<code>bg-linear-45</code>), <code>bg-radial</code>, <code>bg-conic</code>, and
           <code> /oklch</code> smooth interpolation!
         </p>
+        <pre>{`<div class="rounded-xl bg-linear-to-r from-indigo-500 via-purple-500 to-pink-500 p-5 text-white">
+  Linear Gradient Card
+</div>
+<span class="bg-linear-to-r from-sky-500 to-fuchsia-600 bg-clip-text text-transparent">
+  Gradient Text
+</span>`}</pre>
         <div className="grid gap-4 sm:grid-cols-3">
           <div className="rounded-xl bg-linear-to-r from-indigo-500 via-purple-500 to-pink-500 p-5 text-white shadow">
             <p className="font-bold">Linear Gradient</p>

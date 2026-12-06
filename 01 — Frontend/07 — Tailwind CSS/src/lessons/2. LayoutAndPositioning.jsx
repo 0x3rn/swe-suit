@@ -55,6 +55,12 @@ export default function LessonTwo() {
           sticky note inside the nearest <code>relative</code> fence! Use <code>inset-0</code> for
           <code>top: 0; right: 0; bottom: 0; left: 0</code>, or <code>top-2 right-2</code>.
         </p>
+        <pre>{`<div class="relative rounded-xl bg-white p-6 ring-1 ring-slate-200">
+  <span class="absolute -top-3 -right-3 rounded-full bg-rose-500 px-2.5 py-0.5 text-xs font-bold text-white">
+    NEW
+  </span>
+  <h3 class="font-semibold text-slate-900">Relative Parent + Absolute Badge</h3>
+</div>`}</pre>
         <div className="rounded-xl border border-slate-200 bg-slate-50 p-6">
           <div className="relative mx-auto max-w-sm rounded-xl bg-white p-6 shadow-sm ring-1 ring-slate-200">
             <span className="absolute -top-3 -right-3 rounded-full bg-rose-500 px-2.5 py-0.5 text-xs font-bold text-white shadow">

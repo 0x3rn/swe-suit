@@ -564,7 +564,7 @@ export function ModuleReader({
       {/* Main Content Area: Toggleable Lesson Drawer + Centered Reading Canvas */}
       <div className="flex flex-1 w-full">
         {desktopDrawerOpen && (
-          <aside className="hidden lg:block w-72 shrink-0 border-r border-[var(--neutral-200)] bg-white sticky top-[112px] h-[calc(100vh-112px)] overflow-y-auto">
+          <aside className="hidden lg:block w-72 shrink-0 border-r border-[var(--neutral-200)] bg-white sticky top-[112px] max-h-[calc(100vh-112px)] overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {renderLessonDrawerContent()}
           </aside>
         )}

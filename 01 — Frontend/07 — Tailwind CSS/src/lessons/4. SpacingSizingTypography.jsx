@@ -47,6 +47,9 @@ export default function LessonFour() {
 
       <section className="space-y-3">
         <h2 className="text-xl font-bold text-slate-900">2. Typography System (Live Scale)</h2>
+        <pre>{`<p class="text-4xl font-extrabold tracking-tight text-slate-900">Display Title</p>
+<p class="text-base leading-relaxed text-slate-700 max-w-prose">Comfortable body copy</p>
+<p class="font-mono text-sm tabular-nums text-indigo-700">$1,249.00</p>`}</pre>
         <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-5">
           <p className="text-4xl font-extrabold tracking-tight text-slate-900">text-4xl font-extrabold tracking-tight</p>
           <p className="text-2xl font-bold text-slate-800">text-2xl font-bold — Section Heading</p>

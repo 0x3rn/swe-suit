@@ -320,6 +320,12 @@ html.in-suite-reader .lab-desc {
   color: #3d3932 !important;
 }
 
+html.in-suite-reader label,
+html.in-suite-reader .check-item,
+html.in-suite-reader .check-item span {
+  color: #26231f !important;
+}
+
 html.in-suite-reader .lab-control-group label,
 html.in-suite-reader .lab-panel label,
 html.in-suite-reader .lab-box label {
@@ -336,12 +342,30 @@ html.in-suite-reader .lab-tag {
   font-weight: 600 !important;
 }
 
+html.in-suite-reader button.lab-btn,
+html.in-suite-reader button.tab-btn,
+html.in-suite-reader button.step-btn,
+html.in-suite-reader button.choice-chip,
+html.in-suite-reader button.btn-secondary,
+html.in-suite-reader button.secondary,
+html.in-suite-reader button.sec,
+html.in-suite-reader button.btn-sec,
+html.in-suite-reader button.btn-ghost,
 html.in-suite-reader .lab-btn,
 html.in-suite-reader .tab-btn,
 html.in-suite-reader .step-btn,
 html.in-suite-reader .choice-chip,
-html.in-suite-reader .btn-secondary {
+html.in-suite-reader .btn.secondary,
+html.in-suite-reader .btn.sec,
+html.in-suite-reader .btn.btn-sec,
+html.in-suite-reader .btn.btn-ghost,
+html.in-suite-reader .btn-secondary,
+html.in-suite-reader .btn-ghost,
+html.in-suite-reader .btn-sec,
+html.in-suite-reader button[type="reset"] {
   background: #ffffff !important;
+  background-color: #ffffff !important;
+  background-image: none !important;
   color: #171614 !important;
   border: 1px solid #d2ccc0 !important;
   border-radius: 6px !important;
@@ -350,16 +374,36 @@ html.in-suite-reader .btn-secondary {
   transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease !important;
 }
 
+html.in-suite-reader button.lab-btn:hover,
+html.in-suite-reader button.tab-btn:hover,
+html.in-suite-reader button.step-btn:hover,
+html.in-suite-reader button.choice-chip:hover,
+html.in-suite-reader button.btn-secondary:hover,
+html.in-suite-reader button.secondary:hover,
+html.in-suite-reader button.sec:hover,
 html.in-suite-reader .lab-btn:hover,
 html.in-suite-reader .tab-btn:hover,
 html.in-suite-reader .step-btn:hover,
 html.in-suite-reader .choice-chip:hover,
-html.in-suite-reader .btn-secondary:hover {
+html.in-suite-reader .btn.secondary:hover,
+html.in-suite-reader .btn.sec:hover,
+html.in-suite-reader .btn.btn-sec:hover,
+html.in-suite-reader .btn.btn-ghost:hover,
+html.in-suite-reader .btn-secondary:hover,
+html.in-suite-reader .btn-ghost:hover,
+html.in-suite-reader button[type="reset"]:hover {
   background: #f3f1ec !important;
+  background-color: #f3f1ec !important;
   color: #171614 !important;
   border-color: #1e3a5f !important;
 }
 
+html.in-suite-reader button.lab-btn.active,
+html.in-suite-reader button.lab-btn.primary,
+html.in-suite-reader button.tab-btn.active,
+html.in-suite-reader button.step-btn.active,
+html.in-suite-reader button.choice-chip.active,
+html.in-suite-reader button.btn-primary,
 html.in-suite-reader .lab-btn.active,
 html.in-suite-reader .lab-btn.primary,
 html.in-suite-reader .tab-btn.active,
@@ -368,40 +412,61 @@ html.in-suite-reader .choice-chip.active,
 html.in-suite-reader .btn-primary,
 html.in-suite-reader .btn-active,
 html.in-suite-reader .btn-dark,
-html.in-suite-reader .btn:not(.btn-secondary):not(.btn-outline):not(.btn-danger):not(.btn-success):not(.btn-amber):not(.lab-btn):not(.tab-btn):not(.step-btn) {
+html.in-suite-reader button:not([class*="bg-"]):not([style*="background"]):not(.lab-btn):not(.tab-btn):not(.step-btn):not(.choice-chip):not(.btn-secondary):not(.btn-outline):not(.btn-danger):not(.btn-success):not(.btn-amber):not(.btn-gold):not(.btn-ghost):not(.btn-sec):not(.secondary):not(.sec):not(.opt-btn):not(.quiz-opt):not(.se-snippet-btn):not([type="reset"]):not(.btn),
+html.in-suite-reader .btn:not(.secondary):not(.sec):not(.btn-sec):not(.btn-ghost):not(.btn-secondary):not(.btn-outline):not(.btn-danger):not(.btn-success):not(.btn-amber):not(.btn-gold):not(.lab-btn):not(.tab-btn):not(.step-btn):not(.choice-chip):not(.opt-btn):not(.quiz-opt) {
   background: #1e3a5f !important;
+  background-color: #1e3a5f !important;
+  background-image: none !important;
   color: #ffffff !important;
   border: 1px solid #1e3a5f !important;
   border-radius: 6px !important;
   min-height: 36px !important;
 }
 
+html.in-suite-reader button.lab-btn.active:hover,
+html.in-suite-reader button.tab-btn.active:hover,
 html.in-suite-reader .lab-btn.active:hover,
 html.in-suite-reader .lab-btn.primary:hover,
+html.in-suite-reader .tab-btn.active:hover,
 html.in-suite-reader .btn-primary:hover,
 html.in-suite-reader .btn-active:hover {
   background: #162c49 !important;
+  background-color: #162c49 !important;
   color: #ffffff !important;
   border-color: #162c49 !important;
 }
 
+html.in-suite-reader button.btn-danger,
+html.in-suite-reader .btn.btn-danger,
 html.in-suite-reader .btn-danger {
   background: #fef2f2 !important;
+  background-color: #fef2f2 !important;
+  background-image: none !important;
   color: #991b1b !important;
   border: 1px solid #fecaca !important;
   border-radius: 6px !important;
 }
 
+html.in-suite-reader button.btn-success,
+html.in-suite-reader .btn.btn-success,
 html.in-suite-reader .btn-success {
   background: #ecfdf3 !important;
+  background-color: #ecfdf3 !important;
+  background-image: none !important;
   color: #166534 !important;
   border: 1px solid #bbf7d0 !important;
   border-radius: 6px !important;
 }
 
+html.in-suite-reader button.btn-amber,
+html.in-suite-reader button.btn-gold,
+html.in-suite-reader .btn.btn-amber,
+html.in-suite-reader .btn.btn-gold,
 html.in-suite-reader .btn-amber,
 html.in-suite-reader .btn-gold {
   background: #fffbeb !important;
+  background-color: #fffbeb !important;
+  background-image: none !important;
   color: #92400e !important;
   border: 1px solid #fde68a !important;
   border-radius: 6px !important;
@@ -521,34 +586,38 @@ html.in-suite-reader .pill.solved {
   border-color: #1e3a5f !important;
 }
 
+html.in-suite-reader button.opt-btn,
 html.in-suite-reader .opt-btn {
   background: #ffffff !important;
+  background-color: #ffffff !important;
   color: #171614 !important;
   border: 1px solid #d2ccc0 !important;
   border-radius: 8px !important;
+  transition: border-color 0.14s ease, background-color 0.14s ease !important;
 }
 
+html.in-suite-reader button.opt-btn:hover:not(:disabled),
 html.in-suite-reader .opt-btn:hover:not(:disabled) {
   background: #f3f1ec !important;
+  background-color: #f3f1ec !important;
+  color: #171614 !important;
   border-color: #1e3a5f !important;
 }
 
+html.in-suite-reader button.opt-btn.correct,
 html.in-suite-reader .opt-btn.correct {
   background: #ecfdf3 !important;
+  background-color: #ecfdf3 !important;
   border-color: #bbf7d0 !important;
   color: #166534 !important;
 }
 
+html.in-suite-reader button.opt-btn.wrong,
 html.in-suite-reader .opt-btn.wrong {
   background: #fef2f2 !important;
+  background-color: #fef2f2 !important;
   border-color: #fecaca !important;
   color: #991b1b !important;
-}
-
-html.in-suite-reader .btn.sec {
-  background: #ffffff !important;
-  color: #171614 !important;
-  border: 1px solid #d2ccc0 !important;
 }
 
 html.in-suite-reader .fb {
@@ -832,6 +901,75 @@ html.in-suite-reader body.bg-slate-950 button.bg-slate-800 {
   color: #171614 !important;
   border: 1px solid #d2ccc0 !important;
 }
+
+/* CSS/React/Tailwind Demo Surfaces, Badges & Active Code Lines */
+html.in-suite-reader .has-card,
+html.in-suite-reader .rel-card,
+html.in-suite-reader .g-tile,
+html.in-suite-reader .sg-card,
+html.in-suite-reader .sticky-box,
+html.in-suite-reader .cq-shell,
+html.in-suite-reader .cq-card {
+  background: #ffffff !important;
+  background-color: #ffffff !important;
+  color: #171614 !important;
+  border: 1px solid #d2ccc0 !important;
+}
+
+html.in-suite-reader .sg-foot {
+  border-top: 1px solid #e6e2da !important;
+  color: #1e3a5f !important;
+  font-weight: 600 !important;
+}
+
+html.in-suite-reader .code-line.active-line,
+html.in-suite-reader .code-line.active-line * {
+  background: #1e3a5f !important;
+  background-color: #1e3a5f !important;
+  color: #ffffff !important;
+}
+
+html.in-suite-reader [style*="background:#10b981"],
+html.in-suite-reader [style*="background: #10b981"],
+html.in-suite-reader [style*="background-color:#10b981"],
+html.in-suite-reader [style*="background-color: #10b981"] {
+  background: #047857 !important;
+  background-color: #047857 !important;
+  color: #ffffff !important;
+}
+
+html.in-suite-reader .bg-sky-50 { background-color: #f0f9ff !important; color: #171614 !important; }
+html.in-suite-reader .bg-sky-100 { background-color: #e0f2fe !important; color: #171614 !important; }
+html.in-suite-reader .bg-sky-200 { background-color: #bae6fd !important; color: #171614 !important; }
+html.in-suite-reader .bg-sky-300 { background-color: #7dd3fc !important; color: #171614 !important; }
+html.in-suite-reader .bg-sky-400 { background-color: #38bdf8 !important; color: #171614 !important; }
+html.in-suite-reader .bg-sky-500 { background-color: #0284c7 !important; color: #ffffff !important; }
+html.in-suite-reader .bg-sky-600 { background-color: #0369a1 !important; color: #ffffff !important; }
+html.in-suite-reader .bg-sky-700 { background-color: #0369a1 !important; color: #ffffff !important; }
+html.in-suite-reader .bg-sky-800 { background-color: #075985 !important; color: #ffffff !important; }
+html.in-suite-reader .bg-sky-900 { background-color: #0c4a6e !important; color: #ffffff !important; }
+html.in-suite-reader .bg-sky-950 { background-color: #082f49 !important; color: #ffffff !important; }
+html.in-suite-reader .bg-linear-to-r { background-image: linear-gradient(to right, #4f46e5, #9333ea, #db2777) !important; }
+html.in-suite-reader .bg-radial { background-image: radial-gradient(circle, #f59e0b, #ea580c, #be123c) !important; }
+html.in-suite-reader .bg-conic { background-image: conic-gradient(from 0deg, #0ea5e9, #10b981, #0ea5e9) !important; }
+html.in-suite-reader .bg-clip-text.text-transparent { -webkit-background-clip: text !important; background-clip: text !important; color: transparent !important; }
+html.in-suite-reader .bg-indigo-600 { background-color: #4338ca !important; color: #ffffff !important; }
+html.in-suite-reader .bg-emerald-600 { background-color: #047857 !important; color: #ffffff !important; }
+html.in-suite-reader .bg-teal-600 { background-color: #0f766e !important; color: #ffffff !important; }
+html.in-suite-reader .bg-violet-600 { background-color: #6d28d9 !important; color: #ffffff !important; }
+html.in-suite-reader .bg-rose-500 { background-color: #be123c !important; color: #ffffff !important; }
+html.in-suite-reader .bg-slate-900 { background-color: #171614 !important; color: #ffffff !important; }
+html.in-suite-reader .bg-slate-200 { background-color: #e6e2da !important; color: #171614 !important; }
+html.in-suite-reader .bg-indigo-100 { background-color: #eaf0f6 !important; color: #1e3a5f !important; }
+html.in-suite-reader .text-indigo-800 { color: #1e3a5f !important; }
+html.in-suite-reader .text-indigo-700 { color: #1e3a5f !important; }
+html.in-suite-reader .text-slate-800,
+html.in-suite-reader .text-slate-900 { color: #171614 !important; }
+html.in-suite-reader .text-slate-600,
+html.in-suite-reader .text-slate-700 { color: #3d3932 !important; }
+html.in-suite-reader .border-slate-200 { border-color: #e6e2da !important; }
+html.in-suite-reader .border-indigo-400 { border-color: #1e3a5f !important; }
+html.in-suite-reader .text-white { color: #ffffff !important; }
 
 @media (max-width: 680px) {
   html.in-suite-reader main.container,
