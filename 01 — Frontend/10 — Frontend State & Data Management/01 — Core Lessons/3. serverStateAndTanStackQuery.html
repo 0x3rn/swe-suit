@@ -3,58 +3,215 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>State Lesson 3 — Server State &amp; TanStack Query v5</title>
+  <title>Lesson 3 — Server state and TanStack Query | Frontend state</title>
   <link rel="stylesheet" href="./state-styles.css" />
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to main content</a>
   <header class="lesson-header">
-    <div class="container" style="padding:0 20px;">
-      <nav class="breadcrumb"><a href="../index.html">← State &amp; Data Hub Home</a> <span>•</span> <span>Lesson 3 of 10</span></nav>
-      <h1>3. Server State &amp; TanStack Query v5 (<code>staleTime</code>, <code>gcTime</code>, Keys &amp; Invalidation)</h1>
-      <p style="color:var(--muted); margin:0;">Why `useEffect(() => fetch(...))` causes race conditions — and how Server Cache libraries solve it.</p>
+    <div class="container" style="padding: 0 20px;">
+      <nav class="breadcrumb"><a href="../index.html">← Frontend state module</a> <span aria-hidden="true">/</span> <span>Lesson 3 of 10</span></nav>
+      <h1>Server state and TanStack Query</h1>
+      <p style="color: var(--muted); margin: 0;">Scope: treating remote data as a cache rather than as application-owned state, the query lifecycle and its default timings, hierarchical query keys, deduplication, retries, and invalidation after mutations. The lesson targets TanStack Query v5 and assumes basic React hooks and <code>fetch</code>.</p>
     </div>
   </header>
 
   <main id="main" class="container">
-    <div class="mental-model">
-      <strong>Why Server State Is Different:</strong>
-      Data on a server is <em>shared</em> (another user might edit it 2 seconds after you fetched it!), <em>asynchronous</em>, and <em>can fail</em>.
-      Your frontend does NOT "own" server data — it only holds a <strong>temporary cached snapshot</strong>!
-    </div>
 
     <section class="card">
-      <h2>1. <code>staleTime</code> vs <code>gcTime</code> (The #1 Concept to Master!)</h2>
-      <ul>
-        <li><strong><code>staleTime</code> (Default: <code>0</code>):</strong> How long fetched data is considered <strong>FRESH</strong>. While fresh, mounting 5 components that call the same query reads straight from memory with ZERO extra network requests! Once stale, it returns cached data instantly AND refetches silently in the background (stale-while-revalidate).</li>
-        <li><strong><code>gcTime</code> (Default: <code>5 minutes</code>, formerly <code>cacheTime</code>):</strong> How long <strong>INACTIVE</strong> cached data (0 mounted components using it) stays in RAM before being garbage-collected!</li>
-      </ul>
-      <pre>// TanStack Query v5 reusable `queryOptions` pattern (100% TypeScript-safe!)
-export const projectQuery = (projectId: string) =&gt;
-  queryOptions({
-    queryKey: ["projects", projectId],
-    queryFn: ({ signal }) =&gt; fetchProject(projectId, signal), // automatic cancellation!
-    staleTime: 60_000,   // Fresh for 1 minute (no duplicate refetches!)
-    gcTime: 5 * 60_000,  // Keep inactive cache in memory for 5 minutes
-  });
+      <h2>1. Server state is a cache</h2>
+      <p><strong>Server state</strong> is data whose authority is a remote system. The browser can read a copy, but it cannot make the copy authoritative. The data is shared with other users and services, it changes without the browser's knowledge, and it may be unavailable when requested. A client copy is therefore a <strong>cache</strong>: a snapshot with an age, a freshness policy, and an invalidation path.</p>
+      <p>These properties distinguish server state from local UI state:</p>
+      <table>
+        <thead><tr><th>Property</th><th>Consequence for the client</th></tr></thead>
+        <tbody>
+          <tr><td>The server may change the value at any time.</td><td>The cached copy can be stale immediately after it is written.</td></tr>
+          <tr><td>Requests are asynchronous and can fail.</td><td>Every read needs pending, error, and retry states.</td></tr>
+          <tr><td>Several components may request the same data.</td><td>Requests for the same key can share one cache entry and one in-flight request.</td></tr>
+          <tr><td>Writes happen through mutations, not direct state assignment.</td><td>After a write, related reads must be reconciled or invalidated.</td></tr>
+          <tr><td>Data can be paginated or filtered.</td><td>Cache identity must include the parameters that change the result.</td></tr>
+        </tbody>
+      </table>
 
-// Invalidate after a mutation: marks matching keys stale &amp; refetches active queries!
-queryClient.invalidateQueries({ queryKey: ["projects"] });</pre>
+      <h3>1.1 Why an effect-based fetch is not a cache</h3>
+      <p>Fetching inside <code>useEffect</code> can be correct for a single component that owns a request. It does not provide shared caching, request deduplication, background refetching, retry policy, or invalidation across components. It also requires manual cancellation and manual protection against out-of-order responses: if a slow request for query <code>a</code> resolves after a fast request for query <code>b</code>, a naive effect writes the older result last. A query library centralizes those rules so that each component does not implement them differently.</p>
+      <p>The effect is not wrong in principle; it is the wrong level of abstraction once more than one component needs the same remote data. TanStack Query manages the cache, and <code>useQuery</code> subscribes a component to one cache entry.</p>
     </section>
 
     <section class="card">
-      <h2>2. Hierarchical Query Keys &amp; Deduplication</h2>
+      <h2>2. The query lifecycle</h2>
+      <p>A query is identified by a <strong>query key</strong> and implemented by a <strong>query function</strong>. The key serializes the inputs that determine the result; the function returns a promise. TanStack Query stores the result under the hashed key, tracks observers, and decides when to fetch.</p>
+
+      <h3>2.1 Status and fetching state</h3>
+      <table>
+        <thead><tr><th>Field</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>status</code></td><td><code>"pending"</code> before a result exists, <code>"error"</code> if the last attempt failed, <code>"success"</code> if data exists.</td></tr>
+          <tr><td><code>fetchStatus</code></td><td><code>"fetching"</code> while a request is in flight, <code>"paused"</code> when the network mode blocks it, <code>"idle"</code> otherwise.</td></tr>
+          <tr><td><code>isPending</code></td><td><code>status === "pending"</code>; no data has been produced yet.</td></tr>
+          <tr><td><code>isLoading</code></td><td><code>isPending &amp;&amp; isFetching</code>; the first load is in progress.</td></tr>
+          <tr><td><code>isFetching</code></td><td>Any request is in flight, including a background refetch that already has data.</td></tr>
+          <tr><td><code>isRefetching</code></td><td><code>isFetching &amp;&amp; !isPending</code>; a background refresh of existing data.</td></tr>
+          <tr><td><code>isStale</code></td><td>The cached data is older than <code>staleTime</code> or has been invalidated.</td></tr>
+        </tbody>
+      </table>
+      <p>A component that renders only on <code>isLoading</code> hides the background-refetch state. Use <code>isFetching</code> for a subtle refresh indicator and keep the existing data visible.</p>
+
+      <h3>2.2 Freshness and garbage collection</h3>
+      <table>
+        <thead><tr><th>Option</th><th>Default</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>staleTime</code></td><td><code>0</code> ms</td><td>How long data is considered fresh. Fresh data is served from the cache without an automatic refetch.</td></tr>
+          <tr><td><code>gcTime</code></td><td><code>300000</code> ms (5 minutes)</td><td>How long an inactive cache entry is retained before it is garbage-collected. Renamed from <code>cacheTime</code> in v5.</td></tr>
+        </tbody>
+      </table>
+      <p>The two timers answer different questions. <code>staleTime</code> controls automatic refetching while a query is mounted; <code>gcTime</code> controls memory retention after the last observer unmounts. Setting <code>staleTime</code> to one minute does not keep data in memory longer; setting <code>gcTime</code> to one hour does not stop refetches after data becomes stale. An active query is not garbage-collected regardless of <code>gcTime</code>.</p>
+      <p>With the default <code>staleTime</code> of zero, mounting a query that already has cached data returns the data immediately and starts a background refetch. That behaviour is stale-while-revalidate: the interface shows the old value while the new value is fetched. Increase <code>staleTime</code> when the data is expensive to fetch and changes slowly; keep it low when correctness matters more than request volume.</p>
+
+      <h3>2.3 Refetch and retry defaults</h3>
+      <p>TanStack Query v5 applies the following defaults. They can be overridden on a <code>QueryClient</code> or per query.</p>
+      <table>
+        <thead><tr><th>Behaviour</th><th>Default</th></tr></thead>
+        <tbody>
+          <tr><td>Retries for a failed query</td><td><code>3</code> on the client; <code>0</code> on the server.</td></tr>
+          <tr><td>Retry delay</td><td>Exponential backoff: <code>Math.min(1000 * 2 ** attemptIndex, 30000)</code>.</td></tr>
+          <tr><td>Refetch on mount</td><td>Yes, if the data is stale.</td></tr>
+          <tr><td>Refetch on window focus</td><td>Yes, if the data is stale.</td></tr>
+          <tr><td>Refetch on reconnect</td><td>Yes, if the data is stale.</td></tr>
+          <tr><td>Network mode</td><td><code>"online"</code>; queries pause while the browser reports no connection.</td></tr>
+        </tbody>
+      </table>
+      <p>The default retry policy retries any thrown error, including client errors such as 404 and 401. Retrying a 404 three times does not change the result. Configure <code>retry</code> to inspect the error status and stop for permanent failures:</p>
+      <pre>useQuery({
+  queryKey: ["projects", id],
+  queryFn: fetchProject,
+  retry: (failureCount, error) =&gt; {
+    const status = error instanceof Response ? error.status : 0;
+    if (status &gt;= 400 &amp;&amp; status &lt; 500) return false;
+    return failureCount &lt; 3;
+  },
+});</pre>
+      <p>The values above match the v5 documentation at the time of writing (December 2026; current published version 5.108.6). A different major version may rename options or change defaults; check the reference before migrating.</p>
+
+      <h3>2.4 Query keys</h3>
+      <p>A query key is an array. It is hashed deterministically, so two keys with the same values refer to the same cache entry even when the array is a different object. Object property order does not affect the hash. The key must contain every input that changes the result; if the fetch depends on a user ID, a filter, or a locale, those values belong in the key.</p>
+      <pre>["projects"]                          // all projects
+["projects", projectId]               // one project
+["projects", projectId, "tasks"]      // tasks of one project
+["tasks", { status: "open", page: 2 }] // a filtered list</pre>
+      <p>The hierarchy is a convention, not a constraint. <code>invalidateQueries({ queryKey: ["projects"] })</code> matches every key whose first element is <code>"projects"</code> because prefix matching is the default. <code>["project", id]</code> and <code>["projects", id]</code> are different keys; singular and plural names produce two unrelated caches.</p>
+      <p>The <code>queryOptions</code> helper keeps a key and its function together and preserves type inference when the options are reused in <code>useQuery</code>, <code>prefetchQuery</code>, and <code>fetchQuery</code>:</p>
+      <pre>import { queryOptions, useQuery } from "@tanstack/react-query";
+
+type Project = { id: string; name: string };
+
+async function fetchProject(id: string, signal: AbortSignal): Promise&lt;Project&gt; {
+  const response = await fetch(`/api/projects/${id}`, { signal });
+  if (!response.ok) throw new Error(`Request failed: ${response.status}`);
+  return response.json();
+}
+
+export const projectQuery = (id: string) =&gt;
+  queryOptions({
+    queryKey: ["projects", id],
+    queryFn: ({ signal }) =&gt; fetchProject(id, signal),
+    staleTime: 60_000,
+    gcTime: 5 * 60_000,
+  });
+
+export function useProject(id: string) {
+  return useQuery(projectQuery(id));
+}
+// Effect: every observer of the same id shares one cache entry. Data is fresh
+// for 60 seconds; after that a background refetch starts while the old data
+// remains visible. The signal aborts the request when the query is cancelled.</pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Deduplication</h2>
+      <p>If two components mount the same query at the same time, TanStack Query creates one cache entry and one in-flight request. Both observers receive the same result. Deduplication is by query key and by the current fetch state, not by component: two components reading <code>["projects", "p1"]</code> share; one reading <code>["projects", "p2"]</code> does not.</p>
+      <p>Deduplication is not a substitute for a stable key. Two keys that differ in an irrelevant value, such as a newly created object with a timestamp, create two entries and two requests. Keep keys minimal and serializable; pass the inputs the server actually uses.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Mutations and invalidation</h2>
+      <p>A <strong>mutation</strong> changes server state. TanStack Query's <code>useMutation</code> tracks the request and exposes <code>mutate</code>, <code>mutateAsync</code>, <code>isPending</code>, <code>error</code>, and <code>data</code>. It does not automatically update queries that display the changed data; the mutation's callbacks must do that.</p>
+      <p>The safe default is invalidation after a successful write:</p>
+      <pre>const queryClient = useQueryClient();
+
+const createProject = useMutation({
+  mutationFn: (input: NewProject) =&gt; api.createProject(input),
+  onSuccess: async () =&gt; {
+    await queryClient.invalidateQueries({ queryKey: ["projects"] });
+  },
+});
+// Effect: every active query whose key starts with "projects" is marked stale
+// and refetched. Inactive entries are marked stale and refetched on next mount.</pre>
+      <p><code>invalidateQueries</code> marks matching queries as stale and refetches active ones by default. Use <code>refetchType: "none"</code> to mark without refetching, or an exact key to limit the scope. A mutation response can also be written directly with <code>setQueryData</code>, which avoids a round trip but requires the response to contain every field the cache needs.</p>
+      <p>Optimistic updates, where the cache is changed before the server responds, are covered in lesson 4. The invariant for this lesson is simpler: after a successful mutation, no query may continue to serve data that the mutation changed unless the code deliberately patched that data.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Pagination and previous data</h2>
+      <p>Paginated queries usually include the page or cursor in the key. Changing pages then creates a new cache entry, and the component has no data for the new key until the request resolves. <code>placeholderData: keepPreviousData</code> keeps the previous page visible while the next page loads, so the table does not collapse to a spinner.</p>
+      <pre>import { keepPreviousData, useQuery } from "@tanstack/react-query";
+
+const pageQuery = useQuery({
+  queryKey: ["projects", { page }],
+  queryFn: () =&gt; fetchProjects({ page }),
+  placeholderData: keepPreviousData,
+});
+// Effect: while page 2 loads, `data` still contains page 1 and
+// `isPlaceholderData` is true. `isFetching` indicates the pending request.</pre>
+      <p>Placeholder data is not cached data. It is a temporary value shown while the real key loads; do not mutate it as though it belonged to the new page. Lesson 5 covers cursor pagination, infinite queries, and normalization.</p>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
       <ul>
-        <li>Always structure keys from general → specific: <code>["todos"]</code> → <code>["todos", { status: "open" }]</code> → <code>["todos", todoId]</code>.</li>
-        <li>Invalidating <code>["todos"]</code> refreshes ALL todo lists and details automatically!</li>
-        <li><strong>Automatic Deduplication:</strong> If a Navbar AND a Dashboard both call <code>useQuery(userQuery)</code> at the exact same millisecond, TanStack Query fires ONLY ONE HTTP request!</li>
-        <li><strong><code>placeholderData: keepPreviousData</code>:</strong> Keeps page 1 visible while page 2 loads so pagination never flashes a jarring loading spinner!</li>
+        <li><strong>"Default staleTime is zero, so there is no cache."</strong> Zero freshness still caches. It means data is stale immediately, so mounting starts a background refetch; the cached value is still returned first.</li>
+        <li><strong><code>gcTime</code> confused with freshness.</strong> A long <code>gcTime</code> keeps inactive data in memory; it does not prevent refetches. A short <code>gcTime</code> can discard data that a later screen expects to find.</li>
+        <li><strong>Incomplete query keys.</strong> Omitting a filter or user ID makes two different results share one cache entry. The second observer may render the first observer's data.</li>
+        <li><strong>Unstable or non-serializable keys.</strong> Functions, class instances, and values that change identity every render should not be key inputs. Use primitive IDs and plain objects.</li>
+        <li><strong>Errors swallowed in the query function.</strong> Returning <code>undefined</code> or a fallback value on failure turns an error state into a success with missing data. Throw an <code>Error</code> or <code>Response</code>.</li>
+        <li><strong>Permanent errors retried.</strong> The default retry count applies to 4xx responses unless the retry function stops them. A 401 should usually trigger reauthentication, not three retries.</li>
+        <li><strong>Background refetch overwriting a local edit.</strong> If a form writes directly into the query cache, a refetch can replace the in-progress value. Keep the draft separate and merge on submit.</li>
+        <li><strong>Server data copied into a global client store.</strong> The query cache then has a second owner with no invalidation path. Read from the query, or patch the cache deliberately.</li>
+        <li><strong>One <code>QueryClient</code> shared across server requests.</strong> On the server, a module-level client can leak one request's data into another. Create a client per request.</li>
+        <li><strong>v4 examples applied to v5.</strong> <code>cacheTime</code> became <code>gcTime</code>; <code>useQuery</code> takes one object; <code>onSuccess</code>, <code>onError</code>, and <code>onSettled</code> were removed from <code>useQuery</code>; <code>isLoading</code> now means pending and fetching; <code>keepPreviousData</code> is a helper passed to <code>placeholderData</code>.</li>
       </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://tanstack.com/query/latest/docs/framework/react/overview" target="_blank" rel="noopener noreferrer">TanStack Query overview — TanStack</a></li>
+        <li><a href="https://tanstack.com/query/latest/docs/framework/react/guides/important-defaults" target="_blank" rel="noopener noreferrer">Important defaults — TanStack Query</a></li>
+        <li><a href="https://tanstack.com/query/latest/docs/framework/react/guides/query-keys" target="_blank" rel="noopener noreferrer">Query keys — TanStack Query</a></li>
+        <li><a href="https://tanstack.com/query/latest/docs/framework/react/guides/query-options" target="_blank" rel="noopener noreferrer">Query options — TanStack Query</a></li>
+        <li><a href="https://tanstack.com/query/latest/docs/framework/react/guides/query-invalidation" target="_blank" rel="noopener noreferrer">Query invalidation — TanStack Query</a></li>
+        <li><a href="https://tanstack.com/query/latest/docs/framework/react/reference/useQuery" target="_blank" rel="noopener noreferrer"><code>useQuery</code> reference — TanStack Query</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/API/AbortController" target="_blank" rel="noopener noreferrer"><code>AbortController</code> — MDN</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>State the properties that make server state different from local UI state.</li>
+        <li>Explain the difference between <code>status</code> and <code>fetchStatus</code>, and between <code>isLoading</code> and <code>isFetching</code>.</li>
+        <li>What do <code>staleTime</code> and <code>gcTime</code> each control, and what are their v5 defaults?</li>
+        <li>Why does the default retry policy retry a 404 response, and how do you stop it?</li>
+        <li>Construct a query key for a filtered list of tasks and explain which inputs must be included.</li>
+        <li>Why do two components with the same query key share a request, and why is that not a substitute for a stable key?</li>
+        <li>What does <code>invalidateQueries</code> do to active and inactive queries, and why is it the safe default after a mutation?</li>
+        <li>Name three v4 APIs that changed in v5 and state the replacement for each.</li>
+      </ol>
     </section>
 
     <footer class="lesson-nav">
-      <a class="nav-btn" href="./2. urlStateAndDeepLinking.html">← Lesson 2: URL State</a>
-      <a class="nav-btn" href="./4. optimisticUpdatesAndMutations.html">Lesson 4: Optimistic Updates →</a>
+      <a class="nav-btn" href="./2. urlStateAndDeepLinking.html">← Lesson 2: URL state</a>
+      <a class="nav-btn" href="./4. optimisticUpdatesAndMutations.html">Lesson 4: Optimistic updates and mutations →</a>
     </footer>
   </main>
 </body>

@@ -1,285 +1,349 @@
 /**
- * ============================================================================
- * JAVASCRIPT MASTERCLASS: TOPIC 2 - OPERATORS
- * ============================================================================
- * Operators are the verbs of JavaScript. They allow you to manipulate data,
- * perform math, compare values, and make decisions.
- * 
- * In this exhaustive guide, we cover EVERY operator you need to know, from 
- * basic math to advanced short-circuiting, bitwise operations, and precedence.
- * 
- * No external tutorials needed. Let's master the mechanics of JS.
+ * JAVASCRIPT LESSON 2: OPERATORS AND EXPRESSIONS
+ *
+ * Scope: arithmetic, assignment, comparison, logical and nullish operators,
+ * string concatenation, the conditional operator, property operators,
+ * precedence, and bitwise operations. Every example lists its evaluated result.
  */
 
 // ============================================================================
-// PART 1: ARITHMETIC OPERATORS (The Math Doers)
+// 1. Arithmetic operators
 // ============================================================================
+
+/*
+ * Arithmetic operators convert their operands to numbers using the abstract
+ * ToNumber operation. Strings that contain a valid numeric literal are
+ * converted; anything else becomes NaN for arithmetic operations.
+ */
+
+// ---------------------------------------------------------
+// 1.1 Binary arithmetic
+// ---------------------------------------------------------
 
 let a = 10;
 let b = 3;
 
-// 1. Basic Math
-console.log(a + b);  // Addition (13)
-console.log(a - b);  // Subtraction (7)
-console.log(a * b);  // Multiplication (30)
-console.log(a / b);  // Division (3.3333333333333335)
-console.log(a ** b); // Exponentiation (10 to the power of 3 = 1000)
-
-// 2. Modulo / Remainder (%)
-// Divides the first number by the second and returns the REMAINDER.
-console.log(10 % 3); // Output: 1 (10 / 3 is 9, with 1 left over)
-console.log(10 % 2); // Output: 0 (No remainder)
-// COMMON USE CASE: Checking if a number is even or odd. 
-// If `num % 2 === 0`, it is even!
+console.log(a + b); // Output: 13
+console.log(a - b); // Output: 7
+console.log(a * b); // Output: 30
+console.log(a / b); // Output: 3.3333333333333335
+console.log(a ** b); // Output: 1000 (10 raised to the power of 3)
 
 // ---------------------------------------------------------
-// PREFIX VS. POSTFIX INCREMENT/DECREMENT (Crucial Detail!)
+// 1.2 Remainder operator
 // ---------------------------------------------------------
-// ++ adds 1, -- subtracts 1. But WHERE you put the symbols matters immensely!
+// The remainder operator (%) returns the remainder after integer division.
+// It is not the same operation as a mathematical modulo for negative numbers.
+
+console.log(10 % 3); // Output: 1 (3 * 3 = 9, remainder 1)
+console.log(10 % 2); // Output: 0
+console.log(-10 % 3); // Output: -1 (the sign follows the dividend)
+
+// Common test: a number is even when n % 2 === 0.
+
+// ---------------------------------------------------------
+// 1.3 Increment and decrement
+// ---------------------------------------------------------
+// Postfix operators return the old value and then modify the operand. Prefix
+// operators modify the operand first and return the new value.
 
 let x = 5;
+console.log(x++); // Output: 5 (returns 5, then increments x to 6)
+console.log(x); // Output: 6
 
-// POSTFIX (x++): Returns the current value FIRST, then increments behind the scenes.
-console.log(x++); // Output: 5 (It printed 5, THEN turned it into 6)
-console.log(x);   // Output: 6 
-
-// PREFIX (++x): Increments FIRST, then returns the new value.
 let y = 5;
-console.log(++y); // Output: 6 (It turned into 6, THEN printed 6)
-
-
-// ============================================================================
-// PART 2: ASSIGNMENT OPERATORS (The Box Fillers)
-// ============================================================================
-// A single `=` DOES NOT mean "equal to". It means ASSIGN right to left.
-
-let score = 50; 
-
-// Shortcut Math Assignments
-score += 10; // score = score + 10 (60)
-score -= 20; // score = score - 20 (40)
-score *= 2;  // score = score * 2 (80)
-score /= 4;  // score = score / 4 (20)
-score %= 3;  // score = score % 3 (20 / 3 is 18, remainder 2. score is now 2)
-
-// Logical Assignments (ES2021 Addition - Advanced but important)
-let username = "";
-username ||= "Guest"; // "If username is Falsy, assign 'Guest' to it."
-console.log(username); // Output: "Guest"
-
+console.log(++y); // Output: 6 (increments y to 6, then returns it)
 
 // ============================================================================
-// PART 3: COMPARISON OPERATORS (The Detectives)
-// ============================================================================
-// Compare two values and ALWAYS return a Boolean (true or false).
-
-let age = 18;
-console.log(age > 20);  // false
-console.log(age < 50);  // true
-console.log(age >= 18); // true (Greater than OR equal to)
-console.log(age <= 17); // false
-
-// ---------------------------------------------------------
-// STRICT VS LOOSE EQUALITY (The #1 cause of beginner bugs)
-// ---------------------------------------------------------
-
-// Loose Equality (==) and Loose Not Equal (!=) -> AVOID THESE!
-// JS will "coerce" (change) data types to try and make them match.
-console.log(5 == "5");   // Output: true (JS changed the string to a number)
-console.log(0 == false); // Output: true (JS sees 0 as falsy)
-
-// Strict Equality (===) and Strict Not Equal (!==) -> ALWAYS USE THESE!
-// Checks if both VALUE and DATA TYPE are identical. No coercion allowed.
-console.log(5 === "5");   // Output: false (Number vs String)
-console.log(0 === false); // Output: false (Number vs Boolean)
-console.log(10 !== 20);   // Output: true (10 is strictly NOT equal to 20)
-
-// SPECIAL TRAP: NaN (Not a Number)
-// NaN is the only value in JavaScript that is NOT equal to itself!
-console.log(NaN === NaN); // Output: false (Weird, but true. Use Number.isNaN(val) instead)
-
-
-// ============================================================================
-// PART 4: LOGICAL OPERATORS & SHORT-CIRCUITING (The Gatekeepers)
-// ============================================================================
-
-// 1. AND (&&) - BOTH sides must be truthy.
-console.log(true && false); // false
-
-// 2. OR (||) - ONLY ONE side needs to be truthy.
-console.log(true || false); // true
-
-// 3. NOT (!) - Reverses the boolean.
-console.log(!true); // false
-console.log(!! "Hello"); // Double NOT converts any value to a real Boolean (true)
-
-// ---------------------------------------------------------
-// SHORT-CIRCUIT EVALUATION (How Pros Use && and ||)
-// ---------------------------------------------------------
-// && and || do NOT actually return true/false! 
-// They return the ACTUAL VALUE that stopped the evaluation.
-
-// OR (||) Short-Circuiting:
-// JS reads left-to-right. The moment it finds a TRUTHY value, it stops and returns it.
-let currentUser = null;
-let defaultUser = "Batman";
-let activeUser = currentUser || defaultUser; 
-console.log(activeUser); // Output: "Batman" (null was falsy, so it moved to "Batman" and stopped)
-
-// AND (&&) Short-Circuiting:
-// JS reads left-to-right. The moment it finds a FALSY value, it stops and returns it.
-let isLoggedIn = true;
-// "If isLoggedIn is true, run the right side. If false, stop immediately."
-isLoggedIn && console.log("Welcome to your dashboard!"); 
-
-
-// ============================================================================
-// PART 5: THE NULLISH COALESCING OPERATOR (??) - ES2020
+// 2. Assignment operators
 // ============================================================================
 
 /*
- * The || operator has a flaw: it triggers on ANY Falsy value (like 0 or "").
- * What if a score of 0 is a valid score, and we don't want to overwrite it?
- * 
- * The ?? operator ONLY falls back if the left side is EXACTLY `null` or `undefined`.
+ * Assignment evaluates the right-hand side and stores the result in the
+ * binding on the left. Compound assignment operators combine an arithmetic
+ * or bitwise operation with assignment.
  */
 
+let score = 50;
+score += 10; // 60
+score -= 20; // 40
+score *= 2; // 80
+score /= 4; // 20
+score %= 3; // 2
+console.log(score); // Output: 2
+
+// ---------------------------------------------------------
+// 2.1 Logical assignment operators
+// ---------------------------------------------------------
+// `||=` assigns when the current value is falsy.
+// `&&=` assigns when the current value is truthy.
+// `??=` assigns when the current value is null or undefined.
+
+let username = "";
+username ||= "Guest";
+console.log(username); // Output: Guest
+
+let displayName;
+displayName ??= "Anonymous";
+console.log(displayName); // Output: Anonymous
+
+let count = 0;
+count ||= 10; // 0 is falsy, so count becomes 10
+console.log(count); // Output: 10
+
+let quantity = 0;
+quantity ??= 10; // 0 is neither null nor undefined, so it is kept
+console.log(quantity); // Output: 0
+
+// ============================================================================
+// 3. Comparison operators
+// ============================================================================
+
+/*
+ * Relational operators return a Boolean. `==` applies the abstract equality
+ * algorithm and may convert operands. `===` compares type and value without
+ * conversion. Prefer `===` in new code.
+ */
+
+let age = 18;
+console.log(age > 20); // Output: false
+console.log(age < 50); // Output: true
+console.log(age >= 18); // Output: true
+console.log(age <= 17); // Output: false
+
+// ---------------------------------------------------------
+// 3.1 Loose and strict equality
+// ---------------------------------------------------------
+
+console.log(5 == "5"); // Output: true (the string is converted to a number)
+console.log(5 === "5"); // Output: false (number and string)
+console.log(0 == false); // Output: true (false converts to 0)
+console.log(0 === false); // Output: false (number and boolean)
+console.log(null == undefined); // Output: true (defined by the specification)
+console.log(null === undefined); // Output: false
+console.log(10 !== 20); // Output: true
+
+// ---------------------------------------------------------
+// 3.2 NaN and equality
+// ---------------------------------------------------------
+// NaN is not equal to any value, including itself, under either equality
+// algorithm. Test for it with Number.isNaN(), which does not coerce.
+
+console.log(NaN === NaN); // Output: false
+console.log(Number.isNaN(NaN)); // Output: true
+console.log(Number.isNaN("text")); // Output: false
+console.log(isNaN("text")); // Output: true (coerces the argument to a number)
+
+// ---------------------------------------------------------
+// 3.3 Object comparison
+// ---------------------------------------------------------
+// Objects are compared by reference. Two object literals with identical
+// properties are not equal because they are different objects.
+
+const first = { id: 1 };
+const second = { id: 1 };
+console.log(first === second); // Output: false
+
+const same = first;
+console.log(first === same); // Output: true
+
+// ============================================================================
+// 4. Logical operators and short-circuit evaluation
+// ============================================================================
+
+/*
+ * `&&` returns its first falsy operand, or the last operand. `||` returns its
+ * first truthy operand, or the last operand. Neither operator necessarily
+ * returns a Boolean; the unary `!` operator performs the boolean conversion.
+ */
+
+console.log(true && false); // Output: false
+console.log(true || false); // Output: true
+console.log(!true); // Output: false
+console.log(!!"Hello"); // Output: true
+
+// ---------------------------------------------------------
+// 4.1 Short-circuit evaluation
+// ---------------------------------------------------------
+
+let currentUser = null;
+let defaultUser = "Batman";
+let activeUser = currentUser || defaultUser;
+console.log(activeUser); // Output: Batman
+
+let isLoggedIn = true;
+isLoggedIn && console.log("Session is active"); // Output: Session is active
+
+// The right operand is not evaluated when the left operand determines the
+// result. This property is used for conditional execution and default values.
+
+// ---------------------------------------------------------
+// 4.2 Nullish coalescing
+// ---------------------------------------------------------
+// `??` falls back only when the left operand is null or undefined. Unlike
+// `||`, it preserves 0, "", and false.
+
 let userScore = 0;
-
-// Using || (Flawed here)
-let finalScore1 = userScore || 100; 
-console.log(finalScore1); // Output: 100 (It saw 0 as Falsy and replaced it! Bad!)
-
-// Using ?? (Perfect here)
-let finalScore2 = userScore ?? 100;
-console.log(finalScore2); // Output: 0 (0 is not null/undefined, so it keeps the 0)
-
+console.log(userScore || 100); // Output: 100
+console.log(userScore ?? 100); // Output: 0
 
 // ============================================================================
-// PART 6: STRING OPERATORS (Text Glue)
+// 5. String concatenation
 // ============================================================================
 
-// The + operator concatenates (glues) strings together.
+/*
+ * The `+` operator concatenates when either operand is a string. The other
+ * operand is converted with ToPrimitive and then ToString. This conversion
+ * runs left to right, so the position of the string changes the result.
+ */
+
 let firstName = "Harry";
 let lastName = "Potter";
-console.log(firstName + " " + lastName); // "Harry Potter"
+console.log(firstName + " " + lastName); // Output: Harry Potter
 
-// Type Coercion with Strings
-// If ANY side of a + is a string, JS turns EVERYTHING into a string.
-console.log("I am " + 25); // "I am 25"
-console.log("5" + 3);      // "53"
-console.log("5" - 3);      // 2 (Minus only does math, so "5" became a number!)
+console.log("I am " + 25); // Output: I am 25
+console.log("5" + 3); // Output: 53
+console.log(3 + "5"); // Output: 35
+console.log("5" - 3); // Output: 2
+console.log(1 + 2 + "3"); // Output: 33 (addition first, then concatenation)
+console.log("1" + (2 + 3)); // Output: 15
 
+// Symbols cannot be converted to strings implicitly; template literals and
+// String() are required. Object conversion uses the object's toString or
+// valueOf methods.
 
 // ============================================================================
-// PART 7: THE TERNARY OPERATOR (The Shortcut Decision Maker)
+// 6. Conditional operator
 // ============================================================================
-// The only operator that takes THREE operands. 
-// Syntax: condition ? value_if_true : value_if_false;
+
+/*
+ * The conditional operator takes three operands: condition ? whenTrue :
+ * whenFalse. Only one branch is evaluated. It is an expression, so it can be
+ * used where a value is required. Prefer if/else when the branches are large.
+ */
 
 let userAgeStatus = 20;
-let userStatus = (userAgeStatus >= 18) ? "Adult" : "Minor";
+let userStatus = userAgeStatus >= 18 ? "Adult" : "Minor";
 console.log(userStatus); // Output: Adult
 
-// Chaining Ternaries (Advanced - Use with caution, can be hard to read)
 let speed = 90;
-let speedCheck = speed > 100 ? "Too Fast" 
-               : speed < 40  ? "Too Slow" 
-               : "Perfect";
-console.log(speedCheck); // Output: "Perfect"
-
+let speedCheck = speed > 100 ? "Too fast" : speed < 40 ? "Too slow" : "In range";
+console.log(speedCheck); // Output: In range
 
 // ============================================================================
-// PART 8: RELATIONAL & SPECIAL OPERATORS
+// 7. Property and relational operators
 // ============================================================================
 
-// 1. typeof Operator (Returns the data type as a string)
-console.log(typeof 42); // "number"
+/*
+ * `typeof` returns a string describing the type of a value. `in` tests whether
+ * a property exists in an object or its prototype chain. `delete` removes an
+ * own configurable property. `instanceof` tests the prototype chain.
+ */
 
-// 2. 'in' Operator (Checks if a property exists inside an Object/Array)
-let car = { make: "Toyota", model: "Corolla" };
-console.log("make" in car); // true
-console.log("year" in car); // false
+console.log(typeof 42); // Output: number
 
-// 3. 'delete' Operator (Removes a property from an Object completely)
+const car = { make: "Toyota", model: "Corolla" };
+console.log("make" in car); // Output: true
+console.log("year" in car); // Output: false
+
 delete car.model;
 console.log(car); // Output: { make: 'Toyota' }
 
-// 4. 'instanceof' Operator (Checks if an object was created by a specific Class/Constructor)
-// You will use this a lot when dealing with Arrays, Dates, and Custom Classes.
-let myDate = new Date();
-let myArray = [1, 2, 3];
-console.log(myArray instanceof Array); // true
-console.log(myDate instanceof Date);   // true
-
+const myArray = [1, 2, 3];
+const myDate = new Date();
+console.log(myArray instanceof Array); // Output: true
+console.log(myDate instanceof Date); // Output: true
 
 // ============================================================================
-// PART 9: OPERATOR PRECEDENCE (The Order of Operations)
+// 8. Operator precedence and grouping
 // ============================================================================
+
 /*
- * Just like in math (BODMAS / PEMDAS), JavaScript evaluates operators in a 
- * strict order of priority. Multiplication happens before addition.
+ * Precedence determines the order in which operators are evaluated. The full
+ * table is in the ECMAScript specification and on MDN. Parentheses override
+ * precedence and should be used whenever the intent is not obvious.
  */
 
-// Math Priority
-console.log(2 + 3 * 4); // Output: 14 (3 * 4 is evaluated first, THEN + 2)
+console.log(2 + 3 * 4); // Output: 14
+console.log((2 + 3) * 4); // Output: 20
 
-// Grouping Operator ()
-// Parentheses have the HIGHEST priority. Use them to force JS to calculate 
-// something first.
-console.log((2 + 3) * 4); // Output: 20 (Addition forced to happen first)
+// `&&` has higher precedence than `||`.
+console.log(true || false && false); // Output: true
+console.log((true || false) && false); // Output: false
 
-// Logical Priority
-// && has a higher precedence than ||.
-console.log(true || false && false); 
-// Output: true. (false && false evaluates to false first, leaving `true || false`, which is true).
-
+// Assignment has lower precedence than comparison, so the comparison runs
+// first and its Boolean result is assigned.
+let isAdult = age >= 18;
+console.log(isAdult); // Output: true
 
 // ============================================================================
-// PART 10: BITWISE OPERATORS (Advanced / Low-Level Mechanics)
+// 9. Bitwise operators
 // ============================================================================
+
 /*
- * Bitwise operators treat numbers as 32-bit binary (0s and 1s).
- * You rarely use these in standard web development, but they are crucial for 
- * game dev, cryptography, or high-performance graphics.
+ * Bitwise operators convert their operands to 32-bit signed integers with
+ * ToInt32, apply the operation, and return a 32-bit signed integer. They are
+ * used for flags, masks, and low-level data handling, not general arithmetic.
  */
 
-// 5 in binary is 0101
-// 1 in binary is 0001
+// 5 is 0b0101; 1 is 0b0001.
+console.log(5 & 1); // Output: 1
+console.log(5 | 1); // Output: 5
+console.log(5 ^ 1); // Output: 4
+console.log(~5); // Output: -6
+console.log(5 << 1); // Output: 10
+console.log(5 >> 1); // Output: 2
+console.log(-5 >> 1); // Output: -3 (sign-propagating)
 
-// 1. Bitwise AND (&) - Returns 1 if BOTH bits are 1.
-console.log(5 & 1); // Output: 1 (0101 & 0001 = 0001)
+// Unsigned right shift converts the left operand to an unsigned 32-bit value.
+console.log(-5 >>> 31); // Output: 1
 
-// 2. Bitwise OR (|) - Returns 1 if EITHER bit is 1.
-console.log(5 | 1); // Output: 5 (0101 | 0001 = 0101)
+// ============================================================================
+// 10. Common errors and edge cases
+// ============================================================================
 
-// 3. Bitwise XOR (^) - Returns 1 if the bits are DIFFERENT.
-console.log(5 ^ 1); // Output: 4 (0101 ^ 0001 = 0100)
+/*
+ * 1. `=` assigns; `==` and `===` compare. A typo in a condition can assign.
+ * 2. Loose equality converts operands. Use `===` unless conversion is intended.
+ * 3. `NaN === NaN` is false. Use Number.isNaN().
+ * 4. `||` treats 0, "", and false as absent. Use `??` for optional values.
+ * 5. `+` concatenates when either operand is a string. Convert form values to
+ *    numbers before arithmetic.
+ * 6. Objects compare by reference. Compare values individually or by id.
+ * 7. Postfix and prefix increment return different values.
+ * 8. Bitwise operators truncate to 32 bits; they are not a substitute for
+ *    arithmetic on large integers.
+ */
 
-// 4. Bitwise NOT (~) - Inverts all the bits.
-console.log(~5); // Output: -6 (Mathematical formula: -(x + 1))
+// ============================================================================
+// 11. References
+// ============================================================================
 
-// 5. Left Shift (<<) - Shifts binary to the left, adding 0s to the right. 
-// (Essentially multiplying by 2).
-console.log(5 << 1); // Output: 10 (0101 becomes 1010)
+/*
+ * MDN: Expressions and operators
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators
+ *
+ * MDN: Equality comparisons and sameness
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Equality_comparisons_and_sameness
+ *
+ * MDN: Operator precedence
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Operator_precedence
+ *
+ * ECMA-262: Expressions
+ * https://tc39.es/ecma262/#sec-ecmascript-language-expressions
+ */
 
-// 6. Sign-propagating Right Shift (>>) - Shifts right, dropping bits.
-// (Essentially dividing by 2 and rounding down).
-console.log(5 >> 1); // Output: 2 (0101 becomes 0010)
+// ============================================================================
+// 12. Review questions
+// ============================================================================
 
-
-/**
- * ============================================================================
- * SUMMARY OF TOPIC 2
- * ============================================================================
- * 1. ARITHMETIC: Math, Remainder (%), Increment/Decrement (prefix vs postfix).
- * 2. ASSIGNMENT: Updating variables cleanly (+=, -=) and logical assignment (||=).
- * 3. COMPARISON: Asking yes/no questions. ALWAYS USE STRICT (===).
- * 4. LOGICAL: Combining logic. && (stops at Falsy), || (stops at Truthy).
- * 5. NULLISH (??): Only defaults if the value is specifically null or undefined.
- * 6. STRINGS (+): Glueing text together (and causing weird coercion).
- * 7. TERNARY (?:): A one-line if/else statement.
- * 8. RELATIONAL/SPECIAL: typeof, in, delete, instanceof.
- * 9. PRECEDENCE: Use () to control what gets calculated first.
- * 10. BITWISE: Direct binary manipulation for low-level processing.
+/*
+ * 1. What is the difference between `++x` and `x++` in an expression?
+ * 2. Why does `10 % 3` return 1, and what does `-10 % 3` return?
+ * 3. Explain the difference between `==` and `===` with an example of each.
+ * 4. Why is `NaN === NaN` false, and which built-in should be used instead?
+ * 5. When does `||` return a value other than a Boolean? Give one case where
+ *    `??` is the correct choice instead.
+ * 6. Evaluate `1 + 2 + "3"` and `"1" + (2 + 3)`. Explain the difference.
+ * 7. What does `5 & 1` return, and why does `~5` equal -6?
  */

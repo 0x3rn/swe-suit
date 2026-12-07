@@ -1,29 +1,21 @@
 /**
- * ============================================================================
- * JAVASCRIPT MASTERCLASS: TOPIC 20 - ITERATORS & GENERATORS
- * ============================================================================
- * Have you ever wondered WHY `for...of`, spread `[...x]`, and destructuring
- * `const [a, b] = x` work on Arrays, Strings, Maps, AND Sets?
+ * JAVASCRIPT LESSON 20: ITERATORS AND GENERATORS
  *
- * Because they all follow one shared contract: the ITERATION PROTOCOL!
- * And with GENERATORS (`function*`), you can write functions that PAUSE halfway
- * through, hand you ONE value at a time (`yield`), and RESUME right where they
- * left off — making infinite or huge datasets use almost ZERO memory!
- *
- * In this exhaustive guide, we cover Custom Iterables, Generators (`function*`,
- * `yield`, `yield*`), passing data INTO generators, Async Generators
- * (`async function*` + `for await...of`), and ES2025 Iterator Helpers!
- * No external tutorials needed. Let's master lazy iteration.
+ * Scope: the iteration protocol, custom iterables, generator functions and
+ * their methods, yield delegation, two-way communication, lazy sequences,
+ * async generators, for await...of, and the iterator helpers.
  */
 
+// ============================================================================
+// 1. The iteration protocol
+// ============================================================================
 
-// ============================================================================
-// PART 1: THE ITERATION PROTOCOL (Building Your Own Iterable!)
-// ============================================================================
 /*
- * Any object becomes "iterable" (works with `for...of` and `...spread`) if it
- * has a method keyed by `[Symbol.iterator]()` that returns an object with a
- * `.next()` method returning `{ value, done }`.
+ * An iterable is an object with a method keyed by Symbol.iterator that returns
+ * an iterator. An iterator is an object with a next method that returns an
+ * object with value and done. The optional return method is called when
+ * iteration ends early, and the optional throw method forwards an error into
+ * the iterator.
  */
 
 const countRange = {
@@ -38,103 +30,154 @@ const countRange = {
                     return { value: current++, done: false };
                 }
                 return { value: undefined, done: true };
-            }
+            },
+            return() {
+                console.log("iteration closed");
+                return { value: undefined, done: true };
+            },
         };
-    }
+    },
 };
 
-console.log("1A. Custom iterable spread:", [...countRange]); // [1, 2, 3, 4]
+console.log([...countRange]); // Output: [ 1, 2, 3, 4 ]
 const [first, second] = countRange;
-console.log("1B. Custom iterable destructured:", first, second); // 1, 2
+console.log(first, second); // Output: 1 2
 
+// for...of, spread, array destructuring, Array.from, and Map/Set constructors
+// all consume the iteration protocol.
 
 // ============================================================================
-// PART 2: GENERATOR FUNCTIONS (`function*` and `yield`)
+// 2. Generator functions
 // ============================================================================
+
 /*
- * Writing `[Symbol.iterator]` by hand is verbose. A Generator function (`function*`)
- * automatically builds an iterator for you!
- * - Calling a generator does NOT run its body yet — it returns a Generator object.
- * - Each `.next()` runs until the next `yield` and PAUSES there!
+ * A generator function (function*) returns a generator object when called. The
+ * body does not run until next() is called. Each next() resumes execution until
+ * a yield and returns { value, done }. A return statement completes the
+ * generator with { value: returnValue, done: true }.
  */
 
 function* trafficLight() {
-    yield "GREEN";
-    yield "YELLOW";
-    yield "RED";
+    yield "green";
+    yield "yellow";
+    yield "red";
 }
 
 const light = trafficLight();
-console.log("2A. Step 1:", light.next()); // { value: "GREEN", done: false }
-console.log("2B. Step 2:", light.next()); // { value: "YELLOW", done: false }
-console.log("2C. Step 3:", light.next()); // { value: "RED", done: false }
-console.log("2D. Step 4:", light.next()); // { value: undefined, done: true }
+console.log(light.next()); // Output: { value: 'green', done: false }
+console.log(light.next()); // Output: { value: 'yellow', done: false }
+console.log(light.next()); // Output: { value: 'red', done: false }
+console.log(light.next()); // Output: { value: undefined, done: true }
 
-// Generators are iterables too — they work directly in `for...of` and `[...]`:
-console.log("2E. Spread generator:", [...trafficLight()]); // ["GREEN", "YELLOW", "RED"]
+// A generator object is both an iterator and an iterable.
+console.log([...trafficLight()]); // Output: [ 'green', 'yellow', 'red' ]
 
+// ---------------------------------------------------------
+// 2.1 Early termination
+// ---------------------------------------------------------
+// generator.return(value) finishes the generator; generator.throw(error)
+// injects an error at the paused yield. A finally block in the generator runs
+// in both cases.
 
-// ============================================================================
-// PART 3: LAZY INFINITE SEQUENCES (Zero Memory Waste!)
-// ============================================================================
-/*
- * A normal `while (true)` loop crashes your app.
- * Inside a Generator, `while (true)` is SAFE because it pauses at `yield`!
- * It only computes the next value when you ask for it!
- */
-
-function* infiniteIds(prefix = "ID") {
-    let n = 1;
-    while (true) {
-        yield `${prefix}-${n++}`;
+function* resource() {
+    try {
+        yield "open";
+        yield "working";
+    } finally {
+        console.log("cleanup");
     }
 }
 
-const idGen = infiniteIds("USR");
-console.log("3. Infinite IDs:", idGen.next().value, idGen.next().value, idGen.next().value);
-// "USR-1", "USR-2", "USR-3"
-
+const resourceGen = resource();
+console.log(resourceGen.next().value); // Output: open
+console.log(resourceGen.return("closed")); // Output: cleanup, then { value: 'closed', done: true }
 
 // ============================================================================
-// PART 4: DELEGATING WITH `yield*` & TWO-WAY COMMUNICATION
+// 3. yield delegation
 // ============================================================================
 
-// 1. `yield*` delegates to another iterable or generator seamlessly:
-function* letters() { yield* ["A", "B"]; }
+/*
+ * yield* delegates iteration to another iterable. The delegated values are
+ * produced in order, and the delegate's return value becomes the value of the
+ * yield* expression.
+ */
+
+function* letters() {
+    yield "A";
+    yield "B";
+    return "letters done";
+}
+
 function* combined() {
     yield 1;
-    yield* letters(); // Yields "A", then "B"
+    const delegatedResult = yield* letters();
+    console.log(delegatedResult); // Output: letters done
     yield 2;
 }
-console.log("4A. yield* delegation:", [...combined()]); // [1, "A", "B", 2]
 
-// 2. Passing values INTO a paused generator via `.next(value)`:
-function* interactiveAdder() {
-    const firstNum = yield "Send me the first number";
-    const secondNum = yield `Got ${firstNum}. Send me the second number`;
-    return firstNum + secondNum;
+console.log([...combined()]); // Output: 1 A B 2
+
+// ============================================================================
+// 4. Two-way communication
+// ============================================================================
+
+/*
+ * A value passed to next(value) becomes the result of the waiting yield
+ * expression. The argument to the first next call is ignored because the
+ * generator has not reached a yield yet.
+ */
+
+function* adder() {
+    const first = yield "first number?";
+    const second = yield `got ${first}; second number?`;
+    return first + second;
 }
 
-const adder = interactiveAdder();
-console.log("4B. Prompt 1:", adder.next().value);    // Starts generator -> first prompt
-console.log("4C. Prompt 2:", adder.next(10).value);  // Injects 10 into `firstNum`
-console.log("4D. Final sum:", adder.next(25).value); // Injects 25 -> returns 35!
-
-// You can also stop a generator early with `gen.return(val)` or inject an error with `gen.throw(err)`.
-
+const sum = adder();
+console.log(sum.next().value); // Output: first number?
+console.log(sum.next(10).value); // Output: got 10; second number?
+console.log(sum.next(25).value); // Output: 35
 
 // ============================================================================
-// PART 5: ASYNC GENERATORS (`async function*` + `for await...of`)
+// 5. Lazy and infinite sequences
 // ============================================================================
+
 /*
- * Real-world superpower: Fetching paginated API pages ONE PAGE AT A TIME on
- * demand, instead of downloading 10,000 rows into memory all at once!
+ * Generators suspend at yield, so infinite sequences are safe as long as the
+ * consumer stops. Values are computed only when requested. Always bound
+ * consumption with take, break, or an explicit condition.
+ */
+
+function* naturalNumbers(start = 1) {
+    let n = start;
+    while (true) {
+        yield n;
+        n += 1;
+    }
+}
+
+const ids = naturalNumbers();
+console.log(ids.next().value, ids.next().value, ids.next().value); // Output: 1 2 3
+
+// for...of over an infinite generator requires an explicit break:
+for (const n of naturalNumbers(10)) {
+    if (n > 12) break;
+    console.log(n); // Output: 10, 11, 12
+}
+
+// ============================================================================
+// 6. Async generators
+// ============================================================================
+
+/*
+ * An async generator (async function*) yields promises and is consumed with
+ * for await...of. The async iterator protocol uses Symbol.asyncIterator, and
+ * next() returns a promise. This pattern suits paginated APIs and streams.
  */
 
 async function* fetchPages(totalPages) {
     for (let page = 1; page <= totalPages; page++) {
-        // Simulate async network delay
-        await new Promise((r) => setTimeout(r, 10));
+        await new Promise((resolve) => setTimeout(resolve, 10));
         yield { page, items: [`item-${page}a`, `item-${page}b`] };
     }
 }
@@ -142,48 +185,96 @@ async function* fetchPages(totalPages) {
 async function consumePages() {
     const collected = [];
     for await (const result of fetchPages(2)) {
-        collected.push(`Page ${result.page}: ${result.items.join(", ")}`);
+        collected.push(`page ${result.page}: ${result.items.join(", ")}`);
     }
-    console.log("5. Async generator pages:", collected);
+    return collected;
 }
-consumePages();
 
+// consumePages().then((pages) => console.log(pages));
+
+// for await...of also works with synchronous iterables, awaiting each value.
 
 // ============================================================================
-// PART 6: ES2025 ITERATOR HELPERS (Lazy .map / .filter / .take on ANY Iterator!)
+// 7. Iterator helpers
 // ============================================================================
+
 /*
- * Previously, `.map()` and `.filter()` ONLY existed on Arrays — meaning you had
- * to convert an infinite generator or huge Set into an Array first!
- * ES2025 added LAZY helper methods directly on `Iterator.prototype`:
- *   .map(), .filter(), .take(n), .drop(n), .flatMap(), .reduce(), .find(),
- *   .some(), .every(), .forEach(), .toArray()!
+ * Iterator.prototype provides lazy helpers: map, filter, take, drop, flatMap,
+ * reduce, forEach, some, every, find, and toArray. They return iterators, so
+ * no intermediate arrays are created. Iterator.from wraps an iterable in an
+ * iterator with the helpers. Check runtime support before relying on them.
  */
 
-function* allPositiveNumbers() {
+function* allIntegers() {
     let n = 1;
     while (true) yield n++;
 }
 
-// Take the FIRST 5 EVEN squares from an INFINITE sequence — instantly!
-const firstFiveEvenSquares = allPositiveNumbers()
+const firstEvenSquares = allIntegers()
     .filter((n) => n % 2 === 0)
     .map((n) => n * n)
     .take(5)
     .toArray();
 
-console.log("6. ES2025 Lazy Iterator Helpers:", firstFiveEvenSquares);
-// [4, 16, 36, 64, 100]
+console.log(firstEvenSquares); // Output: [ 4, 16, 36, 64, 100 ]
 
+// Helpers are lazy until a terminal operation (toArray, reduce, forEach,
+// some, every, find) is called.
 
-/**
- * ============================================================================
- * SUMMARY OF TOPIC 20
- * ============================================================================
- * 1. ITERATION PROTOCOL: `[Symbol.iterator]()` returns `{ next() -> { value, done } }`.
- * 2. GENERATORS: `function*` + `yield` pause/resume execution on demand.
- * 3. INFINITE/LAZY: Safe `while (true)` generators compute values only when requested.
- * 4. `yield*` & `.next(val)`: Delegate to other iterables and pass values back in.
- * 5. ASYNC GENERATORS: `async function*` + `for await...of` for streams/pagination.
- * 6. ITERATOR HELPERS (ES2025): Chain `.filter().map().take().toArray()` lazily!
+// ============================================================================
+// 8. Common errors and edge cases
+// ============================================================================
+
+/*
+ * 1. Expecting a generator body to run on call; it runs on the first next().
+ * 2. Reusing an exhausted generator; create a new generator object.
+ * 3. Relying on the argument of the first next() call; it is discarded.
+ * 4. Iterating an infinite generator without a bound; the loop never finishes.
+ * 5. Forgetting that yield pauses inside try/finally; cleanup runs on return
+ *    or completion.
+ * 6. Assuming iterator helpers are available in older runtimes.
+ * 7. Using for...of on a non-iterable object without defining Symbol.iterator.
+ * 8. Calling generator.throw without a handler; the error propagates from the
+ *    generator.
+ * 9. Mixing async iteration with synchronous for...of for async generators.
+ */
+
+// ============================================================================
+// 9. References
+// ============================================================================
+
+/*
+ * MDN: Iteration protocols
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols
+ *
+ * MDN: Iterators and generators
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Iterators_and_generators
+ *
+ * MDN: function* / Generator
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/function*
+ *
+ * MDN: for await...of
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/for-await...of
+ *
+ * MDN: Iterator
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Iterator
+ *
+ * ECMA-262: Iteration
+ * https://tc39.es/ecma262/#sec-iteration
+ */
+
+// ============================================================================
+// 10. Review questions
+// ============================================================================
+
+/*
+ * 1. What methods make an object an iterable and an iterator?
+ * 2. When is an iterator's return method called, and why does it matter for
+ *    resources?
+ * 3. What happens on the first and subsequent calls to a generator's next?
+ * 4. How does a value passed to next reach the paused generator?
+ * 5. What does yield* produce, and what is its result value?
+ * 6. Why is an infinite generator safe only when consumption is bounded?
+ * 7. How does for await...of differ from for...of?
+ * 8. Why do iterator helpers avoid intermediate arrays?
  */

@@ -1,13 +1,12 @@
-﻿import { useState, useOptimistic, useActionState, useTransition } from "react";
+import { useState, useOptimistic, useActionState, useTransition } from "react";
 import { useFormStatus } from "react-dom";
 
 /**
- * PHASE 8: THE MISSING 5% (REACT 19, PATTERNS & GOTCHAS)
- * 
- * Instructions: 
- * Copy and paste this file into your React project. 
- * This covers React 19 exclusive features, Strict Mode, Compound Components, 
- * and Authentication fundamentals.
+ * PHASE 8: REACT 19 FEATURES, PATTERNS, AND AUTHENTICATION
+ *
+ * Scope: form actions and optimistic state in React 19, the React Compiler,
+ * compound components, StrictMode behavior, authentication boundaries, and a
+ * live optimistic-UI project that uses the real React 19 hooks.
  */
 
 export default function PhaseEightNotes() {
@@ -35,32 +34,37 @@ export default function PhaseEightNotes() {
         Phase 8: The Missing 5% (Mastery)
       </h1>
       <p>
-        To guarantee you know <strong>every single thing</strong> needed to master React, we need to look at 
-        how React recently evolved (React 19), how to architect large UI libraries (Patterns), 
-        and how to handle Authentication.
+        This lesson covers the React 19 features that change everyday component
+        code, a composition pattern used by component libraries, the development
+        behavior of StrictMode, and the client-side boundaries of authentication.
       </p>
 
       {/* =====================================================================
           SECTION 1: REACT 19 NEW FEATURES
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>1. Vanilla React 19 Features</h2>
+        <h2>1. React 19 features</h2>
         <p>
-          In Phase 6, we looked at Next.js Server Actions. But in React 19, Form Actions and 
-          new hooks became part of <strong>Vanilla React</strong> too!
+          React 19 adds form actions and hooks that model pending and optimistic
+          state directly. The same primitives underpin framework server actions,
+          but they also work in a client-only React application.
         </p>
 
-        <h3>The React Compiler (No more useMemo)</h3>
+        <h3>1.1 React Compiler</h3>
         <p>
-          In Phase 3, you learned <code>useMemo</code> and <code>useCallback</code>. In modern React, 
-          you rarely write these manually anymore. The <strong>React Compiler</strong> analyzes your code 
-          at build time and automatically caches values and functions for you.
+          The React Compiler is an opt-in build-time transform that inserts
+          memoization automatically. It reduces the need for manual useMemo and
+          useCallback, but it does not make every component free to re-render, and
+          existing manual memoization may still be appropriate. Confirm that the
+          project's build enables it before removing manual optimizations.
         </p>
 
-        <h3>The <code>useActionState</code> Hook</h3>
+        <h3>1.2 useActionState</h3>
         <p>
-          Managing form loading states, errors, and submissions manually with <code>useState</code> is now legacy. 
-          React 19 introduced native Actions.
+          useActionState wraps an action and returns the latest result, a form action
+          to pass to form action, and a pending flag. The action receives the previous
+          state and the submitted FormData, so validation errors and success messages
+          are returned as state instead of tracked manually.
         </p>
         <pre style={codeStyle}>
 {`import { useActionState } from 'react';
@@ -93,10 +97,13 @@ export function ModernForm() {
 }`}
         </pre>
 
-        <h3>The <code>useOptimistic</code> Hook</h3>
+        <h3>1.3 useOptimistic</h3>
         <p>
-          Have you ever liked a post on Twitter, and the heart turns red <em>instantly</em> before the server even responds? 
-          That is "Optimistic UI". React now has a built-in hook for this.
+          useOptimistic derives a temporary value from the current state while an
+          action is pending. The derived value is displayed immediately and reverts to
+          the base state when the transition finishes, whether it succeeds or fails.
+          The server result is still authoritative; the optimistic value is only a
+          preview.
         </p>
       </section>
 
@@ -104,10 +111,12 @@ export function ModernForm() {
           SECTION 2: ADVANCED PATTERNS (COMPOUND COMPONENTS)
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>2. Advanced Architecture: Compound Components</h2>
+        <h2>2. Compound components</h2>
         <p>
-          When you use libraries like <strong>shadcn/ui</strong> or <strong>Radix</strong>, you will see components written like this:
-          <code>&lt;Select.Option&gt;</code>. This is the Compound Component pattern. It allows multiple components to implicitly share state.
+          A compound component exposes a parent and child components that share
+          implicit state, as in Select.Option. The parent owns the state in a context
+          provider and the children read it. The API expresses relationships that
+          props alone would make verbose.
         </p>
 
         <pre style={codeStyle}>
@@ -164,22 +173,23 @@ export function App() {
           SECTION 3: STRICT MODE & MOUNTING GOTCHAS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>3. The "Gotchas": Strict Mode & Authentication</h2>
-        
-        <h3>Why does my <code>useEffect</code> run twice?</h3>
+        <h2>3. StrictMode</h2>
         <p>
-          In your <code>main.jsx</code> file, your app is wrapped in <code>&lt;React.StrictMode&gt;</code>. 
-          In development mode only, React intentionally mounts your component, unmounts it, and remounts it immediately. 
-          It does this to test if your <code>useEffect</code> cleanup functions are written correctly. 
-          <strong>Do not remove StrictMode.</strong> Just ensure you write cleanup functions!
+          In development, StrictMode mounts each component, unmounts it, and mounts
+          it again to expose effects that do not clean up correctly. It does not
+          double-mount in production. Keep StrictMode enabled and write cleanup
+          functions rather than removing the wrapper.
         </p>
 
-        <h3>Authentication Essentials</h3>
-        <p>React is on the frontend, meaning <strong>any code you write can be read by the user.</strong></p>
+        <h2>4. Authentication boundaries</h2>
+        <p>
+          All client-side code is delivered to the browser and is readable by the
+          user. Authentication and authorization therefore belong on the server.
+        </p>
         <ul>
-          <li><strong>Never store secrets:</strong> Never put API keys for databases in your React code. (Use a backend or Next.js Server Actions).</li>
-          <li><strong>Tokens:</strong> If using JWTs (JSON Web Tokens) for login, do not store them in <code>localStorage</code> (vulnerable to XSS attacks). The modern standard is storing them in <strong>HttpOnly Cookies</strong> via your backend.</li>
-          <li><strong>Protected Routes:</strong> Use a layout component in React Router to check if a user is logged in. If not, redirect them to <code>/login</code> using the <code>&lt;Navigate /&gt;</code> component.</li>
+          <li><strong>Secrets:</strong> never ship database credentials or private API keys in client code; call a server endpoint instead.</li>
+          <li><strong>Session storage:</strong> do not store tokens in localStorage, which any XSS payload can read. Prefer HttpOnly, Secure, SameSite cookies set by the server; cookie-based auth then requires CSRF protection.</li>
+          <li><strong>Protected routes:</strong> a client-side guard redirects unauthenticated users, but it is a usability feature, not a security boundary. The server must authorize every request for the resource.</li>
         </ul>
       </section>
 
@@ -187,25 +197,51 @@ export function App() {
           MILESTONE PROJECT: OPTIMISTIC UI
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>Final Milestone: Optimistic UI Demo</h2>
+        <h2>5. Project: optimistic UI</h2>
         <p>
-          Here is a simulation of the React 19 <code>useOptimistic</code> hook. 
-          When you click "Like", the UI updates immediately. The server takes 2 seconds to process it. 
-          If the server fails (which we randomly simulate), the UI snaps back to its original state automatically!
+          The project uses the real React 19 hooks. A simulated server request backs
+          the optimistic like, and a form demonstrates useActionState with
+          useFormStatus. When the simulated request fails, the optimistic value is
+          discarded and the error is shown.
         </p>
         
         <div style={{ border: "2px solid #ccc", padding: "20px", borderRadius: "10px", backgroundColor: "#f9f9f9" }}>
           <OptimisticLikeButton />
         </div>
       </section>
+
+      <section style={sectionStyle}>
+        <h2>6. References</h2>
+        <ul>
+          <li>React: useActionState — https://react.dev/reference/react/useActionState</li>
+          <li>React: useOptimistic — https://react.dev/reference/react/useOptimistic</li>
+          <li>React: useFormStatus — https://react.dev/reference/react-dom/hooks/useFormStatus</li>
+          <li>React: StrictMode — https://react.dev/reference/react/StrictMode</li>
+          <li>React Compiler — https://react.dev/learn/react-compiler</li>
+          <li>OWASP: cross-site scripting — https://owasp.org/www-community/attacks/xss/</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>7. Review questions</h2>
+        <ol>
+          <li>What does useActionState return, and what does the action receive?</li>
+          <li>When does an optimistic value revert, and what is authoritative?</li>
+          <li>What does the React Compiler remove the need for, and what does it not change?</li>
+          <li>What state does a compound component share, and how?</li>
+          <li>Why does StrictMode mount a component twice, and what should be fixed instead of removing it?</li>
+          <li>Why is a client-side route guard not a security boundary?</li>
+          <li>Why are HttpOnly cookies preferred over localStorage for sessions, and what protection do they require?</li>
+        </ol>
+      </section>
     </div>
   );
 }
 
 /* ============================================================================
-   LIVE INTERACTIVE COMPONENT CODE (REAL REACT 19.2 HOOKS!)
-   Uses actual native `useOptimistic`, `useActionState`, `useFormStatus`, and
-   `useTransition` â€” NOT a simulation!
+   LIVE PROJECT COMPONENT
+   Uses the native React 19 hooks: useOptimistic, useActionState, useFormStatus,
+   and useTransition. Only the network calls are simulated.
    ============================================================================ */
 
 function StatusSubmitButton({ idleLabel, pendingLabel }) {
@@ -263,7 +299,7 @@ function OptimisticLikeButton() {
       try {
         await new Promise((resolve, reject) => {
           setTimeout(() => {
-            if (Math.random() < 0.25) reject(new Error("Simulated server failure â€” reverted automatically!"));
+            if (Math.random() < 0.25) reject(new Error("Simulated server failure — reverted automatically!"));
             else resolve();
           }, 900);
         });
@@ -293,7 +329,7 @@ function OptimisticLikeButton() {
             gap: "10px"
           }}
         >
-          <span>{optimisticLikes > likes ? "â¤ï¸" : "ðŸ¤"}</span>
+          <span>{optimisticLikes > likes ? "Liked" : "Like"}</span>
           <span style={{ fontWeight: "bold", color: "#334155" }}>{optimisticLikes} Likes</span>
         </button>
         <div style={{ minHeight: "28px", marginTop: "10px" }}>

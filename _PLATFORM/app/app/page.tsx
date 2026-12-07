@@ -1,11 +1,11 @@
 import Link from "next/link";
-import { ArrowRight, BookOpen, CheckCircle2, Code2, Layers, Terminal } from "lucide-react";
+import { ArrowRight, CheckCircle2, Code2, Layers, Terminal } from "lucide-react";
 import { SiteFooter } from "@/components/layout/site-footer";
 import { SiteHeader } from "@/components/layout/site-header";
 import { FormattedText } from "@/components/ui/formatted-text";
 import { SITE } from "@/config/site";
 import { getCurrentUser } from "@/lib/auth/server";
-import { getAllTracks, getSuiteStats, labManifests } from "@/lib/content";
+import { getAllTracks, getRuntimeLabel, getSuiteStats, labManifests } from "@/lib/content";
 
 export const dynamic = "force-dynamic";
 
@@ -34,9 +34,9 @@ export default async function HomePage() {
                   </h1>
                 </div>
                 <p className="text-base sm:text-lg text-[var(--neutral-600)] max-w-[54ch] leading-relaxed">
-                  {SITE.name} brings {stats.totalTracks} structured tracks, {stats.totalLessons} interactive lessons,{" "}
-                  {stats.totalInterviewQuestions.toLocaleString()} practice questions, and hands-on code labs into one
-                  focused workspace.
+                  {SITE.name} brings {stats.totalTracks} tracks, {stats.totalLessons} lessons,{" "}
+                  {stats.totalInterviewQuestions.toLocaleString()} practice questions, and hands-on code labs
+                  together in one place.
                 </p>
 
                 <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -58,7 +58,7 @@ export default async function HomePage() {
 
                 <p className="text-sm text-[var(--neutral-600)] tabular-nums">
                   {stats.populatedModules} of {stats.totalModules} modules ready ·{" "}
-                  {stats.totalArcades} interactive challenges · {stats.totalRunnableLabs} code labs
+                  {stats.totalArcades} practice challenges · {stats.totalRunnableLabs} code labs
                 </p>
               </div>
 
@@ -72,7 +72,7 @@ export default async function HomePage() {
                   <div className="flex items-center justify-between border-b border-[var(--neutral-200)] bg-[var(--neutral-50)] px-4 py-3">
                     <div className="flex items-center gap-2 text-xs font-semibold text-[var(--neutral-700)]">
                       <Code2 className="w-4 h-4 text-[var(--accent-600)]" />
-                      <span>Automated Code Check · Idempotent Ledger</span>
+                      <span>Lab check · Payment ledger</span>
                     </div>
                     <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-[var(--success-bg)] text-[var(--success-text)] border border-[var(--success-border)]">
                       3 / 3 checks passed
@@ -88,21 +88,21 @@ const r2 = ledger.transfer('t1', 'key-01', { fromId, toId, amountCents: 2500 });
                       <li className="px-3 py-2 flex items-center justify-between">
                         <span className="inline-flex items-center gap-2 text-[var(--neutral-800)]">
                           <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success-text)]" />
-                          Enforces cross-tenant BOLA isolation
+                          Each customer only sees their own data
                         </span>
                         <span className="font-mono text-[var(--success-text)]">PASS</span>
                       </li>
                       <li className="px-3 py-2 flex items-center justify-between">
                         <span className="inline-flex items-center gap-2 text-[var(--neutral-800)]">
                           <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success-text)]" />
-                          Prevents double-debit on idempotent replay
+                          A repeated request never charges twice
                         </span>
                         <span className="font-mono text-[var(--success-text)]">PASS</span>
                       </li>
                       <li className="px-3 py-2 flex items-center justify-between">
                         <span className="inline-flex items-center gap-2 text-[var(--neutral-800)]">
                           <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success-text)]" />
-                          Rejects overdraft without mutating balances
+                          Overdrafts are rejected and balances stay unchanged
                         </span>
                         <span className="font-mono text-[var(--success-text)]">PASS</span>
                       </li>
@@ -120,17 +120,17 @@ const r2 = ledger.transfer('t1', 'key-01', { fromId, toId, amountCents: 2500 });
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
               <div className="max-w-[66ch] space-y-2">
                 <h2 className="text-[1.75rem] sm:text-[2.125rem] font-medium">
-                  Fifteen tracks from CS foundations to systems &amp; AI
+                  15 tracks, from CS foundations to AI
                 </h2>
                 <p className="text-[var(--neutral-600)]">
-                  Tracks 00 through 03 (Foundations, Frontend, Backend, Databases &amp; Data) are complete and ready to study. Tracks 04 through 14 are scheduled next.
+                  Foundations, Frontend, Backend, and Databases are ready. Eleven more tracks are planned.
                 </p>
               </div>
               <Link
                 href="/curriculum"
                 className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--accent-600)] hover:text-[var(--accent-700)] shrink-0"
               >
-                <span>Explore full catalog</span>
+                <span>See all tracks</span>
                 <ArrowRight className="w-4 h-4" />
               </Link>
             </div>
@@ -148,9 +148,6 @@ const r2 = ledger.transfer('t1', 'key-01', { fromId, toId, amountCents: 2500 });
                       style={{ backgroundColor: track.accent }}
                       aria-hidden="true"
                     />
-                    <span className="font-mono text-xs font-semibold text-[var(--neutral-500)] tabular-nums">
-                      {track.number}
-                    </span>
                     <span className="text-base font-medium text-[var(--neutral-900)] truncate">
                       {track.title}
                     </span>
@@ -188,7 +185,7 @@ const r2 = ledger.transfer('t1', 'key-01', { fromId, toId, amountCents: 2500 });
                 How practice works across every track
               </h2>
               <p className="text-[var(--neutral-600)]">
-                Write and test code directly in your browser for quick feedback, or open an interactive Linux shell when you are working on full projects.
+                Run code in your browser for quick feedback, or open a Linux shell for full projects.
               </p>
             </div>
 
@@ -198,9 +195,10 @@ const r2 = ledger.transfer('t1', 'key-01', { fromId, toId, amountCents: 2500 });
                   <Code2 className="w-4 h-4" />
                   <span>Browser Labs</span>
                 </div>
-                <h3 className="text-xl font-medium">Instant local execution</h3>
+                <h3 className="text-xl font-medium">Runs in your browser</h3>
                 <p className="text-sm text-[var(--neutral-600)] leading-relaxed">
-                  HTML/CSS live preview, JavaScript and React exercises, Python 3, PostgreSQL, SQLite, and MongoDB run inside your browser with no installation required.
+                  HTML and CSS, JavaScript and React, Python, PostgreSQL, SQLite, and MongoDB run in your tab.
+                  Nothing to install.
                 </p>
               </article>
 
@@ -209,9 +207,10 @@ const r2 = ledger.transfer('t1', 'key-01', { fromId, toId, amountCents: 2500 });
                   <Terminal className="w-4 h-4" />
                   <span>Terminal &amp; Containers</span>
                 </div>
-                <h3 className="text-xl font-medium">Full project shells</h3>
+                <h3 className="text-xl font-medium">A real shell for full projects</h3>
                 <p className="text-sm text-[var(--neutral-600)] leading-relaxed">
-                  Open an interactive shell for Node.js, multi-file projects, and isolated Linux container exercises in Go, Java, C#, PHP, and Ruby.
+                  Open a shell for Node.js and multi-file projects, or a Linux container for Go, Java, C#, PHP,
+                  and Ruby exercises.
                 </p>
               </article>
 
@@ -220,9 +219,9 @@ const r2 = ledger.transfer('t1', 'key-01', { fromId, toId, amountCents: 2500 });
                   <Layers className="w-4 h-4" />
                   <span>Interview Practice</span>
                 </div>
-                <h3 className="text-xl font-medium">{stats.totalInterviewQuestions.toLocaleString()} review questions</h3>
+                <h3 className="text-xl font-medium">{stats.totalInterviewQuestions.toLocaleString()} practice questions</h3>
                 <p className="text-sm text-[var(--neutral-600)] leading-relaxed">
-                  Filter questions by track, module, or difficulty in flashcard or list view and save what you have mastered.
+                  Filter by track, module, or level, flip flashcards, and mark what you have learned.
                 </p>
               </article>
             </div>
@@ -235,10 +234,10 @@ const r2 = ledger.transfer('t1', 'key-01', { fromId, toId, amountCents: 2500 });
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
               <div className="space-y-2">
                 <h2 className="text-[1.75rem] sm:text-[2.125rem] font-medium">
-                  Start with a graded lab right now
+                  Try a code lab
                 </h2>
                 <p className="text-[var(--neutral-600)]">
-                  Edit real files, run automated checks, and verify your solutions in seconds.
+                  Edit real files and run the lab&apos;s checks when you are ready.
                 </p>
               </div>
               <Link
@@ -260,7 +259,7 @@ const r2 = ledger.transfer('t1', 'key-01', { fromId, toId, amountCents: 2500 });
                   <div className="space-y-2">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <span className="font-semibold px-2 py-0.5 rounded bg-[var(--accent-100)] text-[var(--accent-600)]">
-                        {lab.runtime}
+                        {getRuntimeLabel(lab.runtime)}
                       </span>
                       <span className="text-[var(--neutral-500)]">
                         {lab.difficulty} · {lab.estimatedMinutes} min
@@ -274,8 +273,8 @@ const r2 = ledger.transfer('t1', 'key-01', { fromId, toId, amountCents: 2500 });
                     </p>
                   </div>
                   <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--accent-600)]">
-                    <BookOpen className="w-4 h-4" />
-                    <span>Open lab workbench</span>
+                    <span>Open lab</span>
+                    <ArrowRight className="w-4 h-4" />
                   </span>
                 </Link>
               ))}

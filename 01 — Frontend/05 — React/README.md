@@ -1,42 +1,78 @@
-# 05 — React (Complete React 19.2 Learning Hub)
+# React
 
-Your self-contained, **100% official `react.dev` learning hub** (React 19.2.6 + Vite 8 + Vitest + React Testing Library) with plain-English explanations, live interactive demos, 12 hands-on challenges, and 200 searchable interview questions & answers.
+This module teaches React 19 from first principles: rendering, components, state,
+effects, composition patterns, typing, testing, and the surrounding ecosystem. It
+assumes JavaScript (Frontend 03) and ideally TypeScript (Frontend 04).
 
-## Quick Start
+## Prerequisites
+
+- JavaScript: modules, closures, promises, destructuring.
+- Node.js and npm.
+- TypeScript is helpful for phase 5 but not required for the other phases.
+
+## Learning outcomes
+
+After this module, a learner can:
+
+1. Explain the render/commit lifecycle and write pure components.
+2. Build components with props, state, effects, refs, and forms.
+3. Share state with context and reducers, and apply memoization correctly.
+4. Use routing, styling, client state, and server-state libraries.
+5. Type components, props, events, and context.
+6. Structure test coverage with unit, component, and end-to-end tests.
+7. Use React 19 form actions, optimistic state, and the remaining hooks.
+8. Explain server rendering, hydration, and the boundaries of client-side auth.
+
+## Lessons
+
+Lessons use the structure defined in
+[CONTENT_STANDARD.md](../../CONTENT_STANDARD.md): scope, numbered sections,
+failure modes, references, and review questions.
+
+| Phase | Lesson | Main topics |
+| --- | --- | --- |
+| 0 | Development environment | terminal, Node.js, package managers, Git |
+| 1 | Fundamentals | Vite, rendering model, JSX, props, state, events, lists, task-list project |
+| 2 | Effects and forms | `useEffect`, `useRef`, controlled/uncontrolled forms, custom hooks |
+| 3 | Shared state | context, reducers, memoization, portals, Suspense, error boundaries |
+| 4 | Ecosystem | routing, styling, Zustand, TanStack Query, store project |
+| 5 | TypeScript | props, state, events, context, generics |
+| 6 | Next.js | file routing, server/client components, data fetching, server actions, metadata |
+| 7 | Testing | Vitest, Testing Library, user-event, MSW, Playwright |
+| 8 | React 19 features | compiler, `useActionState`, `useOptimistic`, StrictMode, auth boundaries |
+| 9 | Rendering model | snapshots, batching, immutable updates, state reset, effects |
+| 10 | Remaining hooks | transitions, deferred values, `useId`, layout effects, external stores, `useEffectEvent`, `use()` |
+| 11 | Components and DOM | `Activity`, Profiler, error boundaries, React 19 DOM features, SSR, accessibility |
+
+## Practice
+
+- `src/challenges/ReactChallenges.jsx` — 12 interactive challenges, each with a
+  runnable solution.
+- The browser quiz and bug-hunt game in the module's challenges view
+  (15 questions).
+- `src/interview/` — 200 React interview questions (100 core, 100 advanced).
+- Milestone projects are embedded in phases 1, 2, 3, 4, 5, 6, 9, 10, and 11 as
+  live components.
+
+## Coverage against the official documentation
+
+The module covers the react.dev Learn and Reference topics listed in
+[AUDIT.md](./AUDIT.md). Coverage is scoped to React itself; routing, data
+libraries, Next.js, and testing tools are covered only as integrations.
+
+Known gaps, recorded deliberately:
+
+- The React Compiler is described but not configured in this module.
+- Server Components are explained conceptually and in Next.js; the module does
+  not ship a server runtime.
+- The quiz and challenge set are retained; a line-by-line review is pending.
+- React Native and React Server Components deployment are out of scope.
+
+## Verification
 
 ```bash
-cd "01 — Frontend/05 — React"
-npm run dev       # Launch the interactive React Learning Hub in your browser
-npm test          # Run automated Vitest + React Testing Library tests
-npm run lint      # Check React Hooks & code quality rules with ESLint
-npm run build     # Verify production Vite bundle
+npx vitest run    # module tests (phases 9-11 demos, challenges, interviews)
 ```
 
----
-
-## Curriculum Map (`src/`)
-
-### 1. Core Lessons (`src/lessons/`) — Phases 0 to 11
-- **`0. PhaseZero.jsx`** — Dev Environment & Tools (Terminal, Node.js, npm/npx, Git & GitHub)
-- **`1. PhaseOne.jsx`** — React Fundamentals (Vite, Virtual DOM, JSX, Components, Props & `children`, `useState`, Events, Conditional Rendering, Lists & Keys + Live To-Do App)
-- **`2. PhaseTwo.jsx`** — Intermediate React (`useEffect` + `AbortController` cleanup, `useRef`, Controlled vs Uncontrolled Forms, React Hook Form, Custom Hooks + Live User Fetcher)
-- **`3. PhaseThree.jsx`** — Advanced State & Performance (Context API, `useReducer`, `React.memo`/`useMemo`/`useCallback`, Portals, `lazy`/`Suspense`, Error Boundaries + Live Cart App)
-- **`4. PhaseFour.jsx`** — Modern React Ecosystem (React Router, Tailwind CSS & shadcn/ui, Zustand, TanStack Query + Live E-Commerce Simulation)
-- **`5. PhaseFive.jsx`** — TypeScript with React (Typing Props, State, Events, Context, Generic Components + Live Task Tracker)
-- **`6. PhaseSix.jsx`** — Frameworks & Server Components (Next.js App Router, RSC, Server Actions, SEO Metadata + Live Simulation)
-- **`7. PhaseSeven.jsx`** — Testing in React (Vitest, React Testing Library, `user-event`, MSW, Playwright + Interactive Test Runner)
-- **`8. PhaseEight.jsx`** — React 19 Actions & Patterns (React Compiler, REAL live `useActionState`, `useFormStatus`, `useOptimistic`, Compound Components, StrictMode & Auth)
-- **`9. PhaseNine.jsx`** — **React Mental Model, Purity & "You Might Not Need an Effect"** (Render → Commit → Paint, State as a Snapshot & Batching, Immutable updates, Preserving vs Resetting State with `key`, Rules of React & Hooks, Synthetic Events, Derived State vs Effects + Live Demos)
-- **`10. PhaseTen.jsx`** — **Complete Official Hooks Reference (React 19.2)** (`useTransition`, `useDeferredValue`, `useId`, `useLayoutEffect`, `useInsertionEffect`, `useImperativeHandle`, `useSyncExternalStore`, `useDebugValue`, `useEffectEvent`, `use()` with Promises & conditional Context + Live Demos)
-- **`11. PhaseEleven.jsx`** — **React 19.2 Components, `react-dom`, SSR & Accessibility** (`<Activity mode="visible|hidden">`, `<Profiler>`, keyed `<Fragment>`, REAL `createPortal` Modal, REAL Class `ErrorBoundary`, `ref` as prop & ref cleanup callbacks, `<Context value>`, Document Metadata & Resource Preloading, `flushSync`, `cache()`, SSR & Hydration, Accessibility checklist + Live Demos)
-
-### 2. Hands-On Challenges (`src/challenges/`)
-- **`ReactChallenges.jsx`** — 12 interactive challenges (Beginner → Intermediate → Advanced → React 19) with prompts, hints, and toggleable working solutions.
-
-### 3. Interview Prep (`src/interview/`)
-- **`1. ReactInterviewQuestionsBasic.js`** — Questions 1–100 (Core React, JSX, Props, State, Lists/Keys, Events, Forms, Hooks & Effects)
-- **`2. ReactInterviewQuestionsAdvanced.js`** — Questions 101–200 (Fiber, Reconciliation, Concurrent Rendering, React 19.2, Compiler, RSC, SSR/Hydration, Testing, Security & Architecture)
-- **`InterviewPrepViewer.jsx`** — Searchable, category-filtered viewer built directly into the Hub!
-
-### 4. Automated Verification (`src/__tests__/`)
-- **`LearningHub.test.jsx`** — Vitest + React Testing Library tests covering the Hub navigation, Phase 9–11 interactive demos, Error Boundary recovery, Challenges, and all 200 interview Q&As.
+The platform build (`_PLATFORM/app`) regenerates the lesson pages and runs its
+own typecheck, tests, and production build.

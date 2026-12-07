@@ -1,221 +1,290 @@
 /**
- * ============================================================================
- * JAVASCRIPT MASTERCLASS: TOPIC 14 - STRINGS & TEXT PROCESSING
- * ============================================================================
- * Almost everything users see or type on the web is text (Strings): usernames,
- * emails, URLs, search queries, prices, and chat messages.
+ * JAVASCRIPT LESSON 14: STRINGS AND TEXT PROCESSING
  *
- * Think of a String like a sealed glass display case holding letter tiles in a
- * row. You can look at any tile, copy a slice of tiles, or build a BRAND NEW
- * display case with changed tiles — but you can NEVER reach inside and mutate
- * an existing string in place!
- *
- * In this exhaustive guide, we cover String immutability, indexing, searching,
- * slicing, cleaning, replacing, splitting, padding, locale sorting, Unicode &
- * emoji traps, and Tagged Template Literals.
- * No external tutorials needed. Let's master Strings.
+ * Scope: immutability and indexing, searching, slicing, casing and padding,
+ * replacement and splitting, locale comparison, Unicode handling, and tagged
+ * templates. Methods are described with their string and regular expression
+ * forms where they differ.
  */
 
+// ============================================================================
+// 1. Immutability, length, and indexing
+// ============================================================================
 
-// ============================================================================
-// PART 1: IMMUTABILITY, LENGTH & ACCESSING CHARACTERS
-// ============================================================================
+/*
+ * A string is an immutable sequence of UTF-16 code units. Methods return new
+ * strings; they never modify the original. Indexing uses bracket notation or
+ * at(), which accepts negative indices.
+ */
 
 const word = "JavaScript";
 
-// 1. Strings are IMMUTABLE (cannot be changed in place)
-// word[0] = "j"; // Silently ignored (or TypeError in Strict Mode)!
-console.log("1. Original string stays unchanged:", word); // "JavaScript"
+// Assignment to an index is ignored in sloppy mode and throws a TypeError in
+// strict mode.
+// word[0] = "j";
 
-// 2. .length tells you how many UTF-16 code units are in the string
-console.log("Length:", word.length); // 10
+console.log(word); // Output: JavaScript
+console.log(word.length); // Output: 10
 
-// 3. Accessing characters: bracket [] vs .at() (ES2022)
-console.log("First char:", word[0]);      // "J"
-console.log("Last char (old):", word[word.length - 1]); // "t"
-console.log("Last char (.at):", word.at(-1));           // "t" (Negative indexing!)
+console.log(word[0]); // Output: J
+console.log(word[word.length - 1]); // Output: t
+console.log(word.at(-1)); // Output: t
+console.log(word.at(-2)); // Output: p
 
+// codePointAt returns the Unicode code point at a position, which is not the
+// same as the UTF-16 code unit when the character is outside the Basic
+// Multilingual Plane.
+console.log("A".codePointAt(0)); // Output: 65
+console.log("🚀".codePointAt(0)); // Output: 128640
+console.log(String.fromCodePoint(128640)); // Output: 🚀
 
 // ============================================================================
-// PART 2: SEARCHING INSIDE STRINGS
+// 2. Searching
 // ============================================================================
+
+/*
+ * includes, startsWith, and endsWith return booleans. indexOf and lastIndexOf
+ * return a position or -1. All string searches are case-sensitive unless the
+ * string is normalized or case is folded explicitly.
+ */
 
 const bio = "JavaScript runs in browsers and on servers with Node.js.";
 
-// 1. includes() -> true / false (Most common check!)
-console.log("Has 'browsers'?", bio.includes("browsers")); // true
-console.log("Case-sensitive!", bio.includes("BROWSERS")); // false
+console.log(bio.includes("browsers")); // Output: true
+console.log(bio.includes("BROWSERS")); // Output: false
+console.log(bio.startsWith("JavaScript")); // Output: true
+console.log(bio.endsWith("Node.js.")); // Output: true
 
-// 2. startsWith() & endsWith() -> Great for URLs, file names, prefixes
-console.log("Starts with 'Java'?", bio.startsWith("Java")); // true
-console.log("Ends with 'Node.js.'?", bio.endsWith("Node.js.")); // true
-
-// 3. indexOf() & lastIndexOf() -> Returns position number, or -1 if missing
 const sentence = "cat dog cat bird cat";
-console.log("First 'cat' at:", sentence.indexOf("cat"));     // 0
-console.log("Last 'cat' at:", sentence.lastIndexOf("cat"));  // 17
-console.log("Missing word:", sentence.indexOf("dragon"));    // -1
+console.log(sentence.indexOf("cat")); // Output: 0
+console.log(sentence.lastIndexOf("cat")); // Output: 17
+console.log(sentence.indexOf("dragon")); // Output: -1
 
+// indexOf accepts a second argument for the starting position. includes does
+// not accept a start position; slice the string first when needed.
 
 // ============================================================================
-// PART 3: EXTRACTING PIECES (slice vs substring)
+// 3. Extracting substrings
 // ============================================================================
+
 /*
- * Always prefer .slice(start, end) — it is cleaner and supports negative numbers!
- * Remember: `end` is NOT included (just like Array.slice).
+ * slice(start, end) copies from start up to, but excluding, end. Negative
+ * indices count from the end. substring(start, end) treats negative values as
+ * 0 and swaps the arguments when start > end. substr is deprecated.
  */
 
 const fileName = "vacation_photo.png";
 
-console.log("slice(0, 8):", fileName.slice(0, 8));   // "vacation"
-console.log("slice(9):", fileName.slice(9));         // "photo.png" (to the end)
-console.log("slice(-4):", fileName.slice(-4));       // ".png" (last 4 characters!)
-console.log("slice(0, -4):", fileName.slice(0, -4)); // "vacation_photo"
+console.log(fileName.slice(0, 8)); // Output: vacation
+console.log(fileName.slice(9)); // Output: photo.png
+console.log(fileName.slice(-4)); // Output: .png
+console.log(fileName.slice(0, -4)); // Output: vacation_photo
 
-// substring(start, end) is older: it treats negative numbers as 0 and swaps
-// start/end if start > end. Usually stick to slice().
-console.log("substring(0, 8):", fileName.substring(0, 8)); // "vacation"
-
+console.log(fileName.substring(0, 8)); // Output: vacation
+console.log(fileName.substring(8, 0)); // Output: vacation (arguments swapped)
+console.log(fileName.substring(-4)); // Output: vacation_photo.png (negative becomes 0)
 
 // ============================================================================
-// PART 4: CLEANING, CASING & PADDING
+// 4. Case, whitespace, padding, and repetition
 // ============================================================================
 
-// 1. Trimming whitespace (ESSENTIAL for user form inputs!)
+/*
+ * toLowerCase and toUpperCase are locale-independent. Use toLocaleLowerCase
+ * and toLocaleUpperCase when language rules matter. trim removes whitespace
+ * from both ends; trimStart and trimEnd remove one side.
+ */
+
 const messyEmail = "   Somto@Example.COM  \n";
-const cleanEmail = messyEmail.trim().toLowerCase();
-console.log("Cleaned email:", cleanEmail); // "somto@example.com"
+console.log(messyEmail.trim().toLowerCase()); // Output: somto@example.com
 
-console.log("trimStart:", "   hi   ".trimStart()); // "hi   "
-console.log("trimEnd:",   "   hi   ".trimEnd());   // "   hi"
+console.log("   value   ".trimStart()); // Output: "value   "
+console.log("   value   ".trimEnd()); // Output: "   value"
 
-// 2. Casing: toUpperCase() / toLowerCase()
-console.log("Loud:", "hello".toUpperCase()); // "HELLO"
+console.log("hello".toUpperCase()); // Output: HELLO
 
-// 3. Padding: padStart() & padEnd()
-// Perfect for formatting clock times ("09:05"), invoice IDs ("00042"), or masking cards!
-const minute = "5";
-console.log("Clock format:", minute.padStart(2, "0")); // "05"
+// padStart and padEnd add characters until the target length is reached.
+console.log("5".padStart(2, "0")); // Output: 05
+console.log("4242".padStart(16, "*")); // Output: ************4242
+console.log("Price".padEnd(10, ".") + "$20"); // Output: Price.....$20
 
-const cardLast4 = "4242";
-console.log("Masked card:", cardLast4.padStart(16, "*")); // "************4242"
-
-console.log("Aligned label:", "Price".padEnd(10, ".") + "$20"); // "Price.....$20"
-
-// 4. repeat(count) -> Repeats a string N times
-console.log("Divider:", "-".repeat(20));
-
+// repeat takes a non-negative finite count and throws RangeError otherwise.
+console.log("-".repeat(20)); // Output: --------------------
 
 // ============================================================================
-// PART 5: REPLACING & SPLITTING
+// 5. Replacing and splitting
 // ============================================================================
+
+/*
+ * replace(pattern, replacement) replaces the first match of a string pattern;
+ * with a global regular expression it replaces all matches. replaceAll replaces
+ * every match of a string pattern or of a global regular expression and throws
+ * a TypeError for a non-global regular expression.
+ */
 
 const post = "I love cats. My cats are the best cats!";
 
-// 1. replace() -> ONLY replaces the FIRST match (Classic beginner trap!)
-console.log("replace():", post.replace("cats", "dogs"));
-// "I love dogs. My cats are the best cats!"
+console.log(post.replace("cats", "dogs"));
+// Output: I love dogs. My cats are the best cats!
 
-// 2. replaceAll() (ES2021) -> Replaces EVERY match!
-console.log("replaceAll():", post.replaceAll("cats", "dogs"));
-// "I love dogs. My dogs are the best dogs!"
+console.log(post.replaceAll("cats", "dogs"));
+// Output: I love dogs. My dogs are the best dogs!
 
-// 3. split(separator) -> Turns a String into an Array (opposite of Array.join())
-const csvLine = "HTML,CSS,JavaScript,React";
-const skills = csvLine.split(",");
-console.log("split(','):", skills); // ["HTML", "CSS", "JavaScript", "React"]
+console.log(post.replace(/cats/g, "dogs"));
+// Output: I love dogs. My dogs are the best dogs!
 
-// Optional 2nd argument limits how many items you keep:
-console.log("split(',', 2):", csvLine.split(",", 2)); // ["HTML", "CSS"]
+// A replacement function receives the match and capture groups.
+console.log("a1b2".replace(/\d/g, (digit) => `{${digit}}`)); // Output: a{1}b{2}
 
+// split converts a string into an array. The separator may be a string or a
+// regular expression; the limit argument caps the number of elements.
+const skills = "HTML,CSS,JavaScript,React".split(",");
+console.log(skills); // Output: [ 'HTML', 'CSS', 'JavaScript', 'React' ]
+console.log("HTML,CSS,JavaScript".split(",", 2)); // Output: [ 'HTML', 'CSS' ]
 
 // ============================================================================
-// PART 6: COMPARING STRINGS (localeCompare)
+// 6. Locale comparison and sorting
 // ============================================================================
+
 /*
- * Simple < and > compare raw character codes, so "Z" comes BEFORE "a" and
- * accented letters like "é" sort awkwardly at the end!
- * Use `localeCompare()` for human-friendly alphabetical sorting.
+ * Relational operators compare UTF-16 code units, so uppercase letters sort
+ * before lowercase and accented characters sort poorly. localeCompare compares
+ * strings according to a locale's collation rules. Intl.Collator constructs a
+ * reusable comparator.
  */
+
 const words = ["éclair", "apple", "Banana", "zebra"];
-const sortedWords = words.toSorted((a, b) => a.localeCompare(b, "en", { sensitivity: "base" }));
-console.log("Human-sorted:", sortedWords); // ["apple", "Banana", "éclair", "zebra"]
+const sorted = [...words].sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" }));
+console.log(sorted); // Output: [ 'apple', 'Banana', 'éclair', 'zebra' ]
 
+const collator = new Intl.Collator("en", { sensitivity: "base" });
+console.log(["b", "A", "c"].sort(collator.compare)); // Output: [ 'A', 'b', 'c' ]
 
 // ============================================================================
-// PART 7: UNICODE & THE EMOJI LENGTH TRAP (Under the Hood)
+// 7. Unicode handling
 // ============================================================================
+
 /*
- * JavaScript strings are stored in UTF-16 (16-bit "code units").
- * Normal letters like "A" take 1 code unit.
- * Many emojis (like "🚀") take TWO code units (a surrogate pair)!
+ * String length and indexing operate on UTF-16 code units. Characters outside
+ * the Basic Multilingual Plane (including most emoji) occupy two code units, so
+ * length and index positions do not match user-perceived characters. User
+ * perceived characters are grapheme clusters, which may combine several code
+ * points.
  */
-const rocket = "🚀";
-console.log("'🚀'.length is:", rocket.length); // 2 (Surprise! Not 1!)
 
-// THE FIX: Spread `[...str]` or `for...of` iterates by real Unicode code points!
-console.log("Real code point count:", [..."Hi 🚀"].length); // 4 ("H", "i", " ", "🚀")
+console.log("🚀".length); // Output: 2
+console.log([..."🚀"].length); // Output: 1
 
-// Inspecting & creating characters by Unicode code point:
-console.log("Code point of 'A':", "A".codePointAt(0));     // 65
-console.log("Code point of '🚀':", "🚀".codePointAt(0));   // 128640 (0x1F680)
-console.log("From code point:", String.fromCodePoint(128640)); // "🚀"
+// for...of and spread iterate by code point:
+console.log([..."Hi 🚀"]); // Output: [ 'H', 'i', ' ', '🚀' ]
 
-// Unicode Normalization: Two visually identical strings can have different bytes!
-// e.g. "é" as 1 char (\u00E9) vs "e" + accent (\u0065\u0301)
-const eComposed = "\u00E9";
-const eDecomposed = "e\u0301";
-console.log("Look same, equal raw?", eComposed === eDecomposed); // false!
-console.log("Equal after normalize('NFC')?", eComposed.normalize("NFC") === eDecomposed.normalize("NFC")); // true!
+// Normalization: the same visible character can have different code points.
+const composed = "\u00E9"; // é as one code point
+const decomposed = "e\u0301"; // e plus combining acute accent
+console.log(composed === decomposed); // Output: false
+console.log(composed.normalize("NFC") === decomposed.normalize("NFC")); // Output: true
 
+// Grapheme cluster segmentation requires Intl.Segmenter. Code point iteration
+// is not sufficient for family emoji or flags, which combine several code
+// points.
+const segmenter = new Intl.Segmenter("en", { granularity: "grapheme" });
+console.log([...segmenter.segment("a👨‍👩‍👧b")].map((part) => part.segment));
+// Output: [ 'a', '👨‍👩‍👧', 'b' ]
 
 // ============================================================================
-// PART 8: TAGGED TEMPLATE LITERALS & String.raw (Pro Feature)
+// 8. Tagged templates and String.raw
 // ============================================================================
+
 /*
- * You already know template literals: `Hello ${name}`.
- * A "Tagged Template" puts a FUNCTION NAME right in front of the backticks!
- * JS splits the literal into:
- *   1. `strings`: array of the static text chunks
- *   2. `...values`: all the interpolated ${...} values
- * Libraries use this to escape HTML (preventing XSS) or build safe SQL queries!
+ * A tagged template calls a function with the literal parts and the evaluated
+ * expressions. The function controls how the parts are combined. String.raw is
+ * a built-in tag that preserves backslashes.
  */
+
+function escapeHtml(value) {
+    return String(value)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
+}
 
 function safeHtml(strings, ...values) {
-    const escape = (val) =>
-        String(val)
-            .replaceAll("&", "&amp;")
-            .replaceAll("<", "&lt;")
-            .replaceAll(">", "&gt;");
-
-    return strings.reduce((result, chunk, i) => {
-        const value = i < values.length ? escape(values[i]) : "";
-        return result + chunk + value;
+    return strings.reduce((result, part, index) => {
+        const value = index < values.length ? escapeHtml(values[index]) : "";
+        return result + part + value;
     }, "");
 }
 
-const hackerInput = "<script>stealCookies()</script>";
-const rendered = safeHtml`<p>Welcome, ${hackerInput}!</p>`;
-console.log("8A. Safe Tagged Template:", rendered);
-// <p>Welcome, &lt;script&gt;stealCookies()&lt;/script&gt;!</p>
+const input = "<script>alert(1)</script>";
+console.log(safeHtml`<p>${input}</p>`);
+// Output: <p>&lt;script&gt;alert(1)&lt;/script&gt;</p>
 
-// Built-in tag: String.raw -> Ignores escape characters like \n or \t!
-// Super handy for Windows file paths or Regular Expressions!
-const windowsPath = String.raw`C:\Users\newFolder\test.js`;
-console.log("8B. String.raw path:", windowsPath);
+// Contextual escaping: HTML text, attribute values, URLs, and script contexts
+// require different escaping rules. A single escape function is not sufficient
+// for all contexts; use a dedicated sanitizer for untrusted HTML.
 
+console.log(String.raw`C:\Users\name\file.js`); // Output: C:\Users\name\file.js
 
-/**
- * ============================================================================
- * SUMMARY OF TOPIC 14
- * ============================================================================
- * 1. IMMUTABLE: Strings can never be edited in place; methods return new strings.
- * 2. SEARCHING: includes(), startsWith(), endsWith(), indexOf(), lastIndexOf().
- * 3. SLICING: Always prefer slice(start, end) — supports negative indices.
- * 4. CLEANING: trim(), toLowerCase(), padStart(), padEnd(), repeat().
- * 5. REPLACING: replace() only hits the FIRST match; use replaceAll() for all!
- * 6. SPLITTING: split() turns a String into an Array.
- * 7. UNICODE: .length counts UTF-16 units (emojis = 2). Spread [...str] or use
- *    codePointAt()/normalize('NFC') when Unicode accuracy matters.
- * 8. TAGGED TEMPLATES: fn`text ${val}` powers safe HTML/SQL escaping & String.raw.
+// ============================================================================
+// 9. Common errors and edge cases
+// ============================================================================
+
+/*
+ * 1. Assuming length counts visible characters; it counts UTF-16 code units.
+ * 2. Using substring with negative indices; slice handles them correctly.
+ * 3. Expecting replace to replace every occurrence; use replaceAll or a global
+ *    regular expression.
+ * 4. Passing a non-global regular expression to replaceAll; it throws.
+ * 5. Comparing case-insensitively without normalizing or folding case.
+ * 6. Concatenating untrusted text into HTML or SQL; escaping is
+ *    context-specific.
+ * 7. Sorting strings with < and >; use localeCompare or Intl.Collator.
+ * 8. Treating code points as grapheme clusters; use Intl.Segmenter for
+ *    user-perceived characters.
+ * 9. Using repeat with a negative or infinite count; it throws RangeError.
+ */
+
+// ============================================================================
+// 10. References
+// ============================================================================
+
+/*
+ * MDN: String
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String
+ *
+ * MDN: String.prototype.replaceAll
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String/replaceAll
+ *
+ * MDN: String.prototype.localeCompare
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String/localeCompare
+ *
+ * MDN: Intl.Segmenter
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/Segmenter
+ *
+ * Unicode Standard Annex #15: Normalization Forms
+ * https://unicode.org/reports/tr15/
+ *
+ * ECMA-262: String objects
+ * https://tc39.es/ecma262/#sec-string-objects
+ */
+
+// ============================================================================
+// 11. Review questions
+// ============================================================================
+
+/*
+ * 1. Why does assigning to str[0] not change the string?
+ * 2. What is the difference between length, code point count, and grapheme
+ *    cluster count?
+ * 3. Describe the difference between slice and substring for negative and
+ *    reversed arguments.
+ * 4. When does replace replace every occurrence, and what does replaceAll
+ *    require for a regular expression pattern?
+ * 5. Why does localeCompare produce a different order from the < operator?
+ * 6. What problem does Unicode normalization solve? Give an example.
+ * 7. What does a tagged template function receive, and how is String.raw
+ *    implemented conceptually?
+ * 8. Why is a single HTML escape function insufficient for all output
+ *    contexts?
  */

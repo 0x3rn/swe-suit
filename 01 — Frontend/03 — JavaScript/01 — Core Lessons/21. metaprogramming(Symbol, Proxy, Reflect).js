@@ -1,189 +1,282 @@
 /**
- * ============================================================================
- * JAVASCRIPT MASTERCLASS: TOPIC 21 - METAPROGRAMMING
- * (Symbol, Proxy & Reflect)
- * ============================================================================
- * "Metaprogramming" means writing code that inspects, intercepts, or customizes
- * how JavaScript ITSELF behaves! This is the magic behind Vue 3's reactivity,
- * MobX, Immer, ORMs, and testing mocks.
+ * JAVASCRIPT LESSON 21: METAPROGRAMMING
  *
- * JavaScript gives you THREE metaprogramming superpowers:
- *   1. Symbol:  Guaranteed-unique keys & hooks into JS's internal behaviors
- *   2. Proxy:   A security guard wrapped around an object that intercepts reads,
- *               writes, deletes, and function calls!
- *   3. Reflect: Clean built-in functions that forward default object operations
- *
- * No external tutorials needed. Let's master JavaScript Metaprogramming.
+ * Scope: Symbols and the global symbol registry, well-known symbols, Proxy
+ * handlers and invariants, revocable proxies, and Reflect as the functional
+ * form of the object internal methods.
  */
 
-
 // ============================================================================
-// PART 1: SYMBOLS (Unique Keys & Well-Known Symbols)
+// 1. Symbols
 // ============================================================================
 
-// 1A. Every Symbol() call creates a GUARANTEED UNIQUE value (even with the same label!)
-const id1 = Symbol("id");
-const id2 = Symbol("id");
-console.log("1A. Are two Symbols equal?", id1 === id2); // false!
+/*
+ * A symbol is a primitive value that is unique for each call to Symbol(). It is
+ * usable as a property key, is skipped by Object.keys and JSON.stringify, and
+ * can be inspected with Object.getOwnPropertySymbols or Reflect.ownKeys.
+ * Property keys are strings or symbols; other values are converted to strings.
+ */
 
-// Use case: Attaching metadata to someone else's object without EVER clashing
-// with their string keys (and Symbols are hidden from Object.keys & JSON.stringify!).
-const user = { name: "Ada", [id1]: 9001 };
-console.log("1B. Object.keys hides Symbol:", Object.keys(user)); // ["name"]
-console.log("1C. Read Symbol directly:", user[id1]);             // 9001
-console.log("1D. Inspect Symbols:", Object.getOwnPropertySymbols(user));
+const firstId = Symbol("id");
+const secondId = Symbol("id");
+console.log(firstId === secondId); // Output: false
 
-// 1B. Global Symbol Registry: Symbol.for(key) shares ONE symbol across files/realms
+const user = { name: "Ada", [firstId]: 9001 };
+console.log(Object.keys(user)); // Output: [ 'name' ]
+console.log(user[firstId]); // Output: 9001
+console.log(Object.getOwnPropertySymbols(user)); // Output: [ Symbol(id) ]
+console.log(JSON.stringify(user)); // Output: {"name":"Ada"}
+
+// ---------------------------------------------------------
+// 1.1 The global symbol registry
+// ---------------------------------------------------------
+// Symbol.for keys a symbol in a global registry shared by all realms of the
+// same agent. Symbol.keyFor returns the key for registered symbols and
+// undefined for unregistered ones.
+
 const sharedA = Symbol.for("app.session");
 const sharedB = Symbol.for("app.session");
-console.log("1E. Symbol.for() matches?", sharedA === sharedB); // true!
-console.log("1F. Symbol.keyFor():", Symbol.keyFor(sharedA));   // "app.session"
+console.log(sharedA === sharedB); // Output: true
+console.log(Symbol.keyFor(sharedA)); // Output: app.session
+console.log(Symbol.keyFor(firstId)); // Output: undefined
+
+// ============================================================================
+// 2. Well-known symbols
+// ============================================================================
+
+/*
+ * The language uses a set of built-in symbols to look up hooks: Symbol.iterator
+ * for iteration, Symbol.asyncIterator for async iteration, Symbol.toPrimitive
+ * for conversion, Symbol.toStringTag for the default toString tag,
+ * Symbol.hasInstance for instanceof, and others for species and string methods.
+ */
 
 // ---------------------------------------------------------
-// 1C. WELL-KNOWN SYMBOLS (Hooking into JS Engine Internals!)
+// 2.1 Symbol.toPrimitive and Symbol.toStringTag
 // ---------------------------------------------------------
-// JavaScript checks special built-in Symbols to decide how objects convert to
-// numbers/strings, how `Object.prototype.toString` labels them, and how `for...of` works!
 
 const money = {
     amount: 50,
     currency: "USD",
 
-    // Controls how JS converts this object to a Number or String!
     [Symbol.toPrimitive](hint) {
         if (hint === "number") return this.amount;
         return `${this.currency} ${this.amount}`;
     },
 
-    // Customizes Object.prototype.toString.call(money) -> "[object Money]"
     get [Symbol.toStringTag]() {
         return "Money";
-    }
+    },
 };
 
-console.log("1G. Number hint (+money):", +money);                         // 50
-console.log("1H. String hint (`${money}`):", `Total: ${money}`);          // "Total: USD 50"
-console.log("1I. toStringTag:", Object.prototype.toString.call(money));   // "[object Money]"
+console.log(+money); // Output: 50
+console.log(`Total: ${money}`); // Output: Total: USD 50
+console.log(Object.prototype.toString.call(money)); // Output: [object Money]
 
-// Symbol.hasInstance lets you customize what `x instanceof MyClass` returns:
+// The hint argument is "number", "string", or "default". The default hint is
+// used by the + operator and by ==.
+
+// ---------------------------------------------------------
+// 2.2 Symbol.hasInstance
+// ---------------------------------------------------------
+// instanceof consults Symbol.hasInstance on the constructor.
+
 class EvenNumber {
     static [Symbol.hasInstance](value) {
         return typeof value === "number" && value % 2 === 0;
     }
 }
-console.log("1J. 4 instanceof EvenNumber:", 4 instanceof EvenNumber); // true!
-console.log("1K. 5 instanceof EvenNumber:", 5 instanceof EvenNumber); // false!
 
+console.log(4 instanceof EvenNumber); // Output: true
+console.log(5 instanceof EvenNumber); // Output: false
+
+// Defining Symbol.hasInstance on a function changes the meaning of instanceof
+// for every value tested against it; use this deliberately.
 
 // ============================================================================
-// PART 2: PROXY (The Security Guard Around Any Object)
+// 3. Proxy
 // ============================================================================
+
 /*
- * Syntax: `new Proxy(targetObject, handlerWithTraps)`
- * Every time code reads (`obj.x`), writes (`obj.x = 1`), checks (`"x" in obj`),
- * deletes (`delete obj.x`), or calls (`fn()`), the Proxy's TRAP runs first!
+ * new Proxy(target, handler) creates a proxy that forwards operations to the
+ * target while the handler intercepts selected internal methods. Each trap
+ * receives the target and operation-specific arguments. Traps must obey the
+ * proxy invariants: for example, a get trap cannot report a different value for
+ * a non-writable, non-configurable property, and a deleteProperty trap cannot
+ * claim success for a non-configurable property.
  */
 
 // ---------------------------------------------------------
-// 2A. Real-World Example #1: Runtime Validation Proxy
+// 3.1 Validation and defaults
 // ---------------------------------------------------------
-const rawProfile = { username: "somto", age: 25 };
 
-const validatedProfile = new Proxy(rawProfile, {
-    get(target, prop, receiver) {
-        // Provide a friendly fallback if someone reads a missing property!
-        if (!(prop in target)) {
-            return `[Missing property: ${String(prop)}]`;
+const profile = { username: "ada", age: 25 };
+
+const validated = new Proxy(profile, {
+    get(target, property, receiver) {
+        if (!(property in target)) {
+            return `[missing: ${String(property)}]`;
         }
-        return Reflect.get(target, prop, receiver);
+        return Reflect.get(target, property, receiver);
     },
-
-    set(target, prop, value, receiver) {
-        if (prop === "age") {
-            if (typeof value !== "number" || value < 0 || value > 150) {
-                throw new RangeError("Age must be a number between 0 and 150!");
-            }
+    set(target, property, value, receiver) {
+        if (property === "age" && (!Number.isInteger(value) || value < 0 || value > 150)) {
+            throw new RangeError("age must be an integer between 0 and 150");
         }
-        return Reflect.set(target, prop, value, receiver);
-    }
+        return Reflect.set(target, property, value, receiver);
+    },
 });
 
-validatedProfile.age = 26; // Valid!
-console.log("2A. Valid write:", validatedProfile.age);       // 26
-console.log("2B. Missing key:", validatedProfile.nickname);  // "[Missing property: nickname]"
+validated.age = 26;
+console.log(validated.age); // Output: 26
+console.log(validated.nickname); // Output: [missing: nickname]
 
 try {
-    validatedProfile.age = -5; // Blocked by our Proxy trap!
-} catch (err) {
-    console.log("2C. Proxy blocked bad write:", err.message);
+    validated.age = -1;
+} catch (error) {
+    console.log(error.message); // Output: age must be an integer between 0 and 150
 }
 
 // ---------------------------------------------------------
-// 2B. Real-World Example #2: Mini Reactivity System (How Vue 3 Works!)
+// 3.2 Reactivity
 // ---------------------------------------------------------
-function makeReactive(obj, onChange) {
-    return new Proxy(obj, {
-        set(target, prop, value, receiver) {
-            const oldValue = target[prop];
-            const ok = Reflect.set(target, prop, value, receiver);
-            if (oldValue !== value) {
-                onChange(prop, oldValue, value);
+// A set trap can notify subscribers after a successful write. Frameworks build
+// richer versions that also proxy nested objects and track reads.
+
+function reactive(target, onChange) {
+    return new Proxy(target, {
+        set(object, property, value, receiver) {
+            const oldValue = object[property];
+            const ok = Reflect.set(object, property, value, receiver);
+            if (ok && oldValue !== value) {
+                onChange(property, oldValue, value);
             }
             return ok;
-        }
+        },
     });
 }
 
-const state = makeReactive({ count: 0 }, (key, from, to) => {
-    console.log(`2D. Reactive UI update -> ${String(key)} changed: ${from} -> ${to}`);
+const state = reactive({ count: 0 }, (key, from, to) => {
+    console.log(`${String(key)}: ${from} -> ${to}`);
 });
+
 state.count = 1;
 state.count = 2;
+// Output:
+// count: 0 -> 1
+// count: 1 -> 2
 
 // ---------------------------------------------------------
-// 2C. Revocable Proxy (Kill-Switch Access!)
+// 3.3 Revocable proxies
 // ---------------------------------------------------------
-// Hand temporary access to an untrusted plugin, then revoke it!
-const { proxy: tempAccess, revoke } = Proxy.revocable({ apiKey: "abc123" }, {});
-console.log("2E. Before revoke:", tempAccess.apiKey); // "abc123"
-revoke(); // Instantly kills access forever!
+// Proxy.revocable returns a proxy and a revoke function. After revoke, every
+// operation on the proxy throws a TypeError.
+
+const { proxy, revoke } = Proxy.revocable({ apiKey: "abc123" }, {});
+console.log(proxy.apiKey); // Output: abc123
+revoke();
+
 try {
-    console.log(tempAccess.apiKey);
-} catch (err) {
-    console.log("2F. After revoke:", err.name); // TypeError
+    console.log(proxy.apiKey);
+} catch (error) {
+    console.log(error.name); // Output: TypeError
 }
 
+// ============================================================================
+// 4. Reflect
+// ============================================================================
 
-// ============================================================================
-// PART 3: REFLECT (Clean Functional Default Operations)
-// ============================================================================
 /*
- * Every Proxy trap has an EXACT matching method on `Reflect`:
- *   Reflect.get(target, prop, receiver)
- *   Reflect.set(target, prop, value, receiver) -> returns true/false instead of throwing!
- *   Reflect.has(target, prop)                  -> functional version of `prop in target`
- *   Reflect.deleteProperty(target, prop)       -> functional version of `delete target[prop]`
- *   Reflect.ownKeys(target)                    -> returns ALL own keys (Strings + Symbols!)
- *   Reflect.construct(Target, args)            -> functional version of `new Target(...args)`
- *
- * WHY ALWAYS USE `Reflect` INSIDE `Proxy`?
- * Passing `receiver` to `Reflect.get`/`Reflect.set` keeps `this` pointing to
- * the Proxy when getters/setters run on inherited objects!
+ * Reflect provides the internal object operations as functions: get, set, has,
+ * deleteProperty, ownKeys, defineProperty, getOwnPropertyDescriptor,
+ * getPrototypeOf, setPrototypeOf, isExtensible, preventExtensions,
+ * apply, and construct. The operations return their results instead of
+ * throwing in cases where the language operator throws.
  */
 
 const sample = { a: 1, [Symbol("secret")]: 2 };
-console.log("3A. Reflect.has(sample, 'a'):", Reflect.has(sample, "a")); // true
-console.log("3B. Reflect.ownKeys (Strings + Symbols):", Reflect.ownKeys(sample));
 
+console.log(Reflect.has(sample, "a")); // Output: true
+console.log(Reflect.ownKeys(sample)); // Output: [ 'a', Symbol(secret) ]
 
-/**
- * ============================================================================
- * SUMMARY OF TOPIC 21
- * ============================================================================
- * 1. SYMBOL: Unique collision-free keys; Symbol.for() shares globally; Well-Known
- *    Symbols (Symbol.iterator, Symbol.toPrimitive, Symbol.toStringTag, Symbol.hasInstance)
- *    customize core JS behaviors.
- * 2. PROXY: Wraps an object to intercept get, set, has, deleteProperty, apply, construct.
- *    Powers runtime validation, reactivity (Vue), logging, and revocable access.
- * 3. REFLECT: Functional mirror of all Proxy traps; always pair Reflect with Proxy.
+console.log(Reflect.get(sample, "a")); // Output: 1
+console.log(Reflect.set(sample, "b", 2)); // Output: true
+
+// The receiver argument controls the this value used by getters and by
+// inherited accessors. Forwarding the receiver from a proxy trap preserves the
+// proxy as this inside methods and getters.
+
+// ============================================================================
+// 5. Performance and invariants
+// ============================================================================
+
+/*
+ * Proxy operations are slower than direct property access and can inhibit
+ * engine optimizations. Keep proxies out of hot loops and data structures
+ * traversed in bulk. A proxy must honor the invariants defined by the
+ * specification; a trap that violates them makes the operation throw a
+ * TypeError. Use Reflect within traps for the default behavior and correct
+ * receiver handling.
+ */
+
+// ============================================================================
+// 6. Common errors and edge cases
+// ============================================================================
+
+/*
+ * 1. Expecting JSON.stringify to serialize symbol-keyed properties; it skips
+ *    them.
+ * 2. Using Symbol() when a shared identity is required; use Symbol.for.
+ * 3. Relying on Object.keys to find symbol keys; use Reflect.ownKeys or
+ *    Object.getOwnPropertySymbols.
+ * 4. Forgetting that proxy traps must return the correct types and respect
+ *    invariants.
+ * 5. Spreading a proxy produces a plain object snapshot; the copy no longer
+ *    intercepts operations, even though reads during the spread go through the
+ *    proxy traps.
+ * 6. Assuming a revoked proxy can be used again; every operation throws.
+ * 7. Using Proxy in performance-critical paths without measurement.
+ * 8. Forgetting to forward receiver in Reflect.get and Reflect.set inside
+ *    traps.
+ * 9. Defining Symbol.hasInstance without considering the effect on every value.
+ */
+
+// ============================================================================
+// 7. References
+// ============================================================================
+
+/*
+ * MDN: Symbol
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Symbol
+ *
+ * MDN: Well-known symbols
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Symbol#well-known_symbols
+ *
+ * MDN: Proxy
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy
+ *
+ * MDN: Proxy.revocable
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy/revocable
+ *
+ * MDN: Reflect
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Reflect
+ *
+ * ECMA-262: Proxy and Reflect
+ * https://tc39.es/ecma262/#sec-proxy-objects
+ */
+
+// ============================================================================
+// 8. Review questions
+// ============================================================================
+
+/*
+ * 1. Why are two symbols created with the same description not equal, and when
+ *    is Symbol.for appropriate?
+ * 2. Why does Object.keys not list symbol-keyed properties, and which APIs do?
+ * 3. What does Symbol.toPrimitive receive, and how do the hints differ?
+ * 4. Which internal operations can a Proxy trap intercept?
+ * 5. What is a proxy invariant? Give one operation that must respect it.
+ * 6. What does the receiver argument do in Reflect.get and Reflect.set?
+ * 7. What happens to a proxy after it is revoked?
+ * 8. Why can a proxy reduce performance, and when should it be avoided?
  */

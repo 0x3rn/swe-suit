@@ -59,7 +59,7 @@ export function GlobalSearch({
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search tracks, modules, lessons, or runnable labs (e.g. Rails, SQL, Go, Auth)..."
+            placeholder="Search lessons, labs, and questions (try Rails, SQL, or Go)"
             className="w-full bg-transparent text-sm text-[var(--neutral-900)] placeholder:text-[var(--neutral-400)] outline-none py-3"
           />
           <button
@@ -75,7 +75,7 @@ export function GlobalSearch({
         <div className="max-h-[55vh] overflow-y-auto divide-y divide-[var(--neutral-200)]">
           {!query.trim() ? (
             <div className="p-6 text-sm text-[var(--neutral-600)] space-y-2">
-              <p className="font-medium text-[var(--neutral-800)]">Quick jump across the suite</p>
+              <p className="font-medium text-[var(--neutral-800)]">Search the whole library</p>
               <p>
                 Try typing <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-[var(--neutral-100)]">Rails</span>,{" "}
                 <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-[var(--neutral-100)]">SQL</span>,{" "}

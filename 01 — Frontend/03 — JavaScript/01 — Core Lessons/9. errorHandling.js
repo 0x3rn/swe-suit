@@ -1,151 +1,138 @@
 /**
- * ============================================================================
- * JAVASCRIPT MASTERCLASS: TOPIC 9 - ERROR HANDLING
- * ============================================================================
- * In the real world, code fails. Servers go down, users input letters instead 
- * of numbers, and developers make typos. 
- * 
- * If you do not handle these errors, JavaScript PANICS. It prints a red error 
- * in the console and COMPLETELY CRASHES your application. 
- * 
- * In this exhaustive guide, we will cover the try...catch...finally pipeline, 
- * the anatomy of the Error object, how to intentionally throw your own errors, 
- * building Custom Error Classes, and catching global crashes.
- * 
- * No external tutorials needed. Let's make your code bulletproof.
+ * JAVASCRIPT LESSON 9: ERROR HANDLING
+ *
+ * Scope: try/catch/finally, the Error object and native error types, throwing
+ * and customizing errors, asynchronous error propagation, global handlers, and
+ * error chaining with cause.
  */
 
+// ============================================================================
+// 1. try, catch, and finally
+// ============================================================================
 
-// ============================================================================
-// PART 1: THE try...catch BLOCK (The Safety Net)
-// ============================================================================
 /*
- * We wrap "risky" code inside a 'try' block. If it succeeds, great! 
- * If it fails, JavaScript immediately aborts the 'try' block and jumps into 
- * the 'catch' block instead of crashing the whole program.
+ * A try block runs statements and transfers control to the catch block when a
+ * statement throws. The finally block runs after the try and catch blocks,
+ * whether or not an exception was thrown.
  */
 
-console.log("1. Application started...");
+console.log("1. Started");
 
 try {
-    console.log("2. Trying to read a mystery variable...");
-    
-    // This variable doesn't exist! Normally, this is a fatal crash.
-    console.log(mysteryVariable); 
-    
-    console.log("3. You will NEVER see this line printed."); 
-
+    console.log("2. Before the failing statement");
+    // ReferenceError: the identifier is not declared.
+    console.log(notDeclared);
+    console.log("3. Unreachable");
 } catch (error) {
-    // The moment the error happens, JS jumps right here.
-    console.log("-> CAUGHT IT! An error occurred, but we survived!");
+    console.log("Caught:", error.name);
 }
 
-console.log("4. Moving on safely..."); // The app continues running perfectly!
-
-
-// ============================================================================
-// PART 2: THE ERROR OBJECT & NATIVE ERROR TYPES
-// ============================================================================
-/*
- * When JS catches an error, it passes an 'Error Object' into your catch block.
- * This object contains three crucial pieces of information:
- * 1. name: The category of the error.
- * 2. message: What actually went wrong.
- * 3. stack: The exact file and line number where it happened (The Stack Trace).
- */
-
-try {
-    // Trying to call a string like a function will cause a TypeError
-    let myName = "John";
-    myName(); 
-} catch (err) {
-    console.log(`Error Name: ${err.name}`);       // Output: TypeError
-    console.log(`Error Message: ${err.message}`); // Output: myName is not a function
-    // console.log(`Stack Trace: ${err.stack}`);  // (Shows exact line numbers)
-}
+console.log("4. Execution continues");
 
 // ---------------------------------------------------------
-// THE 4 MOST COMMON NATIVE ERRORS YOU WILL SEE:
+// 1.1 finally semantics
 // ---------------------------------------------------------
-// 1. ReferenceError: Using a variable that doesn't exist.
-// 2. TypeError: Using a value in a way it wasn't meant to be used (e.g., calling a String).
-// 3. RangeError: Giving a number outside an allowed range (e.g., array length of -1).
-// 4. SyntaxError: Writing invalid JavaScript code. (WARNING: See Part 6 below!)
+// finally runs after the try block completes, after a catch block completes,
+// or while the try block is unwinding from a throw. A return or throw inside
+// finally overrides the pending completion.
 
-
-// ============================================================================
-// PART 3: THE 'finally' BLOCK (The Cleanup Crew)
-// ============================================================================
-/*
- * The 'finally' block is optional. It runs NO MATTER WHAT—whether the 'try' 
- * succeeded, OR the 'catch' handled an error. 
- * 
- * Use Case: Hiding a "Loading Spinner", closing a database connection, or 
- * resetting a button state.
- */
-
-let isLoading = true;
-console.log(`\nUI State: Loading spinner is showing: ${isLoading}`);
+let loading = true;
 
 try {
-    console.log("Attempting to process payment...");
-    // Let's pretend a network error happens here...
-    throw new Error("Network Disconnected!"); 
-
+    throw new Error("Network unavailable");
 } catch (error) {
-    console.log(`Payment Failed: ${error.message}`);
-
+    console.log("Handled:", error.message);
 } finally {
-    // This block ALWAYS runs. Guaranteed.
-    isLoading = false;
-    console.log(`Cleanup: Loading spinner is showing: ${isLoading}`);
+    loading = false;
+    console.log("Cleanup complete:", loading);
 }
 
+// A try block requires either catch or finally (or both).
 
 // ============================================================================
-// PART 4: THE 'throw' KEYWORD (Manually Triggering Errors)
+// 2. Error objects and native types
 // ============================================================================
+
 /*
- * Sometimes your code is technically valid JS, but it breaks your BUSINESS logic.
- * (e.g., A user tries to withdraw $500, but only has $100 in their account).
- * You can use 'throw' to manually trigger a crash and send it to your catch block.
+ * The Error constructor produces an object with name, message, and stack.
+ * The stack property is not part of ECMAScript but is implemented by all major
+ * engines. Native subclasses indicate the failure category.
  */
 
-function processWithdrawal(balance, amount) {
-    if (typeof amount !== "number") {
-        // ALWAYS throw a real 'Error' object, not just a string!
-        // This ensures you get a proper Stack Trace for debugging.
-        throw new Error("Amount must be a number!"); 
+try {
+    const myName = "John";
+    myName();
+} catch (error) {
+    console.log(error.name); // Output: TypeError
+    console.log(error.message); // Output: myName is not a function
+}
+
+// ---------------------------------------------------------
+// 2.1 Native error types
+// ---------------------------------------------------------
+// SyntaxError: invalid source text, usually at parse time.
+// ReferenceError: an identifier is not defined.
+// TypeError: a value has the wrong type for an operation.
+// RangeError: a value is outside the allowed range.
+// URIError: encodeURI or decodeURI received malformed input.
+// EvalError: retained for compatibility; eval itself no longer throws it.
+// AggregateError: contains multiple errors (used by Promise.any).
+// Error: the base class for application errors.
+
+// Example of RangeError:
+try {
+    new Array(-1);
+} catch (error) {
+    console.log(error.name); // Output: RangeError
+}
+
+// Example of URIError:
+try {
+    decodeURI("%");
+} catch (error) {
+    console.log(error.name); // Output: URIError
+}
+
+// ============================================================================
+// 3. Throwing errors
+// ============================================================================
+
+/*
+ * throw accepts any value. Throwing an Error object (or a subclass) preserves
+ * the stack trace and the standard name and message properties. A thrown
+ * value propagates to the nearest enclosing catch or terminates the task.
+ */
+
+function withdraw(balance, amount) {
+    if (typeof amount !== "number" || !Number.isFinite(amount)) {
+        throw new TypeError("amount must be a finite number");
     }
-    
+    if (amount <= 0) {
+        throw new RangeError("amount must be positive");
+    }
     if (amount > balance) {
-        throw new Error("Insufficient funds!");
+        throw new Error("insufficient funds");
     }
-    
     return balance - amount;
 }
 
 try {
-    let newBalance = processWithdrawal(100, 500); 
-} catch (err) {
-    console.log(`\nTransaction Error: ${err.message}`); 
-    // Output: Transaction Error: Insufficient funds!
+    withdraw(100, 500);
+} catch (error) {
+    console.log(error.message); // Output: insufficient funds
 }
 
-
-// ============================================================================
-// PART 5: CUSTOM ERROR CLASSES (Pro-Level Architecture)
-// ============================================================================
-/*
- * If you are building a large app, relying on the generic "Error" name isn't enough.
- * You want to know if it was a ValidationError, a DatabaseError, or an AuthError.
- * We can use Classes (from Topic 6) to extend the built-in Error object!
- */
+// ---------------------------------------------------------
+// 3.1 Custom error classes
+// ---------------------------------------------------------
+// Extend Error to add a category and additional fields. Set name so that
+// logging and serialization include the subclass name.
 
 class ValidationError extends Error {
-    constructor(message) {
-        super(message); // Passes the message up to the built-in Error class
-        this.name = "ValidationError"; // Custom name!
+    constructor(message, field) {
+        super(message);
+        this.name = "ValidationError";
+        this.field = field;
     }
 }
 
@@ -157,128 +144,185 @@ class DatabaseError extends Error {
 }
 
 try {
-    let username = "";
+    const username = "";
     if (username === "") {
-        throw new ValidationError("Username cannot be empty.");
+        throw new ValidationError("username is required", "username");
     }
-} catch (err) {
-    // Now we can handle different errors in different ways!
-    if (err instanceof ValidationError) {
-        console.log(`\nForm Error: ${err.message}`); // Tell the user to fix the form
-    } else if (err instanceof DatabaseError) {
-        console.log(`\nSystem Error: ${err.message}`); // Send an alert to the developers
+} catch (error) {
+    if (error instanceof ValidationError) {
+        console.log(error.name, error.field); // Output: ValidationError username
+    } else if (error instanceof DatabaseError) {
+        console.log("Database failure");
     } else {
-        console.log(`\nUnknown Error: ${err.message}`);
+        console.log("Unexpected failure");
     }
 }
 
+// ============================================================================
+// 4. Synchronous and asynchronous errors
+// ============================================================================
 
-// ============================================================================
-// PART 6: THE UNCATCHABLE (Parse-time Syntax Errors)
-// ============================================================================
 /*
- * THE BEGINNER TRAP: try...catch ONLY works on "Runtime Errors" (code that 
- * is syntactically valid but fails while running).
- * 
- * It CANNOT catch "SyntaxErrors" (like missing a curly brace or writing 'let a = ;').
- * Why? Because JavaScript reads the file and fails to understand it BEFORE 
- * it even starts executing the try...catch block!
+ * try/catch handles synchronous throws from the code it surrounds. A Promise
+ * rejection is not caught by a surrounding try/catch unless it is awaited
+ * inside that try block. A callback that runs later also runs outside the
+ * original try/catch.
  */
 
-// This will literally break your app and the catch block will NEVER run:
-/*
+// ---------------------------------------------------------
+// 4.1 Promises and async functions
+// ---------------------------------------------------------
+
+async function loadValue(fail) {
+    if (fail) {
+        throw new Error("load failed");
+    }
+    return 1;
+}
+
+async function run() {
+    try {
+        await loadValue(true);
+    } catch (error) {
+        console.log("Awaited rejection:", error.message);
+    }
+}
+
+// run();
+
+// Promise.prototype.catch handles a rejection without await:
+// loadValue(true).catch((error) => console.log(error.message));
+
+// ---------------------------------------------------------
+// 4.2 Parse-time syntax errors
+// ---------------------------------------------------------
+// A SyntaxError in a script is detected before execution, so no try block in
+// that script can catch it. Syntax errors passed to eval() or new Function()
+// at runtime can be caught.
+
 try {
-    let missingQuote = "Hello;
-} catch (e) {
-    console.log("This catch block is useless against Syntax Errors!");
+    new Function("let =");
+} catch (error) {
+    console.log(error.name); // Output: SyntaxError
 }
-*/
-
 
 // ============================================================================
-// PART 7: GLOBAL ERROR HANDLING (The Ultimate Fallback)
+// 5. Global handlers
 // ============================================================================
+
 /*
- * What if an error happens outside of a try...catch block? 
- * In the browser, you can attach an event listener to the 'window' object 
- * to catch ANY unhandled errors before they show up in the user's face.
- * This is how apps like Sentry or Datadog track bugs automatically!
+ * Unhandled errors reach the window error event. Unhandled promise rejections
+ * reach the window unhandledrejection event. These handlers are a last-resort
+ * reporting mechanism, not a substitute for local handling.
  */
 
-// (Note: This specific code only works in a Browser environment)
 if (typeof window !== "undefined") {
-    window.addEventListener("error", function(event) {
-        console.log(`GLOBAL ALERT! Unhandled error detected: ${event.message}`);
-        // Here you would normally send the error secretly to your server/database
+    window.addEventListener("error", (event) => {
+        console.log("Unhandled error:", event.message);
     });
 
-    // Catches async Promises that rejected without a .catch() or try/catch!
-    window.addEventListener("unhandledrejection", function(event) {
-        console.log(`UNHANDLED PROMISE REJECTION:`, event.reason);
+    window.addEventListener("unhandledrejection", (event) => {
+        console.log("Unhandled rejection:", event.reason);
     });
 }
 
-
 // ============================================================================
-// PART 8: MODERN ERROR FEATURES (Error.cause, AggregateError, Optional Catch)
+// 6. Error chaining and aggregate errors
 // ============================================================================
 
-// 1. OTHER NATIVE ERROR TYPES (Completing the official list)
-// - URIError: Bad URI passed to decodeURI() / encodeURI() (e.g., decodeURI("%"))
-// - EvalError: Legacy error related to eval() (rarely thrown in modern JS)
-// - AggregateError: Wraps MULTIPLE errors in one object (thrown by Promise.any())
-const multiErr = new AggregateError(
-    [new Error("Server 1 down"), new Error("Server 2 down")],
-    "All mirror servers failed"
-);
-console.log("AggregateError:", multiErr.message, "| count:", multiErr.errors.length);
+/*
+ * Error.cause (ES2022) preserves the underlying error when rethrowing a
+ * higher-level error. AggregateError groups several errors, as produced by
+ * Promise.any().
+ */
 
-// 2. ERROR CHAINING WITH `cause` (ES2022)
-// When you catch a low-level error and re-throw a friendly higher-level error,
-// attach `{ cause: originalError }` so you NEVER lose the root cause!
-function loadUserConfig(rawJson) {
+function loadConfig(rawJson) {
     try {
         return JSON.parse(rawJson);
-    } catch (parseErr) {
-        throw new Error("Failed to load user configuration", { cause: parseErr });
+    } catch (parseError) {
+        throw new Error("Failed to load configuration", { cause: parseError });
     }
 }
 
 try {
-    loadUserConfig("{ broken json");
-} catch (err) {
-    console.log("High-level error:", err.message);
-    console.log("Original root cause:", err.cause.message);
+    loadConfig("{ invalid");
+} catch (error) {
+    console.log(error.message); // Output: Failed to load configuration
+    console.log(error.cause.name); // Output: SyntaxError
 }
 
-// 3. OPTIONAL CATCH BINDING (ES2019)
-// If you don't even need the `error` variable inside catch, you can omit `(err)`!
-function isValidJson(str) {
+const aggregate = new AggregateError(
+    [new Error("Server A unavailable"), new Error("Server B unavailable")],
+    "All mirrors failed"
+);
+console.log(aggregate.errors.length); // Output: 2
+
+// Optional catch binding (ES2019) omits the parameter when it is unused.
+function isValidJson(text) {
     try {
-        JSON.parse(str);
+        JSON.parse(text);
         return true;
     } catch {
         return false;
     }
 }
-console.log("isValidJson('{\"a\":1}'):", isValidJson('{"a":1}')); // true
-console.log("isValidJson('nope'):", isValidJson('nope'));         // false
+console.log(isValidJson('{"a":1}')); // Output: true
+console.log(isValidJson("nope")); // Output: false
 
+// ============================================================================
+// 7. Common errors and practices
+// ============================================================================
 
-/**
- * ============================================================================
- * SUMMARY OF TOPIC 9
- * ============================================================================
- * 1. try: Wraps risky code that might fail.
- * 2. catch(err): Takes over if 'try' fails, preventing a fatal crash.
- * 3. The Error Object: Contains err.name, err.message, and err.stack.
- * 4. finally: Runs at the absolute end, regardless of success or failure.
- * 5. throw: Manually triggers an error. Always throw 'new Error("msg")'.
- * 6. Custom Errors: Extend the built-in Error class to categorize bugs.
- * 7. Syntax Errors: Cannot be caught by try...catch (parse phase failure).
- * 8. Global Catch: window.addEventListener("error") catches everything else.
- * 
- * Your code is now protected with a titanium safety net!
- * Whenever you are ready, paste your notes for Topic 10: Asynchronous JavaScript.
- * (This is the most important concept in modern web development!)
+/*
+ * 1. Do not catch an error and ignore it. Log it, handle it, or rethrow it.
+ * 2. Do not use exceptions for ordinary control flow.
+ * 3. Throw Error objects, not strings; strings have no stack trace.
+ * 4. Keep catch blocks narrow; a broad catch can hide unrelated defects.
+ * 5. Do not expose internal messages or stack traces to end users.
+ * 6. Distinguish expected failures (validation, not found) from programming
+ *    errors (TypeError, ReferenceError) in logging and handling.
+ * 7. A finally block that returns or throws discards the pending result.
+ * 8. Handle rejections at the boundary where they can be acted on.
+ * 9. Rejections created but never handled appear in unhandledrejection.
+ */
+
+// ============================================================================
+// 8. References
+// ============================================================================
+
+/*
+ * MDN: try...catch
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/try...catch
+ *
+ * MDN: Error
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Error
+ *
+ * MDN: Error.cause
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Error/cause
+ *
+ * MDN: AggregateError
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/AggregateError
+ *
+ * MDN: Window error event
+ * https://developer.mozilla.org/en-US/docs/Web/API/Window/error_event
+ *
+ * ECMA-262: Error objects
+ * https://tc39.es/ecma262/#sec-error-objects
+ */
+
+// ============================================================================
+// 9. Review questions
+// ============================================================================
+
+/*
+ * 1. When does execution continue after a try block, and when does it enter
+ *    catch?
+ * 2. What are the three standard properties of an Error instance?
+ * 3. Name four native error types and one operation that produces each.
+ * 4. Why is throwing a string less useful than throwing an Error?
+ * 5. Why does try/catch not catch a Promise rejection unless the promise is
+ *    awaited inside the try block?
+ * 6. Why can a syntax error in the same script not be caught by try/catch?
+ * 7. What does the cause property preserve?
+ * 8. When is the optional catch binding appropriate?
  */

@@ -3,42 +3,219 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>State Lesson 10 — Realtime Sync, Offline-First &amp; Local-First Engines</title>
+  <title>Lesson 10 — Realtime, offline-first, and sync engines | Frontend state</title>
   <link rel="stylesheet" href="./state-styles.css" />
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to main content</a>
   <header class="lesson-header">
-    <div class="container" style="padding:0 20px;">
-      <nav class="breadcrumb"><a href="../index.html">← State &amp; Data Hub Home</a> <span>•</span> <span>Lesson 10 of 10</span></nav>
-      <h1>10. Realtime Sync, Offline-First Queues &amp; Local-First Architecture</h1>
-      <p style="color:var(--muted); margin:0;">Keeping UIs instant and consistent across WebSockets, airplane mode, and multi-user edits.</p>
+    <div class="container" style="padding: 0 20px;">
+      <nav class="breadcrumb"><a href="../index.html">← Frontend state module</a> <span aria-hidden="true">/</span> <span>Lesson 10 of 10</span></nav>
+      <h1>Realtime, offline-first, and sync engines</h1>
+      <p style="color: var(--muted); margin: 0;">Scope: pushing server changes into a client cache, queueing writes while offline, resolving concurrent edits, and the trade-offs of local-first sync engines. The lesson assumes the query cache from lesson 3 and the optimistic update model from lesson 4, and it treats each provider as an external dependency.</p>
     </div>
   </header>
 
   <main id="main" class="container">
-    <div class="mental-model">
-      <strong>Two Ways to Wire WebSockets / SSE into TanStack Query:</strong>
-      1) <strong>Event-Driven Invalidation (Simplest &amp; Safest!):</strong> Server sends <code>{ type: "invoice:changed", id }</code> → client calls <code>queryClient.invalidateQueries({ queryKey: ["invoices", id] })</code>.<br />
-      2) <strong>Direct Cache Patching (Chat / Live Tickers):</strong> Server sends the full delta → client updates via <code>queryClient.setQueryData(...)</code> with zero extra HTTP call!
-    </div>
 
     <section class="card">
-      <h2>1. Offline-First &amp; Conflict Resolution Strategies</h2>
+      <h2>1. Realtime transports</h2>
+      <p>A realtime feature propagates a server change to connected clients without a manual refresh. Four mechanisms are common, and they differ in direction, connection behaviour, and operational cost.</p>
       <table>
-        <thead><tr><th>Strategy</th><th>How It Works</th><th>Best For</th></tr></thead>
+        <thead><tr><th>Transport</th><th>Direction</th><th>Reconnection</th><th>Notes</th></tr></thead>
         <tbody>
-          <tr><td><strong>Last-Write-Wins (LWW)</strong></td><td>Most recent server timestamp wins (simple, can silently overwrite concurrent edits).</td><td>Profile settings, toggles, bookmarks</td></tr>
-          <tr><td><strong>Optimistic Concurrency (ETag / Version)</strong></td><td>Client sends <code>If-Match: "v3"</code>; server returns <code>409 Conflict</code> if version changed so user can merge!</td><td>Docs, tickets, inventory edits</td></tr>
-          <tr><td><strong>CRDTs (Yjs, Automerge)</strong></td><td>Mathematical data structures that merge concurrent offline character edits deterministically without conflicts!</td><td>Google Docs / Notion / Figma-style collaborative editors</td></tr>
+          <tr><td>Polling</td><td>Client asks repeatedly.</td><td>Not applicable.</td><td>Simplest; latency equals the interval; cost scales with clients and frequency.</td></tr>
+          <tr><td>Long polling</td><td>Client holds a request open until a change or timeout.</td><td>Client repeats the request.</td><td>Works over ordinary HTTP; each cycle consumes a request.</td></tr>
+          <tr><td>Server-sent events (SSE)</td><td>Server to client over HTTP.</td><td><code>EventSource</code> reconnects automatically and sends <code>Last-Event-ID</code>.</td><td>Text events; unidirectional; HTTP/1.1 limits connections per origin.</td></tr>
+          <tr><td>WebSocket</td><td>Bidirectional over a single connection.</td><td>No automatic reconnection; the application implements backoff.</td><td>Uses an HTTP Upgrade handshake, then a framed protocol (RFC 6455).</td></tr>
         </tbody>
       </table>
-      <p><strong>Local-First Sync Engines</strong> (Linear's architecture, Zero, ElectricSQL, PowerSync, Replicache) keep a full local IndexedDB/SQLite replica on the client so reads/writes run at <strong>0ms locally</strong> while a background sync engine streams deltas to and from Postgres!</p>
+      <p>SSE and WebSocket both require the server to manage connections, heartbeats, and authorization. A proxy or load balancer can buffer or time out a long-lived response unless it is configured for streaming. For a single client and infrequent changes, polling is often the cheapest correct choice; realtime transport is justified when latency or request volume makes polling unsuitable.</p>
+
+      <h3>1.1 Authentication</h3>
+      <p>The browser's WebSocket and <code>EventSource</code> constructors do not let the caller set arbitrary request headers. A token placed in the query string is recorded in server and proxy logs, browser history, and referrers; use a short-lived connection ticket obtained over an authenticated request, or authenticate with a same-site cookie. Cookies introduce cross-site request forgery considerations for the connection handshake, so the server must check the origin and use a same-site policy. An SSE endpoint is an ordinary HTTP request and can rely on cookies; a WebSocket upgrade should verify the <code>Origin</code> header as well.</p>
+
+      <h3>1.2 Applying events to a cache</h3>
+      <p>Two integration styles are common. <strong>Event-driven invalidation</strong> asks the cache to refetch the affected query:</p>
+      <pre>const source = new EventSource("/api/events");
+
+source.addEventListener("invoice.changed", (event) =&gt; {
+  const payload = JSON.parse(event.data) as { id: string };
+  void queryClient.invalidateQueries({ queryKey: ["invoices", payload.id] });
+});
+
+// Cleanup when the component unmounts.
+source.close();
+// Effect: the event marks the invoice query stale. The cache refetches it if a
+// component is observing it; no event payload is trusted as the new state.</pre>
+      <p><strong>Direct cache patching</strong> applies the event payload without a refetch:</p>
+      <pre>source.addEventListener("invoice.changed", (event) =&gt; {
+  const payload = JSON.parse(event.data) as Invoice;
+  queryClient.setQueryData&lt;Invoice&gt;(["invoices", payload.id], (current) =&gt;
+    current ? { ...current, ...payload } : payload,
+  );
+});
+// Effect: the cache updates from the event. The event must contain a complete
+// record, or the merge must preserve fields that the event omits.</pre>
+      <p>Patching is appropriate for high-frequency streams such as chat messages or live prices, where a refetch per event would be wasteful. It requires the event to be ordered, complete, and authenticated. A malformed or forged event can write arbitrary data into the cache, so the client should validate the payload's shape and the connection should be authenticated.</p>
+
+      <h3>1.3 Gaps, duplicates, and ordering</h3>
+      <p>Realtime delivery is usually at-least-once, not exactly-once. A client can receive the same event twice, receive events out of order, or miss events while disconnected. Include a monotonically increasing sequence number or a version per entity, apply an event only when it is newer than the cached version, and resynchronize from a REST or query endpoint after a reconnect. SSE's <code>Last-Event-ID</code> lets the server replay events after the last received ID; the server must retain enough history to do so, and the client must still handle a gap when the history has expired.</p>
+    </section>
+
+    <section class="card">
+      <h2>2. Offline-first</h2>
+      <p>An <strong>offline-capable</strong> application can read cached data and show an error when the network is unavailable. An <strong>offline-first</strong> or <strong>local-first</strong> application treats the local store as the primary read and write surface: reads and writes complete locally, and a sync engine reconciles them with the server in the background. Local-first is a stronger guarantee and a larger engineering commitment.</p>
+
+      <h3>2.1 Components</h3>
+      <ul>
+        <li><strong>Local storage.</strong> IndexedDB for structured data; Cache Storage for HTTP responses; SQLite compiled to WebAssembly for a relational local database.</li>
+        <li><strong>Service worker.</strong> Intercepts network requests, serves cached responses, and can run background sync where the browser supports it.</li>
+        <li><strong>Local mutation queue.</strong> Persists a write before sending it so that a reload does not lose the operation.</li>
+        <li><strong>Sync engine.</strong> Replays queued writes, receives remote changes, detects conflicts, and reports status.</li>
+        <li><strong>Observable status.</strong> The interface states whether data is local-only, syncing, synced, or failed.</li>
+      </ul>
+
+      <h3>2.2 A durable mutation queue</h3>
+      <p>A queue entry should exist before the network request, not after it. Persist each entry in IndexedDB, give it a stable ID and an idempotency key, and record its status and attempt count.</p>
+      <pre>type QueuedMutation = {
+  id: string;
+  endpoint: string;
+  body: unknown;
+  idempotencyKey: string;
+  createdAt: number;
+  attempts: number;
+  status: "pending" | "sending" | "failed";
+};
+// Effect: the entry survives a refresh. The idempotency key stays the same
+// across retries, so the server can reject a duplicate application of the write.</pre>
+      <p>The worker processes entries in a defined order. Ordering is usually required per entity, not globally: two edits to the same record must apply in order, while edits to unrelated records can proceed independently. On failure, apply exponential backoff with jitter. After a maximum attempt count, move the entry to a failed state that the user can inspect or retry. Do not silently drop a failed write; that loses data without notifying the user.</p>
+
+      <h3>2.3 The local replica</h3>
+      <p>Reads from the local replica must be answered even when the server is unreachable. The replica needs a schema, indexes, migration rules, and a way to evict old data. IndexedDB transactions and version upgrades are part of the schema design, not an implementation detail. A full local replica also raises a security question: data that was previously visible only to one authenticated session is now stored on the device and must be cleared on sign-out and protected according to the application's threat model.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Conflict resolution</h2>
+      <p>A conflict occurs when two clients modify the same data based on different versions. The resolution strategy determines whether one edit is lost, whether a user is asked to merge, or whether both edits are preserved.</p>
+
+      <h3>3.1 Last-write-wins</h3>
+      <p><strong>Last-write-wins (LWW)</strong> keeps the value with the latest timestamp. It is simple and deterministic if every replica agrees on time, but client clocks skew. A device with a clock set forward can win every conflict until it is corrected. Server-assigned timestamps or a hybrid logical clock reduce the problem but do not eliminate lost updates: the earlier edit is discarded without notice. LWW is acceptable for low-value fields such as a display preference, not for a shared document or an inventory count.</p>
+
+      <h3>3.2 Optimistic concurrency</h3>
+      <p><strong>Optimistic concurrency control</strong> sends the version the client read and rejects the write if the server's version has changed. HTTP expresses this with <code>If-Match</code> and an entity tag. A mismatch produces <code>412 Precondition Failed</code> under RFC 9110; some APIs return <code>409 Conflict</code> for a version conflict, and <code>428 Precondition Required</code> indicates that the server requires a precondition.</p>
+      <pre>await fetch(`/api/docs/${id}`, {
+  method: "PUT",
+  headers: {
+    "Content-Type": "application/json",
+    "If-Match": `"${doc.version}"`,
+  },
+  body: JSON.stringify(next),
+});
+// Effect: the write succeeds only if the server's current entity tag matches.
+// A mismatch returns 412; the client refetches and presents a merge choice.</pre>
+      <p>The client's recovery path matters more than the status code. On a conflict, refetch the current record, show both versions or a merge interface, and let the user decide. Retrying the same body with the new version silently overwrites the other edit.</p>
+
+      <h3>3.3 CRDTs</h3>
+      <p>A <strong>conflict-free replicated data type</strong> (CRDT) is a data structure whose concurrent operations converge to the same state on every replica without coordination. The convergence property is <strong>strong eventual consistency</strong>: replicas that have received the same set of operations have the same state, regardless of order. State-based and operation-based CRDTs satisfy this through commutative, associative, and idempotent merge operations.</p>
+      <p><strong>Yjs</strong> and <strong>Automerge</strong> are widely used CRDT libraries for collaborative text and structured documents. They preserve concurrent edits instead of picking a winner, which is the desired behaviour for shared editing. The costs are metadata overhead, tombstone retention, schema design, snapshot and compaction work, and a harder authorization model: a client can merge any operation it is allowed to receive, so the server must still enforce who may edit which document.</p>
+      <p>CRDTs are not appropriate for every conflict. A uniqueness constraint, a balance, or a seat count cannot be resolved by merging independent values; the server must enforce the invariant. Use a CRDT for the part of the model that benefits from commutative merging, and a server-side constraint for the part that does not.</p>
+
+      <h3>3.4 Comparing strategies</h3>
+      <table>
+        <thead><tr><th>Strategy</th><th>Behaviour</th><th>Acceptable use</th></tr></thead>
+        <tbody>
+          <tr><td>Last-write-wins</td><td>Newest timestamp replaces older values; earlier edit is lost.</td><td>Low-value preferences and toggles.</td></tr>
+          <tr><td>Optimistic concurrency</td><td>Stale writes are rejected; the user or client merges.</td><td>Records, tickets, and inventory edits where a lost update is unacceptable.</td></tr>
+          <tr><td>CRDT</td><td>Concurrent operations merge deterministically.</td><td>Collaborative text, rich documents, and offline editing of structured content.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>4. Local-first sync engines</h2>
+      <p>A sync engine hides the transport, queue, and reconciliation details behind a local database and a sync protocol. The following products are examples, not interchangeable implementations; each makes different choices about the local store, the write path, and the server database.</p>
+      <table>
+        <thead><tr><th>Engine</th><th>Model</th><th>Write path</th></tr></thead>
+        <tbody>
+          <tr><td>Electric</td><td>Read-path sync from Postgres to clients using shapes.</td><td>Writes go through the application's API; the sync service streams reads.</td></tr>
+          <tr><td>PowerSync</td><td>Syncs Postgres, MySQL, MongoDB, or SQL Server data into a local SQLite database.</td><td>Writes go through the application backend; the sync service replicates reads.</td></tr>
+          <tr><td>Zero</td><td>Maintains a local normalized datastore; queries in the application define what is synced.</td><td>Mutators apply locally and are confirmed by the server.</td></tr>
+          <tr><td>Replicache</td><td>Rocicorp's earlier client-side sync engine with local mutations and server reconciliation.</td><td>Mutations run locally and are replayed on the server.</td></tr>
+        </tbody>
+      </table>
+      <p>Linear documented its own sync engine in "Scaling the Linear Sync Engine": the client keeps a local store and the server streams changes, with the engineering post describing the design and the scaling problems encountered. It is a useful case study, not a specification that a different product can copy without its own constraints.</p>
+      <p>Choosing a sync engine is an architectural commitment. It changes where the schema lives, how authorization is enforced, how migrations are deployed, how the application handles a partial sync, and how failures are observed. Evaluate the write path and the conflict model before the developer experience.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Service workers and background sync</h2>
+      <p>A service worker is a script that runs in the background, separate from the page, and can intercept network requests. It enables an application shell to load offline and can serve cached responses. A cache-first strategy returns a cached response without contacting the network; a network-first strategy tries the network and falls back to the cache. Stale-while-revalidate returns the cache immediately and refreshes it in the background. The strategy must match the resource: an immutable asset can be cached for a long time, while an API response may be user-specific and must not be shared across accounts.</p>
+      <p>The <strong>Background Synchronization API</strong> lets a page register a sync event that a service worker handles when connectivity returns. It is a limited-availability feature: MDN marks it as not Baseline, and support is concentrated in Chromium-based browsers. It cannot be the only retry mechanism. A durable queue in IndexedDB with an in-page retry loop works without it, and the service worker can process the same queue when the API is available.</p>
+      <p>Service worker updates introduce their own consistency problem. A new worker can activate while an old page is running, and a cached asset can be newer or older than the page that requests it. Version the cache, delete old caches on activation, and decide whether to apply an update immediately or prompt the user. Claiming clients immediately can break a running page that expects the previous asset set.</p>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong><code>navigator.onLine</code> as a connectivity test.</strong> It reports whether the browser has a network interface, not whether the server is reachable. A captive portal or a downed API can leave it <code>true</code>. Treat it as a hint and let requests fail.</li>
+        <li><strong>Duplicate delivery.</strong> At-least-once events and retried mutations can apply twice. Make handlers idempotent, use sequence numbers, and send idempotency keys.</li>
+        <li><strong>Out-of-order events.</strong> An older update can arrive after a newer one. Compare versions before applying and refetch on a gap.</li>
+        <li><strong>Reconnect storms.</strong> Every client reconnecting at once after an outage can overload the server. Add exponential backoff with jitter to reconnects and retries.</li>
+        <li><strong>Clock skew.</strong> Last-write-wins based on client time is unreliable. Prefer server-assigned versions or a logical clock for conflict decisions.</li>
+        <li><strong>Queue loss on unload.</strong> A write that exists only in memory is lost when the tab closes. Persist before sending and flush on <code>visibilitychange</code>.</li>
+        <li><strong>Unbounded queue growth.</strong> A long offline period can accumulate thousands of writes. Cap the queue, surface the limit, and ask the user to resolve conflicts.</li>
+        <li><strong>Auth expiry while offline.</strong> Queued writes may fail with 401 on reconnect. Preserve the queue, refresh the session, and retry; do not discard writes because authentication expired.</li>
+        <li><strong>Service worker serving stale API data.</strong> A user-specific response cached under a shared URL can appear for another account. Avoid caching authenticated API responses in a shared cache, or key the cache by session and clear it on sign-out.</li>
+        <li><strong>Lost updates in LWW.</strong> A silently overwritten edit is indistinguishable from a successful save. Use optimistic concurrency where the loss matters.</li>
+        <li><strong>CRDT authorization gaps.</strong> A mergeable document is still subject to access control. Validate permissions on every operation at the server, not only when the document is opened.</li>
+        <li><strong>Unsupported background sync.</strong> Relying on the Background Synchronization API alone loses retries in browsers that do not implement it. Keep an in-page fallback.</li>
+        <li><strong>SSE connection limits.</strong> HTTP/1.1 browsers limit connections per origin; several open event streams can block other requests. Use HTTP/2 or consolidate streams.</li>
+        <li><strong>Proxy buffering.</strong> A streaming response that a proxy buffers delivers nothing until the connection closes. Configure the proxy or use a transport that it supports.</li>
+        <li><strong>WebSocket token leakage.</strong> A token in the query string reaches logs and history. Use a short-lived ticket or a cookie, and verify the origin during the handshake.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API" target="_blank" rel="noopener noreferrer">WebSocket API — MDN</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc6455.html" target="_blank" rel="noopener noreferrer">RFC 6455: The WebSocket Protocol</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events" target="_blank" rel="noopener noreferrer">Using server-sent events — MDN</a></li>
+        <li><a href="https://html.spec.whatwg.org/multipage/server-sent-events.html" target="_blank" rel="noopener noreferrer">Server-sent events — HTML Living Standard</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/API/Service_Worker_API" target="_blank" rel="noopener noreferrer">Service Worker API — MDN</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/API/IndexedDB_API" target="_blank" rel="noopener noreferrer">IndexedDB API — MDN</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/API/Background_Synchronization_API" target="_blank" rel="noopener noreferrer">Background Synchronization API — MDN</a></li>
+        <li><a href="https://tanstack.com/query/latest/docs/framework/react/guides/network-mode" target="_blank" rel="noopener noreferrer">Network mode — TanStack Query</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1" target="_blank" rel="noopener noreferrer">RFC 9110, section 13.1.1: <code>If-Match</code></a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc6585.html" target="_blank" rel="noopener noreferrer">RFC 6585: Additional HTTP Status Codes (<code>428</code>)</a></li>
+        <li><a href="https://inria.hal.science/inria-00609399" target="_blank" rel="noopener noreferrer">Conflict-free Replicated Data Types — Shapiro et al., INRIA RR-7687</a></li>
+        <li><a href="https://docs.yjs.dev/" target="_blank" rel="noopener noreferrer">Yjs documentation</a></li>
+        <li><a href="https://automerge.org/docs/" target="_blank" rel="noopener noreferrer">Automerge documentation</a></li>
+        <li><a href="https://electric.ax/docs/sync/" target="_blank" rel="noopener noreferrer">Electric Sync documentation</a></li>
+        <li><a href="https://docs.powersync.com/" target="_blank" rel="noopener noreferrer">PowerSync documentation</a></li>
+        <li><a href="https://zero.rocicorp.dev/docs/introduction" target="_blank" rel="noopener noreferrer">Zero documentation</a></li>
+        <li><a href="https://linear.app/now/scaling-the-linear-sync-engine" target="_blank" rel="noopener noreferrer">Scaling the Linear Sync Engine — Linear</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Compare SSE and WebSocket on direction, reconnection, and authentication options.</li>
+        <li>What does <code>Last-Event-ID</code> provide, and what must the server do for it to be useful?</li>
+        <li>Why is event-driven invalidation safer than direct cache patching when the event payload is untrusted?</li>
+        <li>Distinguish an offline-capable application from an offline-first application.</li>
+        <li>Why must a queued mutation be persisted before the network request, and why does it need an idempotency key?</li>
+        <li>When does last-write-wins lose data, and which strategy avoids that loss?</li>
+        <li>What does <code>If-Match</code> check, and which status code reports a failed precondition under RFC 9110?</li>
+        <li>State the convergence property of a CRDT and one kind of business rule it cannot enforce.</li>
+      </ol>
     </section>
 
     <footer class="lesson-nav">
-      <a class="nav-btn" href="./9. formsValidationAndDraftPersistence.html">← Lesson 9: Forms &amp; Drafts</a>
-      <a class="nav-btn" href="../02 — Practice & Challenges/interactive-state-challenges.html">Play State &amp; Data Arcade →</a>
+      <a class="nav-btn" href="./9. formsValidationAndDraftPersistence.html">← Lesson 9: Forms and drafts</a>
+      <a class="nav-btn" href="../02 — Practice &amp; Challenges/interactive-state-challenges.html">Practice: state and data challenges →</a>
     </footer>
   </main>
 </body>

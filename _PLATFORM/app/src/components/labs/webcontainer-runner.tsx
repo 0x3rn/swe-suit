@@ -25,7 +25,7 @@ export function WebContainerRunner({ lab }: { lab: LabManifest }) {
   const [activeFile, setActiveFile] = useState<string>(fileNames[0] || "");
   const [status, setStatus] = useState<"idle" | "booting" | "running" | "passed" | "failed">("idle");
   const [output, setOutput] = useState<string[]>([
-    'Click "Run Project & Tests" to execute these files in an in-browser Node.js runtime.',
+    'Click "Run project" to run these files in your browser.',
   ]);
   const mountedOnce = useRef(false);
 
@@ -70,8 +70,8 @@ export function WebContainerRunner({ lab }: { lab: LabManifest }) {
       }
       setStatus("failed");
       setOutput([
-        "This in-browser Node.js runner needs a freshly loaded HTTPS session.",
-        "Reload this page to enable the runtime.",
+        "The Node.js runner needs a secure page load.",
+        "Reload this page to enable it.",
       ]);
       return;
     }
@@ -166,10 +166,10 @@ export function WebContainerRunner({ lab }: { lab: LabManifest }) {
             <Play className="w-3.5 h-3.5" />
             <span>
               {status === "booting"
-                ? "Starting Node runtime..."
+                ? "Starting Node.js..."
                 : status === "running"
                   ? "Running tests..."
-                  : "Run Project & Tests"}
+                  : "Run project"}
             </span>
           </button>
         </div>
@@ -189,7 +189,7 @@ export function WebContainerRunner({ lab }: { lab: LabManifest }) {
         <div className="flex items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
             <Terminal className="w-3.5 h-3.5" />
-            <span>Node.js Runtime Output</span>
+            <span>Output</span>
           </span>
           {status === "passed" && (
             <span className="inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded bg-[var(--success-bg)] text-[var(--success-text)] border border-[var(--success-border)]">

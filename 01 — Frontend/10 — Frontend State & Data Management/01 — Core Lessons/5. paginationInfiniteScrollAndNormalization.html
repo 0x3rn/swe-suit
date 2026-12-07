@@ -3,31 +3,103 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>State Lesson 5 — Pagination, Infinite Lists &amp; Entity Normalization</title>
+  <title>Lesson 5 — Pagination, infinite scrolling, and normalization | Frontend state</title>
   <link rel="stylesheet" href="./state-styles.css" />
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to main content</a>
   <header class="lesson-header">
-    <div class="container" style="padding:0 20px;">
-      <nav class="breadcrumb"><a href="../index.html">← State &amp; Data Hub Home</a> <span>•</span> <span>Lesson 5 of 10</span></nav>
-      <h1>5. Pagination, Cursor Feeds &amp; Entity Normalization</h1>
-      <p style="color:var(--muted); margin:0;">Handling thousands of records smoothly without duplicate items or messy nested mutations.</p>
+    <div class="container" style="padding: 0 20px;">
+      <nav class="breadcrumb"><a href="../index.html">← Frontend state module</a> <span aria-hidden="true">/</span> <span>Lesson 5 of 10</span></nav>
+      <h1>Pagination, infinite scrolling, and normalization</h1>
+      <p style="color: var(--muted); margin: 0;">Scope: offset and cursor pagination, incremental loading with <code>useInfiniteQuery</code>, the accessibility constraints of infinite scrolling, and when to normalize entity data instead of storing nested server responses. The lesson assumes the query-cache model from lesson 3.</p>
     </div>
   </header>
 
   <main id="main" class="container">
-    <div class="mental-model">
-      <strong>Offset vs Cursor Pagination:</strong>
-      <strong>Offset (`?page=2&amp;limit=20`)</strong> lets you jump straight to Page 5, BUT if a new post is inserted at the top while you read Page 1, the last item of Page 1 shifts onto Page 2 (duplicate item!).
-      <strong>Cursor (`?after=post_892`)</strong> anchors to an exact item ID — zero duplicates AND blazing-fast indexed SQL queries!
-    </div>
 
     <section class="card">
-      <h2>1. When to Normalize Client State (`byId` + `allIds`)</h2>
-      <p>If your app is a rich collaborative editor (Figma, Trello, Slack) where the SAME user or task appears in 6 different UI panels and edits constantly in memory, normalize entities into a flat lookup table:</p>
-      <pre>// Normalized shape — O(1) lookup, update ONE place and every view stays consistent!
-const state = {
+      <h2>1. Pagination models</h2>
+      <p>Pagination limits the number of rows a server returns per request. Two families are common: <strong>offset pagination</strong>, which selects a window by a numeric offset, and <strong>keyset</strong> or <strong>cursor pagination</strong>, which selects rows that follow a stable sort key from a known position.</p>
+
+      <h3>1.1 Offset pagination</h3>
+      <pre>SELECT id, title, created_at
+FROM posts
+ORDER BY created_at DESC, id DESC
+LIMIT 20 OFFSET 40;
+-- Effect: rows 41 through 60 of the current ordering.</pre>
+      <p>Offset pagination supports random access: page 5 can be requested directly. Its costs are proportional to the offset, because the database must locate and discard the preceding rows. The larger problem is stability. If a row is inserted at the top of the ordering between two requests, the row that was last on page 1 moves to page 2, and a client that appends pages renders it twice. A deletion produces the opposite error: an item is skipped. The result is a duplicate or missing item even though each individual query is correct.</p>
+      <p>Offset pagination also needs a stable, total ordering. Ordering by a non-unique column alone leaves ties resolved arbitrarily; add a unique tiebreaker such as the primary key.</p>
+
+      <h3>1.2 Cursor pagination</h3>
+      <pre>SELECT id, title, created_at
+FROM posts
+WHERE (created_at, id) &lt; ($1, $2)
+ORDER BY created_at DESC, id DESC
+LIMIT 20;
+-- Effect: the next 20 rows after the supplied (created_at, id) cursor.</pre>
+      <p>The cursor is the last row's sort key plus a unique tiebreaker. The query asks for rows strictly after that position, so inserts elsewhere in the ordering do not shift the window. With an index on the sort columns, the database can seek to the position instead of scanning the skipped rows. The trade-off is that a client cannot jump to page 5 without walking the preceding pages, and the cursor is opaque to the interface.</p>
+      <table>
+        <thead><tr><th>Property</th><th>Offset</th><th>Cursor</th></tr></thead>
+        <tbody>
+          <tr><td>Random page access</td><td>Yes.</td><td>No, unless the server exposes a separate lookup.</td></tr>
+          <tr><td>Cost of a deep page</td><td>Grows with the offset.</td><td>Constant for an indexed seek plus the page size.</td></tr>
+          <tr><td>Stability under concurrent writes</td><td>Duplicates or skips at window boundaries.</td><td>Stable for the supplied ordering, until the cursor expires or the sort changes.</td></tr>
+          <tr><td>Total page count</td><td>Available with a count query.</td><td>Usually unknown without a separate count.</td></tr>
+          <tr><td>Client state</td><td>A page number.</td><td>An opaque cursor for the next and previous positions.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>1.3 Cursor design</h3>
+      <p>A cursor should be opaque to the client, stable for one ordering, and validated by the server. Common designs encode the sort values and the unique tiebreaker, optionally with a signature so that clients cannot forge a position. The cursor must change when the sort or filter changes, because a position in one ordering has no meaning in another. If the cursor contains a timestamp, define its timezone and precision; ties must still be broken by a unique value.</p>
+      <p>Cursor pagination does not by itself prevent duplicates if the underlying ordering is non-deterministic. Two rows with identical sort values and no unique tiebreaker can be returned in different orders across requests. The index must match the <code>ORDER BY</code> and the comparison predicate.</p>
+    </section>
+
+    <section class="card">
+      <h2>2. Infinite scrolling</h2>
+      <p><strong>Infinite scrolling</strong> appends the next page when the user approaches the end of the current list. It suits feeds and search results where users scan rather than jump to a known page. It is a presentation pattern layered on cursor pagination; it does not remove the need for a stable cursor.</p>
+
+      <h3>2.1 <code>useInfiniteQuery</code> in TanStack Query v5</h3>
+      <pre>import { useInfiniteQuery } from "@tanstack/react-query";
+
+const posts = useInfiniteQuery({
+  queryKey: ["posts", { tag }],
+  queryFn: ({ pageParam }) =&gt; fetchPosts({ tag, cursor: pageParam }),
+  initialPageParam: null as string | null,
+  getNextPageParam: (lastPage) =&gt; lastPage.nextCursor,
+  maxPages: 10,
+});
+
+// posts.data.pages         array of page results
+// posts.hasNextPage        true when getNextPageParam returned a cursor
+// posts.fetchNextPage()    loads the next page
+// posts.isFetchingNextPage true while that request is in flight</pre>
+      <p>In v5, <code>initialPageParam</code> is required because the query cannot infer the first cursor. <code>getNextPageParam</code> receives the last page, all pages loaded so far, the last page parameter, and the list of page parameters; returning <code>undefined</code> or <code>null</code> marks the end of the list. <code>maxPages</code> caps the number of pages retained when the query supports fetching in both directions and removes pages from the opposite end.</p>
+      <p>Each page result should include its own <code>nextCursor</code>. Do not derive the next cursor from the length of the accumulated array; concurrent inserts make counts unreliable.</p>
+
+      <h3>2.2 Triggering the next page</h3>
+      <pre>const sentinel = document.getElementById("feed-end");
+const observer = new IntersectionObserver(([entry]) =&gt; {
+  if (entry?.isIntersecting &amp;&amp; posts.hasNextPage &amp;&amp; !posts.isFetchingNextPage) {
+    void posts.fetchNextPage();
+  }
+});
+if (sentinel) observer.observe(sentinel);
+// Cleanup: observer.disconnect() when the list unmounts.</pre>
+      <p>The guard matters. Without <code>!isFetchingNextPage</code> and <code>hasNextPage</code>, the observer can fire repeatedly while a request is pending and enqueue duplicate pages. The sentinel should sit after the list, not inside a row that is replaced on each render.</p>
+
+      <h3>2.3 Accessibility and scroll behaviour</h3>
+      <p>Infinite scrolling changes the document length while the user is reading. It must not trap keyboard focus, hide the footer from keyboard users, or remove the only way to reach content when the observer fails. Provide a visible <strong>Load more</strong> button that performs the same action, keep focus on the button after activation, and announce the loading state through a live region. Preserve the scroll position when returning from a detail view; a route change that resets the document to the top loses the reader's place.</p>
+      <p>Automatically loading on scroll is also a data cost: it can consume a metered connection and memory without an explicit user action. Offer a manual mode or a page-size control where the content is large. Do not rely on scroll position alone as a navigation history; the Back button may leave the page entirely rather than returning to the list position.</p>
+
+      <h3>2.4 Memory and caching</h3>
+      <p>Every appended page remains in the query's <code>pages</code> array until it is removed. A long session can accumulate thousands of records. Options include <code>maxPages</code>, virtualized rendering, or converting the list back to explicit page navigation. A cache entry with a large <code>gcTime</code> also retains those pages after the component unmounts. Decide which constraint matters: memory, network, or scroll restoration.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Entity normalization</h2>
+      <p><strong>Normalization</strong> stores each entity once, keyed by ID, and stores relationships as IDs. The usual shape is a lookup object plus an ordering array:</p>
+      <pre>const state = {
   usersById: {
     u1: { id: "u1", name: "Ada" },
     u2: { id: "u2", name: "Grace" },
@@ -36,15 +108,97 @@ const state = {
     t1: { id: "t1", title: "Ship v2", assigneeId: "u1" },
   },
   taskOrder: ["t1"],
-};</pre>
-      <div class="gotcha">
-        <strong>Don't Over-Normalize</strong> For normal CRUD apps using TanStack Query, keep server responses simple and use query invalidation (`invalidateQueries`) instead of manually normalizing everything!
-      </div>
+};
+// Effect: updating u1 changes one object. Every view that reads
+// usersById.u1 sees the new name without rewriting duplicated copies.</pre>
+
+      <h3>3.1 What normalization solves</h3>
+      <ul>
+        <li><strong>Duplicate copies of the same record.</strong> A user embedded in ten tasks is ten copies unless the tasks reference <code>userId</code>.</li>
+        <li><strong>Deep update paths.</strong> Updating a nested comment through a post array requires rebuilding each ancestor; an entity table updates one entry.</li>
+        <li><strong>Shared selection.</strong> Components can select one entity by ID rather than receiving a large nested object.</li>
+        <li><strong>Referential stability.</strong> Unchanged entities keep their identity when an unrelated entity changes, which reduces re-renders in selector-based stores.</li>
+      </ul>
+      <p>Redux Toolkit provides <code>createEntityAdapter</code>, which produces the <code>{ ids, entities }</code> shape, CRUD reducers, and memoized selectors. The same shape can be used in a Zustand store, a Jotai atom family, or a hand-written reducer. Normalization is a storage decision, not a library feature.</p>
+
+      <h3>3.2 What normalization costs</h3>
+      <p>Normalization moves work from reads to writes. Every response must be split into entities, relationships must be merged, ordering must be maintained per list, and missing entities must be handled when a page references a record that has not been fetched. Optimistic updates must update both the entity and the list order. Deleting an entity leaves dangling IDs unless the delete path also removes references or the read path tolerates missing entries.</p>
+      <p>A query cache already stores results under keys and can deduplicate identical requests. Its cache is not an entity database: the same record returned by two different queries may exist twice. Normalization is useful when the same entity appears in several views and must stay consistent during edits. It is unnecessary for a small list that one component renders from one query, where invalidation already provides consistency.</p>
+
+      <h3>3.3 Choosing the boundary</h3>
+      <table>
+        <thead><tr><th>Situation</th><th>Reasonable choice</th></tr></thead>
+        <tbody>
+          <tr><td>One list, one component, refetch after mutation.</td><td>Keep the query response as returned. Do not normalize.</td></tr>
+          <tr><td>The same record appears in several panels and is edited in place.</td><td>Normalize entities and keep the list order separately.</td></tr>
+          <tr><td>Rich collaborative editor with frequent local updates.</td><td>Normalize, or use a document CRDT (lesson 10).</td></tr>
+          <tr><td>Large server-driven table with independent filters.</td><td>Keep per-query cache entries; add an entity layer only if cross-view consistency is required.</td></tr>
+          <tr><td>Infinite feed of immutable items.</td><td>Keep pages; normalization adds write complexity without a consistency benefit.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>4. Combining pagination and normalization</h2>
+      <p>When both are used, the normalized store owns the entity records and the paginated query owns the ordering for each page or list. A common shape is:</p>
+      <pre>{
+  entities: {
+    tasks: { byId: { t1: { id: "t1", title: "Ship v2" } }, allIds: ["t1"] }
+  },
+  lists: {
+    "tasks:open": { ids: ["t1", "t2"], nextCursor: "c_120", status: "loaded" }
+  }
+}
+// Effect: a task edit updates entities.tasks.byId.t1 once. Each list stores
+// IDs and its own cursor, so two filtered lists can contain the same task.</pre>
+      <p>The list's <code>nextCursor</code> belongs to the list, not to the entity. Storing a single global cursor for all filters produces the wrong page when the filter changes. When a refetch returns a page, replace the list's IDs for that page and merge the entities; do not clear entities that other lists still reference.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Offset drift.</strong> Inserts or deletes between requests produce duplicated or skipped items at page boundaries even when every request succeeds.</li>
+        <li><strong>Non-unique sort key.</strong> Without a unique tiebreaker, the database may order equal values differently across requests, so a cursor can repeat or skip rows.</li>
+        <li><strong>Cursor reused with a different sort or filter.</strong> The position is meaningful only for the ordering that produced it. Reset the cursor when the ordering changes.</li>
+        <li><strong>Infinite observer without guards.</strong> The sentinel stays visible while the request is pending, so the observer can trigger several identical page loads.</li>
+        <li><strong>Unbounded page accumulation.</strong> Long sessions retain every page in memory. Use <code>maxPages</code>, virtualization, or explicit pagination.</li>
+        <li><strong>Duplicate appended records.</strong> A refetch that returns an overlapping page appends the same item again. Deduplicate by entity ID when merging, and prefer cursor pages that do not overlap.</li>
+        <li><strong>Normalization with missing entities.</strong> A list can reference an entity that has not been fetched. The read path must render a placeholder or fetch it, not throw.</li>
+        <li><strong>Deletion leaves references.</strong> Removing an entity without removing its ID from every list produces blank rows. Handle both in the same update.</li>
+        <li><strong>Optimistic insert with a temporary ID.</strong> The server assigns the real ID later; replacing the temporary ID in every list and entity table is required.</li>
+        <li><strong>Total counts.</strong> A count query can disagree with the pages because it runs at a different time. Treat the count as an estimate unless the server returns a consistent snapshot.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://tanstack.com/query/latest/docs/framework/react/guides/infinite-queries" target="_blank" rel="noopener noreferrer">Infinite queries — TanStack Query</a></li>
+        <li><a href="https://tanstack.com/query/latest/docs/framework/react/guides/paginated-queries" target="_blank" rel="noopener noreferrer">Paginated queries — TanStack Query</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/API/IntersectionObserver" target="_blank" rel="noopener noreferrer"><code>IntersectionObserver</code> — MDN</a></li>
+        <li><a href="https://redux.js.org/usage/structuring-reducers/normalizing-state-shape" target="_blank" rel="noopener noreferrer">Normalizing state shape — Redux</a></li>
+        <li><a href="https://redux.js.org/toolkit/api/createEntityAdapter" target="_blank" rel="noopener noreferrer"><code>createEntityAdapter</code> — Redux Toolkit</a></li>
+        <li><a href="https://www.postgresql.org/docs/current/queries-limit.html" target="_blank" rel="noopener noreferrer"><code>LIMIT</code> and <code>OFFSET</code> — PostgreSQL documentation</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>Explain how an insert at the top of a list can produce a duplicate item with offset pagination.</li>
+        <li>Why does cursor pagination require a unique tiebreaker in addition to the main sort column?</li>
+        <li>What does <code>initialPageParam</code> provide in a v5 infinite query, and why is it required?</li>
+        <li>Which two conditions must guard an <code>IntersectionObserver</code> that triggers <code>fetchNextPage</code>, and why?</li>
+        <li>Give one accessibility requirement for infinite scrolling and explain how it is implemented.</li>
+        <li>Describe a case in which normalization adds complexity without a benefit.</li>
+        <li>When pagination and normalization are combined, why does each list need its own cursor and ordering array?</li>
+        <li>What happens when a list references an entity that has not been fetched, and how should the read path handle it?</li>
+      </ol>
     </section>
 
     <footer class="lesson-nav">
-      <a class="nav-btn" href="./4. optimisticUpdatesAndMutations.html">← Lesson 4: Optimistic Updates</a>
-      <a class="nav-btn" href="./6. clientStoresZustandAndJotai.html">Lesson 6: Zustand, Jotai &amp; Context →</a>
+      <a class="nav-btn" href="./4. optimisticUpdatesAndMutations.html">← Lesson 4: Optimistic updates</a>
+      <a class="nav-btn" href="./6. clientStoresZustandAndJotai.html">Lesson 6: Client stores with Zustand and Jotai →</a>
     </footer>
   </main>
 </body>

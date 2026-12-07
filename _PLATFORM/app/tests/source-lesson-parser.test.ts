@@ -54,7 +54,8 @@ describe("Source lesson and interview Q&A parser", () => {
       ext: ".js",
       sourceText: fs.readFileSync(jsPath, "utf8"),
     });
-    expect(jsHtml).toContain("Use &#39;let&#39; when you know the value inside the box");
+    expect(jsHtml).toContain("<h2>1. Declarations</h2>");
+    expect(jsHtml).toContain("declares a block-scoped binding");
     expect(jsHtml).toContain('<code class="language-js">let playerName = &quot;John&quot;;');
     expect(jsHtml).not.toContain("// PART 1: VARIABLES");
 
@@ -65,9 +66,19 @@ describe("Source lesson and interview Q&A parser", () => {
       ext: ".ts",
       sourceText: fs.readFileSync(tsPath, "utf8"),
     });
-    expect(tsHtml).toContain("Concept Overview:");
+    expect(tsHtml).toContain("<h2>1. Type checking and inference</h2>");
     expect(tsHtml).not.toContain("PLAIN-ENGLISH MENTAL MODEL");
     expect(tsHtml).toContain('<code class="language-ts">const username = &quot;Ada&quot;;');
+    expect(jsHtml).toContain('function returnsUndefined() {\n    return;\n    // The object below is unreachable.\n}');
+    expect(tsHtml).toContain(
+      'export function parseSafeNumberFromAssertionDemo(raw: unknown): number {\n  // Avoid `return raw as number`: it is a compile-time claim, not a check.\n  if (typeof raw === &quot;number&quot;'
+    );
+    expect(jsHtml).toContain(
+      '<a href="https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/let" target="_blank" rel="noopener noreferrer">https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/let</a>'
+    );
+    expect(tsHtml).toContain(
+      '<a href="https://www.typescriptlang.org/docs/handbook/2/basic-types.html" target="_blank" rel="noopener noreferrer">https://www.typescriptlang.org/docs/handbook/2/basic-types.html</a>'
+    );
   });
 
   it("renders all 12 React JSX lessons and all 9 Tailwind JSX lessons cleanly without raw JSX source", () => {
@@ -94,6 +105,12 @@ describe("Source lesson and interview Q&A parser", () => {
         expect(html).toBeTruthy();
         expect(html).toContain('<div class="jsx-lesson-body">');
         expect(html).not.toContain("PhaseOneNotes");
+        if (file === "0. PhaseZero.jsx") {
+          expect(html).toContain(
+            '<a href="https://nodejs.org/docs/latest/api/" target="_blank" rel="noopener noreferrer">https://nodejs.org/docs/latest/api/</a>'
+          );
+          expect(html).not.toContain('<a href="https://github.com/username/repository.git');
+        }
       }
     }
   });

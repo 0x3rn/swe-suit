@@ -3,41 +3,229 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Perf Lesson 8 — React &amp; Next.js Rendering Performance</title>
+  <title>Lesson 8 — React and Next.js rendering performance | Frontend Performance</title>
   <link rel="stylesheet" href="./perf-styles.css" />
+  <style>
+    pre code { color: inherit; }
+  </style>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to main content</a>
   <header class="lesson-header">
     <div class="container" style="padding:0 20px;">
-      <nav class="breadcrumb"><a href="../index.html">← Performance Hub Home</a> <span>•</span> <span>Lesson 8 of 10</span></nav>
-      <h1>8. React 19 &amp; Next.js Rendering Performance</h1>
-      <p style="color:var(--muted); margin:0;">Eliminating waterfalls, keeping client JS minimal, virtualizing massive lists, and concurrent transitions.</p>
+      <nav class="breadcrumb"><a href="../index.html">← Frontend Performance</a> <span aria-hidden="true">/</span> <span>Lesson 8 of 10</span></nav>
+      <h1>React and Next.js rendering performance</h1>
+      <p style="color:var(--muted); margin:0;">Scope: the React render and commit model, server rendering and Server Components, data-fetching waterfalls, re-render control, list virtualisation, and transitions. The lesson assumes working knowledge of React components and hooks, and of the Next.js App Router.</p>
     </div>
   </header>
 
   <main id="main" class="container">
     <div class="mental-model">
-      <strong>Impact Order (Biggest Wins First — per Vercel React Best Practices):</strong>
-      1) <strong>Eliminate async waterfalls</strong> (<code>Promise.all</code> + streaming <code>&lt;Suspense&gt;</code>)<br />
-      2) <strong>Shrink client JS bundle</strong> (Server Components + lazy heavy modals/charts)<br />
-      3) <strong>Virtualize huge lists</strong> (render 25 visible rows instead of 10,000 DOM nodes)<br />
-      4) <strong>Prevent wasted re-renders</strong> (colocate state, atomic selectors, React Compiler / <code>useTransition</code>)!
+      <strong>Order of impact.</strong> Remove data waterfalls first, then reduce client JavaScript, then virtualise long lists, then prevent wasted re-renders. Each step addresses a different bottleneck, and a later step does not compensate for an earlier one.
     </div>
 
     <section class="card">
-      <h2>1. Practical React &amp; Next.js Perf Patterns</h2>
+      <h2>1. How React rendering works</h2>
+
+      <h3>1.1 Render and commit</h3>
+      <p>A React update has two phases. The <strong>render phase</strong> calls component functions, computes the next element tree, and compares it with the previous tree. The <strong>commit phase</strong> applies the minimal set of DOM mutations and then runs layout effects and passive effects. The render phase is JavaScript execution; the commit phase is DOM work. Both run on the main thread for client-rendered components.</p>
+      <p>A component re-renders when its own state changes, when its parent re-renders, or when a context value it consumes changes. Re-rendering does not imply a DOM update: if the output is the same, the commit phase has nothing to change. The cost is the render work itself, which can still be significant for a large tree.</p>
+
+      <h3>1.2 Client rendering and hydration</h3>
+      <p>In a client-rendered application, the browser downloads the JavaScript, executes it, and builds the DOM. The first paint waits for the bundle. Hydration is the process of attaching React to server-rendered HTML; it executes the component code again on the client to reconstruct the tree and attach event handlers. Hydration can produce long tasks even when the page's markup is already visible, which appears as input delay and as element render delay for content revealed after hydration.</p>
+
+      <h3>1.3 Server rendering modes</h3>
+      <table>
+        <thead><tr><th>Mode</th><th>What is sent</th><th>Performance consequence</th></tr></thead>
+        <tbody>
+          <tr><td>Client-side rendering</td><td>An HTML shell and a JavaScript bundle.</td><td>LCP waits for the bundle and for client data fetching. INP can suffer during hydration.</td></tr>
+          <tr><td>Server-side rendering</td><td>HTML generated per request, plus JavaScript for hydration.</td><td>Content is visible before hydration, but the server response time contributes to TTFB.</td></tr>
+          <tr><td>Static generation</td><td>HTML generated at build time, plus JavaScript for hydration.</td><td>HTML can be served from a CDN edge, which reduces TTFB. Content updates require a rebuild or revalidation.</td></tr>
+          <tr><td>Server Components</td><td>Rendered output for server components, plus client bundles only for client components.</td><td>Server-only dependencies are not shipped, and server components do not hydrate, so their code does not run on the client.</td></tr>
+          <tr><td>Streaming</td><td>HTML sent in chunks as components suspend.</td><td>The shell can paint before slow data resolves, which improves FCP and often LCP.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Reducing client JavaScript</h2>
+
+      <h3>2.1 Server Components</h3>
+      <p>A Server Component renders on the server and is not included in the client bundle. It can read from a database, use server-only libraries, and keep large dependencies such as Markdown parsers or syntax highlighters out of the browser. It cannot use state, effects, event handlers, or browser APIs, and its props must be serialisable when it renders a Client Component.</p>
+
+      <h3>2.2 Client boundaries</h3>
+      <pre><code>// app/product/page.jsx (Server Component by default in the App Router)
+import Price from "./Price"; // a Client Component with "use client"
+
+export default async function Page({ params }) {
+  const product = await getProduct(params.id);
+  return (
+    &lt;main&gt;
+      &lt;h1&gt;{product.name}&lt;/h1&gt;
+      &lt;Price amount={product.price} currency={product.currency} /&gt;
+    &lt;/main&gt;
+  );
+}</code></pre>
+      <p>Placing <code>"use client"</code> at the top of a module marks that module and its client-side imports as part of the client bundle. A boundary placed high in the tree pulls the whole subtree into the client, so boundaries should sit around the interactive leaf, not around the page. Props crossing the boundary are serialised into the response, so passing a large object or a function has a cost and some values cannot cross at all.</p>
+
+      <h3>2.3 Lazy loading client code</h3>
+      <p>Client code that is not needed for the first screen can be split and loaded on demand, as described in lesson 6. Modals, editors, charts, and settings panels are typical candidates. A component that is visible on first paint should be imported normally; lazy loading it adds a request and a fallback before it can render.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Eliminating waterfalls</h2>
+
+      <h3>3.1 Sequential data fetching</h3>
+      <p>A waterfall occurs when a request starts only after the previous one finishes. On the server, an <code>await</code> followed by another <code>await</code> creates one. In the browser, a component that fetches data in an effect, then renders a child that fetches more data, creates another.</p>
+      <pre><code>// Sequential: the second request waits for the first.
+const user = await getUser(id);
+const orders = await getOrders(id);
+
+// Parallel: both requests start together.
+const [user, orders] = await Promise.all([
+  getUser(id),
+  getOrders(id)
+]);</code></pre>
+      <p>Requests that do not depend on each other should be started together. A dependency that genuinely needs the result of a previous request cannot be parallelised with it, but it can often be moved to a different component so that the rest of the page renders while it resolves.</p>
+
+      <h3>3.2 Streaming with Suspense</h3>
+      <pre><code>import { Suspense } from "react";
+
+export default function Page() {
+  return (
+    &lt;main&gt;
+      &lt;h1&gt;Product&lt;/h1&gt;
+      &lt;Suspense fallback={&lt;p&gt;Loading reviews&lt;/p&gt;}&gt;
+        &lt;Reviews /&gt;
+      &lt;/Suspense&gt;
+    &lt;/main&gt;
+  );
+}</code></pre>
+      <p>A suspended component is left out of the initial HTML and streamed later, with the fallback shown in its place. The rest of the page is not blocked by the slow component. The fallback should reserve approximately the space the content will occupy, so that the streamed content does not cause a layout shift.</p>
+
+      <h3>3.3 Prefetching</h3>
+      <p>Route prefetching starts the request for a link that the user is likely to follow. Next.js prefetches links that enter the viewport in production. Prefetching spends bandwidth on a guess, so it should be limited to likely navigations and to routes whose data is safe to request in advance.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Preventing wasted re-renders</h2>
+
+      <h3>4.1 Colocate state</h3>
+      <p>State should live in the component that needs it. Moving a piece of state down removes its re-renders from ancestors. Moving a frequently changing value up re-renders the entire subtree below it. The most common large win is keeping input state inside the input component and passing the committed value upward, rather than storing the keystroke in a page-level provider.</p>
+
+      <h3>4.2 Memoisation</h3>
+      <pre><code>const Row = memo(function Row({ item, onSelect }) {
+  return &lt;li onClick={() =&gt; onSelect(item.id)}&gt;{item.label}&lt;/li&gt;;
+});</code></pre>
+      <p><code>memo</code> skips a re-render when the props are shallowly equal. It fails to help when a prop is a new object or function on every render, which is why handlers passed to a memoised child are often wrapped in <code>useCallback</code>. <code>useMemo</code> caches an expensive computation between renders; using it for trivial expressions adds comparison overhead and code without a measurable benefit.</p>
+      <p>React Compiler, released as version 1.0 in October 2025, inserts memoisation automatically at build time for code that follows the rules of React. It reduces the need for manual <code>useMemo</code>, <code>useCallback</code>, and <code>memo</code>, but it does not change state placement, data fetching, or DOM size. Profile after enabling it rather than assuming a fixed improvement.</p>
+
+      <h3>4.3 Context</h3>
+      <p>A context provider re-renders every consumer when its value changes. A provider whose value is a new object on every render therefore re-renders every consumer on every parent render. Split contexts by change frequency, memoise the value, or pass the value through a store that supports selective subscriptions.</p>
+
+      <h3>4.4 Keys and identity</h3>
+      <p>Keys tell React which element in a list corresponds to which previous element. A stable key preserves component state across reordering and lets React reuse DOM nodes. An array index as a key causes state to follow the position rather than the item when the list is reordered, inserted into, or filtered.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Long lists and expensive updates</h2>
+
+      <h3>5.1 Virtualisation</h3>
+      <p>Rendering ten thousand rows creates ten thousand DOM nodes, and every style recalculation and layout pass pays for them. A virtualisation library renders only the rows in or near the viewport and recycles them as the user scrolls, so the DOM size stays roughly constant. Common choices are <code>react-window</code> and <code>@tanstack/react-virtual</code>.</p>
+      <p>Virtualisation changes what is present in the document. Browser find-in-page, text selection across the whole list, and some assistive technology behaviour may be affected. The accessible name and role of the list, the total item count, and keyboard navigation should be preserved, and content that must be indexable should not depend on virtualised rendering alone.</p>
+
+      <h3>5.2 Transitions</h3>
+      <pre><code>import { useState, useDeferredValue } from "react";
+
+function Search({ items }) {
+  const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
+  const results = filterItems(items, deferredQuery);
+
+  return (
+    &lt;&gt;
+      &lt;input value={query} onChange={(event) =&gt; setQuery(event.target.value)} /&gt;
+      &lt;Results items={results} /&gt;
+    &lt;/&gt;
+  );
+}</code></pre>
+      <p><code>useDeferredValue</code> returns a value that lags behind the urgent one, so the input updates immediately while the expensive result list renders with the older value. <code>useTransition</code> marks a state update as non-urgent and exposes a pending flag. Both rely on concurrent rendering to interrupt and restart the render, and neither makes the work itself faster: if the render of the result list takes 400 milliseconds, the total work is still 400 milliseconds, but it no longer blocks typing.</p>
+      <p>The state that controls an input's value must update synchronously. Wrapping that update in a transition delays the visible keystroke and is the wrong use of the API; defer the derived, expensive output instead.</p>
+
+      <h3>5.3 Expensive computation</h3>
+      <p>Sorting, filtering, or transforming a large array during render repeats the work on every render. Compute it in <code>useMemo</code> when the inputs are stable, move it to the server when possible, or move it to a Web Worker when it must run on the client. The browser cannot show a useful frame while the computation occupies the main thread.</p>
+    </section>
+
+    <section class="card">
+      <h2>6. Measuring React performance</h2>
+      <p>React DevTools includes a Profiler that records which components rendered, how long each render took, and why a component rendered. In recent versions, React also publishes performance tracks that appear in the browser's Performance panel alongside the main-thread trace.</p>
+      <p>Measure production builds. Development builds include extra checks and React StrictMode intentionally double-invokes some functions, so a profiler trace from development does not represent production timings. Use the browser Performance panel for long tasks and rendering work, the React Profiler for component render cost, and real user monitoring for the field percentile.</p>
+
+      <h3>6.1 Demonstration: impact-ordered checklist</h3>
+      <p>The table is the working order for a React or Next.js performance investigation. Each row names a change, the mechanism it affects, and the evidence that should show the improvement.</p>
+      <div class="demo">
+        <table>
+          <thead><tr><th>Priority</th><th>Change</th><th>Mechanism</th><th>Evidence</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>Remove sequential data fetching</td><td>Parallel requests and streaming shorten the time before content exists.</td><td>Server timing, TTFB, FCP, LCP</td></tr>
+            <tr><td>2</td><td>Reduce client JavaScript</td><td>Server Components, narrower client boundaries, and lazy loading reduce download, parse, and hydration work.</td><td>Bundle analyzer, Coverage, INP</td></tr>
+            <tr><td>3</td><td>Virtualise long lists</td><td>Rendering only visible rows keeps the DOM size and rendering cost bounded.</td><td>DOM node count, INP, presentation delay</td></tr>
+            <tr><td>4</td><td>Prevent wasted re-renders</td><td>Local state, memoisation, and transitions remove work that does not change the output.</td><td>React Profiler, long tasks, LoAF</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
       <ul>
-        <li><strong>Server Components (RSC):</strong> Keep heavy Markdown parsers, syntax highlighters, and DB code 100% on the server (0 KB sent to client!).</li>
-        <li><strong>List Virtualization (`@tanstack/react-virtual`):</strong> Rendering 5,000 DOM rows destroys INP and RAM — virtualization keeps DOM size constant (~30 rows) regardless of dataset size!</li>
-        <li><strong><code>useTransition</code> &amp; <code>useDeferredValue</code>:</strong> Keep search inputs &amp; tab clicks 60fps responsive while React interrupts and re-runs expensive list renders in the background!</li>
-        <li><strong>React Compiler:</strong> Automatically memoizes components &amp; values at build time — don't spray `useMemo` on trivial arithmetic blindly; profile with React DevTools Profiler first!</li>
+        <li><strong>A client boundary at the page root.</strong> A <code>"use client"</code> directive at the top of a page moves the whole subtree into the client bundle and removes the benefit of Server Components.</li>
+        <li><strong>Large serialised props.</strong> Passing a large object or a function from a Server Component to a Client Component adds to the response and may not be serialisable.</li>
+        <li><strong>Server-only code in a client module.</strong> Importing a database client or a Node API into a Client Component fails the build or ships code that cannot run in the browser.</li>
+        <li><strong>Sequential awaits hidden by abstraction.</strong> A helper that awaits internally, called in sequence, still creates a waterfall. Inspect the server trace rather than the source order alone.</li>
+        <li><strong>Lazy loading above-the-fold content.</strong> A lazy component that is part of the first screen adds a request and a fallback before rendering, which delays LCP and can cause a layout shift.</li>
+        <li><strong>Memoising everything.</strong> <code>useMemo</code> and <code>memo</code> add comparison cost and can hide the real problem, which is state placement or DOM size.</li>
+        <li><strong>Unstable props to memoised children.</strong> A new object or inline function on every render defeats <code>memo</code>. Pass stable references or move the handler inside the child.</li>
+        <li><strong>Context value recreated per render.</strong> Every consumer re-renders even when the relevant field did not change. Split or memoise the value.</li>
+        <li><strong>Index keys.</strong> Reordering a list with index keys makes component state follow the position, not the item.</li>
+        <li><strong>Transitions around input state.</strong> The controlled value must update synchronously; defer the expensive output instead.</li>
+        <li><strong>Virtualisation without accessibility.</strong> Replacing a list with a virtualised window can remove items from find-in-page and from the accessibility tree. Provide the total count and keyboard behaviour explicitly.</li>
+        <li><strong>Development-build measurements.</strong> Development mode is slower and StrictMode double-invokes some work. Profile the production build.</li>
       </ul>
     </section>
 
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://react.dev/reference/rsc/server-components" target="_blank" rel="noopener noreferrer">Server Components — React documentation</a></li>
+        <li><a href="https://react.dev/reference/react/useTransition" target="_blank" rel="noopener noreferrer"><code>useTransition</code> — React documentation</a></li>
+        <li><a href="https://react.dev/reference/react/useDeferredValue" target="_blank" rel="noopener noreferrer"><code>useDeferredValue</code> — React documentation</a></li>
+        <li><a href="https://react.dev/reference/react/lazy" target="_blank" rel="noopener noreferrer"><code>React.lazy</code> — React documentation</a></li>
+        <li><a href="https://react.dev/reference/react/Suspense" target="_blank" rel="noopener noreferrer"><code>Suspense</code> — React documentation</a></li>
+        <li><a href="https://react.dev/reference/react/memo" target="_blank" rel="noopener noreferrer"><code>memo</code> — React documentation</a></li>
+        <li><a href="https://react.dev/learn/react-compiler" target="_blank" rel="noopener noreferrer">React Compiler — React documentation</a></li>
+        <li><a href="https://nextjs.org/docs/app/getting-started/fetching-data" target="_blank" rel="noopener noreferrer">Fetching data — Next.js documentation</a></li>
+        <li><a href="https://nextjs.org/docs/app/guides/lazy-loading" target="_blank" rel="noopener noreferrer">Lazy loading — Next.js documentation</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>What are the render phase and the commit phase, and where does each run?</li>
+        <li>Why can hydration delay INP even when the server-rendered content is already visible?</li>
+        <li>What can a Server Component do that a Client Component cannot, and the reverse?</li>
+        <li>How does a client boundary placed at the page root affect the bundle?</li>
+        <li>Explain how a data-fetching waterfall forms and how to remove one.</li>
+        <li>When does <code>memo</code> fail to prevent a re-render, and why?</li>
+        <li>What does <code>useDeferredValue</code> change, and what does it not change?</li>
+        <li>Why are array indices unsafe as list keys, and what breaks when they are used?</li>
+      </ol>
+    </section>
+
     <footer class="lesson-nav">
-      <a class="nav-btn" href="./7. imagesFontsMediaAndAssets.html">← Lesson 7: Images &amp; Fonts</a>
-      <a class="nav-btn" href="./9. cachingCdnAndOfflinePerformance.html">Lesson 9: HTTP Caching, CDN &amp; bfcache →</a>
+      <a class="nav-btn" href="./7. imagesFontsMediaAndAssets.html">← Lesson 7: Images, fonts, video, and static assets</a>
+      <a class="nav-btn" href="./9. cachingCdnAndOfflinePerformance.html">Lesson 9: HTTP caching, CDNs, and offline behaviour →</a>
     </footer>
   </main>
 </body>

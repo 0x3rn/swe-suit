@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { resolveModuleIconSpec } from "@/components/curriculum/module-icon";
 import {
   getAllTracks,
   getLabById,
@@ -104,5 +105,21 @@ describe("Software Engineering Suite Content Index & Labs", () => {
     const sqlHits = searchCatalog("SQL");
     expect(sqlHits.some((r) => r.kind === "lab")).toBe(true);
     expect(searchCatalog("   ")).toEqual([]);
+  });
+
+  it("assigns dedicated tech or topic icons to every populated module", () => {
+    const tracks = getAllTracks().filter((t) => t.status === "ready");
+    const populatedModules = tracks.flatMap((t) => t.modules);
+    expect(populatedModules.length).toBe(63);
+    for (const mod of populatedModules) {
+      const spec = resolveModuleIconSpec(mod.slug, mod.title);
+      expect(spec).not.toEqual({ kind: "topic", key: "compass" });
+    }
+    expect(resolveModuleIconSpec("01-html")).toEqual({ kind: "brand", key: "html" });
+    expect(resolveModuleIconSpec("02-css")).toEqual({ kind: "brand", key: "css" });
+    expect(resolveModuleIconSpec("03-javascript")).toEqual({ kind: "brand", key: "javascript" });
+    expect(resolveModuleIconSpec("03-command-line-and-shell")).toEqual({ kind: "topic", key: "terminal" });
+    expect(resolveModuleIconSpec("04-package-managers-and-dependency-management")).toEqual({ kind: "topic", key: "package" });
+    expect(resolveModuleIconSpec("06-git-and-github")).toEqual({ kind: "topic", key: "git" });
   });
 });

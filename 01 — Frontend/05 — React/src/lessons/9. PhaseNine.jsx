@@ -1,16 +1,11 @@
-﻿import { useState } from "react";
+import { useState } from "react";
 
 /**
- * PHASE 9: REACT MENTAL MODEL, PURITY & "YOU MIGHT NOT NEED AN EFFECT"
+ * PHASE 9: RENDERING MODEL, PURITY, AND EFFECTS
  *
- * Official react.dev Learn Core Pillars:
- *   1. Render -> Commit -> Browser Paint
- *   2. State as a Snapshot & Automatic Batching
- *   3. Immutable State Updates (Nested Objects & Arrays)
- *   4. Preserving vs Resetting State (UI Tree Position & `key`)
- *   5. Rules of React & Rules of Hooks
- *   6. Synthetic Events (Bubbling, Stopping, Capture Phase)
- *   7. "You Might Not Need an Effect" (Derived State, Event Logic, Race Cleanup)
+ * Scope: the render and commit phases, state snapshots and batching, immutable
+ * updates, state preservation and reset with keys, the rules of hooks,
+ * synthetic events, and the cases where an effect is unnecessary.
  */
 
 const codeStyle = {
@@ -38,30 +33,35 @@ export default function PhaseNineNotes() {
         Phase 9: React Mental Model, Purity &amp; Effects Mastery
       </h1>
       <p>
-        Knowing the syntax of React is easy. Thinking <em>in React</em> is what stops bugs forever.
-        This phase covers the exact mental models from <strong>react.dev/learn</strong> that explain
-        WHY React behaves the way it does.
+        Most React defects come from incorrect expectations about rendering, state, and
+        effects. This lesson covers the rules that explain why React behaves as it does,
+        following the react.dev Learn material.
       </p>
 
       {/* SECTION 1: RENDER -> COMMIT -> PAINT */}
       <section style={sectionStyle}>
-        <h2>1. The 3-Step Rendering Lifecycle (Restaurant Analogy)</h2>
-        <p>Think of React like a kitchen serving food to a customer:</p>
+        <h2>1. Render and commit</h2>
+        <p>An update proceeds in three stages:</p>
         <ol>
-          <li><strong>Trigger (Taking the order):</strong> Initial app load, OR you call a state setter like <code>setCount(1)</code>.</li>
-          <li><strong>Render (Cooking in the kitchen):</strong> React calls your component function to calculate what the JSX should look like. <em>Nothing on the screen has changed yet!</em></li>
-          <li><strong>Commit (Placing food on the table):</strong> React applies ONLY the minimal differences to the real browser DOM, and then the browser paints the pixels.</li>
+          <li><strong>Trigger:</strong> the initial mount, or a state update scheduled by a setter.</li>
+          <li><strong>Render:</strong> React calls the component and computes the next element tree. Nothing has been applied to the DOM yet.</li>
+          <li><strong>Commit:</strong> React applies the minimal differences to the DOM; the browser then paints.</li>
         </ol>
-        <p><strong>Golden Rule:</strong> Rendering must be <strong>PURE</strong> â€” given the same props and state, your component must always return the exact same JSX without changing outside variables!</p>
+        <p>
+          Rendering must be pure: given the same props and state, a component returns the
+          same output and does not modify values created before rendering. Effects and
+          mutations belong after commit, not during render.
+        </p>
       </section>
 
       {/* SECTION 2: STATE AS A SNAPSHOT & BATCHING */}
       <section style={sectionStyle}>
-        <h2>2. State as a Snapshot &amp; Automatic Batching</h2>
+        <h2>2. State snapshots and batching</h2>
         <p>
-          A state variable does <strong>NOT</strong> change immediately when you call <code>setCount(count + 1)</code>!
-          Think of each render like taking a Polaroid photo: inside that render, <code>count</code> is frozen at its snapshot value.
-          React also <strong>batches</strong> multiple state updates inside one event handler into a single re-render for speed.
+          Calling setCount(count + 1) does not change count in the current render. The
+          value of count for that render is fixed; the update schedules a new render with
+          a new value. Multiple updates in one event handler are batched into a single
+          re-render.
         </p>
         <pre style={codeStyle}>
 {`function CounterTrap() {
@@ -86,11 +86,12 @@ export default function PhaseNineNotes() {
 
       {/* SECTION 3: IMMUTABLE UPDATES */}
       <section style={sectionStyle}>
-        <h2>3. Updating Objects &amp; Arrays Immutably</h2>
+        <h2>3. Immutable state updates</h2>
         <p>
-          React checks if state changed using <code>Object.is(oldState, newState)</code>. If you mutate an object
-          or array in place (<code>user.name = "Bob"</code> or <code>items.push(x)</code>), the memory reference stays
-          the same, so React thinks <strong>nothing changed</strong> and skips re-rendering!
+          React compares the previous and next state with Object.is before deciding to
+          re-render. Mutating an object or array in place keeps the same reference, so
+          the update is skipped. Create a new object or array at every level that
+          changes and copy the rest.
         </p>
         <pre style={codeStyle}>
 {`// Updating a NESTED object safely (copy every level you touch):
@@ -109,14 +110,12 @@ setUser(prev => ({
 
       {/* SECTION 4: PRESERVING & RESETTING STATE */}
       <section style={sectionStyle}>
-        <h2>4. Preserving vs. Resetting State (The UI Tree Rule)</h2>
-        <p>
-          React ties state to a component&apos;s <strong>position in the UI tree</strong>, NOT to the variable name.
-        </p>
+        <h2>4. Preserving and resetting state</h2>
+        <p>React associates state with a component's position in the UI tree, not with its variable name.</p>
         <ul>
-          <li><strong>Same component type at the same position</strong> â†’ React <strong>PRESERVES</strong> state!</li>
-          <li><strong>Different component type OR different <code>key</code></strong> â†’ React <strong>DESTROYS &amp; RESETS</strong> state!</li>
-          <li><strong>Never define a component inside another component</strong> â†’ Every render creates a brand new function reference, wiping its state and losing focus on every keystroke!</li>
+          <li><strong>Same component type at the same position:</strong> state is preserved.</li>
+          <li><strong>Different component type, or a different key:</strong> state is discarded and initialized again.</li>
+          <li><strong>A component declared inside another component</strong> becomes a new type on every parent render, so its state is reset and focus is lost.</li>
         </ul>
         <pre style={codeStyle}>
 {`// Switching between two chat recipients? Pass key={recipient.id}!
@@ -128,21 +127,22 @@ setUser(prev => ({
 
       {/* SECTION 5: RULES OF REACT & HOOKS */}
       <section style={sectionStyle}>
-        <h2>5. The Official Rules of React &amp; Rules of Hooks</h2>
+        <h2>5. Rules of React and hooks</h2>
         <ol>
-          <li><strong>Only call Hooks at the top level:</strong> Never call <code>useState</code> / <code>useEffect</code> inside <code>if</code>, loops, or nested functions (React tracks hooks by call order!). <em>(Only exception: React 19&apos;s <code>use()</code> API.)</em></li>
-          <li><strong>Only call Hooks from React functions:</strong> Inside function components or custom hooks (<code>useSomething</code>).</li>
-          <li><strong>Components &amp; Hooks must be pure:</strong> Don&apos;t mutate props, state, or values passed to hooks.</li>
-          <li><strong>Never call a component like a plain function:</strong> Render <code>&lt;MyCard /&gt;</code>, NOT <code>MyCard()</code>.</li>
+          <li><strong>Call hooks at the top level only:</strong> not inside conditions, loops, or nested functions. React matches hooks by call order; the documented exception is the use() API for reading resources.</li>
+          <li><strong>Call hooks from React functions only:</strong> function components or custom hooks whose names start with use.</li>
+          <li><strong>Keep components and hooks pure:</strong> do not mutate props, state, or values passed to hooks.</li>
+          <li><strong>Render components as elements:</strong> write &lt;MyCard /&gt;, not MyCard(), so React controls its lifecycle.</li>
         </ol>
       </section>
 
       {/* SECTION 6: SYNTHETIC EVENTS */}
       <section style={sectionStyle}>
-        <h2>6. React Synthetic Events (Bubbling &amp; Capture)</h2>
+        <h2>6. Synthetic events</h2>
         <p>
-          React wraps native browser events in a cross-browser <code>SyntheticEvent</code>. Almost every event
-          bubbles upward (except <code>onScroll</code>).
+          React normalizes native events into SyntheticEvent objects. Most events bubble
+          to ancestors; scroll does not. Appending Capture to an event name listens during
+          the capture phase.
         </p>
         <pre style={codeStyle}>
 {`<div onClick={() => console.log("Parent clicked!")}>
@@ -161,16 +161,17 @@ setUser(prev => ({
 
       {/* SECTION 7: YOU MIGHT NOT NEED AN EFFECT */}
       <section style={sectionStyle}>
-        <h2>7. &ldquo;You Might Not Need an Effect&rdquo; (The #1 Senior React Skill)</h2>
+        <h2>7. When an effect is not needed</h2>
         <p>
-          <code>useEffect</code> is an <strong>escape hatch</strong> for syncing React with an <em>external</em> system
-          (timers, WebSockets, third-party DOM widgets, browser APIs). Do <strong>NOT</strong> use <code>useEffect</code> for:
+          useEffect synchronizes a component with an external system: timers, WebSocket
+          connections, third-party DOM widgets, or browser APIs. It is not a general
+          data-flow tool.
         </p>
         <ul>
-          <li><strong>Derived values:</strong> Don&apos;t store <code>fullName</code> in state and sync it in <code>useEffect</code>. Just write <code>const fullName = first + &quot; &quot; + last;</code> right during render!</li>
-          <li><strong>User actions:</strong> Submitting a form or buying a product belongs inside an <strong>event handler</strong>, not an Effect.</li>
-          <li><strong>Resetting state when a prop changes:</strong> Pass a different <code>key</code> instead of calling <code>setState</code> inside an Effect.</li>
-          <li><strong>Race conditions when you DO fetch in an Effect:</strong> Always return a cleanup function using an <code>ignore</code> boolean or <code>AbortController</code> so slow old responses never overwrite fresh ones!</li>
+          <li><strong>Derived values:</strong> compute during render instead of storing them in state and synchronizing with an effect.</li>
+          <li><strong>User actions:</strong> run them in the event handler, not in an effect triggered by state.</li>
+          <li><strong>Resetting state on a prop change:</strong> give the component a different key instead of calling a setter in an effect.</li>
+          <li><strong>Fetching in an effect:</strong> ignore stale responses with an ignore flag or cancel the request with AbortController.</li>
         </ul>
         <pre style={codeStyle}>
 {`// BAD: Redundant state + unnecessary Effect (causes an extra render!)
@@ -184,10 +185,35 @@ const fullName = firstName + " " + lastName;`}
 
       {/* LIVE INTERACTIVE DEMO */}
       <section style={sectionStyle}>
-        <h2>Interactive Demo: Snapshot Batching &amp; Key-Based State Reset</h2>
+        <h2>8. Demo: snapshots and key-based reset</h2>
         <div style={{ border: "2px solid #cbd5e1", padding: "20px", borderRadius: "10px", background: "#f8fafc" }}>
           <MentalModelPlayground />
         </div>
+      </section>
+
+      <section style={sectionStyle}>
+        <h2>9. References</h2>
+        <ul>
+          <li>React: render and commit — https://react.dev/learn/render-and-commit</li>
+          <li>React: state as a snapshot — https://react.dev/learn/state-as-a-snapshot</li>
+          <li>React: preserving and resetting state — https://react.dev/learn/preserving-and-resetting-state</li>
+          <li>React: rules of hooks — https://react.dev/reference/rules/rules-of-hooks</li>
+          <li>React: you might not need an effect — https://react.dev/learn/you-might-not-need-an-effect</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>10. Review questions</h2>
+        <ol>
+          <li>What happens in the render phase, and what changes during commit?</li>
+          <li>Why does three calls to setCount(count + 1) add one, not three?</li>
+          <li>Why does mutating state in place not trigger a re-render?</li>
+          <li>When is state preserved across renders, and when is it reset?</li>
+          <li>Why is declaring a component inside another component a defect?</li>
+          <li>Why do hooks have to run in the same order on every render?</li>
+          <li>Which problems should not be solved with an effect?</li>
+          <li>How is a stale fetch response prevented from overwriting a newer one?</li>
+        </ol>
       </section>
     </div>
   );

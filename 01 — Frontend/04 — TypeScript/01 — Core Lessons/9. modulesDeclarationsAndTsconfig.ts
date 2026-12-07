@@ -1,33 +1,18 @@
 /* ============================================================================
-   LESSON 9: MODULES, `.d.ts` DECLARATION FILES & `tsconfig.json`
-   ============================================================================
-   PLAIN-ENGLISH MENTAL MODEL:
-   - Modules decide how files share values AND types across your project.
-   - `.d.ts` files are "type-only menus" that describe the shape of JavaScript
-     libraries (like lodash, Express, or Node built-ins) without containing runtime code.
-   - `tsconfig.json` is the control panel that tells TypeScript how strict to be
-     and how modules should be resolved.
+   TYPESCRIPT LESSON 9: MODULES, DECLARATION FILES, AND TSCONFIG
 
-   TOPICS COVERED (Official Handbook: Modules + Declaration Files + TSConfig):
-   1. `import type` / `export type` and `verbatimModuleSyntax`
-   2. Ambient Declarations (`declare`, `.d.ts`, DefinitelyTyped `@types/*`)
-   3. Module Augmentation & `declare global`
-   4. TypeScript 5.9 `import defer` overview
-   5. Complete Plain-English `tsconfig.json` Cheat Sheet (every flag that matters!)
+   Scope: type-only imports and exports, declaration files and @types packages,
+   module augmentation and global declarations, deferred module evaluation, and
+   the compiler options that control module behavior and strictness.
    ============================================================================ */
 
-// ----------------------------------------------------------------------------
-// 1. `import type` AND `export type` (`verbatimModuleSyntax: true`)
-// ----------------------------------------------------------------------------
-// When `verbatimModuleSyntax: true` is enabled in `tsconfig.json`, TypeScript enforces
-// a crystal-clear rule:
-//   - Importing ONLY a type? Write `import type { User } from "./types.ts"`
-//   - Importing a real runtime value? Write `import { parseUser } from "./parser.ts"`
-//
-// WHY THIS MATTERS:
-// Bundlers (Vite, esbuild, SWC) and Node's type-stripper compile ONE file at a time.
-// `import type` guarantees the import is 100% erased at runtime and NEVER causes
-// accidental side effects or broken circular imports!
+// ============================================================================
+// 1. Type-only imports and exports
+// ============================================================================
+// With verbatimModuleSyntax, a type-only import must be written with import
+// type, and a type-only re-export with export type. This makes the erasure of
+// type imports explicit, which matters for single-file transpilers (Vite,
+// esbuild, SWC, Babel) and for Node's type stripping.
 
 import type { Role } from "./4. objectsInterfacesAndTypes.ts";
 
@@ -39,45 +24,66 @@ export interface SessionInfo {
 
 export type SessionSummary = Pick<SessionInfo, "sessionId" | "role">;
 
-// ----------------------------------------------------------------------------
-// 2. DECLARATION FILES (`.d.ts`) & DEFINITELYTYPED (`@types/*`)
-// ----------------------------------------------------------------------------
-// When you install a JS library on npm:
-//   Case A: It ships its own types (e.g. `vitest`, `zod`, `axios`) -> works out of the box!
-//   Case B: It's pure JS without types -> install `npm i -D @types/<package>`
-//           (community-maintained types from DefinitelyTyped, e.g. `@types/node`).
-//   Case C: It's an internal/legacy JS file with no types -> write your own `types.d.ts`:
-//
-//     declare module "legacy-analytics" {
-//       export function track(event: string, payload?: Record<string, unknown>): void;
-//     }
-//
-//   Or for static assets in Vite/Webpack (`vite-env.d.ts`):
-//     declare module "*.svg" {
-//       const src: string;
-//       export default src;
-//     }
-//
-//   Or extending global `Window` (`global.d.ts` inside a module file):
-//     export {};
-//     declare global {
-//       interface Window {
-//         __APP_VERSION__?: string;
-//       }
-//     }
+// isolatedModules enforces that each file can be transpiled independently, and
+// verbatimModuleSyntax enforces explicit type imports. Both are recommended for
+// bundler-based projects.
 
-// ----------------------------------------------------------------------------
-// 3. `import defer` (TypeScript 5.9+ / TC39 Deferred Module Evaluation)
-// ----------------------------------------------------------------------------
-// Normally, `import * as heavy from "./heavy.ts"` executes `heavy.ts` top-level code
-// immediately at startup.
-// `import defer * as heavy from "./heavy.ts"` loads the module WITHOUT running its
-// top-level code until you actually access a property like `heavy.compute()`!
-// Great for speeding up startup time in large apps and CLIs.
+// ============================================================================
+// 2. Declaration files and @types packages
+// ============================================================================
+// A .d.ts file contains type declarations without runtime code. A package that
+// ships its own declarations needs no extra dependency. A JavaScript package
+// without declarations uses a community package from DefinitelyTyped
+// (@types/<package>). Internal or legacy modules can be described locally.
+//
+// declare module "legacy-analytics" {
+//   export function track(event: string, payload?: Record<string, unknown>): void;
+// }
+//
+// Asset imports are declared the same way:
+// declare module "*.svg" {
+//   const src: string;
+//   export default src;
+// }
+//
+// Declaration files are not type-checked for implementation correctness; they
+// assert the runtime shape. An incorrect declaration produces a runtime failure
+// that the compiler cannot detect.
 
-// ----------------------------------------------------------------------------
-// 4. COMPLETE `tsconfig.json` CHEAT SHEET (PLAIN ENGLISH!)
-// ----------------------------------------------------------------------------
+// ============================================================================
+// 3. Module augmentation and global declarations
+// ============================================================================
+// Inside a module, declare global adds declarations to the global scope. The
+// export {} marker makes the file a module so the augmentation is scoped.
+//
+// export {};
+// declare global {
+//   interface Window {
+//     __APP_VERSION__?: string;
+//   }
+// }
+
+// Module augmentation targets an existing module path and merges new members
+// into its declarations. It is used by libraries to let consumers extend types.
+
+// ============================================================================
+// 4. Deferred module evaluation
+// ============================================================================
+// A regular namespace import evaluates the module's top-level code at load time.
+// Deferred module evaluation is a TC39 proposal that loads the module without
+// running its top-level code until a binding is accessed. The syntax and runtime
+// support are not universal; do not rely on it without checking the target
+// toolchain.
+//
+// import defer * as heavy from "./heavy.ts";
+
+// ============================================================================
+// 5. tsconfig options
+// ============================================================================
+// tsconfig.json controls the module system, the strictness checks, and emit.
+// The options below are the ones that most affect correctness in application
+// code. The value in `recommended` is a starting point, not a universal rule.
+
 export interface TsConfigFlagGuide {
   flag: string;
   recommended: string;
@@ -95,37 +101,37 @@ export const TSCONFIG_ESSENTIAL_FLAGS: readonly TsConfigFlagGuide[] = [
     flag: "noUncheckedIndexedAccess",
     recommended: "true",
     plainEnglishWhy:
-      "Makes `arr[i]` and `dict[key]` return `T | undefined` instead of lying that the item always exists. Catches tons of real runtime crashes!",
+      "Treats `arr[i]` and `dict[key]` as `T | undefined`, because the index may be out of range or the key absent.",
   },
   {
     flag: "verbatimModuleSyntax",
     recommended: "true",
     plainEnglishWhy:
-      "Requires explicit `import type` for type-only imports so bundlers and Node type-stripping never emit broken runtime imports.",
+      "Requires explicit `import type` for type-only imports so transpilers never emit runtime imports for erased types.",
   },
   {
     flag: "noImplicitOverride",
     recommended: "true",
     plainEnglishWhy:
-      "Requires the `override` keyword when subclass methods override a parent method, catching silent breaks when base classes change.",
+      "Requires the `override` keyword when a subclass replaces a parent method, so a renamed base method becomes an error.",
   },
   {
     flag: "isolatedModules",
     recommended: "true",
     plainEnglishWhy:
-      "Ensures every file can be compiled independently by fast transpilers like Vite, esbuild, SWC, and Babel.",
+      "Ensures each file can be transpiled independently by Vite, esbuild, SWC, or Babel.",
   },
   {
     flag: "isolatedDeclarations",
     recommended: "true (for libraries)",
     plainEnglishWhy:
-      "TS 5.5+ flag requiring explicit types on exported functions/constants so tools can generate `.d.ts` files in parallel without running the full type-checker.",
+      "TS 5.5+: requires explicit types on exported declarations so declaration files can be generated without a full type check.",
   },
   {
     flag: "erasableSyntaxOnly",
     recommended: "true (for Node native TS)",
     plainEnglishWhy:
-      "TS 5.8+ flag disallowing runtime-generating TS syntax (`enum`, `namespace`, parameter properties) so files run directly in Node without a build step.",
+      "TS 5.8+: rejects syntax that emits runtime code (`enum`, `namespace`, parameter properties) so files can run without a build step.",
   },
   {
     flag: "moduleResolution",
@@ -137,13 +143,13 @@ export const TSCONFIG_ESSENTIAL_FLAGS: readonly TsConfigFlagGuide[] = [
     flag: "noEmit",
     recommended: "true (when bundler or Node runs your code)",
     plainEnglishWhy:
-      "TypeScript ONLY checks types and outputs zero JS files, letting Vite/esbuild/Node handle execution.",
+      "TypeScript performs type checking only and emits no files.",
   },
   {
     flag: "exactOptionalPropertyTypes",
     recommended: "true (extra strict projects)",
     plainEnglishWhy:
-      "Distinguishes between a missing property `{}` and an explicitly undefined property `{ bio: undefined }`.",
+      "Distinguishes a missing property from a property explicitly set to undefined.",
   },
 ] as const;
 
@@ -151,3 +157,32 @@ export function explainTsConfigFlag(flagName: string): string {
   const entry = TSCONFIG_ESSENTIAL_FLAGS.find((item) => item.flag === flagName);
   return entry ? `${entry.flag} (${entry.recommended}): ${entry.plainEnglishWhy}` : "Unknown flag";
 }
+
+// ============================================================================
+// 6. References
+// ============================================================================
+// TypeScript Handbook — Modules
+// https://www.typescriptlang.org/docs/handbook/2/modules.html
+//
+// TypeScript Handbook — Declaration Files
+// https://www.typescriptlang.org/docs/handbook/declaration-files/introduction.html
+//
+// TypeScript Handbook — tsconfig Reference
+// https://www.typescriptlang.org/tsconfig
+//
+// TypeScript 5.8 Release Notes — erasableSyntaxOnly
+// https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-8.html
+
+// ============================================================================
+// 7. Review questions
+// ============================================================================
+// 1. Why does verbatimModuleSyntax require import type for type-only imports?
+// 2. What does isolatedModules require of each file?
+// 3. When is a @types package needed, and when is it not?
+// 4. What is the difference between an ambient module declaration and a module
+//    augmentation?
+// 5. Why must declare global appear in a module file with export {}?
+// 6. What does deferred module evaluation postpone?
+// 7. What does noUncheckedIndexedAccess change about indexed reads?
+// 8. What is the difference between moduleResolution bundler and NodeNext?
+// 9. What does erasableSyntaxOnly forbid, and why?

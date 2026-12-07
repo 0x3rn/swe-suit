@@ -1,15 +1,12 @@
 ﻿import { useState, useEffect } from "react";
 
 /**
- * PHASE 4: THE MODERN REACT ECOSYSTEM (LIBRARIES)
- * 
- * Instructions: 
- * Copy and paste this file into your React project. 
- * This covers React Router, Styling (Tailwind/shadcn), Zustand, and TanStack Query.
- * At the bottom, there is a live interactive Milestone Project (E-Commerce Store).
- * 
- * Note: To use the actual libraries mentioned in these notes, you would need to 
- * run `npm install react-router-dom zustand @tanstack/react-query` in your terminal.
+ * PHASE 4: THE REACT ECOSYSTEM
+ *
+ * Scope: client-side routing, styling approaches, client state with Zustand,
+ * server state with TanStack Query, and a live store project. The libraries are
+ * presented as one common choice among several; examples are illustrative and
+ * require installation.
  */
 
 export default function PhaseFourNotes() {
@@ -37,24 +34,25 @@ export default function PhaseFourNotes() {
         Phase 4: The Modern React Ecosystem
       </h1>
       <p>
-        React is technically just a "UI Library," not a full framework. Out of the box, it doesn't 
-        have routing, global state, or advanced data fetching. To build real-world applications, 
-        you need to combine React with the industry-standard libraries covered in this phase.
+        React provides components and rendering. Routing, global client state, and
+        server-state caching are separate concerns, usually supplied by libraries.
+        This lesson covers the common choices and the trade-offs behind them.
       </p>
 
       {/* =====================================================================
           SECTION 1: ROUTING (REACT ROUTER)
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>1. Routing (React Router)</h2>
+        <h2>1. Client-side routing</h2>
         <p>
-          React creates Single Page Applications (SPAs). This means the browser never actually 
-          loads a new HTML page. Instead, React Router intercepts the URL and swaps out the 
-          React components instantly.
+          In a single-page application, the browser loads one document and the client
+          updates the view when the URL changes. React Router maps URL paths to
+          components, including dynamic segments and nested layouts. The server must
+          still return the application shell for direct requests to client routes.
         </p>
-        <p><em>Library to install: <code>npm install react-router-dom</code></em></p>
+        <p><em>Requires <code>npm install react-router-dom</code>.</em></p>
 
-        <h3>Modern Setup (createBrowserRouter)</h3>
+        <h3>1.1 Router configuration</h3>
         <pre style={codeStyle}>
 {`import { createBrowserRouter, RouterProvider, Link, Outlet, useParams } from 'react-router-dom';
 
@@ -108,14 +106,18 @@ export default function App() {
           SECTION 2: STYLING STRATEGIES
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>2. Styling & Component Libraries</h2>
-        <p>Writing raw CSS files in React is tedious and causes global naming conflicts. Here are the modern solutions:</p>
-
-        <h3>Tailwind CSS (The Industry Standard)</h3>
+        <h2>2. Styling</h2>
         <p>
-          Tailwind is a "utility-first" CSS framework. Instead of writing CSS in a separate file, 
-          you apply pre-existing classes directly to your JSX elements. It completely eliminates 
-          the need to invent class names.
+          Styling approaches differ in where styles live and how they are scoped. Plain
+          CSS and CSS Modules keep rules in stylesheets; utility frameworks apply small
+          classes directly in markup; component libraries ship styled components.
+        </p>
+
+        <h3>2.1 Utility classes</h3>
+        <p>
+          A utility-first framework such as Tailwind CSS composes styles from small
+          single-purpose classes. It avoids inventing class names and removes unused
+          classes at build time, at the cost of verbose markup.
         </p>
         <pre style={codeStyle}>
 {`// Tailwind Example: Flexbox, centered, blue background, white text, rounded corners
@@ -128,12 +130,13 @@ export function TailwindButton() {
 }`}
         </pre>
 
-        <h3>shadcn/ui (The Ultimate Component Library)</h3>
+        <h3>2.2 Component libraries</h3>
         <p>
-          Instead of building dropdowns, modals, and accordions from scratch, we use component libraries. 
-          <strong>shadcn/ui</strong> is the current favorite. Unlike old libraries (like Material UI) 
-          where you <code>npm install</code> the whole library, shadcn/ui allows you to copy-paste the 
-          raw code of components directly into your project. You fully own the code, and it's styled with Tailwind.
+          Component libraries provide accessible primitives for dialogs, menus, and
+          tables. Some are installed as packages and upgraded as dependencies.
+          shadcn/ui takes a different approach: components are copied into the
+          project, so the project owns and maintains the source. That trades upgrade
+          convenience for direct control.
         </p>
       </section>
 
@@ -141,16 +144,18 @@ export function TailwindButton() {
           SECTION 3: GLOBAL CLIENT STATE (ZUSTAND)
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>3. Global Client State (Zustand)</h2>
+        <h2>3. Client state with Zustand</h2>
         <p>
-          In Phase 3, we used Context + useReducer. That works, but it causes re-renders across 
-          large apps and requires lots of boilerplate. 
+          Context with a reducer is sufficient for many applications. It re-renders
+          every consumer of the context value when the value changes, which can be
+          expensive in a large tree, and it requires provider plumbing.
         </p>
         <p>
-          <strong>Zustand</strong> (German for "State") is a tiny, incredibly fast state management library. 
-          It is replacing Redux in many modern apps because it requires zero boilerplate.
+          Zustand stores state outside the component tree. Components subscribe to
+          selected slices, so a component re-renders only when its selected value
+          changes. The store is created once and imported where needed.
         </p>
-        <p><em>Library to install: <code>npm install zustand</code></em></p>
+        <p><em>Requires <code>npm install zustand</code>.</em></p>
 
         <pre style={codeStyle}>
 {`import { create } from 'zustand';
@@ -184,18 +189,19 @@ function BearCounter() {
           SECTION 4: SERVER STATE (TANSTACK QUERY)
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>4. Server State & Data Fetching (TanStack Query)</h2>
+        <h2>4. Server state with TanStack Query</h2>
         <p>
-          Using <code>useEffect</code> to fetch data (like we did in Phase 2) is considered bad practice 
-          for production apps. It doesn't cache data, doesn't retry failed requests, and doesn't handle 
-          "race conditions".
+          Data fetched from a server has different requirements from client state: it
+          is shared, can be stale, and must be revalidated. A manual useEffect fetch
+          must reimplement caching, retries, request cancellation, and ordering.
         </p>
         <p>
-          <strong>TanStack Query (React Query)</strong> handles all of this. It splits state into two concepts:
-          <br/>1. <strong>Client State:</strong> Is the modal open? (Use Zustand)
-          <br/>2. <strong>Server State:</strong> What is the user's data from the database? (Use React Query)
+          TanStack Query manages server state: it caches responses by query key,
+          deduplicates concurrent requests, retries transient failures, and exposes
+          loading, error, and stale states. Client state such as an open dialog
+          remains in the component or a client store.
         </p>
-        <p><em>Library to install: <code>npm install @tanstack/react-query</code></em></p>
+        <p><em>Requires <code>npm install @tanstack/react-query</code>.</em></p>
 
         <pre style={codeStyle}>
 {`import { useQuery, useMutation, QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -211,7 +217,7 @@ export default function App() {
   );
 }
 
-// 2. Fetch data effortlessly
+// 2. Fetch data easily
 function UserProfile() {
   const { data, isLoading, isError, error } = useQuery({
     queryKey: ['user', 1], // The cache key. If we request this elsewhere, it pulls from cache instantly!
@@ -234,17 +240,43 @@ function UserProfile() {
           MILESTONE PROJECT: E-COMMERCE MOCK APP
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>Milestone Project: Mini E-Commerce App</h2>
+        <h2>5. Project: store</h2>
         <p>
-          This live project brings it all together! Because this is a single file, we are 
-          <em>simulating</em> Routing (using state) and <em>simulating</em> a global cart, 
-          but structurally, it mimics how React Router and Zustand work.
+          The project below combines a route switch, a shared cart, and derived totals.
+          Because it is a single file, routing and the cart are simulated with component
+          state; the structure mirrors what a router and a client store provide.
         </p>
         
         {/* ACTUAL WORKING COMPONENT RENDERED BELOW */}
         <div style={{ border: "2px solid #ccc", padding: "20px", borderRadius: "10px", backgroundColor: "#f9f9f9" }}>
           <MockEcommerceApp />
         </div>
+      </section>
+
+      <section style={sectionStyle}>
+        <h2>6. References</h2>
+        <ul>
+          <li>React Router — https://reactrouter.com/</li>
+          <li>Tailwind CSS — https://tailwindcss.com/docs</li>
+          <li>shadcn/ui — https://ui.shadcn.com/docs</li>
+          <li>Zustand — https://zustand.docs.pmnd.rs/</li>
+          <li>TanStack Query — https://tanstack.com/query/latest/docs/framework/react/overview</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>7. Review questions</h2>
+        <ol>
+          <li>Why must a single-page application's server still return the shell for client routes?</li>
+          <li>What does a layout route provide, and what renders inside Outlet?</li>
+          <li>What problem do utility classes solve, and what is their cost?</li>
+          <li>How does copying a component library into the project change maintenance?</li>
+          <li>When does Context cause unnecessary re-renders in a large tree?</li>
+          <li>How does Zustand limit re-renders to selected slices?</li>
+          <li>Name three concerns of server state that a manual useEffect fetch must reimplement.</li>
+          <li>Why are query keys central to caching and invalidation?</li>
+          <li>Why must child components be declared outside their parent component?</li>
+        </ol>
       </section>
 
     </div>
@@ -272,14 +304,14 @@ const navBtnStyle = {
   fontSize: "16px",
 };
 
-// IMPORTANT REACT RULE: Always define child components OUTSIDE their parent!
-// Defining components INSIDE MockEcommerceApp would cause React to destroy and
-// remount them on every single state update (losing local state & restarting effects!).
+// Child components are declared outside MockEcommerceApp. Declaring them inside
+// would create new component types on each render, remounting their subtree and
+// resetting local state and effects.
 function StoreNavbar({ totalItems, onNavigate }) {
   return (
     <nav style={{ display: "flex", justifyContent: "space-between", background: "#20232a", color: "white", padding: "15px", borderRadius: "8px" }}>
       <div style={{ fontWeight: "bold", cursor: "pointer" }} onClick={() => onNavigate("home")}>
-        ðŸ›’ ReactMart
+        ReactMart
       </div>
       <div style={{ display: "flex", gap: "15px" }}>
         <button style={navBtnStyle} onClick={() => onNavigate("products")}>Products</button>

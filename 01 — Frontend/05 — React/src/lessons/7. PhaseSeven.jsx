@@ -1,12 +1,11 @@
 ﻿import { useState, useRef } from "react";
 
 /**
- * PHASE 7: TESTING IN REACT
- * 
- * Instructions: 
- * Copy and paste this file into your React project. 
- * This covers Vitest, React Testing Library, User Events, Mocking, and E2E Testing.
- * At the bottom, there is a live interactive Milestone Project: A Simulated Test Runner!
+ * PHASE 7: TESTING REACT APPLICATIONS
+ *
+ * Scope: the test stack, unit tests, component tests with React Testing
+ * Library, user-event interactions, network mocking, end-to-end tests, and a
+ * live test-runner simulation.
  */
 
 export default function PhaseSevenNotes() {
@@ -34,21 +33,21 @@ export default function PhaseSevenNotes() {
         Phase 7: Testing
       </h1>
       <p>
-        If your app is successful, it will grow. When an app grows, fixing a bug in one place 
-        often breaks something in another place. <strong>Automated Testing</strong> ensures your app 
-        functions correctly without you having to manually click through every single page before a release.
+        Automated tests verify behavior repeatedly and catch regressions when code
+        changes. They do not replace exploratory testing, but they make previously
+        verified behavior cheap to check before a release.
       </p>
 
       {/* =====================================================================
           SECTION 1: THE MODERN TESTING STACK
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>1. The Modern Testing Stack (2026 Standard)</h2>
-        <p>Forget old tutorials using Enzyme or standard Jest. Here is the modern stack:</p>
+        <h2>1. Testing stack</h2>
+        <p>Each layer answers a different question, and the layers complement each other:</p>
         <ul>
-          <li><strong>Vitest:</strong> The test runner. It replaces Jest. It is built on Vite, meaning it is insanely fast and requires zero configuration if you already use Vite.</li>
-          <li><strong>React Testing Library (RTL):</strong> Used for Component Testing. It renders your components in a fake browser environment (JSDOM) so you can inspect them.</li>
-          <li><strong>Playwright (or Cypress):</strong> Used for End-to-End (E2E) testing. It opens a real browser, clicks around, and tests the actual live application.</li>
+          <li><strong>Vitest:</strong> the test runner. It integrates with Vite and runs tests in Node.js or a browser-like environment.</li>
+          <li><strong>React Testing Library:</strong> renders components into a DOM environment (jsdom) and queries them the way a user would.</li>
+          <li><strong>Playwright or Cypress:</strong> drives a real browser against a running application for end-to-end tests.</li>
         </ul>
         <pre style={codeStyle}>
 {`# Installation
@@ -60,10 +59,11 @@ npm install -D vitest @testing-library/react @testing-library/user-event jsdom`}
           SECTION 2: UNIT TESTING
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>2. Unit Testing (Vitest)</h2>
+        <h2>2. Unit tests</h2>
         <p>
-          Unit testing focuses on isolated functions. You provide inputs and <em>expect</em> a specific output. 
-          Tests are written inside a <code>.test.js</code> or <code>.test.ts</code> file.
+          A unit test exercises one function or module in isolation: provide input,
+          assert the output. Vitest discovers files named *.test.js or *.test.ts.
+          Arrange the input, act on the unit, then assert the result.
         </p>
 
         <pre style={codeStyle}>
@@ -93,10 +93,11 @@ describe('Math Utilities', () => {
           SECTION 3: COMPONENT TESTING (RTL)
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>3. Component Testing (React Testing Library)</h2>
+        <h2>3. Component tests</h2>
         <p>
-          The golden rule of RTL is: <strong>Test behavior, not implementation.</strong> 
-          Do not test what the component's state is; test what the user actually sees on the screen!
+          React Testing Library encourages testing behavior instead of internals. A
+          test renders the component, queries the visible output, and interacts with
+          it; it should not assert on component state or implementation details.
         </p>
 
         <pre style={codeStyle}>
@@ -118,7 +119,7 @@ describe('Greeting Component', () => {
   });
 });`}
         </pre>
-        <h3>RTL Query Priority:</h3>
+        <h3>3.1 Query priority</h3>
         <ol>
           <li><code>getByRole</code> (Best: Checks if element is accessible, e.g., 'button', 'textbox')</li>
           <li><code>getByLabelText</code> (Great for forms)</li>
@@ -132,10 +133,11 @@ describe('Greeting Component', () => {
           SECTION 4: SIMULATING USER EVENTS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>4. User Interactions</h2>
+        <h2>4. User interactions</h2>
         <p>
-          To test clicks, typing, and hovering, we use <code>@testing-library/user-event</code>. 
-          It realistically simulates browser events (e.g., typing triggers keydown, keypress, keyup, etc.).
+          @testing-library/user-event simulates interactions as a browser does:
+          typing produces keydown, input, and keyup events. Each interaction returns a
+          promise and must be awaited so React can process the update.
         </p>
 
         <pre style={codeStyle}>
@@ -168,11 +170,12 @@ test('increments counter on button click', async () => {
           SECTION 5: MOCKING APIS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>5. Mocking Data Fetching</h2>
+        <h2>5. Mocking network requests</h2>
         <p>
-          When testing components that fetch data, you <strong>do not want to hit a real API</strong>. 
-          Real APIs cost money, are slow, and might be down. We intercept the network request.
-          The modern standard for this is <strong>MSW (Mock Service Worker)</strong>.
+          Tests must not depend on a live API. A request-level mock intercepts the
+          network call, so the component still uses its real fetch code. Mock Service
+          Worker is a common choice: it serves handlers through a service worker in the
+          browser and through an interceptor in Node.js.
         </p>
 
         <pre style={codeStyle}>
@@ -208,11 +211,12 @@ test('loads and displays user data', async () => {
           SECTION 6: END-TO-END (E2E) TESTING
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>6. End-to-End Testing (Playwright)</h2>
+        <h2>6. End-to-end tests</h2>
         <p>
-          While Vitest and RTL run in a simulated terminal environment, <strong>Playwright</strong> actually 
-          opens a real Chrome/Firefox/Safari browser, goes to your <code>localhost:3000</code>, and tests the 
-          entire application stack (Frontend + Backend + Database).
+          An end-to-end test drives a real browser against a running application,
+          covering the frontend, the API, and dependencies. Playwright runs the test
+          across Chromium, Firefox, and WebKit. E2E tests are slower and more fragile
+          than lower-level tests, so reserve them for critical user flows.
         </p>
 
         <pre style={codeStyle}>
@@ -243,11 +247,11 @@ test('user can log in successfully', async ({ page }) => {
           MILESTONE PROJECT: SIMULATED TEST RUNNER
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>Milestone Project: Interactive Test Runner Simulation</h2>
+        <h2>7. Project: test-runner simulation</h2>
         <p>
-          Let's visualize how a test runner actually works! Below is a standard React Form component. 
-          When you click "Run Tests", a simulated test script will physically interact with the DOM 
-          just like Playwright or React Testing Library would, and output the test assertions!
+          The project below renders a login form and a simulated test runner. Running the
+          suite fills the inputs, submits the form, and reports each assertion the way a
+          component-test framework would.
         </p>
         
         <div style={{ border: "2px solid #ccc", padding: "20px", borderRadius: "10px", backgroundColor: "#f9f9f9" }}>
@@ -255,12 +259,36 @@ test('user can log in successfully', async ({ page }) => {
         </div>
       </section>
 
+      <section style={sectionStyle}>
+        <h2>8. References</h2>
+        <ul>
+          <li>Vitest — https://vitest.dev/</li>
+          <li>React Testing Library — https://testing-library.com/docs/react-testing-library/intro/</li>
+          <li>user-event — https://testing-library.com/docs/user-event/intro</li>
+          <li>Mock Service Worker — https://mswjs.io/</li>
+          <li>Playwright — https://playwright.dev/</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>9. Review questions</h2>
+        <ol>
+          <li>What does each testing layer (unit, component, end-to-end) verify?</li>
+          <li>Why should component tests assert on visible behavior rather than internal state?</li>
+          <li>Why should getByRole be preferred over getByTestId?</li>
+          <li>Why must user-event interactions be awaited?</li>
+          <li>What advantage does a request-level mock have over replacing fetch in the component?</li>
+          <li>When is an end-to-end test worth its cost?</li>
+          <li>What does findByText add over getByText?</li>
+        </ol>
+      </section>
+
     </div>
   );
 }
 
 /* ============================================================================
-   LIVE INTERACTIVE COMPONENT CODE (TEST RUNNER SIMULATION)
+   LIVE PROJECT COMPONENT (test-runner simulation)
    ============================================================================ */
 
 function TestRunnerSimulation() {
@@ -300,22 +328,22 @@ function TestRunnerSimulation() {
     const sleep = (ms) => new Promise(res => setTimeout(res, ms));
 
     // TEST SUITE BEGINS
-    log("â–¶ Starting test suite: Login Form", "title");
+    log("Starting test suite: Login Form", "title");
     await sleep(800);
 
     // Test 1
-    log("âŒ› test('renders email and password inputs')");
+    log("test('renders email and password inputs')");
     await sleep(500);
     if (emailRef.current && passwordRef.current) {
-      log("  âœ“ expect(emailInput).toBeVisible()", "pass");
-      log("  âœ“ expect(passwordInput).toBeVisible()", "pass");
+      log("  PASS expect(emailInput).toBeVisible()", "pass");
+      log("  PASS expect(passwordInput).toBeVisible()", "pass");
     } else {
-      log("  âœ• Failed to find inputs", "fail");
+      log("  FAIL Failed to find inputs", "fail");
     }
     await sleep(800);
 
     // Test 2
-    log("âŒ› test('shows error on wrong credentials')");
+    log("test('shows error on wrong credentials')");
     await sleep(500);
     log("  > userEvent.type(emailInput, 'wrong@email.com')", "action");
     emailRef.current.value = "wrong@email.com";
@@ -324,14 +352,14 @@ function TestRunnerSimulation() {
     submitBtnRef.current.click(); // Trigger form submit programmatically
     await sleep(600);
     if (document.getElementById("form-status").innerText.includes("Error")) {
-      log("  âœ“ expect(errorMessage).toBeInTheDocument()", "pass");
+      log("  PASS expect(errorMessage).toBeInTheDocument()", "pass");
     } else {
-      log("  âœ• Expected error message not found", "fail");
+      log("  FAIL Expected error message not found", "fail");
     }
     await sleep(1000);
 
     // Test 3
-    log("âŒ› test('logs in successfully with correct credentials')");
+    log("test('logs in successfully with correct credentials')");
     setFormStatus("Idle"); // reset DOM
     await sleep(500);
     log("  > userEvent.type(emailInput, 'test@app.com')", "action");
@@ -344,13 +372,13 @@ function TestRunnerSimulation() {
     submitBtnRef.current.click();
     await sleep(600);
     if (document.getElementById("form-status").innerText.includes("Success")) {
-      log("  âœ“ expect(successMessage).toBeInTheDocument()", "pass");
+      log("  PASS expect(successMessage).toBeInTheDocument()", "pass");
     } else {
-      log("  âœ• Login failed", "fail");
+      log("  FAIL Login failed", "fail");
     }
     
     await sleep(500);
-    log("ðŸŽ‰ All tests completed successfully!", "title");
+    log("All tests completed.", "title");
     setIsRunning(false);
   };
 
@@ -414,7 +442,7 @@ function TestRunnerSimulation() {
       {/* 2. The Test Runner Terminal */}
       <div style={{ flex: "1 1 350px", background: "#1e1e1e", color: "#d4d4d4", borderRadius: "8px", overflow: "hidden", display: "flex", flexDirection: "column" }}>
         <div style={{ padding: "10px 15px", background: "#2d2d2d", borderBottom: "1px solid #404040", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <span style={{ fontFamily: "monospace", fontWeight: "bold" }}>âš¡ Vitest / RTL</span>
+          <span style={{ fontFamily: "monospace", fontWeight: "bold" }}>Vitest / RTL</span>
           <button 
             onClick={runTests} 
             disabled={isRunning}

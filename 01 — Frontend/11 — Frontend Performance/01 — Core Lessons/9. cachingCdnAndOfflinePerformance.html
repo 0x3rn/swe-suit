@@ -3,41 +3,229 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Perf Lesson 9 — HTTP Caching, CDNs, bfcache &amp; Service Workers</title>
+  <title>Lesson 9 — HTTP caching, CDNs, and offline behaviour | Frontend Performance</title>
   <link rel="stylesheet" href="./perf-styles.css" />
+  <style>
+    pre code { color: inherit; }
+  </style>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to main content</a>
   <header class="lesson-header">
     <div class="container" style="padding:0 20px;">
-      <nav class="breadcrumb"><a href="../index.html">← Performance Hub Home</a> <span>•</span> <span>Lesson 9 of 10</span></nav>
-      <h1>9. HTTP Caching, CDNs, <code>bfcache</code> &amp; Service Workers</h1>
-      <p style="color:var(--muted); margin:0;">The fastest network request is the one you never have to send at all!</p>
+      <nav class="breadcrumb"><a href="../index.html">← Frontend Performance</a> <span aria-hidden="true">/</span> <span>Lesson 9 of 10</span></nav>
+      <h1>HTTP caching, CDNs, and offline behaviour</h1>
+      <p style="color:var(--muted); margin:0;">Scope: HTTP freshness and validation, response patterns for hashed and unhashed URLs, edge caching, the back/forward cache, and service worker caching. The lesson assumes familiarity with HTTP headers and the browser Network panel.</p>
     </div>
   </header>
 
   <main id="main" class="container">
     <div class="mental-model">
-      <strong>The Two-Pattern HTTP Caching Formula (95% of All Web Apps):</strong>
-      1) <strong>Content-hashed static assets</strong> (<code>app.8f2a9c.js</code>, <code>logo.3b1e.webp</code>):<br />
-      <code>Cache-Control: public, max-age=31536000, immutable</code> (cache for 1 full year — filename changes on deploy!)<br />
-      2) <strong>HTML documents &amp; unhashed URLs:</strong><br />
-      <code>Cache-Control: no-cache</code> + <code>ETag</code> (browser asks server "Did it change?" → instant tiny <code>304 Not Modified</code>!) — or CDN <code>s-maxage=60, stale-while-revalidate=3600</code> for public content!
+      <strong>Two response patterns.</strong> A content-hashed asset is immutable for its URL and can be cached for a year. An HTML document keeps a stable URL, so it must be revalidated or cached for a short time. Applying the document policy to assets wastes the cache; applying the asset policy to HTML serves stale pages.
     </div>
 
     <section class="card">
-      <h2>1. Essential Cache-Control Directives &amp; Pitfalls</h2>
+      <h2>1. HTTP cache mechanics</h2>
+      <p>HTTP caching is defined by RFC 9111. A cache stores a response and decides whether it can reuse it for a later request to the same resource. The two questions are whether the stored response is still fresh, and whether it can be validated with the origin when it is not.</p>
+
+      <h3>1.1 Freshness</h3>
+      <p>A response is fresh for a number of seconds determined by <code>max-age</code>, or by <code>Expires</code> when no maximum age is given. A shared cache such as a CDN uses <code>s-maxage</code> when present and falls back to <code>max-age</code>. The cache subtracts the response's age from the freshness lifetime to decide whether the stored copy is still usable.</p>
+      <pre><code>Cache-Control: public, max-age=600, s-maxage=3600</code></pre>
+      <p>The browser may reuse the response for 600 seconds, while a shared cache may reuse it for 3600 seconds. After that, the response is stale and must be validated before reuse, unless a directive allows stale content to be served.</p>
+
+      <h3>1.2 Validation</h3>
+      <p>An origin can supply an <code>ETag</code>, a validator that changes when the representation changes. The cache sends the stored validator in <code>If-None-Match</code>. If the representation is unchanged, the origin replies <code>304 Not Modified</code> with no body, and the cache reuses the stored copy. <code>Last-Modified</code> and <code>If-Modified-Since</code> provide a date-based validator, which is less precise than an entity tag.</p>
+      <pre><code>ETag: "9f2c1a"
+If-None-Match: "9f2c1a"
+
+HTTP/1.1 304 Not Modified
+Cache-Control: public, max-age=600</code></pre>
+      <p>Validation saves bandwidth but costs a round trip. For a page that must always be current, revalidation is the correct cost; for immutable assets, revalidation is unnecessary because the URL changes with the content.</p>
+
+      <h3>1.3 Directives</h3>
+      <table>
+        <thead><tr><th>Directive</th><th>Effect</th><th>Common mistake</th></tr></thead>
+        <tbody>
+          <tr><td><code>max-age=N</code></td><td>The response is fresh for N seconds.</td><td>Applying a long <code>max-age</code> to an unhashed HTML page.</td></tr>
+          <tr><td><code>s-maxage=N</code></td><td>Overrides <code>max-age</code> for shared caches.</td><td>Assuming it affects the browser cache.</td></tr>
+          <tr><td><code>public</code></td><td>Any cache may store the response.</td><td>Marking a personalised response public.</td></tr>
+          <tr><td><code>private</code></td><td>Only the browser cache may store the response; shared caches must not.</td><td>Omitting it on responses that contain user data.</td></tr>
+          <tr><td><code>no-cache</code></td><td>The response may be stored, but it must be validated before each reuse.</td><td>Reading it as "do not store".</td></tr>
+          <tr><td><code>no-store</code></td><td>The response must not be stored in any cache.</td><td>Using it for ordinary pages and losing back/forward cache eligibility.</td></tr>
+          <tr><td><code>must-revalidate</code></td><td>Once stale, the response must be validated; a stale copy must not be served.</td><td>Using it on assets that could tolerate stale content.</td></tr>
+          <tr><td><code>immutable</code></td><td>The response will not change while fresh; browsers may skip revalidation on reload.</td><td>Using it on a URL that is not content-hashed. The directive is not part of RFC 9111; check browser support.</td></tr>
+          <tr><td><code>stale-while-revalidate=N</code></td><td>A stale response may be served for N seconds while a revalidation runs in the background (RFC 5861).</td><td>Using it where a stale response is not acceptable.</td></tr>
+          <tr><td><code>stale-if-error=N</code></td><td>A stale response may be served when the origin returns an error.</td><td>Relying on it for content that must be exact.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Response patterns</h2>
+
+      <h3>2.1 Content-hashed assets</h3>
+      <pre><code>Cache-Control: public, max-age=31536000, immutable</code></pre>
+      <p>A build asset whose file name contains a hash of its contents, such as <code>app.8f2a9c.js</code>, can be cached for a year because a new build produces a new URL. The HTML that references it must not be cached for a year, or the browser will keep requesting the old file name. The pattern works only when the hash is derived from the content and the file name changes on every deployment.</p>
+
+      <h3>2.2 HTML documents</h3>
+      <pre><code>Cache-Control: no-cache
+ETag: "page-2026-12-07"</code></pre>
+      <p><code>no-cache</code> allows the document to be stored but requires validation before reuse. For public content, a CDN can cache the document for a short time and use <code>stale-while-revalidate</code> to avoid a slow revalidation on every request:</p>
+      <pre><code>Cache-Control: public, max-age=0, s-maxage=60, stale-while-revalidate=3600</code></pre>
+      <p>The browser revalidates on each navigation, the CDN serves the edge copy for up to 60 seconds, and the CDN may serve a stale copy for up to an hour while it refreshes. The correct values depend on how quickly the content must change.</p>
+
+      <h3>2.3 Personalised responses</h3>
+      <pre><code>Cache-Control: private, no-store</code></pre>
+      <p>A response that contains a user's account data must not be stored by a shared cache. <code>private</code> excludes shared caches; <code>no-store</code> also excludes the browser cache for responses where any storage is unacceptable. <code>Vary: Cookie</code> is not a substitute: it fragments the shared cache by cookie value and can still leak data if the cache key is not complete. Personalised HTML is normally excluded from CDN caching entirely.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Content delivery networks</h2>
+
+      <h3>3.1 Edge caching</h3>
+      <p>A content delivery network (CDN) caches responses at points of presence near users and forwards misses to the origin. The first request from a region reaches the origin; later requests are served from the edge. This reduces TTFB and the load on the origin. A CDN also terminates TLS close to the user and can compress responses and convert images at the edge.</p>
+      <p>Requests that cannot be cached at the edge are those that must be computed per user, those with <code>private</code> or <code>no-store</code>, and those whose cache key varies for every request. Cache hit rate is the proportion of requests served from the edge; a low hit rate means the cache configuration or the URL structure is preventing reuse.</p>
+
+      <h3>3.2 Cache keys and Vary</h3>
+      <p>A shared cache keys responses by the request URL and the headers named in <code>Vary</code>. <code>Vary: Accept-Encoding</code> is necessary when the response is compressed differently per encoding. A response that varies by language, device class, or cookie must either include the relevant header in <code>Vary</code> or use a separate URL. Including a header that changes on every request, such as <code>Cookie</code>, makes the cache useless.</p>
+      <p>Query parameters are part of the cache key. Marketing parameters such as campaign tags create duplicate cache entries for the same content; many CDNs can be configured to ignore them for static assets. Stripping parameters must not change the response, so the rule should be limited to known tracking parameters.</p>
+
+      <h3>3.3 Versioning and purging</h3>
+      <p>The safest way to invalidate an asset is to change its URL through a content hash. Purging a URL is a fallback for content whose URL cannot change. Purging an entire zone on every deployment discards the cache and sends the next wave of traffic to the origin. Deployment should publish new hashed assets first and then update the HTML that references them.</p>
+
+      <h3>3.4 Compression and protocol negotiation</h3>
+      <p>CDNs commonly compress text assets with Brotli and negotiate HTTP/2 or HTTP/3 with the browser. Compression must respect <code>Vary</code>, and already-compressed formats such as JPEG, WebP, AVIF, and video should not be recompressed. A CDN can also serve a stale copy during an origin outage when <code>stale-if-error</code> is configured.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. The back/forward cache</h2>
+      <p>The back/forward cache (bfcache) keeps a page in memory, including its JavaScript heap, when the user navigates away. A back or forward navigation then restores the page without a network request. It is different from the HTTP cache, which stores responses rather than the live page.</p>
+
+      <h3>4.1 Eligibility</h3>
+      <p>All major browsers implement a bfcache. A page is kept out when it listens for <code>unload</code>, when the document response uses <code>Cache-Control: no-store</code>, when it holds an open IndexedDB connection or an in-progress fetch, and when it holds an open WebSocket or WebRTC connection in browsers that block on those APIs. Chrome has deprecated the <code>unload</code> event, and Firefox treats a page with an <code>unload</code> listener as ineligible, so the event should not be used.</p>
+      <p><code>beforeunload</code> is less problematic, but it should be added only while there are unsaved changes and removed once they are saved. Pages that need current content should use <code>no-cache</code> or <code>max-age=0</code> rather than <code>no-store</code>, because the former do not prevent bfcache and the latter do.</p>
+
+      <h3>4.2 Observing restores</h3>
+      <pre><code>window.addEventListener("pageshow", (event) =&gt; {
+  if (event.persisted) {
+    // The page was restored from bfcache.
+  }
+});
+
+window.addEventListener("pagehide", (event) =&gt; {
+  if (!event.persisted) {
+    // The page is being unloaded rather than cached.
+  }
+});</code></pre>
+      <p><code>pagehide</code> fires in every case where <code>unload</code> would fire, and also when the page enters bfcache. Pages that hold connections should close them in <code>pagehide</code> and reopen them in <code>pageshow</code>. The NotRestoredReasons API exposes why a page was not cached, and Chrome DevTools has a back/forward cache test under Application.</p>
+
+      <h3>4.3 Effect on metrics</h3>
+      <p>A bfcache restore is a new visit from the user's perspective. LCP for the restore is the time between <code>pageshow</code> and the next painted frame, and INP and CLS are reset. CrUX counts restores as separate page visits. Fields that were stale when the page was cached, such as a signed-in user's cart, must be refreshed after a restore.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Service workers</h2>
+      <p>A service worker is a script that the browser runs in the background and that can intercept network requests for its scope. It requires a secure context, which means HTTPS or localhost. It is the mechanism behind offline-capable applications and behind caching strategies that the HTTP cache cannot express.</p>
+
+      <h3>5.1 Lifecycle</h3>
+      <p>A service worker moves through install, activate, and fetch phases. The install event is used to precache the application shell; the activate event is used to delete caches from older versions; the fetch event decides whether to serve from a cache or from the network. A new worker waits until the existing worker's clients are gone, unless it calls <code>skipWaiting()</code>, and <code>clients.claim()</code> lets it take control of open pages.</p>
+      <pre><code>const CACHE = "app-v3";
+const SHELL = ["/", "/offline.html", "/styles.css"];
+
+self.addEventListener("install", (event) =&gt; {
+  event.waitUntil(caches.open(CACHE).then((cache) =&gt; cache.addAll(SHELL)));
+});
+
+self.addEventListener("activate", (event) =&gt; {
+  event.waitUntil(
+    caches.keys().then((keys) =&gt;
+      Promise.all(keys.filter((key) =&gt; key !== CACHE).map((key) =&gt; caches.delete(key)))
+    )
+  );
+});</code></pre>
+
+      <h3>5.2 Strategies</h3>
+      <table>
+        <thead><tr><th>Strategy</th><th>Behaviour</th><th>Appropriate for</th></tr></thead>
+        <tbody>
+          <tr><td>Cache first</td><td>Return the cached response; fetch only on a miss.</td><td>Hashed static assets and precached shell files.</td></tr>
+          <tr><td>Network first</td><td>Fetch and cache; fall back to the cache when the network fails.</td><td>HTML and API responses that should be current when online.</td></tr>
+          <tr><td>Stale while revalidate</td><td>Return the cached response and update the cache in the background.</td><td>Content that can be slightly stale, such as avatars or lists.</td></tr>
+          <tr><td>Network only</td><td>Never use the cache.</td><td>Requests that must not be cached, such as authentication and payments.</td></tr>
+          <tr><td>Cache only</td><td>Never use the network.</td><td>Precached resources that are guaranteed to be present.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>self.addEventListener("fetch", (event) =&gt; {
+  if (event.request.mode !== "navigate") return;
+
+  event.respondWith(
+    fetch(event.request).catch(() =&gt; caches.match("/offline.html"))
+  );
+});</code></pre>
+      <p>The navigation strategy above is network first with an offline fallback. It keeps deployed HTML current while online, and it provides a page when the network is unavailable. A cache-first navigation strategy would keep serving the previous deployment until the cache version changes, which is rarely desirable for HTML.</p>
+
+      <h3>5.3 Risks</h3>
       <ul>
-        <li><strong><code>no-cache</code> ≠ "don't cache"!</strong> <code>no-cache</code> caches the file but REVALIDATES via <code>ETag</code> before reuse. <code>no-store</code> forbids storing it anywhere (use for sensitive banking/user data — paired with <code>private</code>!).</li>
-        <li><strong><code>s-maxage</code>:</strong> Controls shared CDN cache lifetime separately from browser <code>max-age</code>!</li>
-        <li><strong><code>private</code>:</strong> CRITICAL for personalized responses so shared CDNs NEVER serve User A's HTML/JSON to User B!</li>
-        <li><strong><code>bfcache</code> (Back/Forward Cache):</strong> Keep instant 0ms Back/Forward navigation working by avoiding <code>unload</code> listeners and avoiding <code>no-store</code> on public pages!</li>
+        <li>A worker that caches HTML without versioning can keep a deployment alive indefinitely.</li>
+        <li><code>skipWaiting()</code> immediately activates a new worker, which can break pages that are already open and expect the previous assets.</li>
+        <li>Opaque responses from cross-origin requests have status 0 and cannot be inspected; caching them hides failures.</li>
+        <li>Cache storage is subject to quotas and may be evicted by the browser.</li>
+        <li>A worker with too wide a scope can affect unrelated pages on the origin.</li>
+        <li>Caching authenticated API responses in a shared browser profile can expose data to a later user of the device.</li>
+      </ul>
+      <p>A service worker is not required for caching. HTTP caching and bfcache already cover repeat visits and back/forward navigation. A worker is justified when the application must work offline, when it needs a cache strategy that HTTP cannot express, or when it must precache a shell for startup performance.</p>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong><code>no-cache</code> read as <code>no-store</code>.</strong> <code>no-cache</code> stores the response and revalidates; <code>no-store</code> forbids storage. Only the latter removes bfcache eligibility.</li>
+        <li><strong><code>immutable</code> on an unhashed URL.</strong> The browser may skip revalidation on reload for a file that has changed at the same URL, so users keep the old content.</li>
+        <li><strong>Long <code>max-age</code> on HTML.</strong> The page cannot pick up a deployment until the cached copy expires. Use revalidation or a short edge lifetime.</li>
+        <li><strong><code>s-maxage</code> on personalised HTML.</strong> The CDN serves one user's page to another. Mark the response <code>private</code> and keep it out of the shared cache.</li>
+        <li><strong>Missing <code>Vary</code>.</strong> A compressed response can be served to a client that did not advertise that encoding, or a localised response can be served in the wrong language.</li>
+        <li><strong><code>Vary: Cookie</code>.</strong> The cache key becomes unique per user, so the hit rate collapses and the shared cache may still store personalised content.</li>
+        <li><strong>Purging everything on deploy.</strong> The origin receives the full traffic of the next wave. Publish new asset URLs and update the document that references them.</li>
+        <li><strong><code>no-store</code> on public pages.</strong> It prevents bfcache and removes the benefit of repeat navigation.</li>
+        <li><strong>Unload listeners.</strong> They make pages ineligible for bfcache in Firefox and the event no longer fires in Chrome. Use <code>pagehide</code>.</li>
+        <li><strong>Open connections during navigation.</strong> An open IndexedDB connection or an in-progress fetch can block bfcache. Close them in <code>pagehide</code>.</li>
+        <li><strong>Service worker stale HTML.</strong> A cache-first navigation strategy can serve an old deployment. Version the cache and use network-first for documents.</li>
+        <li><strong>Unregistering a worker.</strong> Unregistering stops new fetches from being intercepted, but caches remain until they are deleted.</li>
       </ul>
     </section>
 
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9111.html" target="_blank" rel="noopener noreferrer">RFC 9111: HTTP Caching</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Caching" target="_blank" rel="noopener noreferrer">HTTP caching — MDN</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cache-Control" target="_blank" rel="noopener noreferrer"><code>Cache-Control</code> — MDN</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc5861.html" target="_blank" rel="noopener noreferrer">RFC 5861: HTTP Cache-Control extensions for stale content</a></li>
+        <li><a href="https://web.dev/articles/http-cache" target="_blank" rel="noopener noreferrer">HTTP caching — web.dev</a></li>
+        <li><a href="https://web.dev/articles/bfcache" target="_blank" rel="noopener noreferrer">Back/forward cache — web.dev</a></li>
+        <li><a href="https://developer.chrome.com/docs/web-platform/bfcache-notrestoredreasons" target="_blank" rel="noopener noreferrer">NotRestoredReasons API — Chrome for Developers</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/API/Service_Worker_API" target="_blank" rel="noopener noreferrer">Service Worker API — MDN</a></li>
+        <li><a href="https://web.dev/articles/offline-cookbook" target="_blank" rel="noopener noreferrer">The offline cookbook — web.dev</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Explain the difference between <code>no-cache</code> and <code>no-store</code>.</li>
+        <li>What does <code>s-maxage</code> control, and how does it differ from <code>max-age</code>?</li>
+        <li>Why can a content-hashed asset be cached for a year while an HTML document cannot?</li>
+        <li>What does a <code>304 Not Modified</code> response contain, and what does it save?</li>
+        <li>Why is <code>Vary: Cookie</code> a poor way to personalise a cached response?</li>
+        <li>Name three conditions that make a page ineligible for the back/forward cache.</li>
+        <li>Why is a network-first strategy usually used for navigation requests in a service worker?</li>
+        <li>What can go wrong when a service worker calls <code>skipWaiting()</code> while pages are open?</li>
+      </ol>
+    </section>
+
     <footer class="lesson-nav">
-      <a class="nav-btn" href="./8. reactAndNextjsRenderingPerformance.html">← Lesson 8: React &amp; Next.js Perf</a>
-      <a class="nav-btn" href="./10. profilingMemoryLeaksAndRumBudgets.html">Lesson 10: Profiling, Memory Leaks &amp; Budgets →</a>
+      <a class="nav-btn" href="./8. reactAndNextjsRenderingPerformance.html">← Lesson 8: React and Next.js rendering performance</a>
+      <a class="nav-btn" href="./10. profilingMemoryLeaksAndRumBudgets.html">Lesson 10: Profiling, memory leaks, RUM, and performance budgets →</a>
     </footer>
   </main>
 </body>

@@ -135,7 +135,7 @@ export function PostgresPlayground() {
               Live PostgreSQL Tables
             </span>
             <span className="text-[11px] font-mono text-[var(--success-text)]">
-              {booting ? "Starting..." : "In-browser Postgres"}
+              {booting ? "Starting..." : "Runs in your browser"}
             </span>
           </div>
           <div className="space-y-2">

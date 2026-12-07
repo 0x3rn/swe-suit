@@ -1,4 +1,4 @@
-﻿import { useState } from "react";
+import { useState } from "react";
 import PhaseZeroNotes from "./lessons/0. PhaseZero.jsx";
 import PhaseOneNotes from "./lessons/1. PhaseOne.jsx";
 import PhaseTwoNotes from "./lessons/2. PhaseTwo.jsx";
@@ -42,7 +42,7 @@ export default function App() {
         <div style={{ maxWidth: "1100px", margin: "0 auto" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px", marginBottom: "12px" }}>
             <strong style={{ fontSize: "18px" }}>âš›ï¸ React 19 Complete Learning Hub</strong>
-            <span style={{ fontSize: "13px", color: "#94a3b8" }}>12 Phases â€¢ 12 Challenges â€¢ 200 Interview Q&amp;As</span>
+            <span style={{ fontSize: "13px", color: "#94a3b8" }}>12 Phases • 12 Challenges • 200 Interview Q&amp;As</span>
           </div>
           <nav aria-label="React curriculum sections" style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
             {SECTIONS.map((sec) => {

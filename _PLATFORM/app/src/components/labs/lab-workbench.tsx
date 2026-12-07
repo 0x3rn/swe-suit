@@ -13,7 +13,7 @@ import {
 import { SandpackRunner } from "@/components/labs/sandpack-runner";
 import { WebContainerRunner } from "@/components/labs/webcontainer-runner";
 import { FormattedText } from "@/components/ui/formatted-text";
-import type { LabManifest } from "@/lib/content";
+import { getRuntimeLabel, type LabManifest } from "@/lib/content";
 import { markLabPassed } from "@/lib/progress";
 
 interface CheckResult {
@@ -164,14 +164,14 @@ export function LabWorkbench({ lab }: { lab: LabManifest }) {
           };
         });
         setChecks(domChecks);
-        setLogs(["Rendered live sandboxed preview and evaluated DOM structure checks."]);
+        setLogs(["Preview rendered and structure checks ran."]);
       } else if (lab.runtime === "javascript") {
         const mainCode = files[activeFile] || Object.values(files)[0] || "";
         const out = await runJsInWorker(mainCode, lab.testCode || "return [];");
-        setLogs(out.logs.length > 0 ? out.logs : ["Executed cleanly in isolated Web Worker."]);
+        setLogs(out.logs.length > 0 ? out.logs : ["Code ran cleanly."]);
         setChecks(out.checks);
       } else if (lab.runtime === "python") {
-        setLogs(["Loading Python 3 (Pyodide WebAssembly)... first load may take a few seconds."]);
+        setLogs(["Loading Python… the first run can take a few seconds."]);
         await loadExternalScript("https://cdn.jsdelivr.net/pyodide/v0.27.5/full/pyodide.js");
         if (!window.loadPyodide) throw new Error("Pyodide loader unavailable.");
         const pyodide = await window.loadPyodide({
@@ -201,7 +201,7 @@ json.dumps({"stdout": _buf.getvalue(), "checks": results})
         setLogs(parsed.stdout ? parsed.stdout.trim().split("\n") : ["Python script executed cleanly."]);
         setChecks(parsed.checks || []);
       } else if (lab.runtime === "sql") {
-        setLogs(["Loading SQLite WebAssembly (sql.js)..."]);
+        setLogs(["Loading SQLite…"]);
         await loadExternalScript("https://cdn.jsdelivr.net/npm/sql.js@1.12.0/dist/sql-wasm.js");
         if (!window.initSqlJs) throw new Error("sql.js loader unavailable.");
         const SQL = await window.initSqlJs({
@@ -247,16 +247,13 @@ json.dumps({"stdout": _buf.getvalue(), "checks": results})
 
   async function connectTierB() {
     setWsStatus("connecting");
-    setTerminalLines(["Requesting short-lived session token from /api/runner-token ..."]);
+    setTerminalLines(["Starting a container for this lab…"]);
     try {
       const res = await fetch("/api/runner-token");
       const data = (await res.json()) as { configured?: boolean; runnerWsUrl?: string; token?: string; detail?: string };
       if (!res.ok || !data.configured || !data.token || !data.runnerWsUrl) {
         setWsStatus("error");
-        setTerminalLines([
-          data.detail || "Remote container terminals are not enabled on this server yet.",
-          "In-browser code labs and playgrounds remain ready to use.",
-        ]);
+        setTerminalLines([data.detail || "Terminal Labs are not available on this server yet."]);
         return;
       }
 
@@ -266,14 +263,14 @@ json.dumps({"stdout": _buf.getvalue(), "checks": results})
       wsRef.current = ws;
       ws.onopen = () => {
         setWsStatus("connected");
-        setTerminalLines((prev) => [...prev, "Connected to isolated Docker container."]);
+        setTerminalLines((prev) => [...prev, "Connected. You can run commands now."]);
       };
       ws.onmessage = (ev) => {
         setTerminalLines((prev) => [...prev.slice(-80), String(ev.data)]);
       };
       ws.onerror = () => {
         setWsStatus("error");
-        setTerminalLines((prev) => [...prev, "WebSocket connection failed. Verify _PLATFORM/runner is running."]);
+        setTerminalLines((prev) => [...prev, "Could not connect to the lab server. Try again."]);
       };
       ws.onclose = (ev) => {
         setWsStatus("idle");
@@ -306,7 +303,7 @@ json.dumps({"stdout": _buf.getvalue(), "checks": results})
           </Link>
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="font-semibold px-2 py-0.5 rounded bg-[var(--accent-100)] text-[var(--accent-600)]">
-              {lab.runtime}
+              {getRuntimeLabel(lab.runtime)}
             </span>
             <span className="text-[var(--neutral-500)]">
               {lab.difficulty} · {lab.estimatedMinutes} min
@@ -417,7 +414,7 @@ json.dumps({"stdout": _buf.getvalue(), "checks": results})
                 className="min-h-[34px] px-4 inline-flex items-center gap-1.5 text-xs font-semibold text-white bg-[var(--accent-600)] hover:bg-[var(--accent-700)] rounded-[var(--radius-sm)] disabled:opacity-60 cursor-pointer"
               >
                 <Terminal className="w-3.5 h-3.5" />
-                <span>{wsStatus === "connected" ? "Connected" : "Connect Sandbox Terminal"}</span>
+                <span>{wsStatus === "connected" ? "Connected" : "Start terminal"}</span>
               </button>
             )}
           </div>
@@ -439,7 +436,7 @@ json.dumps({"stdout": _buf.getvalue(), "checks": results})
           {lab.runtime === "html-css" && previewDoc && (
             <div className="space-y-2">
               <p className="text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
-                Sandboxed Browser Preview
+                Preview
               </p>
               <iframe
                 title="Live HTML/CSS preview"
@@ -453,7 +450,7 @@ json.dumps({"stdout": _buf.getvalue(), "checks": results})
           {sqlRows && sqlRows.columns.length > 0 && (
             <div className="space-y-2 overflow-x-auto">
               <p className="text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
-                SQL Result Table
+                Result
               </p>
               <table className="w-full text-sm border border-[var(--neutral-200)] rounded-[var(--radius-sm)] overflow-hidden">
                 <thead className="bg-[var(--neutral-100)] text-left">
@@ -483,12 +480,12 @@ json.dumps({"stdout": _buf.getvalue(), "checks": results})
           {lab.tier === "B" ? (
             <div className="space-y-2">
               <p className="text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
-                Remote Container Terminal ({lab.image})
+                Terminal
               </p>
               <pre className="m-0 rounded-[var(--radius-sm)] bg-[#171614] text-[#f3f1ec] p-4 text-xs leading-relaxed min-h-[140px] max-h-64 overflow-y-auto whitespace-pre-wrap">
                 {terminalLines.length > 0
                   ? terminalLines.join("\n")
-                  : `Click "Connect Sandbox Terminal" to start an isolated ${lab.image} container and run: ${lab.check || "tests"}`}
+                  : `Start the terminal, then run: ${lab.check || "the lab's tests"}`}
               </pre>
               {wsStatus === "connected" && (
                 <form onSubmit={sendTerminalCommand} className="flex gap-2">
@@ -511,10 +508,10 @@ json.dumps({"stdout": _buf.getvalue(), "checks": results})
           ) : (
             <div className="space-y-2">
               <p className="text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
-                Console Output
+                Output
               </p>
               <pre className="m-0 rounded-[var(--radius-sm)] bg-[var(--neutral-100)] border border-[var(--neutral-200)] text-[var(--neutral-900)] p-3.5 text-xs leading-relaxed min-h-[92px] whitespace-pre-wrap">
-                {logs.length > 0 ? logs.join("\n") : 'Click "Run & Grade" to execute your code and run automated checks.'}
+                {logs.length > 0 ? logs.join("\n") : 'Click "Run checks" to run your code and the lab\'s checks.'}
               </pre>
             </div>
           )}

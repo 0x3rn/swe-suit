@@ -1,179 +1,168 @@
 /**
- * ============================================================================
- * JAVASCRIPT MASTERCLASS: TOPIC 18 - PROTOTYPES, PROPERTY DESCRIPTORS & DEEP OOP
- * ============================================================================
- * In Topic 6 and objectOrientedJavaScript.js, we used `class` like a blueprint.
- * Now let's lift the hood and see how JavaScript ACTUALLY shares methods and
- * properties between objects: the PROTOTYPE CHAIN.
+ * JAVASCRIPT LESSON 18: PROTOTYPES, CLASSES, AND PROPERTY DESCRIPTORS
  *
- * Think of the Prototype Chain like asking for a tool in your house:
- * 1. First you check your own desk (the object itself).
- * 2. Not there? You walk to your parent's garage (its prototype).
- * 3. Still not there? You ask the neighborhood tool shed (Object.prototype).
- * 4. Still not there? You hit the end of the road (`null`) -> `undefined`!
- *
- * In this exhaustive guide, we cover Prototypal Inheritance, Object.create(),
- * what `new` does step-by-step, Property Descriptors, essential Object utilities,
- * and Advanced Class features (private methods, static blocks, brand checks).
- * No external tutorials needed. Let's master JavaScript's object model.
+ * Scope: the prototype chain, constructor functions and new, class syntax and
+ * inheritance, private members, property descriptors and accessors, object
+ * utilities, and composition with mixins.
  */
 
+// ============================================================================
+// 1. The prototype chain
+// ============================================================================
 
-// ============================================================================
-// PART 1: THE PROTOTYPE CHAIN & Object.create()
-// ============================================================================
+/*
+ * Every ordinary object has an internal [[Prototype]] reference to another
+ * object or to null. Property lookup starts on the object and follows the
+ * chain until the property is found or the chain ends. Functions stored on a
+ * prototype are shared by every object that inherits from it.
+ */
 
 const animalPrototype = {
     breathe() {
-        return `${this.name} breathes air.`;
-    }
+        return `${this.name} breathes`;
+    },
 };
 
-// Object.create(proto) creates a brand new object linked directly to `proto`!
 const dog = Object.create(animalPrototype);
 dog.name = "Rex";
 dog.bark = function () {
-    return `${this.name} says Woof!`;
+    return `${this.name} barks`;
 };
 
-console.log("1A. Own method:", dog.bark());          // Found directly on `dog`
-console.log("1B. Inherited method:", dog.breathe()); // Found up the prototype chain!
+console.log(dog.bark()); // Output: Rex barks
+console.log(dog.breathe()); // Output: Rex breathes
+console.log(Object.getPrototypeOf(dog) === animalPrototype); // Output: true
 
-// Inspecting prototypes cleanly (ALWAYS use Object.getPrototypeOf, NOT __proto__)
-console.log("1C. Prototype matches?", Object.getPrototypeOf(dog) === animalPrototype); // true
+// `in` checks the whole chain. Object.hasOwn checks only the object itself.
+console.log("breathe" in dog); // Output: true (inherited)
+console.log(Object.hasOwn(dog, "breathe")); // Output: false
+console.log(Object.hasOwn(dog, "name")); // Output: true
 
-// Checking OWN properties vs INHERITED properties:
-// `in` checks the WHOLE chain; `Object.hasOwn()` (ES2022) checks ONLY the object itself!
-console.log("1D. 'breathe' in dog:", "breathe" in dog);                 // true (inherited!)
-console.log("1E. Object.hasOwn(dog, 'breathe'):", Object.hasOwn(dog, "breathe")); // false!
-console.log("1F. Object.hasOwn(dog, 'name'):", Object.hasOwn(dog, "name"));       // true!
+// Object.create(null) produces an object with no prototype, which is useful for
+// lookup dictionaries because no inherited keys can collide.
+const dictionary = Object.create(null);
+dictionary.toString = "a user value";
+console.log(dictionary.toString); // Output: a user value
 
-// PRO TRICK: Null-prototype dictionary (`Object.create(null)`)
-// Has NO inherited keys like `toString` or `__proto__` -> 100% safe lookup map!
-const pureDict = Object.create(null);
-pureDict.toString = "Just a normal user word, not a method!";
-console.log("1G. Null-prototype dict:", pureDict.toString);
-
+// Prefer Object.getPrototypeOf over the legacy __proto__ accessor. Changing an
+// object's prototype with Object.setPrototypeOf deoptimizes property access;
+// design the chain at creation time instead.
 
 // ============================================================================
-// PART 2: WHAT THE `new` KEYWORD ACTUALLY DOES (AND `new.target`)
+// 2. Constructor functions and new
 // ============================================================================
+
 /*
- * When you run `const u = new Person("Ada")`, JavaScript performs 4 exact steps:
- *   1. Creates a brand new empty object `{}`.
- *   2. Links its prototype to `Person.prototype`.
- *   3. Calls `Person` with `this` bound to that new object.
- *   4. Returns the new object automatically (unless the function explicitly
- *      returns another object).
+ * Calling new Fn(args) performs these steps:
+ * 1. Create a new object.
+ * 2. Set its [[Prototype]] to Fn.prototype.
+ * 3. Call Fn with this bound to the new object.
+ * 4. Return the new object, or the returned object if Fn returns one.
+ *
+ * new.target is Fn when the call used new and undefined for a plain call.
  */
 
 function Person(name) {
-    // `new.target` lets you verify the function was called with `new`!
     if (!new.target) {
-        throw new Error("Person must be called with `new`!");
+        throw new TypeError("Person must be called with new");
     }
     this.name = name;
 }
 
-// Putting methods on `.prototype` means 10,000 Person instances share ONE function
-// in memory instead of creating 10,000 duplicate copies!
-Person.prototype.sayHi = function () {
-    return `Hi, I am ${this.name}`;
+Person.prototype.greet = function () {
+    return `I am ${this.name}`;
 };
 
-const p1 = new Person("Ada");
-console.log("2. Constructor + prototype:", p1.sayHi());
+const ada = new Person("Ada");
+console.log(ada.greet()); // Output: I am Ada
 
+// Methods placed on Person.prototype are shared by all instances. Assigning a
+// method inside the constructor creates a separate function per instance.
 
 // ============================================================================
-// PART 3: PROPERTY DESCRIPTORS (Hidden Controls on Every Property!)
+// 3. Classes
 // ============================================================================
+
 /*
- * Every property on an object secretly has 4 metadata flags (a Descriptor):
- *   - value:        The actual data.
- *   - writable:     Can the value be changed? (true/false)
- *   - enumerable:   Does it show up in `for...in` and `Object.keys()`? (true/false)
- *   - configurable: Can it be deleted or have its flags changed later? (true/false)
+ * Class declarations are syntactic sugar over constructor functions and
+ * prototypes, with stricter semantics: class bodies are always strict, the
+ * constructor must be called with new, methods are non-enumerable, and class
+ * declarations have a temporal dead zone.
  */
 
-const product = { name: "Laptop" };
+class Animal {
+    constructor(name) {
+        this.name = name;
+    }
 
-// Define a read-only, non-enumerable internal ID using Object.defineProperty():
-Object.defineProperty(product, "sku", {
-    value: "SKU-9981",
-    writable: false,     // Read-only!
-    enumerable: false,   // Hidden from Object.keys() and JSON.stringify()!
-    configurable: false  // Cannot be deleted!
-});
+    speak() {
+        return `${this.name} makes a sound`;
+    }
 
-console.log("3A. Read sku directly:", product.sku);          // "SKU-9981"
-console.log("3B. Object.keys (sku hidden):", Object.keys(product)); // ["name"]
-console.log("3C. Descriptor:", Object.getOwnPropertyDescriptor(product, "sku"));
+    static kingdom() {
+        return "Animalia";
+    }
+}
 
-// You can also define computed getters/setters via Object.defineProperty:
-const rectangle = { width: 10, height: 5 };
-Object.defineProperty(rectangle, "area", {
-    get() { return this.width * this.height; },
-    enumerable: true
-});
-console.log("3D. Computed getter area:", rectangle.area); // 50
+const animal = new Animal("Rex");
+console.log(animal.speak()); // Output: Rex makes a sound
+console.log(Animal.kingdom()); // Output: Animalia
 
+// ---------------------------------------------------------
+// 3.1 Inheritance
+// ---------------------------------------------------------
 
-// ============================================================================
-// PART 4: ESSENTIAL MODERN OBJECT UTILITIES
-// ============================================================================
+class Dog extends Animal {
+    constructor(name, breed) {
+        super(name);
+        this.breed = breed;
+    }
 
-// 1. Computed Property Names (`[expression]`)
-const dynamicField = "favoriteLanguage";
-const dev = { name: "Somto", [dynamicField]: "JavaScript" };
-console.log("4A. Computed property:", dev);
+    speak() {
+        return `${this.name} barks`;
+    }
+}
 
-// 2. Object.fromEntries() -> Exact reverse of Object.entries()!
-//    Great for transforming an object with Array methods (.map / .filter)!
-const rawPrices = { coffee: 4, cake: 6, tea: 3 };
-const doubledPrices = Object.fromEntries(
-    Object.entries(rawPrices).map(([item, price]) => [item, price * 2])
-);
-console.log("4B. Transformed object:", doubledPrices); // { coffee: 8, cake: 12, tea: 6 }
+const rex = new Dog("Rex", "Labrador");
+console.log(rex.speak()); // Output: Rex barks
+console.log(rex instanceof Dog); // Output: true
+console.log(rex instanceof Animal); // Output: true
 
-// 3. Object.assign(target, ...sources) -> Copies own enumerable properties into target
-const merged = Object.assign({}, { a: 1 }, { b: 2 });
-console.log("4C. Object.assign:", merged);
-
+// super() calls the parent constructor and must run before this is used.
+// super.method() calls the parent implementation.
 
 // ============================================================================
-// PART 5: ADVANCED CLASSES (Private Methods, Static Blocks, Brand Checks)
+// 4. Private members and brand checks
 // ============================================================================
+
+/*
+ * A #-prefixed field or method is private to the class body. Access outside the
+ * body throws a SyntaxError at parse time. The `#field in object` expression
+ * checks whether an object has the private brand without throwing.
+ */
 
 class Vault {
-    // Public class field
-    owner;
-
-    // Private field (truly inaccessible outside this class!)
     #balance = 0;
 
-    // Static field + Static Initialization Block (`static {}`, ES2022)
-    // Runs ONCE when the class itself is first defined!
     static currency;
     static {
-        this.currency = "USD";
+        Vault.currency = "USD";
     }
 
     constructor(owner, initialDeposit = 0) {
         this.owner = owner;
-        this.#validateAmount(initialDeposit);
+        this.#validate(initialDeposit);
         this.#balance = initialDeposit;
     }
 
-    // Private method (cannot be called from outside!)
-    #validateAmount(amount) {
-        if (typeof amount !== "number" || amount < 0) {
-            throw new RangeError("Amount must be a non-negative number.");
+    #validate(amount) {
+        if (!Number.isFinite(amount) || amount < 0) {
+            throw new RangeError("amount must be a non-negative number");
         }
     }
 
     deposit(amount) {
-        this.#validateAmount(amount);
+        this.#validate(amount);
         this.#balance += amount;
         return this.#balance;
     }
@@ -182,51 +171,174 @@ class Vault {
         return `${this.owner}: ${Vault.currency} ${this.#balance}`;
     }
 
-    // Ergonomic Brand Check (`#field in obj`, ES2022)
-    // Safely checks if ANY unknown value is a real Vault instance without throwing!
-    static isVault(obj) {
-        return obj !== null && typeof obj === "object" && #balance in obj;
+    static isVault(value) {
+        return value !== null && typeof value === "object" && #balance in value;
     }
 }
 
-const myVault = new Vault("Somto", 500);
-myVault.deposit(250);
-console.log("5A. Vault summary:", myVault.summary);            // "Somto: USD 750"
-console.log("5B. Brand check (real):", Vault.isVault(myVault)); // true
-console.log("5C. Brand check (fake):", Vault.isVault({ owner: "Fake" })); // false
-
+const vault = new Vault("Ada", 500);
+vault.deposit(250);
+console.log(vault.summary); // Output: Ada: USD 750
+console.log(Vault.isVault(vault)); // Output: true
+console.log(Vault.isVault({ owner: "Fake" })); // Output: false
 
 // ============================================================================
-// PART 6: COMPOSITION / MIXINS (Alternative to Deep Class Inheritance)
+// 5. Property descriptors and accessors
 // ============================================================================
+
 /*
- * JavaScript only allows a class to `extend` ONE parent class.
- * When you want to share abilities across unrelated classes (e.g., Timestamped +
- * Loggable), prefer COMPOSITION (small reusable behavior factories)!
+ * A property descriptor defines a value or an accessor plus three attributes:
+ * writable (data properties only), enumerable, and configurable. A
+ * non-enumerable property is hidden from Object.keys, for...in, and
+ * JSON.stringify. A non-configurable property cannot be deleted or
+ * redefined.
  */
+
+const product = { name: "Laptop" };
+
+Object.defineProperty(product, "sku", {
+    value: "SKU-9981",
+    writable: false,
+    enumerable: false,
+    configurable: false,
+});
+
+console.log(product.sku); // Output: SKU-9981
+console.log(Object.keys(product)); // Output: [ 'name' ]
+console.log(Object.getOwnPropertyDescriptor(product, "sku"));
+// Output: { value: 'SKU-9981', writable: false, enumerable: false, configurable: false }
+
+// Accessor descriptors define get and set functions instead of a value.
+const rectangle = { width: 10, height: 5 };
+
+Object.defineProperty(rectangle, "area", {
+    get() {
+        return this.width * this.height;
+    },
+    enumerable: true,
+});
+
+console.log(rectangle.area); // Output: 50
+
+// A getter with no setter is read-only. Assigning to it is ignored in sloppy
+// mode and throws in strict mode.
+
+// ============================================================================
+// 6. Object utilities
+// ============================================================================
+
+/*
+ * Computed property names build keys from expressions. Object.entries and
+ * Object.fromEntries convert between objects and arrays of pairs.
+ * Object.assign copies own enumerable properties from sources to a target, in
+ * order, invoking getters and returning the target. Object spread performs the
+ * same copy as part of an object literal.
+ */
+
+const field = "favoriteLanguage";
+const developer = { name: "Ada", [field]: "JavaScript" };
+console.log(developer); // Output: { name: 'Ada', favoriteLanguage: 'JavaScript' }
+
+const prices = { coffee: 4, cake: 6 };
+const doubled = Object.fromEntries(
+    Object.entries(prices).map(([item, price]) => [item, price * 2])
+);
+console.log(doubled); // Output: { coffee: 8, cake: 12 }
+
+const merged = Object.assign({}, { a: 1 }, { b: 2 });
+console.log(merged); // Output: { a: 1, b: 2 }
+
+// Both Object.assign and spread are shallow copies. Object.assign overwrites
+// the target; spread creates a new object.
+
+// ============================================================================
+// 7. Composition with mixins
+// ============================================================================
+
+/*
+ * A class may extend only one superclass. Composition shares behavior through
+ * factory functions or functions that copy methods, avoiding deep inheritance
+ * hierarchies.
+ */
+
 const withTimestamp = (Base) =>
     class extends Base {
         createdAt = new Date().toISOString();
     };
 
-class BaseNote {
-    constructor(text) { this.text = text; }
+class Note {
+    constructor(text) {
+        this.text = text;
+    }
 }
-class TimestampedNote extends withTimestamp(BaseNote) {}
 
-const note = new TimestampedNote("Finish JS Masterclass!");
-console.log("6. Mixin composed note:", note.text, "| createdAt:", Boolean(note.createdAt));
+class TimestampedNote extends withTimestamp(Note) {}
 
+const note = new TimestampedNote("Write notes");
+console.log(note.text); // Output: Write notes
+console.log(typeof note.createdAt); // Output: string
 
-/**
- * ============================================================================
- * SUMMARY OF TOPIC 18
- * ============================================================================
- * 1. PROTOTYPES: Objects delegate missing lookups up their [[Prototype]] chain
- *    until `null`. Use Object.create(), Object.getPrototypeOf(), Object.hasOwn().
- * 2. `new` & `new.target`: `new` creates {}, links prototype, binds `this`, returns it.
- * 3. DESCRIPTORS: Object.defineProperty() controls writable, enumerable, configurable.
- * 4. UTILITIES: Computed keys `[k]`, Object.fromEntries(), Object.assign().
- * 5. ADVANCED CLASSES: #private fields/methods, static {} blocks, `#field in obj`.
- * 6. COMPOSITION: Mixins / small behavior wrappers beat deep inheritance trees.
+// A mixin function that copies methods onto a prototype also works, but class
+// mixins preserve instanceof behavior and are easier to type-check.
+
+// ============================================================================
+// 8. Common errors and edge cases
+// ============================================================================
+
+/*
+ * 1. Calling a class without new; it throws TypeError.
+ * 2. Using this before super() in a derived constructor; it throws
+ *    ReferenceError.
+ * 3. Forgetting that class fields are per-instance while methods on the
+ *    prototype are shared.
+ * 4. Mutating Object.prototype; every object inherits the change.
+ * 5. Expecting Object.keys to list non-enumerable properties.
+ * 6. Deleting a non-configurable property; it fails silently in sloppy mode
+ *    and throws in strict mode.
+ * 7. Reading a private field from outside the class body; it is a SyntaxError.
+ * 8. Assuming instanceof works across realms; objects from another realm have a
+ *    different global and prototype chain.
+ * 9. Replacing an object's prototype after creation; avoid it for performance
+ *    and predictability.
+ */
+
+// ============================================================================
+// 9. References
+// ============================================================================
+
+/*
+ * MDN: Object prototypes
+ * https://developer.mozilla.org/en-US/docs/Learn_web_development/Extensions/Advanced_JavaScript_objects/Object_prototypes
+ *
+ * MDN: Classes
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Classes
+ *
+ * MDN: Private class features
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Classes/Private_class_fields
+ *
+ * MDN: Object.defineProperty
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/defineProperty
+ *
+ * MDN: Object.assign
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/assign
+ *
+ * ECMA-262: Ordinary and exotic object behavior
+ * https://tc39.es/ecma262/#sec-ordinary-and-exotic-objects-behaviours
+ */
+
+// ============================================================================
+// 10. Review questions
+// ============================================================================
+
+/*
+ * 1. Describe property lookup through the prototype chain.
+ * 2. What are the four steps performed by new?
+ * 3. What does new.target indicate, and why is the guard useful?
+ * 4. How do class methods differ from methods assigned in a constructor in
+ *    terms of sharing?
+ * 5. What must a derived class constructor do before using this, and why?
+ * 6. What does the `#field in object` check verify?
+ * 7. Which property attributes control enumeration and deletion?
+ * 8. How do Object.assign and object spread differ from a deep copy?
+ * 9. When should a mixin be used instead of inheritance?
  */

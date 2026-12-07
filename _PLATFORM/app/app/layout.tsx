@@ -26,7 +26,7 @@ const jetbrainsMono = JetBrains_Mono({
 
 export const metadata: Metadata = {
   title: {
-    default: `${SITE.name} — Interactive Curriculum & Browser Code Labs`,
+    default: `${SITE.name} — Lessons, Labs & Practice`,
     template: `%s | ${SITE.name}`,
   },
   description: SITE.description,

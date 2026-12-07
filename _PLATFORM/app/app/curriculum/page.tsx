@@ -20,7 +20,7 @@ export default async function CurriculumPage() {
       <div className="space-y-6">
         <div className="border-b border-[var(--neutral-200)] pb-5 space-y-1.5">
           <p className="text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
-            Complete Engineering Roadmap
+            Curriculum
           </p>
           <h1 className="text-2xl sm:text-3xl font-medium">Curriculum Catalog</h1>
           <p className="text-sm text-[var(--neutral-600)] tabular-nums">
@@ -38,14 +38,11 @@ export default async function CurriculumPage() {
             >
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-2 font-mono text-xs font-semibold text-[var(--neutral-600)]">
-                    <span
-                      className="w-2.5 h-2.5 rounded-full"
-                      style={{ backgroundColor: track.accent }}
-                      aria-hidden="true"
-                    />
-                    Track {track.number}
-                  </span>
+                  <span
+                    className="w-2.5 h-2.5 rounded-full"
+                    style={{ backgroundColor: track.accent }}
+                    aria-hidden="true"
+                  />
                   <span
                     className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${
                       track.status === "ready"

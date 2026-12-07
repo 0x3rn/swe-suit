@@ -29,7 +29,7 @@ export function SandpackRunner({ lab }: { lab: LabManifest }) {
     <div className="flex flex-col h-full bg-white">
       <div className="border-b border-[var(--neutral-200)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-white">
         <span className="text-xs font-semibold text-[var(--neutral-600)]">
-          Interactive React + TypeScript Sandbox
+          React + TypeScript editor
         </span>
         <button
           type="button"
@@ -41,7 +41,7 @@ export function SandpackRunner({ lab }: { lab: LabManifest }) {
           }`}
         >
           <CheckCircle2 className="w-3.5 h-3.5" />
-          <span>{completed ? "Project Marked Complete" : "Mark Project Complete"}</span>
+          <span>{completed ? "Project marked complete" : "Mark project complete"}</span>
         </button>
       </div>
 

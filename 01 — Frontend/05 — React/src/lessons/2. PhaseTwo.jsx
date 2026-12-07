@@ -1,13 +1,12 @@
-﻿import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef } from "react";
 
 /**
- * PHASE 2: INTERMEDIATE REACT (HOOKS & FORMS)
- * 
- * Instructions: 
- * Copy and paste this file into your React project. 
- * This covers useEffect, useRef, Controlled vs Uncontrolled Forms, 
- * React Hook Form, and Custom Hooks.
- * At the bottom, there is a live interactive Milestone Project (User Fetcher).
+ * PHASE 2: EFFECTS, REFS, FORMS, AND CUSTOM HOOKS
+ *
+ * Scope: useEffect and its dependency array, cleanup, useRef for DOM access and
+ * mutable values, controlled and uncontrolled forms, a form library, custom
+ * hooks, and a live user-search project. The project component is rendered live
+ * by the lesson runner.
  */
 
 export default function PhaseTwoNotes() {
@@ -35,27 +34,29 @@ export default function PhaseTwoNotes() {
         Phase 2: Intermediate React (Hooks & Forms)
       </h1>
       <p>
-        Now that you can build UI and manage basic state, you need to learn how your 
-        components interact with the outside world (APIs, the browser, timers) and handle complex user inputs.
+        Components render UI from state and props. Effects synchronize a component
+        with external systems: network requests, timers, subscriptions, and the
+        browser. This lesson covers effects, refs, forms, and extracting shared
+        logic into custom hooks.
       </p>
 
       {/* =====================================================================
           SECTION 1: THE USEEFFECT HOOK
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>1. Side Effects & The <code>useEffect</code> Hook</h2>
+        <h2>1. Effects with <code>useEffect</code></h2>
         <p>
-          A React component's main job is to render UI. Anything else it doesâ€”like fetching data from an API, 
-          starting a timer, or manually changing the DOMâ€”is called a <strong>"Side Effect"</strong>. 
-          We handle these using <code>useEffect</code>.
+          Rendering must be pure. Work that synchronizes a component with an external
+          system is an effect: fetching data, starting a timer, or subscribing to a
+          browser API. useEffect runs that work after the render is committed.
         </p>
 
-        <h3>The Dependency Array</h3>
-        <p><code>useEffect</code> takes two arguments: a function, and an array of dependencies.</p>
+        <h3>1.1 The dependency array</h3>
+        <p><code>useEffect</code> takes a setup function and an optional dependency array.</p>
         <ul>
-          <li><strong>No Array:</strong> Runs after EVERY render (rarely used, causes infinite loops).</li>
-          <li><strong>Empty Array <code>[]</code>:</strong> Runs exactly ONCE when the component mounts (loads).</li>
-          <li><strong>Array with values <code>[state1, state2]</code>:</strong> Runs on mount, AND whenever state1 or state2 changes.</li>
+          <li><strong>No array:</strong> the effect runs after every render.</li>
+          <li><strong>Empty array <code>[]</code>:</strong> the effect runs after the initial render only.</li>
+          <li><strong>Values <code>[userId]</code>:</strong> the effect runs after the initial render and whenever a listed value changes (compared with Object.is).</li>
         </ul>
 
         <pre style={codeStyle}>
@@ -86,20 +87,25 @@ export default function DataFetcher() {
   return <div>{/* Render your data here */}</div>;
 }`}
         </pre>
+        <p>
+          The function returned by an effect is its cleanup. React calls it before the
+          effect runs again and when the component unmounts. Cleanup cancels requests,
+          clears timers, and removes subscriptions. In development, StrictMode mounts
+          components twice to surface effects that do not clean up properly.
+        </p>
       </section>
 
       {/* =====================================================================
           SECTION 2: THE USEREF HOOK
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>2. Accessing the DOM & Preserving Values: <code>useRef</code></h2>
-        <p>
-          <code>useRef</code> has two main superpowers:
-        </p>
+        <h2>2. Refs with <code>useRef</code></h2>
+        <p><code>useRef</code> returns a mutable object with a current property. It has two common uses:</p>
         <ol>
-          <li><strong>Accessing DOM Elements:</strong> Like <code>document.getElementById()</code> but the "React Way".</li>
-          <li><strong>Mutable Storage:</strong> Storing a value that persists across renders <strong>WITHOUT</strong> triggering a re-render when it changes.</li>
+          <li><strong>DOM access:</strong> attach the ref to an element to read or call it after render.</li>
+          <li><strong>Mutable storage:</strong> keep a value across renders without scheduling a re-render.</li>
         </ol>
+        <p>A ref change does not re-render the component. Do not read or write refs during render for values the UI depends on.</p>
 
         <pre style={codeStyle}>
 {`import { useRef, useEffect } from 'react';
@@ -134,12 +140,13 @@ export default function RefExample() {
           SECTION 3: CONTROLLED VS UNCONTROLLED FORMS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>3. Handling Forms</h2>
-        
-        <h3>Controlled Inputs (The standard React way)</h3>
+        <h2>3. Forms</h2>
+
+        <h3>3.1 Controlled inputs</h3>
         <p>
-          The form data is handled by the React component's <code>useState</code>. 
-          React is the "single source of truth".
+          In a controlled input, React state holds the value and an onChange handler
+          updates it. The input always renders the state value, so the component
+          remains the single source of truth.
         </p>
         <pre style={codeStyle}>
 {`export function ControlledForm() {
@@ -163,14 +170,15 @@ export default function RefExample() {
 }`}
         </pre>
 
-        <h3>Uncontrolled Inputs (The useRef way)</h3>
+        <h3>3.2 Uncontrolled inputs</h3>
         <p>
-          The form data is handled by the DOM itself. We use <code>useRef</code> to pull the value 
-          only when we hit submit. Better for performance on massive forms.
+          An uncontrolled input keeps its value in the DOM. A ref reads the value at
+          submission time, or defaultValue sets the initial value. This reduces
+          re-renders but gives up live validation and derived UI.
         </p>
         <pre style={codeStyle}>
 {`export function UncontrolledForm() {
-  const emailRef = useRef();
+  const emailRef = useRef(null);
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -191,13 +199,13 @@ export default function RefExample() {
           SECTION 4: REACT HOOK FORM (INDUSTRY STANDARD)
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>4. Advanced Forms: React Hook Form</h2>
+        <h2>4. Form libraries</h2>
         <p>
-          Writing forms manually using <code>useState</code> gets incredibly tedious once you add validation 
-          (e.g., checking if an email is valid, passwords match, etc.). 
-          The industry standard library for this is <strong>React Hook Form</strong>.
+          Manual form state becomes repetitive once validation, error display, and
+          submission are added. A form library centralizes registration, validation,
+          and error state. React Hook Form is one common choice.
         </p>
-        <p><em>Note: You must run <code>npm install react-hook-form</code> to use this in your app.</em></p>
+        <p><em>The example requires <code>npm install react-hook-form</code>.</em></p>
 
         <pre style={codeStyle}>
 {`import { useForm } from "react-hook-form";
@@ -244,10 +252,11 @@ export default function ProfessionalForm() {
           SECTION 5: CUSTOM HOOKS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>5. Custom Hooks</h2>
+        <h2>5. Custom hooks</h2>
         <p>
-          A Custom Hook is just a regular JavaScript function whose name starts with "<code>use</code>". 
-          They allow you to extract component logic into reusable functions.
+          A custom hook is a function whose name starts with use and that calls other
+          hooks. It extracts stateful logic for reuse. Hooks must be called
+          unconditionally at the top level of the hook or component.
         </p>
         
         <pre style={codeStyle}>
@@ -297,10 +306,10 @@ export default function App() {
           MILESTONE PROJECT: LIVE DATA FETCHER
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>Milestone Project: Live API Data Fetcher</h2>
+        <h2>6. Project: user search</h2>
         <p>
-          This component combines <code>useState</code>, <code>useEffect</code>, <code>useRef</code>, and Forms 
-          to search for users from a real, public API (JSONPlaceholder). Try it below!
+          The component below combines state, an effect, a ref, and a controlled input
+          to search users from JSONPlaceholder. The runner renders it directly.
         </p>
         
         <pre style={codeStyle}>
@@ -370,9 +379,33 @@ export function UserFetcher() {
 
         {/* ACTUAL WORKING COMPONENT RENDERED BELOW */}
         <div style={{ border: "2px solid #ccc", padding: "20px", borderRadius: "10px", backgroundColor: "#f9f9f9" }}>
-          <h3 style={{ marginTop: 0 }}>Interactive Demo: Try the User Fetcher</h3>
+          <h3 style={{ marginTop: 0 }}>User search demo</h3>
           <UserFetcher />
         </div>
+      </section>
+
+      <section style={sectionStyle}>
+        <h2>7. References</h2>
+        <ul>
+          <li>React: synchronizing with effects — https://react.dev/learn/synchronizing-with-effects</li>
+          <li>React: useEffect reference — https://react.dev/reference/react/useEffect</li>
+          <li>React: useRef reference — https://react.dev/reference/react/useRef</li>
+          <li>React: forms — https://react.dev/reference/react-dom/components/form</li>
+          <li>React Hook Form — https://react-hook-form.com/</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>8. Review questions</h2>
+        <ol>
+          <li>When does an effect with no dependency array run, and when does an effect with an empty array run?</li>
+          <li>When does React call an effect's cleanup function?</li>
+          <li>Why does StrictMode run effects twice in development?</li>
+          <li>What are the two common uses of useRef, and why does a ref update not re-render?</li>
+          <li>What is the difference between a controlled and an uncontrolled input?</li>
+          <li>When is a form library justified over manual state?</li>
+          <li>What rules must a custom hook follow?</li>
+        </ol>
       </section>
 
     </div>
@@ -444,7 +477,7 @@ function UserFetcher() {
         <ul style={{ paddingLeft: "20px" }}>
           {filteredUsers.map((user) => (
             <li key={user.id} style={{ marginBottom: "6px" }}>
-              <strong>{user.name}</strong> â€” {user.email}
+              <strong>{user.name}</strong> — {user.email}
             </li>
           ))}
         </ul>

@@ -290,10 +290,10 @@ export function PlaygroundWorkspace({
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-2 pb-3">
           <div>
             <p className="text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
-              Interactive Workspace
+              Playground
             </p>
             <div className="flex flex-wrap items-center gap-3">
-              <h1 className="text-2xl font-medium">Developer Playground</h1>
+              <h1 className="text-2xl font-medium">Playground</h1>
               <span
                 className="text-xs font-mono px-2.5 py-0.5 rounded-[var(--radius-sm)] border border-[var(--neutral-200)] bg-[var(--neutral-50)] text-[var(--neutral-600)]"
                 data-testid="playground-route-path"
@@ -303,7 +303,7 @@ export function PlaygroundWorkspace({
             </div>
           </div>
           <p className="text-xs text-[var(--neutral-600)]">
-            Experiment freely with a Linux shell, live databases, Python, React, and imported course projects.
+            Try a Linux shell, databases, Python, React, or a course project.
           </p>
         </div>
 

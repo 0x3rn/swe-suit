@@ -3,72 +3,261 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>State Lesson 4 — Optimistic Updates, Rollbacks &amp; Idempotency</title>
+  <title>Lesson 4 — Optimistic updates, rollback, and idempotent mutations | Frontend state</title>
   <link rel="stylesheet" href="./state-styles.css" />
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to main content</a>
   <header class="lesson-header">
-    <div class="container" style="padding:0 20px;">
-      <nav class="breadcrumb"><a href="../index.html">← State &amp; Data Hub Home</a> <span>•</span> <span>Lesson 4 of 10</span></nav>
-      <h1>4. Optimistic Updates, Rollback &amp; Idempotent Mutations</h1>
-      <p style="color:var(--muted); margin:0;">Making every like button and task toggle feel 0ms-instant — while safely recovering when servers fail!</p>
+    <div class="container" style="padding: 0 20px;">
+      <nav class="breadcrumb"><a href="../index.html">← Frontend state module</a> <span aria-hidden="true">/</span> <span>Lesson 4 of 10</span></nav>
+      <h1>Optimistic updates, rollback, and idempotent mutations</h1>
+      <p style="color: var(--muted); margin: 0;">Scope: applying a predicted result before a server confirms it, reverting safely when the request fails, reconciling the cache afterwards, and preventing duplicate side effects with idempotency keys. The lesson assumes the query and mutation model from lesson 3.</p>
     </div>
   </header>
 
   <main id="main" class="container">
-    <div class="mental-model">
-        <strong>Mutation Protocol:</strong> Reliable optimistic updates execute four steps: cancel competing in-flight queries, snapshot prior client state, apply the optimistic update locally, and either revert to the snapshot on failure or invalidate and refetch authoritative server state on settlement.
-      </div>
 
     <section class="card">
-      <h2>1. Live Optimistic Update + Rollback Simulator</h2>
-      <div class="demo" style="display:grid; gap:12px;">
-        <label style="display:flex; align-items:center; gap:8px;">
-          <input type="checkbox" id="failToggle" /> Simulate 800ms Server Failure (watch automatic rollback!)
-        </label>
-        <div style="display:flex; align-items:center; gap:14px;">
-          <button type="button" id="likeBtn">♥ Like (<span id="likeCount">42</span>)</button>
-          <span id="likeStatus" role="status" style="color:var(--muted); font-size:0.9rem;">Click Like — updates in 0ms!</span>
-        </div>
-      </div>
+      <h2>1. The optimistic update model</h2>
+      <p>An <strong>optimistic update</strong> renders the expected result of a mutation before the server confirms it. The server remains authoritative; the client temporarily assumes success. The technique trades certainty for latency: the interface responds immediately, but the code must be able to undo the prediction and reconcile with the real response.</p>
+      <p>An optimistic update needs three properties to be safe:</p>
+      <ol>
+        <li><strong>A reversible change.</strong> The previous value must be captured so that a failure can restore it.</li>
+        <li><strong>A reconciliation rule.</strong> After the server responds, the cache must be replaced or refetched from authoritative data.</li>
+        <li><strong>No external side effect before confirmation.</strong> Sending an email, charging a card, or deleting data cannot be undone by restoring a client value.</li>
+      </ol>
+
+      <h3>1.1 When the technique is appropriate</h3>
+      <table>
+        <thead><tr><th>Suitable</th><th>Not suitable</th></tr></thead>
+        <tbody>
+          <tr><td>Likes, bookmarks, follows, and other reversible toggles.</td><td>Payments, transfers, refunds, and any operation that moves money.</td></tr>
+          <tr><td>Reordering items in a personal list.</td><td>Irreversible account or data deletion.</td></tr>
+          <tr><td>Adding a message or comment to a chat-like stream.</td><td>Inventory reservations, seat selection, and other constrained resources.</td></tr>
+          <tr><td>Editing a draft field whose failure can be shown and retried.</td><td>Legal, medical, or regulatory submissions that must not appear accepted before confirmation.</td></tr>
+        </tbody>
+      </table>
+      <p>The decision is about harm, not about the visual effect. A fast interface is not worth a false confirmation that a payment succeeded. For a low-harm toggle, the worst case is a brief incorrect state that is corrected after a rollback.</p>
     </section>
 
     <section class="card">
-      <h2>2. When NOT to Use Optimistic Updates &amp; Idempotency</h2>
+      <h2>2. The TanStack Query mutation protocol</h2>
+      <p>TanStack Query exposes mutation callbacks that implement the three properties above. The documented pattern uses <code>onMutate</code>, <code>onError</code>, and <code>onSettled</code>.</p>
+      <ol>
+        <li><strong><code>onMutate</code></strong> runs before the request. Cancel in-flight queries for the affected keys, read the current cache value as a snapshot, write the optimistic value, and return the snapshot as context.</li>
+        <li><strong><code>onError</code></strong> runs if the request fails. Restore the snapshot from the context.</li>
+        <li><strong><code>onSettled</code></strong> runs after success or failure. Invalidate the affected queries so that the cache converges on the server's value.</li>
+      </ol>
+      <pre>import { useMutation, useQueryClient } from "@tanstack/react-query";
+
+type Todo = { id: string; title: string; completed: boolean };
+
+export function useToggleTodo() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (todo: Todo) =&gt; api.updateTodo(todo),
+    onMutate: async (next) =&gt; {
+      await queryClient.cancelQueries({ queryKey: ["todos"] });
+      const previous = queryClient.getQueryData&lt;Todo[]&gt;(["todos"]);
+
+      queryClient.setQueryData&lt;Todo[]&gt;(["todos"], (current = []) =&gt;
+        current.map((todo) =&gt; (todo.id === next.id ? next : todo)),
+      );
+
+      return { previous };
+    },
+    onError: (_error, _next, context) =&gt; {
+      if (context?.previous) {
+        queryClient.setQueryData(["todos"], context.previous);
+      }
+    },
+    onSettled: async () =&gt; {
+      await queryClient.invalidateQueries({ queryKey: ["todos"] });
+    },
+  });
+}
+// Effect: the list changes before the request resolves. A failed request
+// restores the snapshot; either outcome then refetches the authoritative list.</pre>
+      <p>The snapshot is returned from <code>onMutate</code> and passed to <code>onError</code> and <code>onSettled</code> as their last argument. The context type is per mutation, so concurrent mutations of the same key each carry their own snapshot. That does not make concurrent rollbacks commutative; see section 2.3.</p>
+
+      <h3>2.1 Why <code>cancelQueries</code> is required</h3>
+      <p>An in-flight refetch can resolve after the optimistic write and overwrite it with older server data. Cancelling the affected queries before reading the snapshot prevents that race. <code>cancelQueries</code> cancels the outgoing requests for the matching keys and awaits their cancellation; a query function that receives the query's <code>signal</code> stops the underlying fetch. The optimistic write then happens against a stable cache value.</p>
+      <p>Cancellation is not a guarantee that no response will arrive; it is a guarantee that TanStack Query no longer treats the old request as the current one. The invariant is that the optimistic write happens after the cancellation settles.</p>
+
+      <h3>2.2 Reconciliation after success</h3>
+      <p>The mutation response may contain the canonical record, including server-assigned IDs and timestamps. Two options exist:</p>
       <ul>
-        <li><strong>GREAT for optimistic UI:</strong> Likes, bookmarks, toggling a todo, pinning a message (high success rate, low risk).</li>
-        <li><strong>NEVER fake success for:</strong> Credit card charges, wire transfers, irreversible account deletion, or inventory-limited seat bookings!</li>
-        <li><strong>Idempotency Keys:</strong> If a user double-clicks "Pay $50" on flaky Wi-Fi, send a unique <code>Idempotency-Key: crypto.randomUUID()</code> header so retries never charge twice!</li>
+        <li><strong>Invalidate and refetch.</strong> Simple and authoritative. It costs one request and can briefly show the optimistic value before the server value replaces it.</li>
+        <li><strong>Write the response into the cache.</strong> Faster, but only correct when the response contains every field that the cache entry needs. If the response is partial, the cached record is incomplete.</li>
+      </ul>
+      <pre>onSuccess: (saved) =&gt; {
+  queryClient.setQueryData&lt;Todo[]&gt;(["todos"], (current = []) =&gt;
+    current.map((todo) =&gt; (todo.id === saved.id ? saved : todo)),
+  );
+},
+// Effect: the server's canonical record replaces the optimistic placeholder.
+// A subsequent invalidation may still be needed if the response is partial.</pre>
+
+      <h3>2.3 Concurrent mutations</h3>
+      <p>Two optimistic mutations of the same entity can complete out of order. Suppose the first request succeeds after the second and returns the older value; a success handler that writes the response wins over the newer state. The usual mitigations are to serialize mutations per entity, to include a client sequence number and ignore stale responses, or to invalidate rather than write the response. There is no general rule that makes unordered responses safe; the application must define which write wins.</p>
+      <p><code>useMutationState</code> can expose pending mutations and their variables so that the interface can show per-item status. It is a diagnostic and display tool, not a conflict-resolution mechanism.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. React 19 <code>useOptimistic</code></h2>
+      <p>React 19 provides <code>useOptimistic</code> for action-scoped optimistic state. It takes the current value and a reducer that produces the optimistic value, and returns the optimistic value plus a function that applies it:</p>
+      <pre>const [optimisticMessages, addOptimisticMessage] = useOptimistic(
+  messages,
+  (current, text: string) =&gt; [...current, { id: "pending", text }],
+);
+
+async function sendMessage(formData: FormData) {
+  const text = String(formData.get("text") ?? "");
+  addOptimisticMessage(text);
+  await api.sendMessage(text);
+}
+// Effect: the message appears immediately. React reverts the optimistic value
+// when the action finishes or throws; the server result then updates `messages`.</pre>
+      <p>Rules that matter in practice:</p>
+      <ul>
+        <li>The optimistic value is temporary. It is not a cache and does not survive the action's completion.</li>
+        <li>It must be used inside a form action or a transition. Calling the updater outside that context does not produce the intended temporary behaviour.</li>
+        <li>The server remains the source of truth. After the action, the real data must arrive through a revalidated query, a server-rendered update, or a state update.</li>
+        <li>A client-generated placeholder ID must not be treated as the server ID. Use it for rendering only, and replace it with the server response.</li>
+      </ul>
+      <p><code>useOptimistic</code> is appropriate when the optimistic state is scoped to a form action. TanStack Query's mutation callbacks are appropriate when the optimistic state lives in a shared query cache. Using both for the same value creates two optimistic layers that can roll back independently.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Idempotency</h2>
+
+      <h3>4.1 HTTP method semantics</h3>
+      <p>An operation is <strong>idempotent</strong> when repeating it has the same effect as performing it once. HTTP defines method semantics in RFC 9110: <code>GET</code>, <code>HEAD</code>, <code>PUT</code>, and <code>DELETE</code> are idempotent by definition; <code>POST</code> is not. That statement is about the method contract, not about every server implementation. A handler can still create duplicates if it ignores the contract.</p>
+      <p>A retry of a <code>POST</code> that creates an order can create two orders. The common solution is a client-generated <strong>idempotency key</strong> sent with the request:</p>
+      <pre>const idempotencyKey = crypto.randomUUID();
+
+await fetch("/api/payments", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    "Idempotency-Key": idempotencyKey,
+  },
+  body: JSON.stringify({ amountCents: 5000, currency: "USD" }),
+});
+// Effect: the client reuses this key if it retries the same logical payment.
+// The server stores the key with the result and returns that result for a repeat.</pre>
+      <p>The server's contract must define the scope. A correct implementation stores the key, a fingerprint of the request, and the result for a bounded period. A replay with the same key and the same payload returns the stored result; a replay with the same key and a different payload is rejected. Keys usually expire after a window; Stripe, for example, documents a 24-hour retention period. The <code>Idempotency-Key</code> header is an IETF Internet-Draft convention, not a completed standard, so the server documentation is the authority for a given API.</p>
+
+      <h3>4.2 Key lifecycle</h3>
+      <table>
+        <thead><tr><th>Rule</th><th>Reason</th></tr></thead>
+        <tbody>
+          <tr><td>Generate one key per logical user intent.</td><td>A retry of the same intent must reuse the key; a new intent must use a new one.</td></tr>
+          <tr><td>Do not generate a new key inside the retry loop.</td><td>A new key makes the retry look like a second operation.</td></tr>
+          <tr><td>Store the key with the pending operation in the client.</td><td>A page reload or an offline queue must be able to resend the same operation.</td></tr>
+          <tr><td>Bind the key to the request fingerprint.</td><td>Reusing a key with different content is a client bug and must not silently return the old result.</td></tr>
+          <tr><td>Expire keys on the server.</td><td>Unbounded storage would grow without limit.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>4.3 Duplicate submission in the interface</h3>
+      <p>Disabling the submit button while a request is pending reduces accidental double submission. It is not a correctness boundary. A double click before the disabled state renders, a retried request, a second tab, a mobile tap queued by the browser, and a service worker replay can all deliver a second request. The server must enforce the invariant through an idempotency key, a unique constraint, or a conditional write.</p>
+      <p>Client-side guards are still useful for user experience: they prevent the obvious duplicate and show a pending state. Use both a client guard and a server-side guarantee; do not rely on either alone.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: optimistic like with rollback</h2>
+      <p>The control simulates the four steps with local variables: it snapshots the previous value, applies the optimistic change, waits 700 ms for a simulated request, and either confirms or restores the snapshot. It does not call a network endpoint and does not use TanStack Query. The failure toggle makes the simulated request reject.</p>
+      <div class="demo" style="display: grid; gap: 12px;">
+        <label style="display: flex; align-items: center; gap: 8px;">
+          <input type="checkbox" id="failToggle" /> Simulate a failed request after 700 ms. The client rolls back.
+        </label>
+        <div style="display: flex; align-items: center; gap: 14px;">
+          <button type="button" id="likeBtn">Like (<span id="likeCount">42</span>)</button>
+          <span id="likeStatus" role="status" style="color: var(--muted); font-size: 0.9rem;">Select Like. The count updates before the request resolves.</span>
+        </div>
+      </div>
+      <p>The status message reports the outcome. A failure restores both the count and the liked flag, which is the same pair the server would have returned in a real rollback. In a production cache the snapshot would be the previous query data, and <code>onSettled</code> would refetch the authoritative value.</p>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Rollback overwrites a newer value.</strong> Restoring a snapshot taken before another user's update discards that update. Refetch after rollback, or use a version check.</li>
+        <li><strong>Two mutations in flight.</strong> Each has its own snapshot; the later failure can restore an older state than the earlier success. Serialize per entity or define a deterministic merge.</li>
+        <li><strong>Optimistic creation with a temporary ID.</strong> A refetch that also returns the server record can duplicate the item unless the placeholder is replaced by ID or removed before the refetch.</li>
+        <li><strong>Idempotency key reused for a different payload.</strong> The server must reject the mismatch; a client that reuses keys across operations can hide a real duplicate.</li>
+        <li><strong>Retrying a non-idempotent request without a key.</strong> The retry creates a second resource. This includes automatic retries by proxies or service workers, not only user clicks.</li>
+        <li><strong>Disabled button treated as a guarantee.</strong> It is a user-interface guard. Server-side enforcement is the security boundary.</li>
+        <li><strong>Optimistic confirmation of a payment.</strong> A failure after the interface says "paid" is a serious trust and accounting problem. Wait for the server for irreversible operations.</li>
+        <li><strong>Offline queue plus optimistic update.</strong> The value can remain optimistic for hours, and a conflict may be discovered much later. Show a pending state and a clear failure path.</li>
+        <li><strong>Rollback after the component unmounted.</strong> The cache restore still runs; component-local optimistic state disappears. Do not mix the two scopes for one value.</li>
+        <li><strong>Server success with a partial response.</strong> Writing the response directly can remove fields that the update endpoint did not return. Prefer invalidation unless the response is complete.</li>
       </ul>
     </section>
 
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://tanstack.com/query/latest/docs/framework/react/guides/optimistic-updates" target="_blank" rel="noopener noreferrer">Optimistic updates — TanStack Query</a></li>
+        <li><a href="https://tanstack.com/query/latest/docs/framework/react/guides/mutations" target="_blank" rel="noopener noreferrer">Mutations — TanStack Query</a></li>
+        <li><a href="https://tanstack.com/query/latest/docs/framework/react/reference/useMutation" target="_blank" rel="noopener noreferrer"><code>useMutation</code> reference — TanStack Query</a></li>
+        <li><a href="https://react.dev/reference/react/useOptimistic" target="_blank" rel="noopener noreferrer"><code>useOptimistic</code> — React</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2" target="_blank" rel="noopener noreferrer">RFC 9110, section 9.2.2: Idempotent methods</a></li>
+        <li><a href="https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/" target="_blank" rel="noopener noreferrer">The Idempotency-Key HTTP Header Field — IETF Internet-Draft</a></li>
+        <li><a href="https://docs.stripe.com/api/idempotent_requests" target="_blank" rel="noopener noreferrer">Idempotent requests — Stripe API reference</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Glossary/Idempotent" target="_blank" rel="noopener noreferrer">Idempotent — MDN Glossary</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>State the three properties an optimistic update needs before it is safe to apply.</li>
+        <li>Give two operations that should never use optimistic confirmation and explain the harm in each case.</li>
+        <li>What does <code>onMutate</code> return, and how is that value used by <code>onError</code> and <code>onSettled</code>?</li>
+        <li>Why must <code>cancelQueries</code> run before the optimistic write?</li>
+        <li>Why is invalidating after settlement safer than writing a mutation response directly?</li>
+        <li>What is the difference between an HTTP method that is idempotent by definition and a handler that is idempotent in practice?</li>
+        <li>Describe the server-side checks required for an <code>Idempotency-Key</code> implementation.</li>
+        <li>Why is disabling the submit button not sufficient to prevent duplicate charges?</li>
+      </ol>
+    </section>
+
     <footer class="lesson-nav">
-      <a class="nav-btn" href="./3. serverStateAndTanStackQuery.html">← Lesson 3: Server State</a>
-      <a class="nav-btn" href="./5. paginationInfiniteScrollAndNormalization.html">Lesson 5: Pagination &amp; Normalization →</a>
+      <a class="nav-btn" href="./3. serverStateAndTanStackQuery.html">← Lesson 3: Server state</a>
+      <a class="nav-btn" href="./5. paginationInfiniteScrollAndNormalization.html">Lesson 5: Pagination, infinite scrolling, and normalization →</a>
     </footer>
   </main>
   <script>
-    let likes = 42, liked = false;
+    let likes = 42;
+    let liked = false;
     const countEl = document.getElementById("likeCount");
     const statusEl = document.getElementById("likeStatus");
+
     document.getElementById("likeBtn").addEventListener("click", async () => {
-      const snapshotLikes = likes, snapshotLiked = liked;
+      const snapshotLikes = likes;
+      const snapshotLiked = liked;
+
       liked = !liked;
       likes += liked ? 1 : -1;
       countEl.textContent = String(likes);
       statusEl.style.color = "#93c5fd";
-      statusEl.textContent = "UI updated optimistically in 0ms — syncing with server...";
+      statusEl.textContent = "UI updated optimistically. Waiting for the server.";
 
-      await new Promise((r) => setTimeout(r, 700));
+      await new Promise((resolve) => setTimeout(resolve, 700));
+
       if (document.getElementById("failToggle").checked) {
-        likes = snapshotLikes; liked = snapshotLiked;
+        likes = snapshotLikes;
+        liked = snapshotLiked;
         countEl.textContent = String(likes);
         statusEl.style.color = "#fca5a5";
-        statusEl.textContent = "Server returned 500 — rolled back cleanly to " + likes + "!";
+        statusEl.textContent = "The request failed. Rolled back to " + likes + ".";
       } else {
         statusEl.style.color = "#86efac";
-        statusEl.textContent = "Server confirmed! Synced cleanly at " + likes + ".";
+        statusEl.textContent = "The server confirmed the value: " + likes + ".";
       }
     });
   </script>

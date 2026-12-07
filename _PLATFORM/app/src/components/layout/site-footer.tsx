@@ -15,7 +15,7 @@ export function SiteFooter() {
             <span>{SITE.name}</span>
           </div>
           <p className="text-sm text-[var(--neutral-600)] max-w-[48ch]">
-            Structured software engineering lessons, interview practice, and interactive code exercises in your browser.
+            Lessons, practice questions, and code labs for software engineers. All in your browser.
           </p>
         </div>
 

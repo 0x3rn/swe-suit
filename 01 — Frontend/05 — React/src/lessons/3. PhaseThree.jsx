@@ -1,13 +1,11 @@
 ﻿import { useReducer, useContext, createContext } from "react";
 
 /**
- * PHASE 3: ADVANCED REACT & STATE MANAGEMENT
- * 
- * Instructions: 
- * Copy and paste this file into your React project. 
- * This covers Context API, useReducer, Performance Optimization (useMemo, useCallback), 
- * Portals, Suspense, and Error Boundaries.
- * At the bottom, there is a live interactive Milestone Project (Global Cart State).
+ * PHASE 3: SHARED STATE AND ADVANCED FEATURES
+ *
+ * Scope: context and prop drilling, reducers, memoization, portals, lazy
+ * loading with Suspense, error boundaries, and a live shopping-cart project.
+ * The project component is rendered live by the lesson runner.
  */
 
 export default function PhaseThreeNotes() {
@@ -35,28 +33,31 @@ export default function PhaseThreeNotes() {
         Phase 3: Advanced React & State Management
       </h1>
       <p>
-        As your applications grow larger, managing state across dozens of components becomes 
-        the hardest part of React. In this phase, we tackle global state, complex logic, 
-        and application performance.
+        As an application grows, state must be shared across branches of the component
+        tree and updated through complex transitions. This lesson covers context,
+        reducers, memoization, and the React features that isolate rendering
+        concerns: portals, Suspense, and error boundaries.
       </p>
 
       {/* =====================================================================
           SECTION 1: PROP DRILLING & CONTEXT API
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>1. The Context API (<code>useContext</code>)</h2>
-        
-        <h3>The Problem: Prop Drilling</h3>
+        <h2>1. Context</h2>
+
+        <h3>1.1 Prop drilling</h3>
         <p>
-          "Prop Drilling" happens when you need to pass data from a top-level component down to a 
-          deeply nested child component. You end up passing props through 5 intermediate components 
-          that don't actually need the data themselves.
+          Prop drilling is passing a value through intermediate components that do
+          not use it themselves, only to reach a descendant. Deep trees make this
+          repetitive and couple unrelated components to the data.
         </p>
 
-        <h3>The Solution: Context API</h3>
+        <h3>1.2 Providing context</h3>
         <p>
-          Context acts like a global wormhole. You provide data at the top, and any component 
-          deep down in the tree can instantly access it without passing props.
+          Context makes a value available to a subtree without an explicit prop at
+          every level. A provider supplies the value, and consumers read it with
+          useContext. The provider must wrap every consumer, and a missing provider
+          returns the context's default value.
         </p>
 
         <pre style={codeStyle}>
@@ -98,11 +99,17 @@ function DeeplyNestedButton() {
           SECTION 2: USEREDUCER
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>2. Complex State (<code>useReducer</code>)</h2>
+        <h2>2. Reducers with <code>useReducer</code></h2>
         <p>
-          When you have complex state objects containing multiple sub-values, or when the next state 
-          depends heavily on the previous state, <code>useState</code> gets messy. 
-          <code>useReducer</code> brings structure using a "Reducer Function" and "Actions".
+          useState is sufficient for independent values. When state is a structured
+          object with related fields and transitions depend on the current state, a
+          reducer centralizes the transition rules: a reducer receives the current
+          state and an action and returns the next state. useReducer returns the
+          state and a dispatch function.
+        </p>
+        <p>
+          A reducer must be pure. It must not mutate its arguments or perform side
+          effects, so every transition is reproducible and testable.
         </p>
 
         <pre style={codeStyle}>
@@ -149,19 +156,32 @@ export function CounterApp() {
           SECTION 3: PERFORMANCE OPTIMIZATION
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>3. Performance: <code>useMemo</code>, <code>useCallback</code> & <code>React.memo</code></h2>
+        <h2>3. Memoization</h2>
         <p>
-          By default, when a React component's state changes, it re-renders. <strong>It also forces all of its child components to re-render.</strong> Usually, this is fast enough. But sometimes, you need to optimize.
+          A state update re-renders the component and, by default, its children.
+          Rendering is usually fast enough; optimize only after measuring. The three
+          tools below trade memory and complexity for skipped work.
         </p>
 
-        <h3><code>React.memo</code> (Component Caching)</h3>
-        <p>Wraps a child component. It tells React: "Only re-render this child if its PROPS have changed."</p>
+        <h3>3.1 React.memo</h3>
+        <p>
+          memo wraps a component and skips its re-render when its props are shallowly
+          equal to the previous props. It does not prevent renders caused by context
+          or by its own state.
+        </p>
 
-        <h3><code>useMemo</code> (Value Caching)</h3>
-        <p>Caches the result of an expensive calculation so it doesn't run on every render.</p>
+        <h3>3.2 useMemo</h3>
+        <p>
+          useMemo caches the result of a calculation and recomputes only when a
+          dependency changes. It is for expensive computations, not for every value.
+        </p>
 
-        <h3><code>useCallback</code> (Function Caching)</h3>
-        <p>Caches a function definition. Functions are recreated on every render in React. If you pass a function as a prop to a <code>React.memo</code> child, it will break the memoization unless you wrap the function in <code>useCallback</code>.</p>
+        <h3>3.3 useCallback</h3>
+        <p>
+          useCallback returns the same function reference while its dependencies are
+          unchanged. This matters when a function prop would defeat memo on a child.
+          An inline arrow function creates a new reference on every render.
+        </p>
 
         <pre style={codeStyle}>
 {`import { useState, useMemo, useCallback, memo } from 'react';
@@ -200,26 +220,31 @@ export function ParentComponent() {
   );
 }`}
         </pre>
-        <p><em>Warning: Do not wrap everything in these hooks! Caching takes memory. Only use them when you notice a specific performance issue.</em></p>
+        <p>
+          Memoization has a cost: retained memory, dependency arrays to maintain,
+          and extra comparisons. Apply it to measured bottlenecks, not by default.
+        </p>
       </section>
 
       {/* =====================================================================
           SECTION 4: ADVANCED FEATURES
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>4. Advanced Features: Portals, Suspense, and Error Boundaries</h2>
+        <h2>4. Portals, Suspense, and error boundaries</h2>
 
-        <h3>Portals (<code>createPortal</code>)</h3>
+        <h3>4.1 Portals</h3>
         <p>
-          Normally, child components are nested deep inside their parents in the HTML DOM. 
-          Portals allow you to render a component (like a Modal or Tooltip) completely outside 
-          the React root hierarchy (e.g., appending it directly to <code>document.body</code>) to avoid CSS overflow/z-index issues.
+          A portal renders children into a different DOM node while keeping the React
+          tree relationship. It is used for modals, tooltips, and toasts that must
+          escape an ancestor's overflow or stacking context. Events still propagate
+          through the React tree, not the DOM tree.
         </p>
 
-        <h3>Lazy Loading & Suspense</h3>
+        <h3>4.2 Lazy loading and Suspense</h3>
         <p>
-          If your app is huge, you shouldn't load every single component when the user first visits. 
-          You can load components only when they are needed using <code>React.lazy</code>.
+          React.lazy loads a component's module on demand, which splits the bundle.
+          Suspense displays a fallback while the module or a suspended read is
+          pending. Lazy components must be rendered inside a Suspense boundary.
         </p>
         <pre style={codeStyle}>
 {`import { lazy, Suspense } from 'react';
@@ -240,11 +265,14 @@ export function Dashboard() {
 }`}
         </pre>
 
-        <h3>Error Boundaries</h3>
+        <h3>4.3 Error boundaries</h3>
         <p>
-          If a component throws a JavaScript error, the entire React app crashes to a blank white screen. 
-          Error Boundaries catch these errors and show a fallback UI instead. 
-          In modern React, we use the library <code>react-error-boundary</code> instead of writing complex class components.
+          An error boundary catches errors thrown during rendering, in lifecycle
+          methods, and in constructors of its descendants, then renders a fallback.
+          Boundaries are implemented with a class component that defines
+          getDerivedStateFromError or componentDidCatch. The react-error-boundary
+          package provides a wrapper around that class. Error boundaries do not catch
+          errors in event handlers, asynchronous callbacks, or server rendering.
         </p>
       </section>
 
@@ -252,18 +280,46 @@ export function Dashboard() {
           MILESTONE PROJECT: GLOBAL CART USING CONTEXT & REDUCER
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>Milestone Project: Global Shopping Cart</h2>
+        <h2>5. Project: shopping cart</h2>
         <p>
-          This combines <strong>Context API</strong> and <strong>useReducer</strong>. 
-          We create a global state that any component can access to add or remove items from a cart. 
-          Try it below!
+          The project combines context with a reducer. The cart state and dispatch
+          function are provided at the top; the product list and the cart display are
+          independent components that share the same state.
         </p>
         
         {/* ACTUAL WORKING COMPONENT RENDERED BELOW */}
         <div style={{ border: "2px solid #ccc", padding: "20px", borderRadius: "10px", backgroundColor: "#f9f9f9" }}>
-          <h3 style={{ marginTop: 0 }}>Interactive Demo: Context + Reducer E-commerce</h3>
+          <h3 style={{ marginTop: 0 }}>Shopping cart demo</h3>
           <CartMilestoneApp />
         </div>
+      </section>
+
+      <section style={sectionStyle}>
+        <h2>6. References</h2>
+        <ul>
+          <li>React: passing data deeply with context — https://react.dev/learn/passing-data-deeply-with-context</li>
+          <li>React: extracting state logic into a reducer — https://react.dev/learn/extracting-state-logic-into-a-reducer</li>
+          <li>React: memo — https://react.dev/reference/react/memo</li>
+          <li>React: useMemo — https://react.dev/reference/react/useMemo</li>
+          <li>React: useCallback — https://react.dev/reference/react/useCallback</li>
+          <li>React: portals — https://react.dev/reference/react-dom/createPortal</li>
+          <li>React: lazy — https://react.dev/reference/react/lazy</li>
+          <li>React: error boundaries — https://react.dev/reference/react/Component#catching-rendering-errors-with-an-error-boundary</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>7. Review questions</h2>
+        <ol>
+          <li>What problem does prop drilling create, and how does context change it?</li>
+          <li>When does a reducer suit the state better than useState?</li>
+          <li>Why must a reducer be pure?</li>
+          <li>What does React.memo compare, and when does it not prevent a re-render?</li>
+          <li>When does useCallback change behavior rather than only reduce work?</li>
+          <li>What does a portal change about the DOM tree and the React tree?</li>
+          <li>Why must a lazy component render inside a Suspense boundary?</li>
+          <li>Which errors does an error boundary not catch?</li>
+        </ol>
       </section>
 
     </div>
@@ -409,7 +465,7 @@ function CartMilestoneApp() {
   return (
     <CartProvider>
       <div style={{ fontFamily: "sans-serif" }}>
-        <p><em>Notice how ProductList and CartDisplay are totally separate components, but they share state seamlessly via Context!</em></p>
+        <p><em>ProductList and CartDisplay are separate components that read the same context value.</em></p>
         <ProductList />
         <CartDisplay />
       </div>

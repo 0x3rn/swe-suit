@@ -37,11 +37,61 @@ function normalizeLabelCopy(text) {
     .replace(/\bin plain English\b/gi, "clearly");
 }
 
+const INLINE_MARKDOWN_RE = /`([^`\n]{1,180})`|\*\*([^*]+)\*\*|(https?:\/\/[^\s<>"'`)\]]+)/g;
+
+function trimUrlTrailingPunctuation(url) {
+  const m = String(url).match(/^(.*?)([.,;:!?]+)$/);
+  return m ? { href: m[1], suffix: m[2] } : { href: url, suffix: "" };
+}
+
+function renderExternalLinkHtml(rawUrl) {
+  const { href, suffix } = trimUrlTrailingPunctuation(rawUrl);
+  const safeHref = escapeHtml(href);
+  return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${safeHref}</a>${escapeHtml(suffix)}`;
+}
+
 function formatInlineMarkdownHtml(raw) {
-  let out = escapeHtml(normalizeLabelCopy(raw));
-  out = out.replace(/`([^`\n]{1,180})`/g, "<code>$1</code>");
-  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  const text = normalizeLabelCopy(raw);
+  let out = "";
+  let lastIndex = 0;
+  for (const match of text.matchAll(INLINE_MARKDOWN_RE)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      out += escapeHtml(text.slice(lastIndex, idx));
+    }
+    if (match[1] !== undefined) {
+      out += `<code>${escapeHtml(match[1])}</code>`;
+    } else if (match[2] !== undefined) {
+      out += `<strong>${escapeHtml(match[2])}</strong>`;
+    } else if (match[3] !== undefined) {
+      out += renderExternalLinkHtml(match[3]);
+    }
+    lastIndex = idx + match[0].length;
+  }
+  if (lastIndex < text.length) {
+    out += escapeHtml(text.slice(lastIndex));
+  }
   return out;
+}
+
+function linkifyHtmlOutsidePre(html) {
+  const parts = String(html).split(/(<pre\b[\s\S]*?<\/pre>)/gi);
+  return parts
+    .map((part, idx) => {
+      if (idx % 2 === 1) return part;
+      // Convert explicit reference URLs wrapped in <code> inside list items into external links.
+      let next = part.replace(
+        /(<li\b[^>]*>[\s\S]*?)<code>(https?:\/\/[^<\s]+)<\/code>([\s\S]*?<\/li>)/gi,
+        (_, pre, url, post) => `${pre}${renderExternalLinkHtml(url)}${post}`
+      );
+      // Linkify bare URLs that are not already inside tags, attributes, anchors, or <code> spans.
+      next = next.replace(
+        /(<a\b[\s\S]*?<\/a>|<code\b[\s\S]*?<\/code>|<[^>]+>)|(https?:\/\/[^\s<>"'`)\]]+)/gi,
+        (full, tagOrEl, url) => (tagOrEl ? tagOrEl : renderExternalLinkHtml(url))
+      );
+      return next;
+    })
+    .join("");
 }
 
 function isDividerLine(line) {
@@ -135,6 +185,70 @@ function looksLikeCommentedCodeLine(commentText) {
   return false;
 }
 
+function advanceCodeNesting(line, state) {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let inBlockComment = state.inBlockComment;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    const next = line[i + 1];
+
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+
+    if (inSingle || inDouble) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (inSingle && ch === "'") inSingle = false;
+      else if (inDouble && ch === '"') inDouble = false;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") break;
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "{") {
+      state.braceDepth += 1;
+    } else if (ch === "}") {
+      state.braceDepth = Math.max(0, state.braceDepth - 1);
+    } else if (ch === "(") {
+      state.parenDepth += 1;
+    } else if (ch === ")") {
+      state.parenDepth = Math.max(0, state.parenDepth - 1);
+    } else if (ch === "[") {
+      state.bracketDepth += 1;
+    } else if (ch === "]") {
+      state.bracketDepth = Math.max(0, state.bracketDepth - 1);
+    }
+  }
+
+  state.inBlockComment = inBlockComment;
+}
+
+function hasOpenCodeNesting(state) {
+  return state.braceDepth > 0 || state.parenDepth > 0 || state.bracketDepth > 0 || state.inBlockComment;
+}
+
 /**
  * Splits a JS or TS lesson file into ordered editorial blocks: banner prose, h2, h3, prose, and code.
  */
@@ -192,33 +306,60 @@ export function parseCodeLessonBlocks(sourceText, ext = ".js") {
       continue;
     }
 
-    // Code lines (including blank lines or commented-out error lines nested directly inside a code block)
+    // Code lines (keep indented/in-block comments and blank lines inside open delimiters together)
     const codeLines = [];
+    const nesting = { braceDepth: 0, parenDepth: 0, bracketDepth: 0, inBlockComment: false };
     while (i < lines.length) {
       const cur = lines[i];
       const curTrim = cur.trim();
+      const insideBlock = hasOpenCodeNesting(nesting);
+
       if (!curTrim) {
-        // Keep a single blank line inside a code block if the next non-blank line is also code
         let peek = i + 1;
         while (peek < lines.length && !lines[peek].trim()) peek++;
-        if (peek < lines.length && !lines[peek].trim().startsWith("/*") && !lines[peek].trim().startsWith("//")) {
+        const nextLine = peek < lines.length ? lines[peek] : "";
+        const nextTrim = nextLine.trim();
+        const isSectionDivider = /^\/\/\s*[=\-*_~]{4,}/.test(nextTrim);
+        const staysInBlock =
+          peek < lines.length &&
+          ((!nextTrim.startsWith("/*") && !nextTrim.startsWith("//")) || (insideBlock && !isSectionDivider));
+        if (staysInBlock) {
           codeLines.push("");
           i++;
           continue;
         }
         break;
       }
-      if (curTrim.startsWith("/*")) break;
+
+      if (curTrim.startsWith("/*")) {
+        if (insideBlock) {
+          codeLines.push(cur);
+          advanceCodeNesting(cur, nesting);
+          i++;
+          while (i < lines.length && nesting.inBlockComment) {
+            codeLines.push(lines[i]);
+            advanceCodeNesting(lines[i], nesting);
+            i++;
+          }
+          continue;
+        }
+        break;
+      }
+
       if (curTrim.startsWith("//")) {
         const commentBody = curTrim.replace(/^\/\/\s?/, "");
-        if (looksLikeCommentedCodeLine(commentBody)) {
+        const isSectionDivider = /^[=\-*_~]{4,}$/.test(commentBody);
+        const isIndentedComment = /^[ \t]+\/\//.test(cur);
+        if (!isSectionDivider && (insideBlock || isIndentedComment || looksLikeCommentedCodeLine(commentBody))) {
           codeLines.push(cur);
           i++;
           continue;
         }
         break;
       }
+
       codeLines.push(cur);
+      advanceCodeNesting(cur, nesting);
       i++;
     }
     const joined = codeLines.join("\n").trim();
@@ -426,6 +567,8 @@ function sharedEditorialHead({ title, extraStyles = "" }) {
     p { margin: 0 0 12px; color: #26231f; }
     ul { margin: 0 0 14px; padding-left: 22px; }
     li { margin-bottom: 6px; color: #26231f; }
+    a { color: #1e3a5f; text-decoration: underline; text-underline-offset: 2px; }
+    a:hover { color: #162c49; }
     code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; background: #f3f1ec; color: #171614; border: 1px solid #e6e2da; border-radius: 5px; padding: 1px 5px; font-size: 0.88em; }
     pre { background: #171614; color: #f3f1ec; border: 1px solid #26231f; border-radius: 8px; padding: 16px 18px; overflow-x: auto; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.875rem; line-height: 1.6; margin: 12px 0 16px; }
     pre code { background: transparent; color: inherit; border: none; padding: 0; font-size: inherit; }
@@ -493,10 +636,10 @@ export function renderCodeLessonHtml({ trackTitle, modTitle, title, ext, sourceT
     <header class="hero">
       <span class="hero-kicker">${escapeHtml(trackTitle)} &bull; ${escapeHtml(modTitle)}</span>
       <h1>${escapeHtml(title)}</h1>
-      <p>Structured ${escapeHtml(langLabel)} lesson with readable explanations and interactive runnable code snippets.</p>
+      <p>${escapeHtml(langLabel)} lesson with explanations and runnable code examples.</p>
       <div class="meta-row">
-        <span class="meta-chip">${escapeHtml(langLabel)} Interactive Lesson</span>
-        <span class="meta-chip">Click Run Script on any snippet</span>
+        <span class="meta-chip">Runnable examples</span>
+        <span class="meta-chip">Click Run on any example</span>
       </div>
     </header>
     ${bannerHtml}
@@ -615,12 +758,14 @@ export function renderJsxLessonHtml({
 
   let renderedHtml = ReactDOMServer.renderToStaticMarkup(React.createElement(Component));
 
-  // Normalize redundant inline wrapper styles on JSX notes so READER_OVERRIDE_CSS applies cleanly
-  renderedHtml = renderedHtml
-    .replace(/<header\b[^>]*>[\s\S]*?<h1\b[^>]*>([\s\S]*?)<\/h1>([\s\S]*?)<\/header>/i, (_, h1Inner, rest) => {
-      return `<div class="lesson-intro-note">${rest.replace(/<span[^>]*>.*?<\/span>/i, "")}</div>`;
-    })
-    .replace(/<h1\b[^>]*>[\s\S]*?<\/h1>/i, "");
+  // Normalize redundant inline wrapper styles on JSX notes and linkify reference URLs outside code blocks.
+  renderedHtml = linkifyHtmlOutsidePre(
+    renderedHtml
+      .replace(/<header\b[^>]*>[\s\S]*?<h1\b[^>]*>([\s\S]*?)<\/h1>([\s\S]*?)<\/header>/i, (_, h1Inner, rest) => {
+        return `<div class="lesson-intro-note">${rest.replace(/<span[^>]*>.*?<\/span>/i, "")}</div>`;
+      })
+      .replace(/<h1\b[^>]*>[\s\S]*?<\/h1>/i, "")
+  );
 
   // Add subtle Tailwind-equivalent styles for interactive demo cards inside Tailwind CSS lessons
   const tailwindCardCss = modTitle.toLowerCase().includes("tailwind")
@@ -660,10 +805,10 @@ export function renderJsxLessonHtml({
     <header class="hero">
       <span class="hero-kicker">${escapeHtml(trackTitle)} &bull; ${escapeHtml(modTitle)}</span>
       <h1>${escapeHtml(title)}</h1>
-      <p>Structured lesson notes with annotated code blocks and interactive examples.</p>
+      <p>Lesson notes with annotated code examples.</p>
       <div class="meta-row">
         <span class="meta-chip">${escapeHtml(modTitle)} Lesson</span>
-        <span class="meta-chip">Interactive Reading Mode</span>
+        <span class="meta-chip">Annotated examples</span>
       </div>
     </header>
     <div class="jsx-lesson-body">

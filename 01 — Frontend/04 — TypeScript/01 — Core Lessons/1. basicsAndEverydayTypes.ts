@@ -1,83 +1,67 @@
 /* ============================================================================
-   LESSON 1: THE BASICS & EVERYDAY TYPES
-   ============================================================================
-   PLAIN-ENGLISH MENTAL MODEL:
-   Think of TypeScript as "JavaScript with a spell-checker for data shapes."
+   TYPESCRIPT LESSON 1: BASIC TYPES AND EVERYDAY ANNOTATIONS
 
-   - Before your code ever runs, TypeScript reads your files and checks:
-     "Hey, you said `price` is a number, why are you passing it to `.toUpperCase()`?"
-   - When you build/run your code, TypeScript ERASES all type annotations.
-     At runtime, the browser or Node.js ONLY sees plain JavaScript!
-
-   KEY RULE TO REMEMBER FOREVER:
-   Types exist ONLY at compile time (while you write & build code).
-   They DO NOT exist at runtime! (Lesson 10 shows how to validate real runtime data.)
-
-   TOPICS COVERED (Official Handbook: The Basics + Everyday Types):
-   1. Primitives (string, number, boolean, bigint, symbol, null, undefined)
-   2. Type Inference vs Explicit Annotations
-   3. Arrays & Tuples (including labeled & optional tuples)
-   4. The Special Types: any vs unknown vs void vs never
-   5. Union Types (|) & Literal Types
-   6. `as const` (const assertions)
-   7. The `satisfies` Operator (check shape WITHOUT losing exact types!)
-   8. Type Assertions (`as`) & Non-Null Assertion (`!`) — and why to minimize them
+   Scope: primitives, inference versus annotation, arrays and tuples, the
+   special types any/unknown/void/never, unions and literal types, const
+   assertions, satisfies, and type assertions. Types are erased at runtime;
+   runtime validation is covered in lesson 10.
    ============================================================================ */
 
-// ----------------------------------------------------------------------------
-// 1. PRIMITIVES & TYPE INFERENCE
-// ----------------------------------------------------------------------------
-// You CAN write explicit type annotations with `: TypeName`,
-// but when TypeScript can already figure out the type from the value,
-// LET IT INFER! Less clutter, same safety.
+// ============================================================================
+// 1. Type checking and inference
+// ============================================================================
+// TypeScript checks the program before execution using static types. When the
+// type of a value is evident from its initializer, inference is preferred over
+// an explicit annotation: the annotation adds no information.
 
-const username = "Ada"; // inferred as literal "Ada" (because it's const!)
-let score = 100; // inferred as `number` (because `let` can be reassigned)
-let isLoggedIn: boolean = true; // explicit annotation (optional here)
+const username = "Ada"; // inferred as the literal type "Ada" (const binding)
+let score = 100; // inferred as number (let binding, reassignable)
+let isLoggedIn: boolean = true; // explicit annotation, optional here
 const hugeNumber: bigint = 9_007_199_254_740_993n;
 const uniqueKey: symbol = Symbol("id");
 
-// Under `"strict": true` (strictNullChecks), `null` and `undefined` are their own
-// separate types — you CANNOT accidentally assign null to a string!
+// With strictNullChecks enabled, null and undefined are distinct types and are
+// not assignable to string, number, or other types.
 let nickname: string | null = null;
 nickname = "The Enchantress of Numbers";
 
-// ----------------------------------------------------------------------------
-// 2. ARRAYS & TUPLES
-// ----------------------------------------------------------------------------
-// Two identical ways to type an array: `T[]` (most common) or `Array<T>`.
+// ============================================================================
+// 2. Arrays and tuples
+// ============================================================================
+// T[] and Array<T> are equivalent. A readonly array type rejects mutating
+// methods at compile time.
+
 const scores: number[] = [95, 88, 72];
 const tags: Array<string> = ["ts", "frontend"];
 const frozenTags: readonly string[] = ["immutable", "safe"];
-// frozenTags.push("nope"); // Error! `readonly` blocks mutating methods.
+// frozenTags.push("nope"); // compile error: readonly array
 
-// Notice `noUncheckedIndexedAccess: true` in our tsconfig.json:
-// Reading scores[0] has type `number | undefined`, because the array MIGHT be empty!
+// With noUncheckedIndexedAccess, indexed reads include undefined because the
+// index may be out of range.
 export function firstScoreOrZero(list: readonly number[]): number {
   const first = list[0]; // number | undefined
   return first ?? 0;
 }
 
-// TUPLES: fixed-length arrays where EACH position has its own specific type.
-// Great for coordinates, [value, setter] pairs (like React's useState), or HTTP responses.
-export type Coordinate = [x: number, y: number]; // labeled tuple for readability!
-export type HttpResult = [status: number, body: string, cached?: boolean]; // optional 3rd item
-export type CsvRow = [id: number, ...columns: string[]]; // rest element in tuple
+// A tuple fixes the length and the type of each position. Labels document the
+// meaning of each position; optional and rest elements are supported.
+
+export type Coordinate = [x: number, y: number];
+export type HttpResult = [status: number, body: string, cached?: boolean];
+export type CsvRow = [id: number, ...columns: string[]];
 
 const originPoint: Coordinate = [0, 0];
 const okResponse: HttpResult = [200, "OK"];
 const sampleRow: CsvRow = [1, "Ada", "Engineer", "London"];
 
-// ----------------------------------------------------------------------------
-// 3. THE FOUR SPECIAL TYPES: any, unknown, void, never
-// ----------------------------------------------------------------------------
-// Plain-English Cheat Sheet:
-// - `any`     = "Turn off TypeScript completely for this value." (DANGEROUS — avoid!)
-// - `unknown` = "I don't know what this is yet; FORCE me to check before using it." (SAFE!)
-// - `void`    = "This function doesn't return a useful value."
-// - `never`   = "This value can NEVER happen" (always throws, infinite loop, or impossible branch).
+// ============================================================================
+// 3. Special types: any, unknown, void, never
+// ============================================================================
+// any disables type checking for the value and spreads that loss through every
+// use. unknown accepts any value but requires narrowing before use. void marks
+// a function that returns no useful value. never describes a value that cannot
+// exist: a function that always throws or a branch that is unreachable.
 
-// SAFE alternative to `any`: accept `unknown` and narrow it first!
 export function describeUnknown(value: unknown): string {
   if (typeof value === "string") {
     return `Text (${value.length} chars): ${value.toUpperCase()}`;
@@ -91,28 +75,27 @@ export function describeUnknown(value: unknown): string {
   return "Other value";
 }
 
-// `void`: function performs a side effect and returns nothing meaningful.
 export function logBanner(message: string): void {
   if (!message) return;
   // side-effect only
 }
 
-// `never`: function NEVER finishes normally (always throws an error).
 export function fail(reason: string): never {
   throw new Error(reason);
 }
 
-// ----------------------------------------------------------------------------
-// 4. UNION TYPES (|) & LITERAL TYPES
-// ----------------------------------------------------------------------------
-// A Union (`A | B`) means "either A OR B".
-// A Literal Type means "not just ANY string — ONLY these exact string values!"
+// ============================================================================
+// 4. Union and literal types
+// ============================================================================
+// A union accepts one of several types. A literal type restricts a value to the
+// exact listed literals. A union permits only the members shared by every
+// constituent until the value is narrowed.
+
 export type Theme = "light" | "dark" | "system";
 export type DiceRoll = 1 | 2 | 3 | 4 | 5 | 6;
 export type UserId = string | number;
 
 export function formatUserId(id: UserId): string {
-  // You can only use methods common to ALL union members until you narrow!
   if (typeof id === "string") {
     return id.trim().toUpperCase();
   }
@@ -130,17 +113,18 @@ export function getThemeBackground(theme: Theme): string {
   }
 }
 
-// ----------------------------------------------------------------------------
-// 5. `as const` (CONST ASSERTIONS)
-// ----------------------------------------------------------------------------
-// Normally, TypeScript widens object properties:
-//   const cfg = { method: "GET" } -> { method: string }
-// Adding `as const` freezes the type to the EXACT literal values + makes it deeply readonly!
+// ============================================================================
+// 5. Const assertions (`as const`)
+// ============================================================================
+// Without a const assertion, object and array properties widen to string or
+// number. `as const` preserves literal types and makes the value deeply
+// readonly.
+
 export const HTTP_METHODS = ["GET", "POST", "PUT", "DELETE"] as const;
-// Type is: readonly ["GET", "POST", "PUT", "DELETE"]
+// Type: readonly ["GET", "POST", "PUT", "DELETE"]
 
 export type HttpMethod = (typeof HTTP_METHODS)[number];
-// Type is: "GET" | "POST" | "PUT" | "DELETE"
+// Type: "GET" | "POST" | "PUT" | "DELETE"
 
 export const APP_CONFIG = {
   name: "TypeScript Hub",
@@ -148,14 +132,13 @@ export const APP_CONFIG = {
   defaultTheme: "dark",
 } as const;
 
-// ----------------------------------------------------------------------------
-// 6. THE `satisfies` OPERATOR (Modern TypeScript 4.9+)
-// ----------------------------------------------------------------------------
-// PROBLEM:
-//   If you write `const palette: Record<string, string | [number, number, number]> = { ... }`,
-//   TypeScript FORGETS whether `palette.red` was a string or a tuple!
-//
-// SOLUTION: `satisfies` validates that the value matches a type WITHOUT widening it!
+// ============================================================================
+// 6. The satisfies operator
+// ============================================================================
+// An annotated binding widens to the annotation and loses the specific types of
+// its properties. `satisfies` checks the value against a type while preserving
+// the inferred literal types.
+
 type ColorValue = string | [r: number, g: number, b: number];
 
 export const PALETTE = {
@@ -164,30 +147,27 @@ export const PALETTE = {
   blue: [0, 0, 255],
 } satisfies Record<string, ColorValue>;
 
-// Because we used `satisfies`:
-// - TypeScript verified every value is a valid `ColorValue` (catches typos/bad values!)
-// - TypeScript STILL KNOWS `PALETTE.green` is a `string` and `PALETTE.red` is a tuple!
+// Each property keeps its precise type after the check:
 export const greenUpper: string = PALETTE.green.toUpperCase();
 export const redChannel: number = PALETTE.red[0];
 
-// ----------------------------------------------------------------------------
-// 7. TYPE ASSERTIONS (`as`) & NON-NULL ASSERTION (`!`)
-// ----------------------------------------------------------------------------
-// `value as SomeType` tells TypeScript: "Trust me, I know better than you."
-// WARNING: It performs ZERO runtime conversion or validation! If you're wrong, your app crashes.
-// Prefer type narrowing (Lesson 2) or runtime validation (Lesson 10).
-// Valid use case: narrowing a specific DOM element you know exists, or typing test fixtures.
+// ============================================================================
+// 7. Type assertions and non-null assertions
+// ============================================================================
+// `value as T` is a compile-time assertion. It performs no conversion or
+// validation, so an incorrect assertion fails at runtime. Prefer narrowing or
+// runtime validation.
+//
+// The postfix `!` non-null assertion removes null and undefined from a type
+// without a check. Prefer an explicit null check or a fallback.
+
 export function parseSafeNumberFromAssertionDemo(raw: unknown): number {
-  // BAD: `return raw as number;` -> lies if `raw` is "abc"!
-  // GOOD: narrow at runtime instead:
+  // Avoid `return raw as number`: it is a compile-time claim, not a check.
   if (typeof raw === "number" && !Number.isNaN(raw)) {
     return raw;
   }
   return 0;
 }
-
-// Similarly, `value!` ("non-null assertion") tells TS "I promise this isn't null/undefined."
-// Avoid `!` in production code — use an explicit `if (value == null)` check or `??` fallback.
 
 export const basicsSummary = {
   username,
@@ -206,3 +186,31 @@ export const basicsSummary = {
   greenUpper,
   redChannel,
 };
+// ============================================================================
+// 8. References
+// ============================================================================
+// TypeScript Handbook — The Basics
+// https://www.typescriptlang.org/docs/handbook/2/basic-types.html
+//
+// TypeScript Handbook — Everyday Types
+// https://www.typescriptlang.org/docs/handbook/2/everyday-types.html
+//
+// TypeScript 4.9 Release Notes — satisfies
+// https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-9.html
+//
+// TypeScript Handbook — Type Assertions
+// https://www.typescriptlang.org/docs/handbook/2/everyday-types.html#type-assertions
+
+// ============================================================================
+// 9. Review questions
+// ============================================================================
+// 1. When should a type annotation be used instead of inference?
+// 2. What changes when strictNullChecks is enabled?
+// 3. Why can an indexed read be number | undefined under
+//    noUncheckedIndexedAccess?
+// 4. State the difference between any and unknown.
+// 5. When is never an appropriate return type?
+// 6. What does a const assertion preserve, and what does it make readonly?
+// 7. How does satisfies differ from an annotated variable?
+// 8. Why is a type assertion not a runtime check?
+

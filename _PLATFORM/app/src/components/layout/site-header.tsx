@@ -51,7 +51,7 @@ export function SiteHeader({ user }: { user?: PublicUser | null }) {
               className="inline-flex min-h-[40px] px-3 sm:px-3.5 lg:px-4 items-center text-sm font-semibold text-white bg-[var(--accent-600)] hover:bg-[var(--accent-700)] rounded-[var(--radius-sm)] transition-colors whitespace-nowrap shrink-0"
             >
               <span className="lg:hidden">Workspace</span>
-              <span className="hidden lg:inline">Open Workspace ({user.name.split(" ")[0]})</span>
+              <span className="hidden lg:inline">Open workspace ({user.name.split(" ")[0]})</span>
             </Link>
           ) : (
             <>

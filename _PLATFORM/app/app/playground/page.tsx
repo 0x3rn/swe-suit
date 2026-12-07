@@ -6,7 +6,7 @@ import { VALID_PLAYGROUND_TABS, type PlaygroundTab } from "@/lib/playground/work
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "Free-Form Playground",
+  title: "Playground",
 };
 
 export default async function PlaygroundPage({

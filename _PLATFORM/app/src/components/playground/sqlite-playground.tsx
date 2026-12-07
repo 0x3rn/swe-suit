@@ -214,7 +214,7 @@ export function SqlitePlayground() {
           ) : (
             !error && (
               <p className="text-sm text-[var(--neutral-600)]">
-                Run any SQLite query or DDL statement directly in WebAssembly. Click <strong>Run SQLite</strong> to execute.
+                Run any SQLite query or DDL statement in your browser. Click <strong>Run SQLite</strong> to run it.
               </p>
             )
           )}

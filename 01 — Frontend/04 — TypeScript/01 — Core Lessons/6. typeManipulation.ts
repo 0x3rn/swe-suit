@@ -1,90 +1,81 @@
 /* ============================================================================
-   LESSON 6: TYPE MANIPULATION (THE TYPE-LEVEL PROGRAMMING TOOLKIT)
-   ============================================================================
-   PLAIN-ENGLISH MENTAL MODEL:
-   TypeScript doesn't just check static types — it lets you COMPUTE new types
-   from existing types, so you have ONE "Single Source of Truth"!
-   Change a field in `User` once, and every derived DTO, event name, and
-   form state updates automatically.
+   TYPESCRIPT LESSON 6: TYPE MANIPULATION
 
-   TOPICS COVERED (Official Handbook: Type Manipulation — ALL 6 sections):
-   1. `keyof` Type Operator
-   2. `typeof` Type Operator (type-position `typeof`, NOT JS runtime `typeof`)
-   3. Indexed Access Types (`User["role"]`, `Arr[number]`)
-   4. Conditional Types (`T extends U ? X : Y`), Distribution, & `infer`
-   5. Mapped Types (`{ [K in keyof T]: ... }`, modifiers `-?`/`+readonly`, key remapping `as`)
-   6. Template Literal Types (`` `on${Capitalize<Event>}` ``)
-   7. Recursive Types (e.g., `JsonValue`, `DeepReadonly<T>`)
+   Scope: keyof and type-position typeof, indexed access types, conditional
+   types and infer, mapped types with modifiers and key remapping, template
+   literal types, and recursive types.
    ============================================================================ */
 
-// ----------------------------------------------------------------------------
-// 1. `keyof` & TYPE-POSITION `typeof`
-// ----------------------------------------------------------------------------
+// ============================================================================
+// 1. keyof and type-position typeof
+// ============================================================================
+// typeof in a type position extracts the type of a value. keyof produces a union
+// of the property names of an object type.
+
 export const DEFAULT_SETTINGS = {
   theme: "dark",
   fontSize: 16,
   notifications: true,
 } as const;
 
-// `typeof` in a TYPE position extracts the TypeScript type of a real JS value!
 export type Settings = typeof DEFAULT_SETTINGS;
-
-// `keyof` extracts a union of all property keys: "theme" | "fontSize" | "notifications"
 export type SettingKey = keyof Settings;
+// "theme" | "fontSize" | "notifications"
 
-// ----------------------------------------------------------------------------
-// 2. INDEXED ACCESS TYPES
-// ----------------------------------------------------------------------------
-// Look up the type of a specific property (just like object indexing, but at the type level!).
+// ============================================================================
+// 2. Indexed access types
+// ============================================================================
+// An indexed access type reads the type of a property. Indexing with a union of
+// keys produces a union of the property types. Indexing an array type with
+// number extracts its element type.
+
 export type ThemeSetting = Settings["theme"]; // "dark"
 export type AnySettingValue = Settings[SettingKey]; // "dark" | 16 | true
 
-// Classic trick: extract the element union from a readonly array using `[number]`:
 export const ROLES = ["admin", "member", "guest"] as const;
 export type RoleName = (typeof ROLES)[number]; // "admin" | "member" | "guest"
 
-// ----------------------------------------------------------------------------
-// 3. CONDITIONAL TYPES (`T extends U ? TrueBranch : FalseBranch`)
-// ----------------------------------------------------------------------------
-// Think of it as a ternary `condition ? A : B` for types!
+// ============================================================================
+// 3. Conditional types and infer
+// ============================================================================
+// A conditional type selects one of two branches based on assignability.
+// A naked type parameter distributes over a union, applying the condition to
+// each member and unioning the results. Wrapping both sides in tuples prevents
+// distribution.
+
 export type IsString<T> = T extends string ? true : false;
 export type CheckA = IsString<"hello">; // true
 export type CheckB = IsString<42>; // false
 
-// DISTRIBUTIVE CONDITIONAL TYPES:
-// When `T` is a naked type parameter given a union (`"a" | 1 | "b"`),
-// TypeScript runs the condition on EACH member separately and unions the results!
 export type OnlyStrings<T> = T extends string ? T : never;
 export type FilteredStrings = OnlyStrings<"a" | 1 | "b" | boolean>; // "a" | "b"
 
-// To PREVENT distribution, wrap BOTH sides in square brackets: `[T] extends [U]`!
 export type IsExactUnionOfStrings<T> = [T] extends [string] ? true : false;
 export type NotAllStrings = IsExactUnionOfStrings<"a" | 1>; // false
 
-// THE `infer` KEYWORD:
-// Lets you "capture" a piece of a type inside a conditional type — like regex capture groups!
+// infer declares a type variable inside the extends clause of a conditional
+// type and captures the matching part.
 export type UnwrapArray<T> = T extends readonly (infer Item)[] ? Item : T;
 export type NumberItem = UnwrapArray<number[]>; // number
 export type PlainBoolean = UnwrapArray<boolean>; // boolean
 
 export type MyReturnType<T> = T extends (...args: never[]) => infer R ? R : never;
 
-// ----------------------------------------------------------------------------
-// 4. MAPPED TYPES (`[K in keyof T]`) + MODIFIERS + KEY REMAPPING (`as`)
-// ----------------------------------------------------------------------------
-// Loop over every key `K` of an object type `T` to build a brand-new object type!
+// ============================================================================
+// 4. Mapped types, modifiers, and key remapping
+// ============================================================================
+// A mapped type iterates over the keys of a type and produces a new object type.
+// The -readonly and -? modifiers remove modifiers; the as clause renames or
+// filters keys.
 
-// Make every property nullable:
 export type Nullable<T> = {
   [K in keyof T]: T[K] | null;
 };
 
-// Remove `readonly` and `?` (optional) modifiers using `-readonly` and `-?`:
 export type MutableRequired<T> = {
   -readonly [K in keyof T]-?: T[K];
 };
 
-// KEY REMAPPING with `as` (TS 4.1+): rename or filter keys while mapping!
 export type Getters<T> = {
   [K in keyof T as `get${Capitalize<string & K>}`]: () => T[K];
 };
@@ -96,18 +87,20 @@ export interface Product {
 }
 
 export type ProductGetters = Getters<Product>;
-// Result: { getId: () => string; getPrice: () => number; getInStock: () => boolean }
+// { getId: () => string; getPrice: () => number; getInStock: () => boolean }
 
-// Filter keys by remapping unwanted keys to `never`:
 export type PickByValueType<T, TargetType> = {
   [K in keyof T as T[K] extends TargetType ? K : never]: T[K];
 };
 export type NumericProductFields = PickByValueType<Product, number>; // { price: number }
 
-// ----------------------------------------------------------------------------
-// 5. TEMPLATE LITERAL TYPES
-// ----------------------------------------------------------------------------
-// Combine string literal unions with backticks to generate every valid combination!
+// ============================================================================
+// 5. Template literal types
+// ============================================================================
+// Template literal types interpolate string literal unions and built-in string
+// transformations such as Capitalize. They generate the valid combinations
+// statically.
+
 export type HttpVerb = "GET" | "POST" | "DELETE";
 export type ApiVersion = "v1" | "v2";
 export type EndpointKey = `${HttpVerb} /api/${ApiVersion}/${string}`;
@@ -116,12 +109,14 @@ export const validEndpoint: EndpointKey = "GET /api/v2/users";
 
 export type DomEventName = "click" | "focus" | "blur";
 export type EventHandlerName = `on${Capitalize<DomEventName>}`;
-// Result: "onClick" | "onFocus" | "onBlur"
+// "onClick" | "onFocus" | "onBlur"
 
-// ----------------------------------------------------------------------------
-// 6. RECURSIVE TYPES
-// ----------------------------------------------------------------------------
-// Types can reference themselves — ideal for JSON trees, menus, and DeepReadonly!
+// ============================================================================
+// 6. Recursive types
+// ============================================================================
+// A type may reference itself. Recursive conditional types require care: the
+// compiler limits instantiation depth, so recursion must reduce the input.
+
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonObject | JsonArray;
 export type JsonObject = { [key: string]: JsonValue };
@@ -142,3 +137,33 @@ export function createProductGetters(product: Product): ProductGetters {
     getInStock: () => product.inStock,
   };
 }
+
+// ============================================================================
+// 7. References
+// ============================================================================
+// TypeScript Handbook — Type Manipulation
+// https://www.typescriptlang.org/docs/handbook/2/types-from-types.html
+//
+// TypeScript Handbook — Conditional Types
+// https://www.typescriptlang.org/docs/handbook/2/conditional-types.html
+//
+// TypeScript Handbook — Mapped Types
+// https://www.typescriptlang.org/docs/handbook/2/mapped-types.html
+//
+// TypeScript Handbook — Template Literal Types
+// https://www.typescriptlang.org/docs/handbook/2/template-literal-types.html
+
+// ============================================================================
+// 8. Review questions
+// ============================================================================
+// 1. What does typeof extract in a type position, and how does it differ from
+//    the runtime typeof operator?
+// 2. What does keyof produce for an object type?
+// 3. What is the type of Arr[number]?
+// 4. When does a conditional type distribute over a union, and how is
+//    distribution prevented?
+// 5. What does infer capture?
+// 6. What do -readonly and -? do in a mapped type?
+// 7. What does the as clause in a mapped type change?
+// 8. How do template literal types generate combinations?
+// 9. What limit applies to recursive conditional types?

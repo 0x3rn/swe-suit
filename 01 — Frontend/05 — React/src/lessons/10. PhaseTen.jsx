@@ -1,4 +1,4 @@
-﻿import {
+import {
   useState,
   useTransition,
   useDeferredValue,
@@ -16,18 +16,11 @@
 } from "react";
 
 /**
- * PHASE 10: COMPLETE OFFICIAL REACT HOOKS REFERENCE (REACT 19.2)
+ * PHASE 10: THE REMAINING OFFICIAL HOOKS
  *
- * Covers EVERY remaining official Hook on react.dev/reference/react/hooks:
- *   1. useTransition & startTransition (Concurrent non-blocking updates + async transitions)
- *   2. useDeferredValue (Keep typing instant while deferring slow renders)
- *   3. useId (SSR-safe unique accessibility IDs)
- *   4. useLayoutEffect & useInsertionEffect (Pre-paint DOM measurement & CSS-in-JS)
- *   5. useImperativeHandle (Customizing ref handles with React 19 `ref` as a prop)
- *   6. useSyncExternalStore (Safe subscriptions to external stores / browser APIs)
- *   7. useDebugValue (Custom React DevTools labels)
- *   8. useEffectEvent (React 19.2! Non-reactive reads inside Effects)
- *   9. use() API (React 19! Reading Promises with Suspense & Conditional Context!)
+ * Scope: useTransition, useDeferredValue, useId, useLayoutEffect,
+ * useInsertionEffect, useImperativeHandle, useSyncExternalStore,
+ * useDebugValue, useEffectEvent, and the use() API, with live demos.
  */
 
 const codeStyle = {
@@ -55,21 +48,24 @@ export default function PhaseTenNotes() {
         Phase 10: Complete Official React Hooks Reference (React 19.2)
       </h1>
       <p>
-        Beyond <code>useState</code>, <code>useEffect</code>, <code>useRef</code>, <code>useContext</code>,
-        and <code>useReducer</code>, official React 19.2 ships specialized hooks for concurrent UI,
-        layout measurement, accessibility, external stores, and reading async resources. Every single
-        one is explained in plain English below.
+        Beyond the core hooks, React provides specialized hooks for concurrent UI,
+        layout measurement, accessibility, external stores, and reading asynchronous
+        resources. This lesson covers each one and the problem it solves.
       </p>
 
       {/* 1. useTransition */}
       <section style={sectionStyle}>
-        <h2>1. <code>useTransition</code> &amp; <code>startTransition</code> (Non-Blocking UI)</h2>
+        <h2>1. useTransition and startTransition</h2>
         <p>
-          Normally, every state update is <strong>urgent</strong> â€” if rendering a huge tab takes 200ms,
-          typing or clicking feels frozen. Wrapping a state update in <code>startTransition</code> tells
-          React: <em>&ldquo;This update is low-priority; keep the UI responsive and interrupt it if the user clicks something else!&rdquo;</em>
+          State updates are urgent by default. A slow render for a large view delays
+          typing and clicks. Marking an update as a transition lets React render it in
+          the background and interrupt it when a more urgent update arrives. useTransition
+          returns a pending flag and the startTransition function.
         </p>
-        <p>In <strong>React 19</strong>, <code>startTransition</code> also supports <code>async</code> functions (Actions) and automatically sets <code>isPending = true</code> until the async work finishes!</p>
+        <p>
+          React 19 also accepts async functions in startTransition. The pending flag
+          remains true until the asynchronous work completes.
+        </p>
         <pre style={codeStyle}>
 {`const [isPending, startTransition] = useTransition();
 
@@ -83,11 +79,12 @@ function selectTab(nextTab) {
 
       {/* 2. useDeferredValue */}
       <section style={sectionStyle}>
-        <h2>2. <code>useDeferredValue</code> (Smooth Typing Over Heavy Lists)</h2>
+        <h2>2. useDeferredValue</h2>
         <p>
-          Similar to <code>useTransition</code>, except you use it when you receive a <strong>value</strong>
-          (like a search query prop) and can&apos;t wrap the setter directly. React updates the input
-          immediately, then updates the heavy list using the deferred copy in the background!
+          useDeferredValue defers a value rather than a setter call. The urgent UI reads
+          the current value while the expensive subtree reads the deferred value and
+          catches up when the browser is idle. React 19 adds an optional initial value
+          for the first render.
         </p>
         <pre style={codeStyle}>
 {`const [query, setQuery] = useState("");
@@ -99,38 +96,40 @@ const deferredQuery = useDeferredValue(query, "");`}
 
       {/* 3. useId */}
       <section style={sectionStyle}>
-        <h2>3. <code>useId</code> (Unique Accessibility IDs)</h2>
+        <h2>3. useId</h2>
         <p>
-          Hardcoding <code>id=&quot;email&quot;</code> breaks accessibility if the same form component appears
-          twice on one page! <code>useId()</code> generates a guaranteed-unique, SSR-safe ID for
-          <code>&lt;label htmlFor&gt;</code> and <code>aria-describedby</code>.
+          A hardcoded id breaks when the same form component is rendered twice. useId
+          returns a unique, stable, SSR-safe identifier for label htmlFor and
+          aria-describedby. It must not be used to generate list keys; keys must come
+          from the data.
         </p>
-        <p><strong>Rule:</strong> NEVER use <code>useId()</code> to generate list <code>key</code>s (keys must come from your data!).</p>
       </section>
 
       {/* 4. useLayoutEffect & useInsertionEffect */}
       <section style={sectionStyle}>
-        <h2>4. <code>useLayoutEffect</code> &amp; <code>useInsertionEffect</code></h2>
+        <h2>4. useLayoutEffect and useInsertionEffect</h2>
         <ul>
           <li>
-            <strong><code>useLayoutEffect</code>:</strong> Same signature as <code>useEffect</code>, but fires
-            <strong> synchronously BEFORE the browser paints pixels</strong>. Use it ONLY when you must measure
-            a DOM element&apos;s exact width/height (like positioning a tooltip) so the user never sees a visual jump/flicker!
+            <strong>useLayoutEffect:</strong> runs synchronously after DOM mutations but
+            before the browser paints. Use it to measure layout and reposition elements
+            without a visible flicker. It does not run during server rendering, which
+            produces a warning.
           </li>
           <li>
-            <strong><code>useInsertionEffect</code>:</strong> Fires even earlier (before DOM mutations). Built strictly
-            for CSS-in-JS library authors to inject <code>&lt;style&gt;</code> tags cleanly. Everyday apps don&apos;t call it directly.
+            <strong>useInsertionEffect:</strong> runs before DOM mutations and is intended
+            for CSS-in-JS libraries that insert style elements. Application code should
+            not use it.
           </li>
         </ul>
       </section>
 
       {/* 5. useImperativeHandle */}
       <section style={sectionStyle}>
-        <h2>5. <code>useImperativeHandle</code> (Controlled Ref Exposure)</h2>
+        <h2>5. useImperativeHandle</h2>
         <p>
-          Normally, passing a <code>ref</code> to an <code>&lt;input&gt;</code> exposes the entire raw DOM node.
-          <code>useImperativeHandle</code> lets a child component expose ONLY specific safe methods (like
-          <code>focusAndSelect()</code>) to its parent â€” and in React 19, <code>ref</code> is just a regular prop!
+          A forwarded ref normally exposes the entire DOM node. useImperativeHandle lets a
+          child expose a narrow, explicit API instead. In React 19, ref is an ordinary
+          prop for function components, which removes the need for forwardRef.
         </p>
         <pre style={codeStyle}>
 {`function FancyInput({ ref }) {
@@ -150,30 +149,32 @@ const deferredQuery = useDeferredValue(query, "");`}
 
       {/* 6. useSyncExternalStore & useDebugValue */}
       <section style={sectionStyle}>
-        <h2>6. <code>useSyncExternalStore</code> &amp; <code>useDebugValue</code></h2>
+        <h2>6. useSyncExternalStore and useDebugValue</h2>
         <p>
-          If your data lives <strong>outside React</strong> (browser APIs like <code>navigator.onLine</code>,
-          <code>window.innerWidth</code>, or third-party stores like Zustand/Redux), use
-          <code>useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)</code>. It guarantees
-          concurrent renders never read inconsistent (&ldquo;torn&rdquo;) data!
+          useSyncExternalStore subscribes a component to a store outside React, such as
+          navigator.onLine or a third-party state library. Its subscribe, client
+          snapshot, and optional server snapshot arguments ensure a consistent value
+          across concurrent renders and hydration.
         </p>
         <p>
-          <strong><code>useDebugValue(label)</code></strong> lets custom hooks display a friendly status badge
-          inside the React DevTools browser extension.
+          useDebugValue adds a label for a custom hook in React DevTools. It has no
+          effect on rendering.
         </p>
       </section>
 
       {/* 7. useEffectEvent (React 19.2) */}
       <section style={sectionStyle}>
-        <h2>7. <code>useEffectEvent</code> (React 19.2 â€” Ending Dependency Array Headaches!)</h2>
+        <h2>7. useEffectEvent</h2>
         <p>
-          Suppose a chat room Effect connects to <code>roomId</code> and logs a notification styled with
-          <code>theme</code>. If you put <code>theme</code> in the dependency array, toggling Dark Mode
-          <strong> disconnects and reconnects the chat!</strong>
+          An effect can depend on values that should not cause it to re-run. A chat
+          effect depends on roomId but only reads the current theme in a notification.
+          Adding theme to the dependencies would reconnect the chat on every theme
+          change.
         </p>
         <p>
-          <code>useEffectEvent</code> extracts the non-reactive callback so it always reads the
-          <strong> latest <code>theme</code></strong> WITHOUT forcing your Effect to re-run!
+          useEffectEvent extracts that non-reactive logic so it always reads the latest
+          values without being a dependency of the effect. It must be called from
+          inside the effect, not from event handlers or render.
         </p>
         <pre style={codeStyle}>
 {`import { useEffect, useEffectEvent } from 'react';
@@ -188,18 +189,20 @@ function ChatRoom({ roomId, theme }) {
     const conn = connect(roomId);
     conn.on('connected', () => onConnected());
     return () => conn.disconnect();
-  }, [roomId]); // Only reconnects when roomId changes â€” never on theme change!
+  }, [roomId]); // Only reconnects when roomId changes — never on theme change!
 }`}
         </pre>
       </section>
 
       {/* 8. use() API */}
       <section style={sectionStyle}>
-        <h2>8. The <code>use(resource)</code> API (React 19)</h2>
+        <h2>8. The use() API</h2>
         <p>
-          <code>use()</code> reads a <strong>Promise</strong> (suspending cleanly inside <code>&lt;Suspense&gt;</code>)
-          or a <strong>React Context</strong> directly during render. Unlike every other hook,
-          <code>use()</code> <strong>CAN be called conditionally inside <code>if</code> statements and loops!</strong>
+          use() reads a Promise or a context value during render. A promise suspends the
+          component until it resolves, so the nearest Suspense boundary shows its
+          fallback. Unlike hooks, use() may be called conditionally. The promise must be
+          created outside render or memoized; creating a new promise during render
+          suspends on every render.
         </p>
         <pre style={codeStyle}>
 {`import { use, Suspense } from 'react';
@@ -217,10 +220,36 @@ function Greeting({ showTheme, themeContext, messagePromise }) {
 
       {/* LIVE INTERACTIVE DEMOS */}
       <section style={sectionStyle}>
-        <h2>Interactive Demos: Live Hooks Playground</h2>
+        <h2>9. Demo: hooks playground</h2>
         <div style={{ border: "2px solid #cbd5e1", padding: "20px", borderRadius: "10px", background: "#f8fafc" }}>
           <HooksPlayground />
         </div>
+      </section>
+
+      <section style={sectionStyle}>
+        <h2>10. References</h2>
+        <ul>
+          <li>React hooks reference — https://react.dev/reference/react/hooks</li>
+          <li>useTransition — https://react.dev/reference/react/useTransition</li>
+          <li>useDeferredValue — https://react.dev/reference/react/useDeferredValue</li>
+          <li>useSyncExternalStore — https://react.dev/reference/react/useSyncExternalStore</li>
+          <li>useEffectEvent — https://react.dev/reference/react/useEffectEvent</li>
+          <li>use() — https://react.dev/reference/react/use</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>11. Review questions</h2>
+        <ol>
+          <li>What does startTransition change about a state update, and what does useTransition return?</li>
+          <li>Why does useDeferredValue keep typing responsive without wrapping the setter?</li>
+          <li>Why must useId not be used for list keys?</li>
+          <li>Why is useLayoutEffect appropriate for measuring layout, and why does it warn during server rendering?</li>
+          <li>When is useImperativeHandle preferable to exposing a DOM node?</li>
+          <li>What problem does useSyncExternalStore solve during concurrent rendering and hydration?</li>
+          <li>What does useEffectEvent allow, and where may it be called?</li>
+          <li>What must be true of a promise passed to use()?</li>
+        </ol>
       </section>
     </div>
   );

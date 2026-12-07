@@ -1,300 +1,408 @@
 /**
- * ============================================================================
- * JAVASCRIPT MASTERCLASS: TOPIC 4 - FUNCTIONS
- * ============================================================================
- * Functions are the beating heart of JavaScript. They allow you to write a 
- * block of code once, and reuse it infinitely.
- * 
- * In this exhaustive guide, we go far beyond the basics. We will cover standard 
- * declarations, arrow functions, default parameters, rest parameters, hoisting 
- * differences, closures, and higher-order functions.
- * 
- * No external tutorials needed. Let's build the machines of JavaScript.
+ * JAVASCRIPT LESSON 4: FUNCTIONS
+ *
+ * Scope: function declarations, parameters and arguments, return values,
+ * function expressions, arrow functions, lexical scope, closures,
+ * higher-order functions, and immediately invoked function expressions.
  */
 
 // ============================================================================
-// PART 1: CREATING AND USING A BASIC FUNCTION
+// 1. Function declarations
 // ============================================================================
 
+/*
+ * A function declaration creates a named function binding in the enclosing
+ * scope. The body does not execute until the function is called.
+ */
+
 // ---------------------------------------------------------
-// 1A. Function Declaration (Building the Machine)
+// 1.1 Declaration and call
 // ---------------------------------------------------------
-// We use the 'function' keyword, a name, parentheses (), and curly braces {}.
-// The code inside does NOT run until we "call" the function.
 
 function sayHello() {
-    console.log("Hello there! Welcome to the Masterclass!");
+    console.log("Hello");
 }
 
-// ---------------------------------------------------------
-// 1B. Calling / Invoking the Function (Pressing the 'ON' Button)
-// ---------------------------------------------------------
-sayHello(); // Output: Hello there! Welcome to the Masterclass!
-
-
-// ============================================================================
-// PART 2: PARAMETERS AND ARGUMENTS (The Inputs)
-// ============================================================================
+sayHello(); // Output: Hello
 
 // ---------------------------------------------------------
-// 2A. Basic Parameters and Arguments
+// 1.2 Parameters and arguments
 // ---------------------------------------------------------
-// PARAMETERS are the placeholders when you CREATE the function.
-// ARGUMENTS are the actual data you pass in when you CALL the function.
+// Parameters are the names in the declaration. Arguments are the values passed
+// at the call site. JavaScript does not check the number or type of arguments;
+// missing arguments are undefined, and extra arguments are ignored unless
+// collected by a rest parameter.
 
-function greetUser(userName) { // 'userName' is the parameter
-    console.log(`Hello, ${userName}!`);
+function greetUser(userName) {
+    console.log(`Hello, ${userName}`);
 }
 
-greetUser("Alice"); // "Alice" is the argument
+greetUser("Alice"); // Output: Hello, Alice
 
 // ---------------------------------------------------------
-// 2B. Default Parameters (ES6)
+// 1.3 Hoisting of declarations
 // ---------------------------------------------------------
-// What if someone forgets to pass an argument? JS usually assigns 'undefined'.
-// We can set a DEFAULT value to prevent this!
+// Function declarations are initialized when their scope is created, so they
+// can be called before their position in the source. Function expressions are
+// values assigned to a binding and are not callable before the assignment.
 
-function createProfile(name = "Guest", age = "Unknown") {
-    console.log(`Profile created: ${name}, Age: ${age}`);
-}
-
-createProfile("John", 25); // Output: Profile created: John, Age: 25
-createProfile();           // Output: Profile created: Guest, Age: Unknown
-
-// ---------------------------------------------------------
-// 2C. Rest Parameters (...args)
-// ---------------------------------------------------------
-// What if you want to pass an UNLIMITED number of arguments?
-// The Rest operator (...) gathers all remaining arguments into an Array.
-
-function calculateTotal(currency, ...prices) {
-    console.log(`Currency: ${currency}`);
-    console.log("Prices Array:", prices); 
-}
-
-calculateTotal("USD", 5, 10, 15, 20); 
-// Currency: USD
-// Prices Array:[5, 10, 15, 20]
-
-// ---------------------------------------------------------
-// 2D. The 'arguments' Object (The Old Way - Pre-ES6)
-// ---------------------------------------------------------
-// Before Rest parameters, developers used a hidden object called 'arguments'
-// that exists inside every standard function. (Arrow functions do NOT have this).
-function oldSchoolSum() {
-    console.log("First argument passed:", arguments[0]);
-}
-oldSchoolSum(100, 200); // Output: 100
-
-
-// ============================================================================
-// PART 3: THE 'RETURN' STATEMENT (The Output)
-// ============================================================================
-/*
- * BEGINNER TRAP: console.log() vs return
- * - console.log() just prints text to the screen for YOU to read.
- * - return gives the data BACK to the computer to be stored or used.
- * 
- * CRITICAL RULE: A 'return' statement immediately stops the function. 
- * Any code below 'return' will NEVER run.
- */
-
-function addNumbers(num1, num2) {
-    return num1 + num2; 
-    console.log("This will never print!"); // Unreachable code
-}
-
-// Because it RETURNS a value, we can save it in a variable.
-let myTotal = addNumbers(10, 15); 
-console.log(myTotal); // Output: 25
-
-// ---------------------------------------------------------
-// 3B. Early Returns (The "Guard Clause" Pattern)
-// ---------------------------------------------------------
-// Professional devs use 'return' to stop a function early if something is wrong.
-function processPayment(amount) {
-    if (amount <= 0) {
-        return "Error: Amount must be greater than zero."; // Stops here!
-    }
-    return `Payment of $${amount} successful.`;
-}
-console.log(processPayment(0)); // Output: Error...
-
-
-// ============================================================================
-// PART 4: SCOPE & HOISTING (Where and When do things exist?)
-// ============================================================================
-
-// ---------------------------------------------------------
-// 4A. Scope (Global vs Local)
-// ---------------------------------------------------------
-let globalVar = "I live everywhere!";
-
-function testScope() {
-    let localVar = "I only live inside this function!";
-    console.log(globalVar); // Works! Functions can look OUTSIDE.
-}
-testScope();
-// console.log(localVar); // ERROR: Cannot look INSIDE a function from the outside.
-
-// ---------------------------------------------------------
-// 4B. Function Hoisting
-// ---------------------------------------------------------
-/*
- * Standard Function Declarations are "hoisted" to the very top of your file 
- * before the code runs. This means you can call them BEFORE you write them!
- */
-
-hoistedFunction(); // This works perfectly!
+hoistedFunction(); // Output: Called before declaration
 
 function hoistedFunction() {
-    console.log("I was hoisted to the top!");
+    console.log("Called before declaration");
 }
 
+// notHoistedExpression(); // TypeError: notHoistedExpression is not a function
+const notHoistedExpression = function () {
+    console.log("Assigned later");
+};
 
 // ============================================================================
-// PART 5: DIFFERENT WAYS TO WRITE FUNCTIONS
+// 2. Parameters, defaults, and rest
 // ============================================================================
 
-// ---------------------------------------------------------
-// 5A. Function Expressions (Anonymous Functions)
-// ---------------------------------------------------------
-// We can create a function without a name and store it inside a variable.
-// WARNING: Function Expressions are NOT hoisted! You must define them before calling.
+/*
+ * Parameter bindings behave like let bindings inside the function body. Default
+ * values are evaluated at call time when the argument is undefined, not when
+ * the function is defined.
+ */
 
-const multiplyNumbers = function(a, b) {
+// ---------------------------------------------------------
+// 2.1 Default parameters
+// ---------------------------------------------------------
+
+function createProfile(name = "Guest", age = null) {
+    return { name, age };
+}
+
+console.log(createProfile("John", 25)); // Output: { name: 'John', age: 25 }
+console.log(createProfile()); // Output: { name: 'Guest', age: null }
+console.log(createProfile(undefined, 30)); // Output: { name: 'Guest', age: 30 }
+console.log(createProfile(null, 30)); // Output: { name: null, age: 30 }
+
+// Only undefined triggers the default value; null does not.
+
+// ---------------------------------------------------------
+// 2.2 Rest parameters
+// ---------------------------------------------------------
+// A rest parameter collects the remaining arguments into a real array. It must
+// be the last parameter in the list.
+
+function calculateTotal(currency, ...prices) {
+    const total = prices.reduce((sum, price) => sum + price, 0);
+    console.log(currency, prices, total);
+}
+
+calculateTotal("USD", 5, 10, 15); // Output: USD [ 5, 10, 15 ] 30
+
+// ---------------------------------------------------------
+// 2.3 The arguments object
+// ---------------------------------------------------------
+// Non-arrow functions have an `arguments` object: an array-like object holding
+// the arguments. It is not an Array and does not have array methods. Arrow
+// functions do not have their own `arguments`.
+
+function oldSchoolSum() {
+    console.log(arguments[0], arguments.length);
+}
+
+oldSchoolSum(100, 200); // Output: 100 2
+
+// ============================================================================
+// 3. Return values
+// ============================================================================
+
+/*
+ * `return` ends the function and supplies its result. A function without an
+ * explicit return, or with `return;`, returns undefined. Statements after a
+ * return in the same block are unreachable.
+ */
+
+// ---------------------------------------------------------
+// 3.1 Returning a value
+// ---------------------------------------------------------
+
+function addNumbers(num1, num2) {
+    return num1 + num2;
+}
+
+const total = addNumbers(10, 15);
+console.log(total); // Output: 25
+
+// Returning a value makes the result available to the caller. console.log
+// only writes output; it does not supply a value to the calling expression.
+
+// ---------------------------------------------------------
+// 3.2 Guard clauses
+// ---------------------------------------------------------
+// Validate preconditions at the start of a function and return early. This
+// keeps the main path at one indentation level.
+
+function processPayment(amount) {
+    if (!Number.isFinite(amount) || amount <= 0) {
+        return { ok: false, error: "Amount must be a positive number" };
+    }
+    return { ok: true, amount };
+}
+
+console.log(processPayment(0)); // Output: { ok: false, error: 'Amount must be a positive number' }
+console.log(processPayment(25)); // Output: { ok: true, amount: 25 }
+
+// ============================================================================
+// 4. Function expressions and arrow functions
+// ============================================================================
+
+/*
+ * A function expression is a function value used in an expression, usually
+ * assigned to a binding. An arrow function is a concise expression form with
+ * lexical `this` and no own `arguments`, `prototype`, or `new` behavior.
+ */
+
+// ---------------------------------------------------------
+// 4.1 Function expressions
+// ---------------------------------------------------------
+
+const multiplyNumbers = function (a, b) {
     return a * b;
 };
 console.log(multiplyNumbers(4, 5)); // Output: 20
 
-
-// ---------------------------------------------------------
-// 5B. Arrow Functions (The Modern ES6 Standard)
-// ---------------------------------------------------------
-// Arrow functions remove the 'function' keyword and add a fat arrow (=>).
-// They are used heavily in modern React, Node, and standard JS.
-
-const divideArrow = (a, b) => {
+// Named function expressions make stack traces more readable:
+const divideNumbers = function divide(a, b) {
     return a / b;
 };
+console.log(divideNumbers(20, 4)); // Output: 5
+
+// ---------------------------------------------------------
+// 4.2 Arrow functions
+// ---------------------------------------------------------
+
+const divideArrow = (a, b) => a / b;
 console.log(divideArrow(20, 4)); // Output: 5
 
-// ---------------------------------------------------------
-// 5C. Implicit Return (The Super Shortcut)
-// ---------------------------------------------------------
-// If an arrow function has ONLY ONE line of code, you can remove the curly 
-// braces {} AND the word 'return'. It automatically returns the result!
-
-const squareNumber = (x) => x * x; 
+const squareNumber = (x) => x * x;
 console.log(squareNumber(6)); // Output: 36
 
-// (Note on Arrow Functions: Besides syntax, Arrow Functions do not have their 
-// own 'this' context. We will cover this deeply in Topic 6: Objects).
+// An expression body returns its value implicitly. A block body requires an
+// explicit return. Returning an object literal requires parentheses.
 
+const makeUser = (id) => ({ id });
+console.log(makeUser(7)); // Output: { id: 7 }
 
-// ============================================================================
-// PART 6: HIGHER-ORDER FUNCTIONS & CALLBACKS (Advanced but Essential)
-// ============================================================================
+// ---------------------------------------------------------
+// 4.3 Differences between arrow and traditional functions
+// ---------------------------------------------------------
+
 /*
- * In JavaScript, functions are "First-Class Citizens". This means they are 
- * treated exactly like normal data (like Strings or Numbers). 
- * You can pass a function INTO another function as an argument!
- * 
- * - HIGHER-ORDER FUNCTION: A function that takes another function as an argument.
- * - CALLBACK FUNCTION: The function being passed in.
+ * Arrow functions:
+ * - do not have their own `this`; they capture `this` from the enclosing scope;
+ * - do not have an `arguments` object;
+ * - cannot be used as constructors with `new`;
+ * - do not have a `prototype` property;
+ * - cannot be generators.
+ *
+ * Use arrow functions for callbacks that should keep the enclosing `this`.
+ * Use traditional functions for methods and constructors.
  */
 
-// 1. The Callback Function
-function alertFinish() {
-    console.log("Action completely finished!");
-}
+const counterObject = {
+    count: 0,
+    increment: function () {
+        this.count += 1;
+    },
+    incrementArrow: () => {
+        // `this` here is not counterObject.
+    },
+};
 
-// 2. The Higher-Order Function
-function doHeavyLifting(taskName, callback) {
-    console.log(`Starting task: ${taskName}...`);
-    console.log(`Working on ${taskName}...`);
-    
-    // Once the work is done, we execute the callback function!
-    callback(); 
-}
-
-// We pass the uncalled function (alertFinish) into doHeavyLifting.
-// Notice we do NOT put () after alertFinish here! We want to pass the machine, 
-// not the juice.
-doHeavyLifting("Downloading File", alertFinish); 
-
+counterObject.increment();
+console.log(counterObject.count); // Output: 1
 
 // ============================================================================
-// PART 7: CLOSURES (The Secret Weapon of JavaScript)
+// 5. Scope and closures
 // ============================================================================
+
 /*
- * A "Closure" happens when a function is defined INSIDE another function.
- * The inner function "remembers" the variables of the outer function, 
- * EVEN AFTER the outer function has completely finished running!
+ * JavaScript uses lexical scope: a function can reference bindings from the
+ * scope in which it was defined. A closure is a function together with the
+ * bindings it captures. The captured bindings remain reachable as long as the
+ * function is reachable.
  */
+
+// ---------------------------------------------------------
+// 5.1 Lexical scope
+// ---------------------------------------------------------
+
+let globalVar = "global";
+
+function testScope() {
+    let localVar = "local";
+    console.log(globalVar); // Output: global
+    console.log(localVar); // Output: local
+}
+
+testScope();
+// console.log(localVar); // ReferenceError: localVar is not defined
+
+// ---------------------------------------------------------
+// 5.2 Closures
+// ---------------------------------------------------------
 
 function createCounter() {
-    let count = 0; // This variable is protected.
-    
-    return function() {
-        count++; // It remembers 'count' even after createCounter() finishes!
+    let count = 0;
+    return function () {
+        count += 1;
         return count;
     };
 }
 
-// We run createCounter() once. It returns the inner function.
-const myCounter = createCounter(); 
+const next = createCounter();
+console.log(next()); // Output: 1
+console.log(next()); // Output: 2
+console.log(next()); // Output: 3
 
-// Now, every time we call myCounter(), it remembers the previous 'count'!
-console.log(myCounter()); // Output: 1
-console.log(myCounter()); // Output: 2
-console.log(myCounter()); // Output: 3
-// This is how we create private variables in JavaScript!
+const separateCounter = createCounter();
+console.log(separateCounter()); // Output: 1 (a new closure with a new count)
 
+// ---------------------------------------------------------
+// 5.3 Closures in loops
+// ---------------------------------------------------------
+// A closure captures the binding, not the value. With `var`, every callback
+// shares one binding; with `let`, each iteration has its own binding.
+
+const varFunctions = [];
+for (var i = 0; i < 3; i++) {
+    varFunctions.push(function () {
+        return i;
+    });
+}
+console.log(varFunctions.map((fn) => fn())); // Output: [3, 3, 3]
+
+const letFunctions = [];
+for (let j = 0; j < 3; j++) {
+    letFunctions.push(function () {
+        return j;
+    });
+}
+console.log(letFunctions.map((fn) => fn())); // Output: [0, 1, 2]
 
 // ============================================================================
-// PART 8: IIFE (Immediately Invoked Function Expressions)
+// 6. Higher-order functions and callbacks
 // ============================================================================
+
 /*
- * Sometimes you want a function to run exactly ONE time, immediately after 
- * it is defined, and then disappear. 
- * We do this by wrapping the function in () and adding () at the end to call it.
+ * Functions are values: they can be assigned to bindings, passed as arguments,
+ * and returned from other functions. A higher-order function accepts a function
+ * as an argument, returns a function, or both. The function passed as an
+ * argument is a callback.
  */
 
-(function() {
-    let secretStartupCode = "Initializing App...";
-    console.log(secretStartupCode);
-})();
-// The function ran instantly, and 'secretStartupCode' cannot be accessed from outside!
+// ---------------------------------------------------------
+// 6.1 Passing a callback
+// ---------------------------------------------------------
 
-
-// ============================================================================
-// PRACTICAL EXAMPLE (From your notes)
-// ============================================================================
-// Here is your practical implementation using a Function Expression.
-// Let's make it dynamic using the Date object so it's always accurate!
-
-const currentAge = function(birthYear) {
-    const currentYear = new Date().getFullYear(); // Dynamically gets the current year (e.g., 2026)
-    return currentYear - birthYear;
+function alertFinish() {
+    console.log("Finished");
 }
 
-console.log(`Your current age is ${currentAge(2001)}`); 
-// Output: Your current age is 25 (if the year is 2026)
+function runTask(taskName, callback) {
+    console.log(`Starting ${taskName}`);
+    callback();
+}
 
+runTask("download", alertFinish); // Output: Starting download, then Finished
 
-/**
- * ============================================================================
- * SUMMARY OF TOPIC 4
- * ============================================================================
- * 1. DECLARATIONS: 'function name() {}' (Hoisted, can be called before defined).
- * 2. EXPRESSIONS: 'const name = function() {}' (Not hoisted).
- * 3. ARROW FUNCTIONS: 'const name = () => {}' (Modern, allows implicit return).
- * 4. PARAMETERS: Variables in the definition. Default (... = val) & Rest (...args).
- * 5. RETURN: Outputs data and instantly stops the function.
- * 6. CALLBACKS: Passing a function as an argument to another function.
- * 7. CLOSURES: Inner functions remembering outer variables indefinitely.
- * 8. IIFE: Functions that run themselves immediately.
- * 
- * Whenever you are ready, paste your notes for Topic 5: Arrays!
+// Pass the function reference (alertFinish), not the result of calling it
+// (alertFinish()).
+
+// ---------------------------------------------------------
+// 6.2 Returning a function
+// ---------------------------------------------------------
+
+function createMultiplier(factor) {
+    return function (value) {
+        return value * factor;
+    };
+}
+
+const double = createMultiplier(2);
+console.log(double(10)); // Output: 20
+
+// ============================================================================
+// 7. Immediately invoked function expressions
+// ============================================================================
+
+/*
+ * An IIFE is a function expression that is called immediately. It creates a
+ * private scope for initialization code. Module scopes and block-scoped
+ * declarations cover most of its original use cases.
+ */
+
+(function () {
+    const startupMessage = "Initialized";
+    console.log(startupMessage); // Output: Initialized
+})();
+
+// The binding inside the IIFE is not visible outside it.
+
+// ============================================================================
+// 8. Common errors and edge cases
+// ============================================================================
+
+/*
+ * 1. Calling a function expression before its assignment throws TypeError.
+ * 2. Passing a function call instead of a function reference passes its return
+ *    value; verify the argument type.
+ * 3. A function without a return supplies undefined.
+ * 4. Arrow functions do not bind `this`; a method defined as an arrow function
+ *    will not see the object as `this`.
+ * 5. Default parameters trigger only for undefined, not for null.
+ * 6. Closures capture bindings; a loop counter captured with var is shared.
+ * 7. `arguments` is not an array; convert it with Array.from when array methods
+ *    are required.
+ * 8. Forgetting to return inside a block-bodied arrow function produces
+ *    undefined.
+ */
+
+// ============================================================================
+// 9. References
+// ============================================================================
+
+/*
+ * MDN: Functions
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Functions
+ *
+ * MDN: Arrow function expressions
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Functions/Arrow_functions
+ *
+ * MDN: Default parameters
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Functions/Default_parameters
+ *
+ * MDN: Rest parameters
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Functions/rest_parameters
+ *
+ * MDN: Closures
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Closures
+ *
+ * ECMA-262: Function definitions
+ * https://tc39.es/ecma262/#sec-function-definitions
+ */
+
+// ============================================================================
+// 10. Review questions
+// ============================================================================
+
+/*
+ * 1. What is the difference between a parameter and an argument?
+ * 2. Why can a function declaration be called before its definition, while a
+ *    function expression cannot?
+ * 3. When is a default parameter value evaluated, and which argument value
+ *    triggers it?
+ * 4. State three differences between arrow functions and traditional
+ *    functions.
+ * 5. What is a closure, and why does `var` in a loop produce a different
+ *    result from `let`?
+ * 6. What is a higher-order function? Give one example that returns a
+ *    function.
+ * 7. When is an IIFE useful after the introduction of block scope?
  */

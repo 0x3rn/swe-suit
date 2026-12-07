@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import type { ModuleEntry, TrackEntry } from "@/lib/content";
+import { ModuleIcon } from "@/components/curriculum/module-icon";
 import { READER_OVERRIDE_CSS } from "@/components/curriculum/reader-override-css";
 import { attachLessonSnippetRunners } from "@/lib/curriculum/snippet-runner";
 import {
@@ -103,7 +104,7 @@ export function ModuleReader({
           : undefined;
   const activeTitle =
     target.kind === "arcade"
-      ? mod.arcade?.title || "Practice Arcade"
+      ? mod.arcade?.title || "Practice"
       : target.kind === "hub"
         ? `${mod.title} Overview`
         : target.kind === "syllabus"
@@ -300,18 +301,18 @@ export function ModuleReader({
             Coming soon
           </span>
           <h1 className="text-2xl sm:text-3xl font-medium">
-            {mod.number} — {mod.title}
+            {mod.title}
           </h1>
           <p className="text-[var(--neutral-600)] leading-relaxed">
-            This module is part of the curriculum syllabus and is currently being prepared. While these lessons are
-            added, you can explore completed tracks or practice in Code Labs.
+            This module is planned but not written yet. You can browse another track or try a code lab in the
+            meantime.
           </p>
           <div className="flex flex-wrap gap-3 pt-2">
             <Link
               href="/labs"
               className="inline-flex min-h-[40px] px-4 items-center text-sm font-semibold text-white bg-[var(--accent-600)] hover:bg-[var(--accent-700)] rounded-[var(--radius-sm)]"
             >
-              Open Code Labs
+              Open a lab
             </Link>
             <Link
               href="/curriculum"
@@ -330,13 +331,16 @@ export function ModuleReader({
   const renderLessonDrawerContent = () => (
     <div className="flex flex-col h-full">
       <div className="p-4 border-b border-[var(--neutral-200)] space-y-3">
-        <div>
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
-            {track.title}
-          </p>
-          <h2 className="text-base font-semibold text-[var(--neutral-900)] mt-0.5 leading-snug">
-            {mod.number} — {mod.title}
-          </h2>
+        <div className="flex items-start gap-2.5">
+          <ModuleIcon slug={mod.slug} title={mod.title} size="sm" />
+          <div className="min-w-0">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
+              {track.title}
+            </p>
+            <h2 className="text-base font-semibold text-[var(--neutral-900)] mt-0.5 leading-snug">
+              {mod.title}
+            </h2>
+          </div>
         </div>
 
         {/* Avenpath-style progress meter */}
@@ -448,7 +452,7 @@ export function ModuleReader({
               className="w-full px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-sm text-[var(--neutral-700)] hover:bg-[var(--neutral-100)]"
             >
               <Terminal className="w-4 h-4 shrink-0" />
-              <span>Open Playground</span>
+              <span>Open playground</span>
             </a>
           </div>
         )}
@@ -580,7 +584,7 @@ export function ModuleReader({
               onClick={(e) => e.stopPropagation()}
             >
               <div className="px-4 py-3 border-b border-[var(--neutral-200)] flex items-center justify-between">
-                <span className="text-sm font-semibold text-[var(--neutral-900)]">Module contents</span>
+                <span className="text-sm font-semibold text-[var(--neutral-900)]">Lessons</span>
                 <button
                   type="button"
                   onClick={() => setMobileDrawerOpen(false)}
@@ -602,11 +606,14 @@ export function ModuleReader({
             <div className="mx-auto max-w-[780px] px-4 sm:px-8 py-10 sm:py-12 space-y-8">
               <header className="space-y-3 border-b border-[var(--neutral-200)] pb-6">
                 <p className="text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
-                  {track.number} · {track.title}
+                  {track.title}
                 </p>
-                <h1 className="text-3xl sm:text-4xl font-medium">
-                  {mod.number} — {mod.title}
-                </h1>
+                <div className="flex items-center gap-3.5">
+                  <ModuleIcon slug={mod.slug} title={mod.title} size="md" />
+                  <h1 className="text-3xl sm:text-4xl font-medium">
+                    {mod.title}
+                  </h1>
+                </div>
                 <div className="flex flex-wrap items-center gap-3 text-sm text-[var(--neutral-600)] tabular-nums">
                   <span className="inline-flex items-center gap-1.5">
                     <Clock className="w-4 h-4" />
@@ -668,11 +675,11 @@ export function ModuleReader({
                   >
                     <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
                       <Gamepad2 className="w-4 h-4" />
-                      Interactive challenges
+                      Practice challenges
                     </div>
-                    <p className="text-base font-medium text-[var(--neutral-900)]">Practice Arcade</p>
+              <p className="text-base font-medium text-[var(--neutral-900)]">Practice</p>
                     <p className="text-sm text-[var(--neutral-600)]">
-                      Test your understanding with interactive quizzes and debugging exercises.
+                      Quizzes and debugging exercises for this module.
                     </p>
                   </button>
                 )}
@@ -688,7 +695,7 @@ export function ModuleReader({
                     </div>
                     <p className="text-base font-medium text-[var(--neutral-900)]">{mod.qaCount} Interview Questions</p>
                     <p className="text-sm text-[var(--neutral-600)]">
-                      Study core and advanced questions for this topic with reveal-answer cards.
+                      Review questions for this topic. Reveal each answer when you are ready.
                     </p>
                   </Link>
                 )}
@@ -708,7 +715,7 @@ export function ModuleReader({
             </div>
           ) : (
             <div className="mx-auto max-w-[780px] p-8 text-sm text-[var(--neutral-600)]">
-              No lesson file found for this selection.
+              This lesson is not available yet.
             </div>
           )}
 

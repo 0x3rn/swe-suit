@@ -1,11 +1,11 @@
 ﻿import { useState } from "react";
 
 /**
- * PHASE 6: REACT FRAMEWORKS (NEXT.JS)
- * 
- * Instructions: 
- * Copy and paste this file into your React project. 
- * This covers Next.js, The App Router, Server Components, and Server Actions.
+ * PHASE 6: META-FRAMEWORKS AND NEXT.JS
+ *
+ * Scope: file-based routing, server and client components, data fetching in
+ * server components, server actions, metadata, and a simulated blog dashboard.
+ * Next.js is one meta-framework; the concepts apply to comparable frameworks.
  */
 
 export default function PhaseSixNotes() {
@@ -33,28 +33,28 @@ export default function PhaseSixNotes() {
         Phase 6: React Frameworks (Next.js)
       </h1>
       <p>
-        Vite is great for standard Single Page Applications (SPAs). However, SPAs have drawbacks: 
-        bad SEO (search engines see an empty page initially) and large JavaScript bundles. 
-        In 2026, the industry standard for production apps is to use a <strong>Meta-Framework</strong>. 
-        The absolute king of React frameworks is <strong>Next.js</strong>.
+        A client-only React application ships a JavaScript bundle and renders the
+        interface in the browser. Server rendering and static generation send usable
+        HTML earlier and can reduce the client bundle. Meta-frameworks such as
+        Next.js provide these modes together with routing and data conventions.
       </p>
 
       {/* =====================================================================
           SECTION 1: THE APP ROUTER & FILE-BASED ROUTING
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>1. The App Router (File-Based Routing)</h2>
+        <h2>1. File-based routing</h2>
         <p>
-          In Vite, you used <code>react-router-dom</code> to map URLs to components. 
-          Next.js uses <strong>File-Based Routing</strong>. The folder structure of your app automatically 
-          becomes your URL structure!
+          The App Router derives routes from the file tree under app/. A page.tsx file
+          exports the component for its route, and a bracketed folder name is a
+          dynamic segment.
         </p>
-        
-        <h3>How it works:</h3>
+
+        <h3>1.1 Route files</h3>
         <ul>
-          <li><code>app/page.tsx</code> âž” maps to <code>yoursite.com/</code></li>
-          <li><code>app/about/page.tsx</code> âž” maps to <code>yoursite.com/about</code></li>
-          <li><code>app/blog/[id]/page.tsx</code> âž” maps to <code>yoursite.com/blog/123</code> (Dynamic Route)</li>
+          <li><code>app/page.tsx</code> maps to <code>/</code></li>
+          <li><code>app/about/page.tsx</code> maps to <code>/about</code></li>
+          <li><code>app/blog/[id]/page.tsx</code> maps to <code>/blog/123</code> and receives params.id</li>
         </ul>
 
         <pre style={codeStyle}>
@@ -76,18 +76,27 @@ export default function AboutPage() {
           SECTION 2: REACT SERVER COMPONENTS (RSC)
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>2. React Server Components (RSC)</h2>
+        <h2>2. Server and client components</h2>
         <p>
-          This is the biggest paradigm shift in modern React. By default, <strong>every component in Next.js is a Server Component</strong>.
+          In the App Router, components are server components unless a file opts in
+          to client rendering. The distinction determines where a component runs and
+          what it can use.
         </p>
+
+        <h3>2.1 Server components</h3>
         <p>
-          <strong>Server Components:</strong> Render completely on the server. They send pure HTML to the browser. 
-          Zero JavaScript is shipped to the client for these components, making your app insanely fast. 
-          However, they <em>cannot</em> use interactivity (no <code>useState</code>, no <code>onClick</code>).
+          A server component runs on the server and produces a serialized description
+          of the UI; its code is not included in the client bundle. It can read data
+          directly, but it cannot use state, effects, event handlers, or browser APIs.
         </p>
+
+        <h3>2.2 Client components</h3>
         <p>
-          <strong>Client Components:</strong> If you need interactivity, you must add <code>"use client"</code> at the 
-          top of the file. This tells Next.js to ship the JS to the browser so the component can be interactive.
+          A file with the "use client" directive and its imported children are client
+          components: they are bundled and run in the browser, so hooks and event
+          handlers work. A server component may render a client component, but a
+          client component cannot import a server component directly; it can accept
+          one through props as a serializable element.
         </p>
 
         <pre style={codeStyle}>
@@ -124,10 +133,12 @@ export default function InteractiveButton() {
           SECTION 3: DATA FETCHING
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>3. Server-Side Data Fetching</h2>
+        <h2>3. Data fetching in server components</h2>
         <p>
-          Say goodbye to <code>useEffect</code> for initial data fetching! 
-          Because Server Components run on the server (close to your database), you can make the component itself <code>async</code> and fetch data directly.
+          A server component can be an async function and await data before returning
+          JSX. No effect is required for initial data. Caching is explicit: pass the
+          cache option that matches the freshness requirement, and authenticate and
+          authorize before reading user data.
         </p>
 
         <pre style={codeStyle}>
@@ -157,11 +168,13 @@ export default async function UsersPage() {
           SECTION 4: SERVER ACTIONS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>4. Server Actions (Mutations)</h2>
+        <h2>4. Server actions</h2>
         <p>
-          Historically, if you wanted to submit a form to a database, you had to build a separate API endpoint 
-          (e.g., <code>/api/submit</code>) and call it with <code>fetch()</code>. 
-          <strong>Server Actions</strong> allow you to write secure server-side functions directly in your React components.
+          A server action is a function marked with "use server" that runs on the
+          server and can be passed to a form action or called from a client
+          component. It replaces some dedicated API endpoints, but it is still a
+          public request handler: validate input, authenticate the caller, and
+          authorize the operation inside the action.
         </p>
 
         <pre style={codeStyle}>
@@ -196,8 +209,12 @@ export default function NewPostPage() {
           SECTION 5: SEO & METADATA
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>5. SEO (Metadata)</h2>
-        <p>Because Next.js renders on the server, generating dynamic SEO tags is incredibly easy.</p>
+        <h2>5. Metadata</h2>
+        <p>
+          Server rendering makes document metadata available in the initial HTML.
+          The App Router reads a static metadata export or an async
+          generateMetadata function for each route.
+        </p>
 
         <pre style={codeStyle}>
 {`// app/blog/[slug]/page.tsx
@@ -226,12 +243,11 @@ export default function BlogPost({ params }) {
           MILESTONE PROJECT: SIMULATED NEXT.JS BLOG
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>Milestone Project: Full-Stack Blog Dashboard (Simulation)</h2>
+        <h2>6. Project: blog dashboard simulation</h2>
         <p>
-          Since we are in a pure React environment right now, we can't run real Next.js server code. 
-          However, this interactive project <em>simulates</em> the architecture of Next.js. 
-          Notice how the "Server Component" fetches data instantly (mocked), and the "Client Component" 
-          handles the form interactivity!
+          Real Next.js server code cannot run inside this lesson. The project below
+          simulates the architecture: a server-rendered list of posts and a client
+          form that submits through a simulated server action.
         </p>
         
         <div style={{ border: "2px solid #ccc", padding: "20px", borderRadius: "10px", backgroundColor: "#f9f9f9" }}>
@@ -239,12 +255,35 @@ export default function BlogPost({ params }) {
         </div>
       </section>
 
+      <section style={sectionStyle}>
+        <h2>7. References</h2>
+        <ul>
+          <li>Next.js: App Router — https://nextjs.org/docs/app</li>
+          <li>Next.js: server components — https://nextjs.org/docs/app/building-your-application/rendering/server-components</li>
+          <li>Next.js: data fetching — https://nextjs.org/docs/app/building-your-application/data-fetching</li>
+          <li>Next.js: server actions — https://nextjs.org/docs/app/building-your-application/data-fetching/server-actions-and-mutations</li>
+          <li>Next.js: metadata — https://nextjs.org/docs/app/building-your-application/optimizing/metadata</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>8. Review questions</h2>
+        <ol>
+          <li>How does the App Router derive a route from the file tree?</li>
+          <li>What can a server component not use, and why?</li>
+          <li>What does the "use client" directive change about bundling and execution?</li>
+          <li>Why must a server action still validate and authorize input?</li>
+          <li>When is a server component the wrong place to fetch data?</li>
+          <li>What does generateMetadata return, and why does server rendering help metadata?</li>
+        </ol>
+      </section>
+
     </div>
   );
 }
 
 /* ============================================================================
-   LIVE INTERACTIVE COMPONENT CODE (NEXT.JS SIMULATION)
+   LIVE PROJECT COMPONENT (Next.js simulation)
    ============================================================================ */
 
 // Fake Database

@@ -1,26 +1,18 @@
 /* ============================================================================
-   LESSON 12: MODERN TYPESCRIPT (5.x–7.x), JS MIGRATION & ANTI-PATTERNS
-   ============================================================================
-   PLAIN-ENGLISH MENTAL MODEL:
-   TypeScript evolves fast. Knowing modern features keeps your code cleaner,
-   safer, and ready for native Node.js execution and blazing-fast builds.
+   TYPESCRIPT LESSON 12: MODERN TYPESCRIPT AND JAVASCRIPT MIGRATION
 
-   TOPICS COVERED:
-   1. Explicit Resource Management: `using` / `await using` & `Symbol.dispose` (TS 5.2+)
-   2. Summary of Modern TS Releases (5.4 `NoInfer`, 5.5 Inferred Type Predicates &
-      `isolatedDeclarations`, 5.6/5.7 checks, 5.8 `--erasableSyntaxOnly`, 5.9 `import defer`,
-      and TypeScript 7 native compiler speed!)
-   3. JSDoc Type-Checking in Plain `.js` Files (`// @ts-check` + `@param` / `@type`)
-   4. Step-by-Step JavaScript -> TypeScript Migration Playbook
-   5. Top 6 TypeScript Anti-Patterns (and what to write instead!)
+   Scope: explicit resource management, JSDoc type checking, a migration
+   playbook, and common type-safety anti-patterns. Feature availability depends
+   on the TypeScript version, the configured lib, and the runtime.
    ============================================================================ */
 
-// ----------------------------------------------------------------------------
-// 1. EXPLICIT RESOURCE MANAGEMENT (`using` & `Symbol.dispose`, TS 5.2+)
-// ----------------------------------------------------------------------------
-// Think of `using` like Python's `with` or C#'s `using` (or automatic `try/finally`):
-// When the block `{ ... }` exits (normally OR via a thrown error!), JavaScript
-// AUTOMATICALLY calls `[Symbol.dispose]()` to clean up files, DB locks, or timers!
+// ============================================================================
+// 1. Explicit resource management
+// ============================================================================
+// The explicit resource management proposal adds using and await using
+// declarations. A resource with a Symbol.dispose method is disposed when its
+// block exits, including when it exits by a throw. Support depends on the
+// TypeScript version and the runtime lib; check both before relying on it.
 
 export interface DisposableHandle {
   readonly name: string;
@@ -51,17 +43,19 @@ export function runWithManagedResource(name: string): { used: string; closedAuto
       closedByDispose = true;
     });
     usedName = resource.name;
-    // As soon as this block ends, `resource[Symbol.dispose]()` runs automatically!
+    // resource[Symbol.dispose]() runs when this block exits.
   }
 
   return { used: usedName, closedAutomatically: closedByDispose };
 }
 
-// ----------------------------------------------------------------------------
-// 2. JSDOC TYPE CHECKING IN PLAIN `.js` FILES
-// ----------------------------------------------------------------------------
-// Did you know you can get TypeScript checking in plain JavaScript files with ZERO build step?
-// Just add `// @ts-check` at the top of a `.js` file and write JSDoc annotations:
+// ============================================================================
+// 2. JSDoc type checking in JavaScript files
+// ============================================================================
+// A JavaScript file with // @ts-check is type-checked by the TypeScript
+// compiler using JSDoc annotations. No build step is required; the file runs as
+// JavaScript, and tsc reports errors. JSDoc supports @param, @returns, @type,
+// @satisfies, and @template.
 //
 //   // @ts-check
 //   /**
@@ -72,24 +66,28 @@ export function runWithManagedResource(name: string): { used: string; closedAuto
 //   export function withTax(price, taxRate) {
 //     return price * (1 + taxRate);
 //   }
-//
-// Even `satisfies` works in JSDoc: `/** @satisfies {Record<string, number>} */`!
 
-// ----------------------------------------------------------------------------
-// 3. STEP-BY-STEP JAVASCRIPT -> TYPESCRIPT MIGRATION PLAYBOOK
-// ----------------------------------------------------------------------------
+// ============================================================================
+// 3. JavaScript-to-TypeScript migration
+// ============================================================================
+// Migrate incrementally from leaf modules toward the application boundary. Keep
+// the type checker in CI so regressions are caught before merge.
+
 export const JS_TO_TS_MIGRATION_STEPS = [
-  "Step 1: Add `typescript` and `tsconfig.json` with `allowJs: true`, `checkJs: false`, `noEmit: true`.",
-  "Step 2: Rename leaf/utility files first (`.js` -> `.ts`) — files with the fewest dependencies.",
-  "Step 3: Fix implicit `any` and nullability bugs as you convert each module; use `unknown` at boundaries.",
-  "Step 4: Turn on `strict: true` and `noUncheckedIndexedAccess: true` once core modules are converted.",
-  "Step 5: Add runtime validation (e.g. Zod or Result parsers) at API, form, and env boundaries.",
-  "Step 6: Run `tsc --noEmit` in CI so zero type regressions can ever be merged.",
+  "Add TypeScript and a tsconfig.json with allowJs: true, checkJs: false, and noEmit: true.",
+  "Rename leaf and utility files first; they have the fewest dependencies.",
+  "Fix implicit any and nullability issues while converting each module; use unknown at boundaries.",
+  "Enable strict and noUncheckedIndexedAccess after the core modules are converted.",
+  "Add runtime validation (for example Zod or Result parsers) at API, form, and environment boundaries.",
+  "Run tsc --noEmit in CI so type regressions are rejected before merge.",
 ] as const;
 
-// ----------------------------------------------------------------------------
-// 4. TOP 6 TYPESCRIPT ANTI-PATTERNS (AVOID THESE!)
-// ----------------------------------------------------------------------------
+// ============================================================================
+// 4. Type-safety anti-patterns
+// ============================================================================
+// Each entry states the problematic pattern, the reason it fails, and the safer
+// alternative.
+
 export interface AntiPatternGuide {
   readonly bad: string;
   readonly whyBad: string;
@@ -98,33 +96,64 @@ export interface AntiPatternGuide {
 
 export const TOP_ANTI_PATTERNS: readonly AntiPatternGuide[] = [
   {
-    bad: "Using `any` to silence compiler errors",
-    whyBad: "Turns off ALL type safety and silently spreads `any` into every caller.",
-    good: "Use `unknown` and narrow with `typeof`, `in`, `instanceof`, or a validator.",
+    bad: "Using any to silence a compiler error",
+    whyBad: "Disables checking for the value and propagates any to every caller.",
+    good: "Use unknown and narrow with typeof, in, instanceof, or a validator.",
   },
   {
-    bad: "Blindly casting `await res.json() as User`",
-    whyBad: "Assertions do ZERO runtime checks — bad API payloads will crash your UI.",
-    good: "Validate `unknown` at the boundary and return a typed `Result<User, string>`.",
+    bad: "Casting await response.json() as User",
+    whyBad: "A type assertion performs no runtime check; a malformed payload fails later.",
+    good: "Validate unknown at the boundary and return a typed Result<User, string>.",
   },
   {
-    bad: "Using non-null assertion `user!.name` everywhere",
-    whyBad: "Hides real null/undefined bugs until a user hits a TypeError in production.",
-    good: "Handle `null`/`undefined` explicitly with `if (!user)` or `??` fallback.",
+    bad: "Using non-null assertion (value!) to bypass null checks",
+    whyBad: "Defers the failure to runtime, where it becomes a TypeError.",
+    good: "Handle null and undefined explicitly with a guard or a fallback.",
   },
   {
-    bad: "Using `Function`, `Object`, or `{}` as types",
-    whyBad: "`{}` actually means 'any non-nullish value' (even `42` or `'hi'`!), NOT an empty object.",
-    good: "Use `(...args: never[]) => unknown`, `Record<string, unknown>`, or `Record<string, never>`.",
+    bad: "Using Function, Object, or {} as a type",
+    whyBad: "{} accepts any non-nullish value, including numbers and strings, not just objects.",
+    good: "Use (...args: never[]) => unknown, Record<string, unknown>, or Record<string, never>.",
   },
   {
-    bad: "Over-engineering clever nested conditional types when a simple union works",
-    whyBad: "Slows down IDE autocomplete and makes error messages unreadable for teammates.",
-    good: "Write boring, readable types first; use advanced type manipulation only for real reuse.",
+    bad: "Over-engineering conditional types where a union suffices",
+    whyBad: "Increases type-checking cost and makes errors difficult to read.",
+    good: "Prefer readable types; use advanced type manipulation only when it is reused.",
   },
   {
-    bad: "Using `// @ts-ignore` instead of fixing or `// @ts-expect-error`",
-    whyBad: "`@ts-ignore` silently hides future bugs forever, even after the original issue is fixed.",
-    good: "Fix the root type bug; if testing an expected compile error, use `// @ts-expect-error` (which errors if the bug goes away!).",
+    bad: "Using // @ts-ignore instead of fixing the error or using // @ts-expect-error",
+    whyBad: "@ts-ignore suppresses future errors even after the original issue is fixed.",
+    good: "Fix the type error; when testing an expected error, use // @ts-expect-error, which fails if the error disappears.",
   },
 ] as const;
+
+// ============================================================================
+// 5. References
+// ============================================================================
+// TypeScript Handbook — JSDoc Reference
+// https://www.typescriptlang.org/docs/handbook/jsdoc-supported-types.html
+//
+// TypeScript Handbook — Migrating from JavaScript
+// https://www.typescriptlang.org/docs/handbook/migrating-from-javascript.html
+//
+// TypeScript 5.2 Release Notes — using declarations
+// https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-2.html
+//
+// TC39: Explicit resource management
+// https://tc39.es/proposal-explicit-resource-management/
+//
+// TypeScript: Do's and Don'ts
+// https://www.typescriptlang.org/docs/handbook/declaration-files/do-s-and-don-ts.html
+
+// ============================================================================
+// 6. Review questions
+// ============================================================================
+// 1. When does a using declaration dispose a resource?
+// 2. Which method must a synchronous disposable resource implement?
+// 3. What does // @ts-check enable in a JavaScript file?
+// 4. Why does a migration start with leaf modules?
+// 5. Why should strict and noUncheckedIndexedAccess be enabled incrementally?
+// 6. Why is any more dangerous than unknown?
+// 7. Why is a type assertion on response.json() not validation?
+// 8. What does {} accept that Record<string, unknown> does not?
+// 9. How does @ts-expect-error differ from @ts-ignore?

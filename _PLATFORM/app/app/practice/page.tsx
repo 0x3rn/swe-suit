@@ -5,7 +5,7 @@ import { requireAuthenticatedUser } from "@/lib/auth/server";
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "Interview & Quiz Studio",
+  title: "Interview Practice",
 };
 
 export default async function PracticePage({

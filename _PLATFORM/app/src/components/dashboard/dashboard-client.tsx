@@ -2,7 +2,7 @@
 
 import { useState, useSyncExternalStore } from "react";
 import Link from "next/link";
-import { ArrowRight, Bookmark, CheckCircle2, Code2, Play, Sparkles } from "lucide-react";
+import { ArrowRight, Bookmark, CheckCircle2, Code2, HelpCircle, Play } from "lucide-react";
 import type { LabManifest, SuiteStats, TrackEntry } from "@/lib/content";
 import { EMPTY_PROGRESS, readProgress, subscribeProgress } from "@/lib/progress";
 
@@ -32,7 +32,7 @@ export function DashboardClient({
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-[var(--neutral-200)] pb-5">
         <div className="space-y-1">
           <p className="text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
-            Learning Workspace
+            Dashboard
           </p>
           <h1 className="text-2xl sm:text-3xl font-medium">Overview</h1>
         </div>
@@ -49,7 +49,7 @@ export function DashboardClient({
           <span className="text-[var(--neutral-300)]" aria-hidden="true">|</span>
           <span>
             <strong className="text-[var(--neutral-900)]">{progress.reviewedQuestions.length}</strong> /{" "}
-            {stats.totalInterviewQuestions.toLocaleString()} Q&amp;As reviewed
+            {stats.totalInterviewQuestions.toLocaleString()} questions reviewed
           </span>
           <span className="text-[var(--neutral-300)]" aria-hidden="true">|</span>
           <span>
@@ -71,7 +71,7 @@ export function DashboardClient({
                 <p className="text-sm text-[var(--neutral-600)] mt-0.5">
                   {progress.lastVisited
                     ? progress.lastVisited.title
-                    : "Start with Foundations, jump straight into Modern Backend, or run a graded browser lab."}
+                    : "Start with Foundations, open a backend module, or try a browser lab."}
                 </p>
               </div>
               <Link
@@ -79,7 +79,7 @@ export function DashboardClient({
                 className="inline-flex min-h-[40px] px-4 items-center gap-2 text-sm font-semibold text-white bg-[var(--accent-600)] hover:bg-[var(--accent-700)] rounded-[var(--radius-sm)] transition-colors"
               >
                 <Play className="w-4 h-4" />
-                <span>{progress.lastVisited ? "Resume" : "Start Track 00"}</span>
+                <span>{progress.lastVisited ? "Resume" : "Start Foundations"}</span>
               </Link>
             </div>
 
@@ -123,7 +123,7 @@ export function DashboardClient({
                 href="/practice"
                 className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-[var(--radius-sm)] bg-[var(--neutral-50)] border border-[var(--neutral-200)] hover:border-[var(--accent-600)] text-[var(--neutral-800)]"
               >
-                <Sparkles className="w-3.5 h-3.5 text-[var(--accent-600)]" />
+                <HelpCircle className="w-3.5 h-3.5 text-[var(--accent-600)]" />
                 {stats.totalInterviewQuestions.toLocaleString()} Practice Questions
               </Link>
             </div>
@@ -163,7 +163,7 @@ export function DashboardClient({
                 href="/curriculum"
                 className="pb-3 text-xs font-semibold text-[var(--accent-600)] hover:underline"
               >
-                Full Catalog
+                Full catalog
               </Link>
             </div>
 
@@ -180,9 +180,6 @@ export function DashboardClient({
                       style={{ backgroundColor: track.accent }}
                       aria-hidden="true"
                     />
-                    <span className="font-mono text-xs text-[var(--neutral-500)] tabular-nums">
-                      {track.number}
-                    </span>
                     <div className="min-w-0">
                       <p className="text-sm font-semibold text-[var(--neutral-900)] truncate">{track.title}</p>
                       <p className="text-xs text-[var(--neutral-500)] tabular-nums">
@@ -213,7 +210,7 @@ export function DashboardClient({
         <aside className="lg:col-span-4 space-y-6">
           <section className="rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-white overflow-hidden">
             <div className="px-4 py-3.5 border-b border-[var(--neutral-200)] flex items-center justify-between">
-              <h2 className="text-base font-semibold">Runnable Code Labs</h2>
+              <h2 className="text-base font-semibold">Code Labs</h2>
               <Link href="/labs" className="text-xs font-semibold text-[var(--accent-600)] hover:underline">
                 All {labs.length}
               </Link>
@@ -245,7 +242,7 @@ export function DashboardClient({
           <section className="rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-white overflow-hidden">
             <div className="px-4 py-3.5 border-b border-[var(--neutral-200)] flex items-center gap-2">
               <Bookmark className="w-4 h-4 text-[var(--accent-600)]" />
-              <h2 className="text-base font-semibold">Bookmarked Lessons</h2>
+              <h2 className="text-base font-semibold">Bookmarks</h2>
             </div>
             {progress.bookmarkedLessons.length === 0 ? (
               <p className="p-4 text-sm text-[var(--neutral-600)]">

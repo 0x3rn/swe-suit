@@ -1,402 +1,412 @@
 /**
- * ============================================================================
- * JAVASCRIPT MASTERCLASS: TOPIC 1 - VARIABLES AND DATA TYPES
- * ============================================================================
- * Welcome! Let's dive into the absolute fundamentals of JavaScript.
- * 
- * Think of your computer's memory like a massive warehouse. 
- * - VARIABLES are the "boxes" in that warehouse where you store information.
- * - DATA TYPES are the "kinds of things" you can put inside those boxes.
- * 
- * Let's learn how to create these boxes, what we can put in them, and the 
- * rules for how they behave.
+ * JAVASCRIPT LESSON 1: VARIABLES AND DECLARATIONS
+ *
+ * Scope: declaration keywords, identifier rules, scope, hoisting, the temporal
+ * dead zone, primitive and reference values, conversion, and the `typeof`
+ * operator. Assumes familiarity with statements, blocks, and functions.
  */
 
 // ============================================================================
-// PART 1: VARIABLES (The Storage Boxes)
+// 1. Declarations
 // ============================================================================
 
 /*
- * To use a variable, we must first "declare" (create) it.
- * In modern JavaScript, we have two main ways to create variables: 'let' & 'const'.
- * There is also an older way called 'var'.
+ * JavaScript provides three declaration keywords: `let`, `const`, and `var`.
+ * Every binding is created in a scope and is either initialized immediately
+ * (`let`, `const`) or initialized to `undefined` (`var`).
  */
 
 // ---------------------------------------------------------
-// 1A. 'let' - The Changeable Box
+// 1.1 let
 // ---------------------------------------------------------
-// Use 'let' when you know the value inside the box will change later on.
+// `let` declares a block-scoped binding that may be reassigned.
+// An initializer is optional; without one the binding is `undefined`.
 
-let playerName = "John";  // We created a box called playerName and put "John" in it.
-console.log(playerName);  // Output: John
+let playerName = "John";
+console.log(playerName); // Output: John
 
-// Because we used 'let', we can reassign (change) the contents of the box later:
-playerName = "Mike";      // Notice we don't write 'let' again. The box already exists!
-console.log(playerName);  // Output: Mike
+playerName = "Mike";
+console.log(playerName); // Output: Mike
 
+let uninitialized;
+console.log(uninitialized); // Output: undefined
 
 // ---------------------------------------------------------
-// 1B. 'const' - The Locked Box (Constant)
+// 1.2 const
 // ---------------------------------------------------------
-// Use 'const' when the value should NEVER change. 
-// Best Practice: Use 'const' by default. Only change to 'let' if you realize 
-// the value needs to change later. This prevents accidental bugs.
+// `const` declares a block-scoped binding that must be initialized at the
+// declaration and cannot be reassigned. The value itself is not frozen:
+// object properties and array elements may still be mutated.
 
 const dateOfBirth = "1990-01-01";
-console.log(dateOfBirth);
+console.log(dateOfBirth); // Output: 1990-01-01
 
-// If we try to change a 'const', JavaScript will throw a loud error!
+const account = { balanceCents: 1000 };
+account.balanceCents = 900; // Allowed: the binding is unchanged, the object is mutated
+console.log(account.balanceCents); // Output: 900
+
+// Reassignment throws a TypeError at runtime.
 // dateOfBirth = "2000-01-01"; // TypeError: Assignment to constant variable.
 
+// ---------------------------------------------------------
+// 1.3 var
+// ---------------------------------------------------------
+// `var` declares a function-scoped binding. It predates `let` and `const`,
+// is hoisted with an initial value of `undefined`, and ignores block
+// boundaries. Use it only in legacy code.
+
+var legacyCounter = 0;
+console.log(legacyCounter); // Output: 0
 
 // ---------------------------------------------------------
-// 1C. 'var' - The Old Way
+// 1.4 Identifier rules
 // ---------------------------------------------------------
-// Before 'let' and 'const' existed (pre-2015/ES6), everyone used 'var'.
-// RULE OF THUMB: Don't use 'var' anymore. Stick to 'let' and 'const'.
-// Why? 'var' has confusing scoping rules (which we'll cover in a moment).
+// An identifier must start with a letter, `_`, or `$`, and may then contain
+// letters, digits, `_`, or `$`. Identifiers are case-sensitive and cannot be
+// reserved words. By convention, variables use camelCase.
 
-var oldSchoolWay = "I am old";
+let myFavoriteColor = "Blue"; // camelCase (conventional)
+let my_favorite_color = "Red"; // valid, uncommon in JavaScript
+let _privateData = "Secret"; // valid
+let $element = "DOM node"; // valid; commonly used by DOM libraries
 
-
-// ---------------------------------------------------------
-// 1D. Variable Naming Rules
-// ---------------------------------------------------------
-// 1. Cannot start with a number (e.g., let 1stPlace = "John" is WRONG).
-// 2. Can only contain letters, numbers, underscores (_), or dollar signs ($).
-// 3. Are case-sensitive ('apple' is different from 'Apple').
-// 4. Cannot use reserved JavaScript keywords (e.g., let, const, class, return).
-// 5. Best practice: Use "camelCase" (start lowercase, capitalize new words).
-
-let myFavoriteColor = "Blue";  // Good (camelCase)
-let my_favorite_color = "Red"; // Valid, but less common in JS (snake_case)
-let _privateData = "Secret";   // Valid (often used to imply private data)
-let $element = "DOM Node";     // Valid (often used when dealing with the DOM/HTML)
-
+// The following are syntax errors:
+// let 1stPlace = "John";  // cannot start with a digit
+// let class = "Math";     // `class` is a reserved word
 
 // ============================================================================
-// PART 2: SCOPE BASICS (Where do these boxes exist?)
+// 2. Scope, hoisting, and the temporal dead zone
 // ============================================================================
 
 /*
- * "Scope" refers to WHERE in your code a variable is visible and usable.
- * Think of it like rooms in a house. If a box is locked in the bedroom, 
- * you can't see it from the living room.
+ * Scope determines which bindings a statement can reference. JavaScript has
+ * global scope, function scope, block scope, and module scope. `let` and
+ * `const` are block-scoped; `var` is function-scoped.
  */
 
-// 1. GLOBAL SCOPE
-// A variable declared outside of any block {} or function. 
-// It can be accessed from ANYWHERE in your file.
-let globalGreeting = "Hello from the outside!";
+// ---------------------------------------------------------
+// 2.1 Global and block scope
+// ---------------------------------------------------------
+// A declaration at the top level of a script creates a global binding.
+// A declaration inside `{ }` is visible only inside that block for `let`
+// and `const`.
 
-// 2. BLOCK SCOPE ('let' and 'const')
-// Any code wrapped in curly braces {} is a "block" (e.g., in an 'if' statement).
-// 'let' and 'const' are BLOCK-SCOPED. They cannot escape the curly braces.
+let globalGreeting = "Hello";
 
 {
-    let insideBlock = "I am trapped inside!";
-    const alsoTrapped = "Me too!";
-    console.log(insideBlock); // Works fine here
+    let insideBlock = "Visible only inside this block";
+    const alsoInsideBlock = "Same for const";
+    console.log(insideBlock); // Output: Visible only inside this block
+    console.log(alsoInsideBlock);
 }
+
 // console.log(insideBlock); // ReferenceError: insideBlock is not defined
 
-// 3. WHY 'var' IS BAD (Function Scope vs Block Scope)
-// 'var' is NOT block-scoped. It ignores curly braces (unless it's a function).
-// This causes "leaky" variables, leading to unpredictable bugs.
+// ---------------------------------------------------------
+// 2.2 var and function scope
+// ---------------------------------------------------------
+// `var` ignores block boundaries, so the binding below leaks out of the block.
+// This behavior is the main reason `var` is avoided in new code.
+
 {
-    var leakyVar = "I escaped!";
+    var leaked = "Escapes the block";
 }
-console.log(leakyVar); // Output: "I escaped!" - This is bad! We wanted it contained.
+console.log(leaked); // Output: Escapes the block
 
+// ---------------------------------------------------------
+// 2.3 Temporal dead zone
+// ---------------------------------------------------------
+// `let` and `const` bindings are created when their scope begins but remain
+// uninitialized until the declaration is evaluated. Accessing them before
+// initialization throws a ReferenceError. This period is the temporal dead
+// zone (TDZ).
+
+// console.log(tdzValue); // ReferenceError: Cannot access 'tdzValue' before initialization
+let tdzValue = "Initialized here";
+console.log(tdzValue); // Output: Initialized here
+
+// `typeof` on an undeclared identifier returns "undefined", but `typeof` on a
+// binding in its TDZ still throws.
+console.log(typeof neverDeclared); // Output: undefined
+// console.log(typeof tdzValueAtTop); // ReferenceError
+let tdzValueAtTop = 1;
+
+// ---------------------------------------------------------
+// 2.4 Hoisting of function declarations
+// ---------------------------------------------------------
+// Function declarations are hoisted with their full body, so they can be
+// called before their definition appears in the source.
+
+hoistedFunction(); // Output: Called before definition
+function hoistedFunction() {
+    console.log("Called before definition");
+}
+
+// Function expressions assigned to `var` are not fully hoisted: the variable
+// is `undefined` until the assignment executes.
+try {
+    notHoisted();
+} catch (error) {
+    console.log(error.name); // Output: TypeError
+}
+var notHoisted = function () {
+    console.log("Assigned later");
+};
 
 // ============================================================================
-// PART 3: DATA TYPES (What goes inside the boxes)
+// 3. Data types
 // ============================================================================
 
 /*
- * JavaScript has 8 basic data types.
- * 7 of them are "Primitive" (simple, single values - stored on the Stack).
- * 1 of them is "Reference" (complex, multiple values - stored on the Heap).
+ * JavaScript has seven primitive types: string, number, bigint, boolean,
+ * undefined, null, and symbol. Everything else is an object, including arrays
+ * and functions. Values are assigned by copying the value, which for objects
+ * is a reference to the object.
  */
 
 // ---------------------------------------------------------
-// 3A. PRIMITIVE DATA TYPES
+// 3.1 Primitive types
 // ---------------------------------------------------------
+// string: UTF-16 code units; single quotes, double quotes, or template literals
+let greeting = "Hello, world";
+let template = `The answer is ${40 + 2}`; // Output: The answer is 42
 
-// 1. STRING (Text)
-// Wrapped in single quotes (''), double quotes (""), or backticks (``).
-let greetingText = "Hello World"; 
-let singleQuoteExample = 'I love JavaScript';
+// number: IEEE 754 double-precision floating point; one numeric type for
+// integers and fractions, plus Infinity, -Infinity, and NaN
+let count = 100;
+let ratio = 0.25;
+let notANumber = "text" / 2; // NaN (the operands could not produce a number)
 
-// Backticks (Template Literals) are special: they let you inject variables directly!
-let age = 25;
-let backtickExample = `I am ${age} years old.`; // Output: I am 25 years old.
+// bigint: arbitrary-precision integers, written with an `n` suffix.
+// Number.MAX_SAFE_INTEGER is 2^53 - 1.
+let large = 9007199254740993n;
+console.log(Number.MAX_SAFE_INTEGER); // Output: 9007199254740991
 
+// boolean: true or false
+let connected = true;
+let expired = false;
 
-// 2. NUMBER (Math stuff)
-// No quotes around numbers! Handles whole numbers (integers) and decimals (floats).
-// Also includes special numeric values: Infinity, -Infinity, and NaN (Not a Number).
-let wholeNumber = 100;
-let decimalNumber = 99.99;
-let negativeNumber = -50;
-let badMath = "Apple" / 2; // Output: NaN (Not a Number)
+// undefined: the default value of an uninitialized binding
+let missing;
+console.log(missing); // Output: undefined
 
+// null: an intentional absence of a value, assigned by the program
+let selectedUser = null;
 
-// 3. BOOLEAN (True or False)
-// Think of it like a light switch (On/Off). Used for making decisions in code.
-let isJavaScriptFun = true;
-let isItRainingRightNow = false;
-
-
-// 4. UNDEFINED (The Empty Box)
-// If you create a box but don't put anything in it, JS fills it with 'undefined'.
-let mysteryBox;
-console.log(mysteryBox); // Output: undefined
-
-
-// 5. NULL (The Intentionally Empty Box)
-// 'null' means "nothing". You, the programmer, put 'null' in a box to 
-// explicitly say "this is purposely empty right now".
-let emptyBankAccount = null; 
-
-
-// 6. BIGINT (Huge Numbers)
-// Standard 'Numbers' have a safe limit (up to 9,007,199,254,740,991).
-// BigInt is for incredibly massive numbers. Create it by adding 'n' at the end.
-let extremelyLargeNumber = 90071992547409915555n;
-
-
-// 7. SYMBOL (Unique Identifiers)
-// Used to create completely unique, hidden values (Advanced concept).
-let myUniqueSymbol = Symbol('description');
-
+// symbol: a unique, non-string property key
+let uniqueKey = Symbol("description");
 
 // ---------------------------------------------------------
-// 3B. NON-PRIMITIVE / REFERENCE DATA TYPES (The Organizers)
+// 3.2 Objects, arrays, and functions
 // ---------------------------------------------------------
+// Objects are collections of key-value pairs. Property access uses dot
+// notation for fixed names and bracket notation for computed names.
 
-/*
- * Primitives hold ONE thing. Objects hold MANY things.
- */
-
-// 8. OBJECT (Collections of data)
-// Objects hold "key-value" pairs using curly braces {}. Like a dictionary.
 let userProfile = {
-    firstName: "Alice",    // String
-    lastName: "Smith",     // String
-    age: 30,               // Number
-    isOnline: true         // Boolean
+    firstName: "Alice",
+    lastName: "Smith",
+    age: 30,
 };
 
-// Access properties using a dot (.)
 console.log(userProfile.firstName); // Output: Alice
+console.log(userProfile["lastName"]); // Output: Smith
 
-
-// ARRAYS (A special type of Object used for ordered Lists)
-// Arrays hold a list of items using square brackets[].
-let groceryList = ["Milk", "Eggs", "Bread", "Apples"];
-
-// Arrays start counting from zero! (0-indexed)
+// Arrays are ordered, zero-indexed objects with a `length` property.
+let groceryList = ["Milk", "Eggs", "Bread"];
 console.log(groceryList[0]); // Output: Milk
+console.log(groceryList.length); // Output: 3
 
-// FUNCTIONS (Also a special type of Object!)
-// Reusable blocks of code. We will cover this deeply in Topic 4.
-let sayHello = function() {
-    console.log("Hello!");
+// Functions are callable objects.
+let sayHello = function () {
+    console.log("Hello");
 };
 
-
 // ---------------------------------------------------------
-// 3C. THE DIFFERENCE: PASS BY VALUE vs PASS BY REFERENCE
+// 3.3 Assignment semantics
 // ---------------------------------------------------------
-// This is a crucial concept that trips up many beginners!
+// Assigning a primitive copies its value. Reassigning the copy does not affect
+// the original binding.
 
-// Primitives are "Pass by Value" (Copied)
-// When you assign a primitive to a new variable, it makes a BRAND NEW COPY.
 let score1 = 50;
-let score2 = score1; // score2 is a copy of score1 (50)
-score2 = 100;        // Changing score2 does NOT affect score1
+let score2 = score1;
+score2 = 100;
 console.log(score1); // Output: 50
 console.log(score2); // Output: 100
 
-// Objects/Arrays are "Pass by Reference" (Shared)
-// Variables don't hold the actual object; they hold a "pointer" (address) to it.
-let person1 = { name: "John" };
-let person2 = person1; // person2 points to the SAME object as person1!
-person2.name = "Mike"; // We change the name using person2...
-console.log(person1.name); // Output: Mike! Changing person2 altered person1 too!
+// Assigning an object copies the reference. Both bindings then point to the
+// same object, so a mutation through one is visible through the other.
 
+let person1 = { name: "John" };
+let person2 = person1;
+person2.name = "Mike";
+console.log(person1.name); // Output: Mike
 
 // ============================================================================
-// PART 4: TYPE COERCION AND CONVERSION (Changing Types)
+// 4. Conversion and coercion
 // ============================================================================
 
 /*
- * Often, you need to change a String into a Number, or vice versa.
+ * Conversion is explicit when the program calls a conversion function.
+ * Coercion is implicit when an operator or built-in requires a particular
+ * type and the value is converted according to the specification.
  */
 
-// 1. EXPLICIT CONVERSION (You force the change)
-// You can use built-in JavaScript functions: String(), Number(), Boolean()
+// ---------------------------------------------------------
+// 4.1 Explicit conversion
+// ---------------------------------------------------------
+// Number(), String(), and Boolean() perform the documented conversions.
 
-let stringNumber = "42";
-let realNumber = Number(stringNumber); // Converts "42" to 42
-console.log(typeof realNumber); // Output: "number"
+let numericString = "42";
+console.log(typeof numericString); // Output: string
 
-let boolNum = Boolean(1); // Converts 1 to true (0 converts to false)
-let strNum = String(100); // Converts 100 to "100"
+let convertedNumber = Number(numericString);
+console.log(typeof convertedNumber); // Output: number
+console.log(convertedNumber); // Output: 42
 
+console.log(String(100)); // Output: 100
+console.log(Boolean(1)); // Output: true
+console.log(Boolean(0)); // Output: false
 
-// 2. IMPLICIT COERCION (JavaScript guesses what you want)
-// JS will sometimes try to automatically convert types behind your back. 
-// This can lead to weird bugs if you aren't careful!
+// Number() accepts decimal strings and empty strings; parseInt() reads a
+// leading integer and stops at the first non-numeric character.
+console.log(Number("")); // Output: 0
+console.log(parseInt("42px", 10)); // Output: 42
+console.log(Number("42px")); // Output: NaN
 
-// The '+' operator with strings means "concatenate" (join together).
-console.log("5" + 1); // Output: "51" (JS converted 1 to a string and joined them)
+// ---------------------------------------------------------
+// 4.2 Implicit coercion
+// ---------------------------------------------------------
+// The `+` operator concatenates when either operand is a string; the other
+// arithmetic operators convert operands to numbers.
 
-// The '-', '*', '/' operators only do math. So JS converts strings to numbers.
-console.log("5" - 1); // Output: 4 (JS converted "5" to a number and subtracted)
+console.log("5" + 1); // Output: 51
+console.log("5" - 1); // Output: 4
 console.log("10" * "2"); // Output: 20
 
+// Loose equality (`==`) applies the abstract equality algorithm, which
+// converts operands. Strict equality (`===`) does not convert.
+console.log(0 == ""); // Output: true
+console.log(0 === ""); // Output: false
+console.log(null == undefined); // Output: true
+console.log(null === undefined); // Output: false
+
+// ---------------------------------------------------------
+// 4.3 Truthiness
+// ---------------------------------------------------------
+// A value is falsy if it converts to false in a boolean context. The falsy
+// values are: false, 0, -0, 0n, "", null, undefined, and NaN. Every other
+// value is truthy, including "0", [], and {}.
+
+console.log(Boolean(false)); // Output: false
+console.log(Boolean(0)); // Output: false
+console.log(Boolean(-0)); // Output: false
+console.log(Boolean(0n)); // Output: false
+console.log(Boolean("")); // Output: false
+console.log(Boolean(null)); // Output: false
+console.log(Boolean(undefined)); // Output: false
+console.log(Boolean(NaN)); // Output: false
+
+console.log(Boolean("0")); // Output: true
+console.log(Boolean([])); // Output: true
+console.log(Boolean({})); // Output: true
 
 // ============================================================================
-// PART 5: THE 'typeof' OPERATOR (Checking the box contents)
-// ============================================================================
-
-/*
- * Use the 'typeof' operator to ask JavaScript: "What data type is this?"
- */
-
-console.log(typeof "Hello"); // Output: "string"
-console.log(typeof 42);      // Output: "number"
-console.log(typeof true);    // Output: "boolean"
-console.log(typeof undefined); // Output: "undefined"
-
-// A famous, weird JavaScript quirk: 
-// The typeof 'null' will return "object", even though null is a primitive.
-// This is an ancient bug in JavaScript (from 1995) that was never fixed 
-// because fixing it would break older websites!
-let testNull = null;
-console.log(typeof testNull); // Output: "object" (Ignore the logic, remember the bug)
-
-// Arrays are also technically Objects under the hood:
-console.log(typeof [1, 2, 3]); // Output: "object"
-
-
-/**
- * ============================================================================
- * SUMMARY OF TOPIC 1
- * ============================================================================
- * 1. DECLARATION: Use 'const' by default. Use 'let' if it needs to change. Avoid 'var'.
- * 2. SCOPE: 'let' and 'const' are block-scoped {}. They stay where you put them.
- * 3. PRIMITIVES: String, Number, Boolean, Undefined, Null, BigInt, Symbol. (Passed by Value).
- * 4. REFERENCES: Objects, Arrays, Functions. (Passed by Reference).
- * 5. CONVERSION: JS can explicitly (Number()) or implicitly ("5" - 1) change types.
- * 6. CHECKING: Use 'typeof' to inspect your data.
- * 
- * Ready for the next topic! Paste your notes for Topic 2 (Operators) whenever you are ready.
- */
-
-/**
- * ============================================================================
- * JAVASCRIPT MASTERCLASS: TOPIC 1 (ADDENDUM)
- * ============================================================================
- * You asked if we covered everything. To be 100% comprehensive, we must 
- * cover two behind-the-scenes concepts: "Truthy/Falsy" and "Hoisting".
- */
-
-// ============================================================================
-// PART 6: TRUTHY AND FALSY VALUES (The Secret Boolean Coercion)
+// 5. The typeof operator
 // ============================================================================
 
 /*
- * In JavaScript, EVERY single data type inherently translates to 'true' or 'false'
- * when evaluated in a boolean context (like an if-statement).
- * 
- * Instead of memorizing what is "Truthy", you only need to memorize the 
- * 6 FALSY values. If it is NOT on this list, it is Truthy!
+ * `typeof` returns a string describing the type of a value. It is the only
+ * operator that can inspect an undeclared identifier without throwing.
  */
 
-// THE 8 FALSY VALUES (Memorize these — EVERYTHING else is Truthy!):
-console.log(Boolean(false));     // 1. false (obviously)
-console.log(Boolean(0));         // 2. 0 (the number zero)
-console.log(Boolean(-0));        // 3. -0 (negative zero in IEEE 754 math)
-console.log(Boolean(0n));        // 4. 0n (BigInt zero)
-console.log(Boolean(""));        // 5. "" (an empty string)
-console.log(Boolean(null));      // 6. null
-console.log(Boolean(undefined)); // 7. undefined
-console.log(Boolean(NaN));       // 8. NaN (Not a Number)
-// (Trivia: In browsers, legacy `document.all` is also falsy for historical reasons.)
+console.log(typeof "Hello"); // Output: string
+console.log(typeof 42); // Output: number
+console.log(typeof 42n); // Output: bigint
+console.log(typeof true); // Output: boolean
+console.log(typeof undefined); // Output: undefined
+console.log(typeof Symbol("s")); // Output: symbol
+console.log(typeof function () {}); // Output: function
 
-// EVERYTHING ELSE IS TRUTHY!
-console.log(Boolean("Hello"));   // true (non-empty string)
-console.log(Boolean("0"));       // true (a string containing "0" is NOT empty!)
-console.log(Boolean(42));        // true (any non-zero number)
-console.log(Boolean(-1));        // true (even negative numbers are truthy!)
-console.log(Boolean({}));        // true (an empty object is truthy)
-console.log(Boolean([]));        // true (an empty array is also truthy!)
+// `typeof null` returns "object". This is a consequence of the original 1995
+// implementation and is preserved for backward compatibility.
+
+console.log(typeof null); // Output: object
+
+// Objects and arrays both return "object". Use Array.isArray() to distinguish
+// arrays, and Number.isNaN() to test for NaN without coercion.
+
+console.log(typeof {}); // Output: object
+console.log(typeof []); // Output: object
+console.log(Array.isArray([])); // Output: true
+console.log(Number.isNaN(NaN)); // Output: true
+console.log(isNaN("abc")); // Output: true (coerces, then tests)
 
 // ============================================================================
-// PART 7: HOISTING & THE TEMPORAL DEAD ZONE (TDZ)
+// 6. Common errors and edge cases
 // ============================================================================
 
 /*
- * "Hoisting" is JavaScript's behavior of registering declarations at the top
- * of their scope BEFORE executing code line by line.
- * Best practice: Always declare variables and functions BEFORE using them.
+ * The following mistakes account for most variable-related defects:
+ *
+ * 1. `const` without an initializer is a syntax error.
+ * 2. Reassigning a `const` throws a TypeError.
+ * 3. Reading a `let`/`const` binding in its TDZ throws a ReferenceError.
+ * 4. `var` declarations escape their block and appear as `undefined` before
+ *    their assignment.
+ * 5. `"5" + 1` produces the string "51"; use Number() before arithmetic when
+ *    the input comes from a form or an API.
+ * 6. `typeof null` is "object"; test for null with `value === null`.
+ * 7. A line break after `return` inserts a semicolon, so the expression on the
+ *    following line is not returned.
+ * 8. Strict mode turns silent writes to undeclared identifiers into errors.
  */
 
-// 1. Hoisting with 'var'
-// 'var' declarations are hoisted AND initialized to 'undefined'.
-console.log(hoistedVar); // Output: undefined (No crash, just a sneaky bug!)
-var hoistedVar = "I am hoisted!";
-
-// 2. Hoisting with 'let' and 'const' (The Temporal Dead Zone - TDZ)
-// 'let' and 'const' ARE hoisted in memory, but JavaScript locks them until
-// their actual declaration line runs. Touching them early = ReferenceError.
-// console.log(tdzVar); // ReferenceError: Cannot access 'tdzVar' before initialization
-let tdzVar = "I am safe in the TDZ";
-const tdzConst = "Me too!";
-
-// 3. Hoisting with Function Declarations vs Function Expressions
-// Standard function declarations are hoisted COMPLETELY (name + body):
-hoistedFunction(); // Output: "I am hoisted too!"
-function hoistedFunction() {
-    console.log("I am hoisted too!");
+// A line break after return changes the result:
+function returnsUndefined() {
+    return;
+    // The object below is unreachable.
 }
-
-// Function expressions stored in variables follow the variable's hoisting rule:
-try {
-    notHoistedFunction(); // TypeError: notHoistedFunction is not a function (it's undefined!)
-} catch (error) {
-    console.log("Caught hoisting error:", error.message);
-}
-var notHoistedFunction = function() {
-    console.log("I am NOT hoisted!");
-};
+console.log(returnsUndefined()); // Output: undefined
 
 // ============================================================================
-// PART 8: GRAMMAR ESSENTIALS (Strict Mode, Literals & Semicolons)
+// 7. References
 // ============================================================================
 
-// 1. STRICT MODE ("use strict")
-// Adding "use strict"; at the top of a file or function turns silent JS quirks
-// into loud errors (e.g., forgetting let/const, deleting undeletable properties).
-// Note: ES Modules and Classes automatically run in Strict Mode!
+/*
+ * MDN: let
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/let
+ *
+ * MDN: const
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/const
+ *
+ * MDN: var
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/var
+ *
+ * MDN: JavaScript data types and data structures
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Data_structures
+ *
+ * MDN: typeof
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/typeof
+ *
+ * ECMA-262: Lexical declarations, the temporal dead zone, and coercion
+ * https://tc39.es/ecma262/#sec-let-and-const-declarations
+ */
 
-// 2. READABLE NUMBER LITERALS
-const oneBillion = 1_000_000_000; // Numeric separators (_) make big numbers readable!
-const binaryNum  = 0b1010;        // Binary (base 2)  -> 10
-const octalNum   = 0o12;          // Octal (base 8)   -> 10
-const hexNum     = 0xFF;          // Hex (base 16)    -> 255
-console.log(oneBillion, binaryNum, octalNum, hexNum);
+// ============================================================================
+// 8. Review questions
+// ============================================================================
 
-// 3. AUTOMATIC SEMICOLON INSERTION (ASI)
-// JavaScript tries to auto-insert missing semicolons at line breaks.
-// TRAP: Never put a newline right after `return`!
-function brokenReturn() {
-    return       // JS silently puts a semicolon HERE -> returns undefined!
-    {
-        ok: true
-    };
-}
-console.log("ASI trap result:", brokenReturn()); // Output: undefined!
+/*
+ * 1. State the differences between `var`, `let`, and `const` in terms of scope,
+ *    initialization, and reassignment.
+ * 2. Why does `typeof null` return "object"? Which check should be used
+ *    instead?
+ * 3. What is the temporal dead zone, and which error does it produce?
+ * 4. Explain why assigning an object to a second variable makes mutation
+ *    visible through both bindings.
+ * 5. Given `const value = "5"`, what do `value + 1`, `value - 1`, and
+ *    `Number(value) + 1` evaluate to?
+ * 6. List the eight falsy values.
+ * 7. Why can a function declaration be called before its definition, while a
+ *    function expression assigned to `var` cannot?
+ */

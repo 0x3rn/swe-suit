@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft, ArrowRight, BookOpen, Gamepad2, HelpCircle } from "lucide-react";
+import { ArrowLeft, ArrowRight, FileText, Gamepad2, HelpCircle } from "lucide-react";
+import { ModuleIcon } from "@/components/curriculum/module-icon";
 import { WorkspaceShell } from "@/components/layout/workspace-shell";
 import { requireAuthenticatedUser } from "@/lib/auth/server";
 import { getTrackBySlug } from "@/lib/content";
@@ -26,7 +27,7 @@ export default async function TrackDetailPage({
             className="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--neutral-600)] hover:text-[var(--neutral-900)]"
           >
             <ArrowLeft className="w-4 h-4" />
-            <span>All 15 Tracks</span>
+            <span>All tracks</span>
           </Link>
           <div className="flex flex-wrap items-center gap-3">
             <span
@@ -34,9 +35,6 @@ export default async function TrackDetailPage({
               style={{ backgroundColor: track.accent }}
               aria-hidden="true"
             />
-            <span className="font-mono text-sm font-semibold text-[var(--neutral-500)]">
-              Track {track.number}
-            </span>
           </div>
           <h1 className="text-2xl sm:text-3xl font-medium">{track.title}</h1>
           <p className="text-sm text-[var(--neutral-600)] tabular-nums">
@@ -53,14 +51,12 @@ export default async function TrackDetailPage({
               className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-5 py-4 hover:bg-[var(--neutral-50)] transition-colors"
             >
               <div className="flex items-start sm:items-center gap-3.5 min-w-0">
-                <span className="font-mono text-xs font-semibold text-[var(--neutral-500)] pt-0.5 sm:pt-0 tabular-nums">
-                  {mod.number}
-                </span>
+                <ModuleIcon slug={mod.slug} title={mod.title} size="md" />
                 <div className="min-w-0">
                   <p className="text-base font-medium text-[var(--neutral-900)]">{mod.title}</p>
                   <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--neutral-500)] mt-1 tabular-nums">
                     <span className="inline-flex items-center gap-1">
-                      <BookOpen className="w-3.5 h-3.5" />
+                      <FileText className="w-3.5 h-3.5" />
                       {mod.lessonCount} lessons
                     </span>
                     {mod.hasArcade && (

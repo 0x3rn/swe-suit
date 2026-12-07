@@ -1,176 +1,274 @@
 /**
- * ============================================================================
- * JAVASCRIPT MASTERCLASS: TOPIC 19 - KEYED COLLECTIONS
- * (Map, Set, WeakMap & WeakSet)
- * ============================================================================
- * Plain Objects `{}` and Arrays `[]` are great, but they weren't built for
- * every job:
- *   - Objects force keys to be Strings/Symbols and inherit prototype keys.
- *   - Arrays allow duplicates and take O(n) time to search with `.includes()`.
+ * JAVASCRIPT LESSON 19: KEYED COLLECTIONS
  *
- * JavaScript's Keyed Collections solve these cleanly:
- *   - Map:     A true key-value dictionary (ANY type can be a key, fast `.size`)
- *   - Set:     A collection of strictly UNIQUE values (O(1) lookup + math ops!)
- *   - WeakMap: Object-keyed Map that auto-cleans memory (zero memory leaks!)
- *   - WeakSet: Object-only Set that auto-cleans memory
- *
- * No external tutorials needed. Let's master Keyed Collections completely.
+ * Scope: Map, Set, the ES2025 Set methods, WeakMap, WeakSet, and the choice
+ * between collections and plain objects. Equality and iteration order follow
+ * the ECMAScript specification.
  */
 
+// ============================================================================
+// 1. Map
+// ============================================================================
 
-// ============================================================================
-// PART 1: Map (The Supercharged Dictionary)
-// ============================================================================
 /*
- * USE Map INSTEAD OF `{}` WHEN:
- * 1. Keys are NOT strings (e.g., Objects, Numbers, Functions).
- * 2. Keys come from untrusted user input (no prototype key collisions!).
- * 3. You frequently add/delete entries or need an instant `.size` count.
+ * A Map is a key-value collection. Keys may be any value and are compared with
+ * the SameValueZero algorithm: object keys by identity, primitive keys by
+ * value, NaN equal to NaN, and +0 equal to -0. Entries iterate in insertion
+ * order, and size is available in constant time.
  */
+
+// ---------------------------------------------------------
+// 1.1 Creation and basic operations
+// ---------------------------------------------------------
 
 const userRoles = new Map([
     ["alice", "admin"],
-    ["bob", "editor"]
+    ["bob", "editor"],
 ]);
 
-// Core methods: set(), get(), has(), delete(), clear(), size
 userRoles.set("charlie", "viewer");
-console.log("1A. Map get('alice'):", userRoles.get("alice")); // "admin"
-console.log("1B. Map has('bob'):", userRoles.has("bob"));     // true
-console.log("1C. Map size:", userRoles.size);                 // 3
+console.log(userRoles.get("alice")); // Output: admin
+console.log(userRoles.has("bob")); // Output: true
+console.log(userRoles.size); // Output: 3
 
-// Objects as keys! (Impossible with plain `{}` — `{}` turns keys into "[object Object]")
-const domButton = { id: "save-btn" };
+// set returns the map, so calls can be chained.
+userRoles.set("dana", "viewer").set("erin", "viewer");
+
+// delete returns true when the key existed; clear removes every entry.
+console.log(userRoles.delete("bob")); // Output: true
+console.log(userRoles.delete("bob")); // Output: false
+
+// ---------------------------------------------------------
+// 1.2 Object keys
+// ---------------------------------------------------------
+// A plain object coerces a key to a string, so two different objects become the
+// same "[object Object]" key. A Map keeps the identity of each key object.
+
+const button = { id: "save" };
 const clickCounts = new Map();
-clickCounts.set(domButton, 5);
-console.log("1D. Object key lookup:", clickCounts.get(domButton)); // 5
+clickCounts.set(button, 5);
 
-// Iterating over a Map (always preserves exact insertion order!)
+console.log(clickCounts.get(button)); // Output: 5
+console.log(clickCounts.get({ id: "save" })); // Output: undefined (different object)
+
+// ---------------------------------------------------------
+// 1.3 Iteration
+// ---------------------------------------------------------
+
 for (const [user, role] of userRoles) {
-    console.log(`  Map entry -> ${user}: ${role}`);
+    console.log(`${user}: ${role}`);
 }
+// Output:
+// alice: admin
+// charlie: viewer
+// dana: viewer
+// erin: viewer
 
-// Deleting an entry
-userRoles.delete("bob");
-console.log("1E. Size after delete:", userRoles.size); // 2
+// entries(), keys(), values() return iterators. forEach receives (value, key,
+// map) and preserves insertion order.
 
-// ES2024: Map.groupBy() -> Like Object.groupBy(), but keys can be ANY type (even objects/booleans)!
+// ---------------------------------------------------------
+// 1.4 Conversion and grouping
+// ---------------------------------------------------------
+
+const roleEntries = [...userRoles];
+const rebuilt = new Map(roleEntries);
+console.log(rebuilt.size); // Output: 4
+
 const tasks = [
     { title: "Study Map", done: true },
-    { title: "Build App", done: false },
-    { title: "Write Tests", done: false }
+    { title: "Build app", done: false },
+    { title: "Write tests", done: false },
 ];
-const groupedByDone = Map.groupBy(tasks, (t) => t.done);
-console.log("1F. Map.groupBy(false) count:", groupedByDone.get(false).length); // 2
 
+const grouped = Map.groupBy(tasks, (task) => task.done);
+console.log(grouped.get(false).length); // Output: 2
+
+// Map.groupBy (ES2024) accepts keys of any type, unlike Object.groupBy, which
+// coerces keys to strings.
 
 // ============================================================================
-// PART 2: Set (The Fast Unique Collection + ES2025 Set Math!)
+// 2. Set
 // ============================================================================
+
 /*
- * Think of a Set like a VIP guest list:
- * - No name can appear twice (duplicates are silently ignored).
- * - Checking `set.has(item)` is instant O(1), even with 100,000 items!
+ * A Set stores unique values, compared with SameValueZero. Values iterate in
+ * insertion order. add, has, delete, and clear operate in average constant
+ * time. A Set is iterable and has size.
  */
 
 const tags = new Set(["js", "react", "js", "node"]);
 tags.add("css");
-tags.add("js"); // Duplicate -> ignored!
+tags.add("js"); // duplicate, ignored
 
-console.log("2A. Set values:", [...tags]);          // ["js", "react", "node", "css"]
-console.log("2B. Set has('react'):", tags.has("react")); // true
-console.log("2C. Set size:", tags.size);            // 4
+console.log([...tags]); // Output: [ 'js', 'react', 'node', 'css' ]
+console.log(tags.has("react")); // Output: true
+console.log(tags.size); // Output: 4
+
 tags.delete("css");
 
-// Instant Array deduplication one-liner:
-const uniqueNums = [...new Set([1, 2, 2, 3, 3, 3, 4])];
-console.log("2D. Deduplicated:", uniqueNums); // [1, 2, 3, 4]
+// Removing duplicates from an array:
+console.log([...new Set([1, 2, 2, 3, 3, 4])]); // Output: [ 1, 2, 3, 4 ]
 
-// ---------------------------------------------------------
-// 2E. MODERN ES2025 SET MATH METHODS (Huge Quality-of-Life Upgrade!)
-// ---------------------------------------------------------
-const frontendSkills = new Set(["HTML", "CSS", "JavaScript", "React"]);
-const backendSkills  = new Set(["JavaScript", "Node.js", "PostgreSQL"]);
+// A Set of objects deduplicates by identity, not by content. Two objects with the
+// same properties are distinct values.
+console.log(new Set([{ id: 1 }, { id: 1 }]).size); // Output: 2
 
-// union(): Everything from BOTH sets combined
-console.log("Union:", [...frontendSkills.union(backendSkills)]);
+// ============================================================================
+// 3. Set algebra
+// ============================================================================
 
-// intersection(): ONLY items present in BOTH sets
-console.log("Intersection:", [...frontendSkills.intersection(backendSkills)]); // ["JavaScript"]
+/*
+ * ES2025 adds set operations: union, intersection, difference,
+ * symmetricDifference, isSubsetOf, isSupersetOf, and isDisjointFrom. Each
+ * returns a new Set or a Boolean and leaves the operands unchanged.
+ */
 
-// difference(): Items in A that are NOT in B
-console.log("Difference (FE - BE):", [...frontendSkills.difference(backendSkills)]);
+const frontend = new Set(["HTML", "CSS", "JavaScript", "React"]);
+const backend = new Set(["JavaScript", "Node.js", "PostgreSQL"]);
 
-// symmetricDifference(): Items in A OR B, but NOT both
-console.log("Symmetric Diff:", [...frontendSkills.symmetricDifference(backendSkills)]);
+console.log([...frontend.union(backend)]);
+// Output: [ 'HTML', 'CSS', 'JavaScript', 'React', 'Node.js', 'PostgreSQL' ]
 
-// Subset / Superset / Disjoint checks (Booleans)
+console.log([...frontend.intersection(backend)]); // Output: [ 'JavaScript' ]
+
+console.log([...frontend.difference(backend)]);
+// Output: [ 'HTML', 'CSS', 'React' ]
+
+console.log([...frontend.symmetricDifference(backend)]);
+// Output: [ 'HTML', 'CSS', 'React', 'Node.js', 'PostgreSQL' ]
+
 const basics = new Set(["HTML", "CSS"]);
-console.log("basics isSubsetOf frontend?", basics.isSubsetOf(frontendSkills));       // true
-console.log("frontend isSupersetOf basics?", frontendSkills.isSupersetOf(basics));   // true
-console.log("basics isDisjointFrom backend?", basics.isDisjointFrom(backendSkills)); // true
+console.log(basics.isSubsetOf(frontend)); // Output: true
+console.log(frontend.isSupersetOf(basics)); // Output: true
+console.log(basics.isDisjointFrom(backend)); // Output: true
 
+// Check runtime support before using these methods in older engines.
 
 // ============================================================================
-// PART 3: WeakMap (Memory-Safe Metadata & Caching)
+// 4. WeakMap
 // ============================================================================
+
 /*
- * PROBLEM WITH NORMAL Map:
- * If you store `map.set(userObj, metadata)` and later delete `userObj` everywhere
- * else in your app, the normal Map STILL holds onto `userObj` forever -> MEMORY LEAK!
- *
- * SOLUTION: WeakMap!
- * - Keys MUST be Objects (or non-registered Symbols).
- * - References are WEAK: the moment no other variable references `userObj`,
- *   the Garbage Collector automatically deletes it AND its WeakMap entry!
- * - Because entries can vanish at any time, WeakMap is NOT iterable and has no `.size`.
+ * A WeakMap holds weak references to its keys. When a key object is otherwise
+ * unreachable, the entry becomes eligible for collection; the implementation
+ * decides when it is removed. Keys must be objects or non-registered symbols.
+ * A WeakMap is not iterable and has no size or clear method.
  */
 
-const privateMetadata = new WeakMap();
+const metadata = new WeakMap();
 
-function attachMetadata(userObj) {
-    privateMetadata.set(userObj, { lastSeen: Date.now(), loginCount: 1 });
+function attachMetadata(user) {
+    metadata.set(user, { lastSeen: Date.now(), loginCount: 1 });
 }
 
-let tempUser = { id: 42, name: "Temporary Visitor" };
-attachMetadata(tempUser);
-console.log("3A. WeakMap metadata:", privateMetadata.get(tempUser).loginCount); // 1
+let visitor = { id: 42 };
+attachMetadata(visitor);
+console.log(metadata.get(visitor).loginCount); // Output: 1
 
-// When tempUser is discarded, its WeakMap entry is automatically eligible for GC!
-tempUser = null;
+visitor = null; // the entry is now eligible for collection
 
+// WeakMap values are strong references: keeping a value alive keeps what it
+// references alive. Use WeakMap for private data, caches keyed by object, and
+// metadata that must not extend the lifetime of its keys.
 
 // ============================================================================
-// PART 4: WeakSet (Memory-Safe Object Tagging / Tracking)
+// 5. WeakSet
 // ============================================================================
+
 /*
- * A WeakSet stores ONLY Objects (no primitives) with weak references.
- * Perfect for answering "Have I already processed/visited this object?" without
- * ever leaking memory (e.g., preventing infinite loops on circular objects!).
+ * A WeakSet holds weak references to object or non-registered symbol values.
+ * It supports add, has, and delete only; it is not iterable and has no size.
+ * It is useful for marking objects as processed without retaining them.
  */
 
-const processedOrders = new WeakSet();
+const processed = new WeakSet();
 
-function processOrderOnce(order) {
-    if (processedOrders.has(order)) {
-        return "Already processed — skipping duplicate!";
+function processOnce(order) {
+    if (processed.has(order)) {
+        return "already processed";
     }
-    processedOrders.add(order);
-    return `Processed order #${order.id}`;
+    processed.add(order);
+    return `processed order ${order.id}`;
 }
 
-const order101 = { id: 101, total: 50 };
-console.log("4A. First call:", processOrderOnce(order101));  // "Processed order #101"
-console.log("4B. Second call:", processOrderOnce(order101)); // "Already processed..."
+const order = { id: 101 };
+console.log(processOnce(order)); // Output: processed order 101
+console.log(processOnce(order)); // Output: already processed
 
+// ============================================================================
+// 6. Choosing a collection
+// ============================================================================
 
-/**
- * ============================================================================
- * SUMMARY OF TOPIC 19
- * ============================================================================
- * 1. Map: Any key type, ordered, fast `.size`, `.set/.get/.has/.delete`, Map.groupBy().
- * 2. Set: Strictly unique values, O(1) `.has()`, plus ES2025 math methods
- *    (union, intersection, difference, symmetricDifference, isSubsetOf, isDisjointFrom).
- * 3. WeakMap: Object keys, garbage-collected automatically -> ideal for metadata/caches.
- * 4. WeakSet: Object values, garbage-collected automatically -> ideal for "already seen" flags.
+/*
+ * Plain object: fixed string or symbol keys, JSON interop, property descriptors.
+ * Map: keys of any type, frequent insertion and deletion, reliable size,
+ * deterministic insertion order, untrusted key names.
+ * Set: uniqueness and membership checks.
+ * WeakMap/WeakSet: object-lifetime-bound metadata; non-enumerable.
+ *
+ * Array.includes is linear. Set.has is average constant time for large
+ * collections. Do not choose a collection only for a micro-benchmark; profile
+ * the actual workload.
+ */
+
+// ============================================================================
+// 7. Common errors and edge cases
+// ============================================================================
+
+/*
+ * 1. Expecting Map to find an object key by structural equality; keys use
+ *    identity.
+ * 2. Using a plain object for untrusted keys; inherited prototype keys such as
+ *    "constructor" can collide. Use a Map or Object.create(null).
+ * 3. Expecting WeakMap to expose size or entries; it intentionally does not.
+ * 4. Holding references to WeakMap keys elsewhere and expecting collection.
+ * 5. Assuming garbage collection timing; it is not deterministic.
+ * 6. Using a primitive as a WeakMap key; it throws TypeError.
+ * 7. Calling set algebra methods on engines that do not support them.
+ * 8. Mutating a Set while iterating it; changes may affect the current
+ *    iteration.
+ * 9. Using an object as a Map key and later mutating its properties; identity
+ *    does not change, so lookup still works, but content-based logic may not.
+ */
+
+// ============================================================================
+// 8. References
+// ============================================================================
+
+/*
+ * MDN: Map
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Map
+ *
+ * MDN: Set
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Set
+ *
+ * MDN: WeakMap
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/WeakMap
+ *
+ * MDN: WeakSet
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/WeakSet
+ *
+ * MDN: Keyed collections guide
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Keyed_collections
+ *
+ * ECMA-262: Keyed collections
+ * https://tc39.es/ecma262/#sec-keyed-collections
+ */
+
+// ============================================================================
+// 9. Review questions
+// ============================================================================
+
+/*
+ * 1. How does Map compare keys, and why is that different from a plain object?
+ * 2. When is Map preferable to an object, and when is an object preferable?
+ * 3. Why does a Set of two identical object literals have size 2?
+ * 4. What do the ES2025 set operations return, and do they mutate their
+ *    operands?
+ * 5. Which keys are allowed in a WeakMap, and why is it not iterable?
+ * 6. Why is garbage collection timing not part of WeakMap behavior?
+ * 7. What operation does a WeakSet support that a WeakMap does not need, or
+ *    vice versa?
+ * 8. Why can an object key in a Map be mutated without losing the entry?
  */

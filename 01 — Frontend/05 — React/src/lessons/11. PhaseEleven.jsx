@@ -1,18 +1,13 @@
-﻿import { Component, Fragment, Profiler, Activity, useState } from "react";
+import { Component, Fragment, Profiler, Activity, useState } from "react";
 import { createPortal } from "react-dom";
 
 /**
- * PHASE 11: REACT 19.2 COMPONENTS, REACT-DOM, SSR & ACCESSIBILITY
+ * PHASE 11: REACT COMPONENTS, DOM APIS, SSR, AND ACCESSIBILITY
  *
- * Completes 100% of react.dev/reference/react & react-dom:
- *   1. <Activity mode="visible" | "hidden"> (React 19.2 state-preserving hide!)
- *   2. <Profiler> & Keyed <Fragment key={id}>
- *   3. Real Class Error Boundary (getDerivedStateFromError + componentDidCatch)
- *   4. Real createPortal() Modal rendered into document.body
- *   5. React 19 Ergonomics: ref as prop, ref cleanup callbacks, <Context value>,
- *      Document Metadata (<title>/<meta>/<link>) & Resource Preloading
- *   6. flushSync, cache(), SSR (renderToString / renderToReadableStream / hydrateRoot)
- *   7. Accessibility (A11y) Essentials in React
+ * Scope: Activity, Profiler and keyed Fragment, class error boundaries, React
+ * 19 DOM features, server rendering and hydration, and an accessibility
+ * checklist, with live demos for Activity, portals, error boundaries, and
+ * profiling.
  */
 
 const codeStyle = {
@@ -85,22 +80,24 @@ export default function PhaseElevenNotes() {
         Phase 11: React 19.2 Components, DOM APIs, SSR &amp; A11y
       </h1>
       <p>
-        This final lesson closes every remaining built-in React component, <code>react-dom</code> API,
-        Server-Side Rendering (SSR) concept, and Accessibility best practice from <strong>react.dev</strong>.
+        This lesson covers the remaining built-in components and DOM APIs, the
+        server-rendering and hydration model, and the accessibility practices that
+        apply to React components.
       </p>
 
       {/* 1. <Activity> */}
       <section style={sectionStyle}>
-        <h2>1. <code>&lt;Activity&gt;</code> (React 19.2 â€” Hide UI Without Losing State!)</h2>
+        <h2>1. Activity</h2>
         <p>
-          Previously, conditionally hiding a tab with <code>{`show && <Tab />`}</code> destroyed all its
-          local state (like form inputs or scroll position). Using CSS <code>display: none</code> kept
-          state, but kept Effects and expensive updates running!
+          Conditionally rendering a tab with a boolean expression unmounts it and
+          discards its state. Hiding it with CSS display keeps state but leaves effects
+          and updates running.
         </p>
         <p>
-          React 19.2&apos;s <code>&lt;Activity mode=&quot;visible&quot; | &quot;hidden&quot;&gt;</code> gives you
-          the best of both worlds: when <code>hidden</code>, it visually hides the DOM, <strong>cleans up its Effects</strong>,
-          defers low-priority updates, AND <strong>preserves all component state</strong> until it becomes visible again!
+          Activity, added in React 19.2, takes mode="visible" or "hidden". Hidden
+          content is not shown, its effects are cleaned up, and its updates are
+          deprioritized, while component state is preserved until it becomes visible
+          again.
         </p>
         <pre style={codeStyle}>
 {`import { Activity } from 'react';
@@ -113,40 +110,43 @@ export default function PhaseElevenNotes() {
 
       {/* 2. <Profiler> & Keyed <Fragment> */}
       <section style={sectionStyle}>
-        <h2>2. <code>&lt;Profiler&gt;</code> &amp; Keyed <code>&lt;Fragment&gt;</code></h2>
+        <h2>2. Profiler and keyed Fragment</h2>
         <ul>
           <li>
-            <strong>Keyed <code>&lt;Fragment key={"{id}"}&gt;</code>:</strong> Shorthand <code>&lt;&gt;...&lt;/&gt;</code>
-            cannot accept a <code>key</code>! When returning multiple sibling elements inside <code>.map()</code>
-            (like <code>&lt;dt&gt;</code> and <code>&lt;dd&gt;</code>), import <code>Fragment</code> explicitly.
+            <strong>Keyed Fragment:</strong> the shorthand &lt;&gt;...&lt;/&gt; cannot take a key.
+            When a map returns multiple sibling elements, import Fragment and pass a key
+            to the Fragment itself.
           </li>
           <li>
-            <strong><code>&lt;Profiler id=&quot;Sidebar&quot; onRender={"{callback}"}&gt;</code>:</strong> Measures
-            exact render timing (<code>actualDuration</code>, <code>phase</code>) programmatically in JavaScript.
+            <strong>Profiler:</strong> wraps a subtree and calls onRender with the
+            component id, the phase, and the actual and base durations. It is intended
+            for measuring render cost during development or in a profiling build.
           </li>
         </ul>
       </section>
 
       {/* 3. Real Error Boundary */}
       <section style={sectionStyle}>
-        <h2>3. Real Error Boundaries (Under the Hood)</h2>
+        <h2>3. Error boundaries</h2>
         <p>
-          React still requires a <strong>Class Component</strong> implementing
-          <code>static getDerivedStateFromError(error)</code> and <code>componentDidCatch(error, info)</code>
-          to catch render-time errors. Note: Error Boundaries do <strong>NOT</strong> catch errors inside
-          event handlers (use normal <code>try/catch</code> there!).
+          An error boundary is a class component that implements
+          static getDerivedStateFromError to render a fallback and componentDidCatch to
+          log the error. It catches errors thrown during rendering, in lifecycle methods,
+          and in constructors of descendants. It does not catch errors in event
+          handlers, asynchronous callbacks, or server rendering, and it does not catch
+          errors thrown by the boundary itself.
         </p>
       </section>
 
       {/* 4. React 19 Ref Cleanup, Metadata & Preloading */}
       <section style={sectionStyle}>
-        <h2>4. React 19 <code>react-dom</code> Superpowers</h2>
+        <h2>4. React 19 DOM features</h2>
         <ul>
-          <li><strong>Ref Callback Cleanup (React 19):</strong> Return a cleanup function straight from a callback ref â€” React calls it automatically on unmount!</li>
-          <li><strong><code>&lt;Context value={"{...}"}&gt;</code> (React 19):</strong> Render <code>&lt;ThemeContext value=&quot;dark&quot;&gt;</code> directly instead of <code>&lt;ThemeContext.Provider&gt;</code>.</li>
-          <li><strong>Native Document Metadata (React 19):</strong> Render <code>&lt;title&gt;</code>, <code>&lt;meta&gt;</code>, and <code>&lt;link&gt;</code> inside ANY component â€” React automatically hoists them to <code>&lt;head&gt;</code>!</li>
-          <li><strong>Resource Preloading (<code>react-dom</code>):</strong> <code>prefetchDNS(url)</code>, <code>preconnect(url)</code>, <code>preload(href, opts)</code>, and <code>preinit(href, opts)</code> let you kick off fonts/scripts/stylesheets early.</li>
-          <li><strong><code>flushSync(fn)</code> (<code>react-dom</code>):</strong> Escape hatch to force React to flush a DOM update synchronously (rare â€” e.g., printing or scrolling immediately after inserting a chat message).</li>
+          <li><strong>Ref callback cleanup:</strong> a callback ref may return a cleanup function, which React calls when the ref is detached.</li>
+          <li><strong>Context as a provider:</strong> render &lt;ThemeContext value="dark"&gt; instead of &lt;ThemeContext.Provider&gt;.</li>
+          <li><strong>Document metadata:</strong> rendering &lt;title&gt;, &lt;meta&gt;, and &lt;link&gt; inside a component hoists them to the document head.</li>
+          <li><strong>Resource hints:</strong> prefetchDNS, preconnect, preload, and preinit start network work before a resource is needed.</li>
+          <li><strong>flushSync(fn):</strong> forces a synchronous DOM update. Use it only when code must read layout immediately after an update; it bypasses batching and is a last resort.</li>
         </ul>
         <pre style={codeStyle}>
 {`// React 19 Ref Callback Cleanup (no useEffect needed for ResizeObserver!):
@@ -160,31 +160,59 @@ export default function PhaseElevenNotes() {
 
       {/* 5. Server APIs, SSR & Hydration */}
       <section style={sectionStyle}>
-        <h2>5. Server-Side Rendering (SSR), Hydration &amp; <code>cache()</code></h2>
+        <h2>5. Server rendering and hydration</h2>
         <ul>
-          <li><strong><code>renderToString</code> / <code>renderToReadableStream</code> (<code>react-dom/server</code>):</strong> Converts your React tree into HTML on the server so users see content immediately (and search engines index it!). Streaming SSR sends HTML chunks progressively as <code>&lt;Suspense&gt;</code> boundaries resolve.</li>
-          <li><strong><code>hydrateRoot(domNode, &lt;App /&gt;)</code> (<code>react-dom/client</code>):</strong> Attaches React event listeners onto server-rendered HTML without re-creating DOM nodes. <em>Hydration mismatches happen if server HTML differs from the client&apos;s first render (e.g., calling <code>Date.now()</code> or <code>Math.random()</code> during render)!</em></li>
-          <li><strong><code>cache(fn)</code> (React Server Components):</strong> Memoizes a server data-fetching function for the duration of a single server request so multiple components don&apos;t query the DB twice.</li>
+          <li><strong>renderToString and renderToReadableStream:</strong> render the component tree to HTML on the server. Streaming sends HTML progressively as Suspense boundaries resolve.</li>
+          <li><strong>hydrateRoot:</strong> attaches React to server-rendered HTML without recreating the DOM. A mismatch occurs when the client's first render differs from the server HTML; avoid time, random values, and browser-only branches during the first render.</li>
+          <li><strong>cache(fn):</strong> memoizes a data function for the lifetime of one server request, deduplicating work across components in React Server Components.</li>
         </ul>
       </section>
 
       {/* 6. Accessibility (A11y) in React */}
       <section style={sectionStyle}>
-        <h2>6. Accessibility (A11y) Checklist for React Apps</h2>
+        <h2>6. Accessibility in React</h2>
         <ul>
-          <li>Use real <code>&lt;button&gt;</code> and <code>&lt;a href&gt;</code> â€” never clickable <code>&lt;div onClick&gt;</code>.</li>
-          <li>Pair every input with a <code>&lt;label htmlFor={"{id}"}&gt;</code> using <code>useId()</code>.</li>
-          <li>Manage keyboard focus with <code>useRef</code> when opening/closing modals or dialogs, and close modals on <code>Escape</code>.</li>
-          <li>Announce dynamic status/errors to screen readers with <code>role=&quot;alert&quot;</code> or <code>aria-live=&quot;polite&quot;</code>.</li>
+          <li>Use native button and anchor elements; a clickable div does not provide keyboard or assistive-technology semantics.</li>
+          <li>Associate every input with a label using htmlFor and useId.</li>
+          <li>Move focus into a dialog when it opens, trap focus while it is open, close on Escape, and restore focus on close.</li>
+          <li>Announce dynamic status and errors with role="alert" or aria-live; a visual change alone is not conveyed to screen readers.</li>
+          <li>Do not use ARIA to replace missing native semantics; use it only to supply information that native elements cannot.</li>
         </ul>
       </section>
 
       {/* LIVE INTERACTIVE DEMOS */}
       <section style={sectionStyle}>
-        <h2>Interactive Demos: <code>&lt;Activity&gt;</code>, Portal Modal, Error Boundary &amp; Profiler</h2>
+        <h2>7. Demo: Activity, portal, error boundary, and Profiler</h2>
         <div style={{ border: "2px solid #cbd5e1", padding: "20px", borderRadius: "10px", background: "#f8fafc" }}>
           <React19ComponentsPlayground />
         </div>
+      </section>
+
+      <section style={sectionStyle}>
+        <h2>8. References</h2>
+        <ul>
+          <li>React: Activity — https://react.dev/reference/react/Activity</li>
+          <li>React: Profiler — https://react.dev/reference/react/Profiler</li>
+          <li>React: Fragment — https://react.dev/reference/react/Fragment</li>
+          <li>React: createPortal — https://react.dev/reference/react-dom/createPortal</li>
+          <li>React: hydrateRoot — https://react.dev/reference/react-dom/client/hydrateRoot</li>
+          <li>React: renderToReadableStream — https://react.dev/reference/react-dom/server/renderToReadableStream</li>
+          <li>WAI-ARIA Authoring Practices — https://www.w3.org/WAI/ARIA/apg/</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>9. Review questions</h2>
+        <ol>
+          <li>What does Activity preserve, and what does it pause?</li>
+          <li>Why can a keyed Fragment be necessary inside a map?</li>
+          <li>What does Profiler's onRender receive, and where is profiling appropriate?</li>
+          <li>Which error categories does an error boundary not catch?</li>
+          <li>What does a callback ref cleanup run, and when?</li>
+          <li>Why does hydration mismatch occur, and how is it avoided?</li>
+          <li>What does cache() deduplicate, and for how long?</li>
+          <li>Why is a clickable div insufficient, and what should replace it?</li>
+        </ol>
       </section>
     </div>
   );

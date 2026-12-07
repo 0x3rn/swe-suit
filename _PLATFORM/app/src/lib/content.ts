@@ -98,6 +98,20 @@ export interface SearchResult {
 export const contentIndex = rawIndex as unknown as ContentIndex;
 export const labManifests = rawLabs as unknown as LabManifest[];
 
+const RUNTIME_LABELS: Record<LabManifest["runtime"], string> = {
+  "html-css": "HTML & CSS",
+  javascript: "JavaScript",
+  python: "Python",
+  sql: "SQL",
+  "react-sandpack": "React",
+  webcontainer: "Node.js",
+  "docker-terminal": "Linux terminal",
+};
+
+export function getRuntimeLabel(runtime: LabManifest["runtime"]): string {
+  return RUNTIME_LABELS[runtime] ?? "Code";
+}
+
 export function getAllTracks(): TrackEntry[] {
   return contentIndex.tracks;
 }
@@ -139,7 +153,7 @@ export function searchCatalog(query: string, limit = 18): SearchResult[] {
       results.push({
         kind: "lab",
         title: lab.title,
-        subtitle: `Tier ${lab.tier} · ${lab.runtime} · ${lab.difficulty}`,
+        subtitle: `${getRuntimeLabel(lab.runtime)} · ${lab.difficulty}`,
         href: `/labs/${lab.id}`,
         badge: "Lab",
       });
@@ -150,7 +164,7 @@ export function searchCatalog(query: string, limit = 18): SearchResult[] {
     if (track.title.toLowerCase().includes(q) || track.number === q) {
       results.push({
         kind: "track",
-        title: `${track.number} — ${track.title}`,
+        title: track.title,
         subtitle: `${track.populatedModuleCount}/${track.moduleCount} modules ready · ${track.lessonCount} lessons`,
         href: `/curriculum/${track.slug}`,
         badge: "Track",
@@ -160,7 +174,7 @@ export function searchCatalog(query: string, limit = 18): SearchResult[] {
       if (mod.title.toLowerCase().includes(q)) {
         results.push({
           kind: "module",
-          title: `${mod.number} — ${mod.title}`,
+          title: mod.title,
           subtitle: `${track.title} · ${mod.status === "ready" ? `${mod.lessonCount} lessons` : "Planned"}`,
           href: `/curriculum/${track.slug}/${mod.slug}`,
           badge: mod.status === "ready" ? "Module" : "Planned",

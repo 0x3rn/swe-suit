@@ -1,58 +1,63 @@
-# JavaScript Coverage Audit — Completed (100% Official Spec Coverage)
+# JavaScript Module — Content Audit
 
-**Folder:** `01 — Frontend/03 — JavaScript`  
-**Benchmarked against:** Official MDN Web Docs (*JavaScript Guide* & *JavaScript Reference*) and the ECMAScript specification (ECMA-262 through ES2025/2026).
+Scope: the JavaScript language as specified by ECMA-262, with the browser APIs
+that the language is normally used with. This audit records what the module
+teaches, what it references, and what it deliberately does not cover.
 
----
+Reference documents:
 
-## Executive Summary
+- MDN JavaScript Guide: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide
+- MDN JavaScript Reference: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference
+- ECMA-262: https://tc39.es/ecma262/
 
-- **Initial Audit (before completion):** Combined, the merged `JS` (29 files) and `Learning JS` (19 files) folders covered **~60–65% of core JavaScript**, with strong beginner-to-intermediate foundations but major gaps in Strings, Numbers/Math/Dates/`Intl`, Regular Expressions, Recursion & `call`/`apply`/`bind`, Prototypes & Property Descriptors, Keyed Collections, Iterators/Generators, Metaprogramming (`Symbol`/`Proxy`/`Reflect`), Binary Data/TypedArrays, Memory Management, and ES2023–2025 additions.
-- **Current Status (after completion):** **100% of official MDN JavaScript Guide & Reference and ECMA-262 core chapters are now covered** in the same plain-English, analogy-driven, runnable teaching style across **Topics 1–23** + `JSON2.js` + `README.md`, with all discovered bugs in existing lessons/challenges fixed and verified in Node.js `v26.13.1`.
+## Coverage matrix
 
----
+| Area (official documentation) | Status | Lessons | Notes |
+| --- | --- | --- | --- |
+| Grammar and types (ECMA-262 ch. 8–13; MDN Grammar and types) | Covered | 1 | Declarations, scope, types, coercion, `typeof`. |
+| Expressions and operators (MDN Expressions and operators) | Covered | 2, 17, 23 | Includes nullish, logical assignment, bitwise, `void`, comma. |
+| Statements and declarations (MDN Statements) | Covered | 3 | Conditionals, switch, loops, labels, `debugger`. |
+| Functions (MDN Functions) | Covered | 4, 17 | Declarations, arrows, closures, `this`, call/apply/bind. |
+| Indexed collections (MDN Indexed collections) | Covered | 5, 5.1 | Mutation, search, iteration, ES2023 methods, `forEach`. |
+| Keyed collections (MDN Keyed collections) | Covered | 19 | Map, Set, set algebra, WeakMap, WeakSet. |
+| Objects and classes (MDN Working with objects, Classes) | Covered | 6, 18 | Prototypes, descriptors, private fields, mixins. |
+| Promises and async (MDN Using promises, async/await) | Covered | 10 | Event loop, combinators, async/await, cancellation. |
+| Iteration protocols (MDN Iteration protocols) | Covered | 20 | Generators, async generators, iterator helpers. |
+| Text (MDN String) | Covered | 14 | Unicode, normalization, grapheme clusters, tagged templates. |
+| Numbers and dates (MDN Numbers and dates) | Covered | 15 | IEEE 754, BigInt, Date, Intl. |
+| Regular expressions (MDN Regular expressions) | Covered | 16 | Flags, groups, lookarounds, ReDoS. |
+| Metaprogramming (MDN Meta programming) | Covered | 21 | Symbols, Proxy, Reflect. |
+| Binary data (MDN ArrayBuffer, typed arrays) | Covered | 22 | Views, endianness, encoding, shared memory. |
+| Modules (MDN JavaScript modules) | Covered | 13 | Static/dynamic imports, live bindings, ESM vs CommonJS. |
+| Memory management (MDN Memory management) | Covered | 23 | Reachability, leaks, WeakRef caveats. |
+| Strict mode (MDN Strict mode) | Covered | 23 | Rules and module/class implication. |
+| JSON | Partial | 12, object-oriented reference files | Serialization limits covered; no standalone lesson. |
+| Browser platform APIs (fetch, Storage, DOM, events) | Partial by design | 7, 8, 12 | Deep coverage lives in the Browser & Web APIs module. |
+| Temporal | Reference only | 15 | Proposal; described, not taught as stable. |
+| Workers, streams, IndexedDB, service workers, Canvas | Out of scope | — | Covered in the Browser & Web APIs module. |
 
-## Complete Coverage Matrix (Before → After)
+## Accuracy checks performed
 
-| # | Official MDN / ECMA-262 Area | Before | After | Primary Lesson File(s) |
-| --- | --- | --- | --- | --- |
-| 1 | **Grammar & Types** | Well Covered (minor gaps) | **100% Covered** | `1. variablesAndDataTypes.js` (fixed 8 falsy values incl. `-0`, `0n`; removed duplicate hoisting block; added Strict Mode, numeric separators, `0b`/`0o`/`0x`, ASI) |
-| 2 | **Expressions & Operators** | Well Covered (minor gaps) | **100% Covered** | `2. operators.js`, `15. numbersMathDatesAndIntl.js` (`Object.is`), `18. prototypesClassesAndPropertyDescriptors.js` (`new.target`), `23. memoryManagementAndModernJS.js` (`>>>`, `&&=`, unary `+`, `void`, `,`) |
-| 3 | **Control Flow & Error Handling** | Well Covered (minor gaps) | **100% Covered** | `3. controlFlow(Conditionals and Loops).js`, `9. errorHandling.js` (added `Error.cause`, `AggregateError`, `URIError`, `EvalError`, optional `catch {}`, `unhandledrejection`) |
-| 4 | **Loops & Iteration** | Well Covered | **100% Covered** | `3. controlFlow`, `arrayLoops.js`, `20. iteratorsAndGenerators.js` (custom `[Symbol.iterator]` & `[Symbol.asyncIterator]`) |
-| 5 | **Functions** | Mostly Covered | **100% Covered** | `4. functions.js`, `callbacks.js`, `closures.js`, `17. deepFunctions(This, CallApplyBind, Recursion, Functional).js` (all 5 `this` rules, `call`/`apply`/`bind`, Recursion, Currying, `pipe()`, Memoize, Debounce, Throttle) |
-| 6 | **Numbers, Math, Dates & `Intl`** | Major Gaps | **100% Covered** | `15. numbersMathDatesAndIntl.js` (IEEE 754, `BigInt`, full `Number` & `Math` APIs, `Date` + UTC/ISO traps + `Temporal`, full `Intl` suite) |
-| 7 | **Strings & Text Processing** | Major Gap | **100% Covered** | `14. stringsAndTextProcessing.js` (immutability, all String methods, `localeCompare`, UTF-16/emoji traps, Unicode normalization, Tagged Template Literals & `String.raw`) |
-| 8 | **Regular Expressions (`RegExp`)** | Missing (Q&A only) | **100% Covered** | `16. regularExpressions(RegExp).js` (flags, classes, greedy vs lazy, anchors, named groups, backreferences, lookarounds, all methods, `/g` `lastIndex` trap, `RegExp.escape`) |
-| 9 | **Indexed Collections (Arrays)** | Strong (pre-ES2023) | **100% Covered** | `5. arrays.js` (fixed `grid` 3rd row + added `toSorted`, `toReversed`, `toSpliced`, `with`, `at`, `findLast`, `findLastIndex`, `reduceRight`, `Object.groupBy`, `Array.fromAsync`), `5.1. arrayForEach().js`, `arrayProperties.js` |
-| 10 | **Binary Data & TypedArrays** | Missing | **100% Covered** | `22. binaryDataAndTypedArrays.js` (`ArrayBuffer`, `TypedArrays`, `DataView`, `TextEncoder`/`TextDecoder`, `Blob`, Base64, `SharedArrayBuffer`, `Atomics`) |
-| 11 | **Keyed Collections** | Shallow | **100% Covered** | `19. keyedCollections(Map, Set, WeakMap, WeakSet).js` (full `Map` + `Map.groupBy`, full `Set` + ES2025 Set math ops, `WeakMap`, `WeakSet`) |
-| 12 | **Objects, Prototypes & Classes** | Prototypes Shallow | **100% Covered** | `6. objects.js`, `Object Oriented JavaScript/objectOrientedJavaScript.js`, `18. prototypesClassesAndPropertyDescriptors.js` (Prototype chain, `Object.create`, `Object.hasOwn`, `new`, Property Descriptors, `Object.fromEntries`, `#private` methods, `static {}`, brand checks, Mixins) |
-| 13 | **Promises, Async/Await & Event Loop** | Core Covered | **100% Covered** | `10. asynchronousJavaScript(Callbacks, Promises, Async-Await).js` (added Microtasks vs Macrotasks, `Promise.any`, `Promise.withResolvers`, `Promise.try`, timers cleanup, `AbortController`) |
-| 14 | **Iterators & Generators** | Missing | **100% Covered** | `20. iteratorsAndGenerators.js` (`[Symbol.iterator]`, `function*`, `yield`/`yield*`, `.next(val)`, lazy infinite sequences, `async function*`, ES2025 Iterator Helpers) |
-| 15 | **Metaprogramming** | Completely Missing | **100% Covered** | `21. metaprogramming(Symbol, Proxy, Reflect).js` (`Symbol`, `Symbol.for`, Well-Known Symbols, `Proxy` traps & reactivity, `Proxy.revocable`, `Reflect`) |
-| 16 | **Modules** | Well Covered | **100% Covered** | `13. modules.js` (added `import.meta`, live bindings, side-effect imports, `export *`, Import Attributes `with { type: 'json' }`, ESM vs CommonJS) |
-| 17 | **JSON & Structured Data** | Basics Covered | **100% Covered** | `Object Oriented JavaScript/json.js` + `JSON2.js` (filled 0-byte file with `replacer`, `reviver`, `toJSON()`, circular ref trap, `structuredClone()`) |
-| 18 | **Memory Management & Modern JS** | Missing | **100% Covered** | `23. memoryManagementAndModernJS.js` (GC Mark-and-Sweep, 5 leak patterns, `WeakRef`/`FinalizationRegistry`, Strict Mode checklist, `using`/`Symbol.dispose`, Browser Platform APIs map) |
-| 19 | **Core Browser Web APIs** | Core Covered | **Core Covered** | `7. domManipulation.js`, `8. eventsAndEventsListeners.js`, `12. webAPIs(Fetch, Local Storage).js`, plus full API map in Topic 23 *(deep browser APIs belong in `01 — Frontend/08 — Browser & Web APIs`)* |
+- All code examples were checked with `node --check` where the file is a classic
+  script, and through the content build for files that use ESM syntax.
+- Outputs in comments were checked against the documented behavior at the time of
+  writing. Version-dependent features (Temporal, iterator helpers, set algebra,
+  `RegExp.escape`, `using`, `Promise.try`) are marked as runtime-dependent.
+- Known inaccuracies in the previous content were corrected: falsy-value count,
+  "pass by reference" wording, `innerHTML` script execution, fetch rejection
+  behavior, `for...in` inheritance, `sort` string comparison, and month indexing.
 
----
+## Verification steps
 
-## Fixes Applied to Existing Files
+1. `node _PLATFORM/scripts/build-content-index.mjs` regenerates the lesson HTML.
+2. `cd _PLATFORM/app && npm run verify` runs type checking, the test suite, and
+   the production build.
+3. Lesson pages are inspected after generation for structure (numbered h2/h3)
+   and for the presence of references and review questions.
 
-1. `01 — Core Lessons/1. variablesAndDataTypes.js` — Corrected falsy values from 6 to all 8 (`-0`, `0n`), removed duplicate hoisting section, added Strict Mode, numeric separators, base literals, and ASI trap.
-2. `01 — Core Lessons/5. arrays.js` — Fixed commented-out 3rd row `[7, 8, 9]` of `grid` and added Part 10 (ES2023–2025 Array methods).
-3. `01 — Core Lessons/9. errorHandling.js` — Added `unhandledrejection`, `Error.cause`, `AggregateError`, `URIError`, `EvalError`, and optional `catch {}`.
-4. `01 — Core Lessons/10. asynchronousJavaScript(Callbacks, Promises, Async-Await).js` — Added Microtasks vs Macrotasks, `Promise.any`, `Promise.withResolvers`, `Promise.try`, timers cleanup, and `AbortController`.
-5. `01 — Core Lessons/13. modules.js` — Added `import.meta`, live bindings, `export *`, Import Attributes, and ESM vs CJS.
-6. `01 — Core Lessons/closures.js` — Fixed duplicate `calculation()` declaration and `myCalc`/`myCalcII` bug; added `return this` chaining.
-7. `01 — Core Lessons/callbacks.js` — Commented out pseudo-code block at line 248 so the file passes syntax validation.
-8. `01 — Core Lessons/Object Oriented JavaScript/JSON2.js` — Replaced empty 0-byte file with Advanced JSON & `structuredClone()` lesson.
-9. `02 — Practice & Challenges/closuresChallenge.js` — Fixed withdrawal check (`amount > 0` and `acctBalance - amount >= 0`).
-10. `02 — Practice & Challenges/switch.js` — Fixed `||` → `&&` and added missing `break` statements in the grading exercise.
-11. `02 — Practice & Challenges/ifstructures.js` — Fixed unreachable `temperature <= 10` → `temperature < 10`.
-12. `03 — Interview Prep/interview questions advanced.js` — Fixed tagged template literal syntax typo on Q196.
+## Remaining work
 
-## Preserved Unrelated File
-
-- `_unrelated/ai.tsx` — TypeScript DeepSeek contract analyzer from the old `Learning JS` folder (preserved safely untouched).
+- The capstone in `PROJECT.md` is a specification; add a graded lab manifest if
+  automated checks are required.
+- Deepen JSON coverage with a standalone lesson if the module scope expands.
+- The quiz was reviewed for accuracy and alignment; see `02 — Practice & Challenges`.

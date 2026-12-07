@@ -11,7 +11,7 @@ export async function GET() {
   const bindings = env as unknown as RunnerBindings;
   const user = await getCurrentUser();
   if (!user) {
-    return jsonNoStore({ configured: false, detail: "Sign in to launch remote container sandboxes." }, 401);
+    return jsonNoStore({ configured: false, detail: "Sign in to start a terminal lab." }, 401);
   }
 
   const runnerWsUrl = bindings.RUNNER_WS_URL?.trim() || "";
@@ -21,7 +21,7 @@ export async function GET() {
       {
         configured: false,
         detail:
-          "Remote container terminals are not enabled on this server. In-browser code labs and playgrounds remain ready to use.",
+          "Terminal Labs are not available on this server. Browser Labs and the playground still work.",
       },
       503
     );

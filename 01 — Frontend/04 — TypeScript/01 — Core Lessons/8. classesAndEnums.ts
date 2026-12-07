@@ -1,34 +1,19 @@
 /* ============================================================================
-   LESSON 8: CLASSES, ACCESS MODIFIERS & ENUMS VS `as const`
-   ============================================================================
-   PLAIN-ENGLISH MENTAL MODEL:
-   TypeScript classes are standard JavaScript classes PLUS compile-time contracts:
-   - Who can read/write a field (`public`, `protected`, `private`, `readonly`)
-   - Whether a class fulfills an interface (`implements`)
-   - Catching broken method overrides (`override`)
-   - Enforcing shared templates (`abstract`)
+   TYPESCRIPT LESSON 8: CLASSES, ACCESS MODIFIERS, AND ENUMS
 
-   TOPICS COVERED (Official Handbook: Classes + Enums + TS 5.8 `--erasableSyntaxOnly`):
-   1. Fields, `readonly`, and visibility (`public`, `protected`, `private`)
-   2. TypeScript `private` vs JavaScript `#private` (HUGE runtime difference!)
-   3. `implements` (checking a class fulfills a contract)
-   4. `extends`, `super`, and `override` (`noImplicitOverride`)
-   5. `abstract` classes and abstract methods
-   6. Static members & `static {}` initialization blocks
-   7. Generic classes (`class Box<T>`)
-   8. `enum` vs `const enum` vs `as const` objects (and WHY modern TS prefers `as const`!)
+   Scope: fields and visibility, compile-time versus runtime privacy, interface
+   implementation, inheritance and override, abstract classes, static blocks,
+   generic classes, and the choice between enum and const objects.
    ============================================================================ */
 
-// ----------------------------------------------------------------------------
-// 1. ACCESS MODIFIERS & REAL RUNTIME `#private` FIELDS
-// ----------------------------------------------------------------------------
-// CRITICAL DIFFERENCE:
-// - TypeScript `private balance`: ONLY checked at compile time! Disappears in JS output.
-// - JavaScript `#balance`: TRUE runtime privacy enforced by the JS engine itself!
-//
-// In modern TypeScript (ES2022+), prefer `#field` for real runtime encapsulation,
-// and avoid "parameter properties" (`constructor(private x: number)`) if you want
-// compatibility with Node's native type-stripping (`--erasableSyntaxOnly`).
+// ============================================================================
+// 1. Fields, visibility, and runtime privacy
+// ============================================================================
+// public, protected, and private are compile-time checks. JavaScript # fields
+// are enforced by the runtime and are inaccessible outside the class body.
+// Parameter properties (constructor(private x: number)) are TypeScript syntax
+// that is not erasable; they are rejected by erasableSyntaxOnly and by Node's
+// built-in type stripping.
 
 export interface Printable {
   summary(): string;
@@ -37,7 +22,7 @@ export interface Printable {
 export class BankAccount implements Printable {
   readonly accountNumber: string;
   protected owner: string;
-  #balanceCents: number; // Real JS runtime private field!
+  #balanceCents: number;
 
   constructor(accountNumber: string, owner: string, openingBalanceCents = 0) {
     this.accountNumber = accountNumber;
@@ -73,11 +58,13 @@ export class BankAccount implements Printable {
   }
 }
 
-// ----------------------------------------------------------------------------
-// 2. INHERITANCE (`extends`) & `override` (`noImplicitOverride: true`)
-// ----------------------------------------------------------------------------
-// With `noImplicitOverride: true`, you MUST write `override` when replacing a parent method.
-// If someone later renames or deletes the parent method, TypeScript IMMEDIATELY warns you!
+// ============================================================================
+// 2. Inheritance and override
+// ============================================================================
+// extends inherits fields and methods; super calls the parent constructor or
+// method. With noImplicitOverride, a method that replaces a parent method must
+// be marked override, so a renamed parent method becomes a compile error.
+
 export class SavingsAccount extends BankAccount {
   readonly interestRate: number;
 
@@ -99,15 +86,16 @@ export class SavingsAccount extends BankAccount {
   }
 }
 
-// ----------------------------------------------------------------------------
-// 3. ABSTRACT CLASSES & STATIC BLOCKS
-// ----------------------------------------------------------------------------
-// An `abstract` class CANNOT be instantiated directly with `new`.
-// It provides shared code AND forces every subclass to implement abstract methods.
+// ============================================================================
+// 3. Abstract classes and static blocks
+// ============================================================================
+// An abstract class cannot be instantiated. It supplies shared implementation
+// and requires subclasses to implement abstract members. A static
+// initialization block runs once when the class is evaluated.
+
 export abstract class NotificationChannel {
   static defaultRetries: number;
 
-  // Static initialization block runs once when the class is first evaluated
   static {
     NotificationChannel.defaultRetries = 3;
   }
@@ -128,9 +116,11 @@ export class EmailChannel extends NotificationChannel {
   }
 }
 
-// ----------------------------------------------------------------------------
-// 4. GENERIC CLASSES
-// ----------------------------------------------------------------------------
+// ============================================================================
+// 4. Generic classes
+// ============================================================================
+// A class may declare type parameters used by its fields and methods.
+
 export class Stack<T> {
   #items: T[] = [];
 
@@ -151,19 +141,14 @@ export class Stack<T> {
   }
 }
 
-// ----------------------------------------------------------------------------
-// 5. `enum` VS `as const` OBJECTS (MODERN TS 5.8+ BEST PRACTICE!)
-// ----------------------------------------------------------------------------
-// TypeScript has `enum` and `const enum`, which emit extra JS code at runtime:
-//
-//   enum Direction { Up = "UP", Down = "DOWN" }
-//
-// WHY MODERN TYPESCRIPT (AND TS 5.8 `--erasableSyntaxOnly` + Node native TS)
-// RECOMMENDS `as const` OBJECTS INSTEAD OF `enum`:
-// 1. Numeric enums allow unsafe numbers (reverse mapping quirks).
-// 2. `const enum` breaks with `isolatedModules` / bundlers / libraries.
-// 3. `enum` is NOT pure JS syntax — Node's built-in type stripping rejects it!
-// 4. An `as const` object is 100% standard JavaScript + gives identical autocomplete & safety!
+// ============================================================================
+// 5. Enums and const objects
+// ============================================================================
+// A TypeScript enum emits runtime code. Numeric enums accept numbers outside
+// their declared members, and const enums can break under isolatedModules or
+// when consumed by libraries. Enums are not standard JavaScript syntax, so
+// Node's type stripping cannot erase them. A const object plus a derived union
+// type has the same checking and completion with standard runtime semantics.
 
 export const HttpStatus = {
   OK: 200,
@@ -174,8 +159,36 @@ export const HttpStatus = {
 } as const;
 
 export type HttpStatusCode = (typeof HttpStatus)[keyof typeof HttpStatus];
-// Type is: 200 | 201 | 400 | 401 | 404
+// 200 | 201 | 400 | 401 | 404
 
 export function isSuccessStatus(code: HttpStatusCode): boolean {
   return code >= 200 && code < 300;
 }
+
+// ============================================================================
+// 6. References
+// ============================================================================
+// TypeScript Handbook — Classes
+// https://www.typescriptlang.org/docs/handbook/2/classes.html
+//
+// TypeScript Handbook — Enums
+// https://www.typescriptlang.org/docs/handbook/enums.html
+//
+// TypeScript 5.8 Release Notes — erasableSyntaxOnly
+// https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-8.html
+//
+// TypeScript 5.0 Release Notes — const and override
+// https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-0.html
+
+// ============================================================================
+// 7. Review questions
+// ============================================================================
+// 1. Which access modifiers are erased at compile time?
+// 2. What does a # field enforce that a private modifier does not?
+// 3. What does the override modifier catch?
+// 4. What can an abstract class require that a concrete base class cannot?
+// 5. When does a static initialization block run?
+// 6. Why can const enums break with isolatedModules?
+// 7. What runtime and semantic advantages does an as const object have over an
+//    enum?
+// 8. How is the value union derived from a const object?

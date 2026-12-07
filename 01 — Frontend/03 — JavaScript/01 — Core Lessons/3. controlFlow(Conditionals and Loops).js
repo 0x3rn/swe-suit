@@ -1,103 +1,113 @@
 /**
- * ============================================================================
- * JAVASCRIPT MASTERCLASS: TOPIC 3 - CONTROL FLOW (CONDITIONALS & LOOPS)
- * ============================================================================
- * Welcome to the magic of programming logic!
- * 
- * By default, JavaScript reads your code blindly from top to bottom.
- * CONTROL FLOW is how we steer the ship. It allows us to tell JavaScript:
- * 1. "Only run this code IF a certain condition is true." (Conditionals)
- * 2. "Run this code OVER AND OVER again." (Loops)
- * 
- * In this exhaustive guide, we cover everything from basic if-statements 
- * to intentional switch fall-throughs, nested loops, and statement labels.
- * No external tutorials needed.
+ * JAVASCRIPT LESSON 3: CONTROL FLOW
+ *
+ * Scope: conditional statements, the switch statement, for and while loops,
+ * nested iteration, break and continue, labels, and the iteration statements
+ * for...of and for...in. All examples state their output.
  */
 
 // ============================================================================
-// PART 1: CONDITIONALS (The Crossroads / Making Decisions)
+// 1. Conditional statements
 // ============================================================================
 
-// ---------------------------------------------------------
-// 1A. The 'if', 'else if', and 'else' Statements
-// ---------------------------------------------------------
-// Conditionals check if the statement inside the parentheses () is TRUTHY.
+/*
+ * An if statement evaluates its condition with ToBoolean and executes the
+ * consequent block when the result is true. The else if form is a chain of
+ * conditions; the first true branch runs and the rest are skipped.
+ */
 
-let timeOfDay = 14; // 14:00 or 2 PM
+// ---------------------------------------------------------
+// 1.1 if, else if, and else
+// ---------------------------------------------------------
+
+let timeOfDay = 14;
 
 if (timeOfDay < 12) {
-    // If the condition is true, this block {} runs.
-    console.log("Good morning!");
+    console.log("Good morning");
 } else if (timeOfDay < 18) {
-    // If the first condition was false, it checks this one.
-    console.log("Good afternoon!"); // This will run!
+    console.log("Good afternoon"); // Output: Good afternoon
 } else {
-    // The 'else' is a catch-all. It runs if absolutely NOTHING above was true.
-    console.log("Good evening!");
+    console.log("Good evening");
 }
 
+// Only the first matching branch executes. Conditions are evaluated in order,
+// so the most specific condition belongs first.
+
 // ---------------------------------------------------------
-// 1B. Nested Conditionals (Conditionals inside Conditionals)
+// 1.2 Block statements
 // ---------------------------------------------------------
-// You can put if-statements inside other if-statements for complex logic.
+// The body of an if statement may be a single statement or a block. A block
+// creates a new lexical scope for let and const declarations. A single
+// statement without braces is valid but is a common source of defects when a
+// second statement is added later.
+
+if (timeOfDay === 14) console.log("Exactly 2 PM");
+
+if (timeOfDay === 14) {
+    let message = "Exactly 2 PM";
+    console.log(message);
+}
+// console.log(message); // ReferenceError: message is not defined
+
+// ---------------------------------------------------------
+// 1.3 Nested conditionals
+// ---------------------------------------------------------
 
 let isWeekend = true;
 let hasMoney = false;
 
 if (isWeekend) {
     if (hasMoney) {
-        console.log("Let's go out for dinner!");
+        console.log("Dinner out");
     } else {
-        console.log("Let's watch a movie at home."); // This runs.
+        console.log("Movie at home"); // Output: Movie at home
     }
 } else {
-    console.log("Time to work.");
+    console.log("Work day");
 }
 
-// ---------------------------------------------------------
-// 1C. Single-Line If Statements (Without Curly Braces)
-// ---------------------------------------------------------
-// If your if-statement only executes ONE line of code, you can omit the {}.
-// NOTE: While valid, it is generally discouraged because it can lead to bugs 
-// if you later try to add a second line of code.
-
-if (timeOfDay === 14) console.log("It is exactly 2 PM."); 
-
+// Combine independent conditions with && when nesting is not required. The
+// two forms below are equivalent.
+if (isWeekend && hasMoney) {
+    console.log("Dinner out");
+}
 
 // ============================================================================
-// PART 2: THE 'switch' STATEMENT (The Exact Matcher)
+// 2. The switch statement
 // ============================================================================
+
 /*
- * When you have a LOT of 'else if' statements checking the EXACT SAME variable 
- * against specific values, a 'switch' statement is cleaner.
- * 
- * CRITICAL RULE: Switch statements use STRICT EQUALITY (===) behind the scenes!
- * So `case "1":` will NOT match the number `1`.
+ * switch evaluates its discriminant, then compares it with each case label
+ * using the strict equality comparison. execution continues from the matching
+ * case until a break statement or the end of the switch is reached.
  */
+
+// ---------------------------------------------------------
+// 2.1 Matching and break
+// ---------------------------------------------------------
 
 let userRole = "editor";
 
 switch (userRole) {
     case "admin":
-        console.log("Full Access Granted.");
-        break; // 'break' tells JS to EXIT the switch immediately.
+        console.log("Full access");
+        break;
     case "editor":
-        console.log("Edit Access Granted."); // This runs!
+        console.log("Edit access"); // Output: Edit access
         break;
     case "viewer":
-        console.log("Read-Only Access.");
+        console.log("Read-only access");
         break;
     default:
-        // 'default' acts exactly like 'else'.
-        console.log("Unknown Role. Access Denied.");
+        console.log("Unknown role");
 }
 
+// Without break, execution falls through to the following cases. The
+// fall-through is intentional when several case labels share one body.
+
 // ---------------------------------------------------------
-// Intentional "Fall-Through" (Stacking Cases)
+// 2.2 Intentional fall-through
 // ---------------------------------------------------------
-// What if you forget the `break` keyword? JavaScript will "fall through" 
-// and execute EVERY case below it, even if the condition doesn't match!
-// However, programmers use this "flaw" intentionally to group cases together.
 
 let currentMonth = "February";
 
@@ -105,206 +115,326 @@ switch (currentMonth) {
     case "December":
     case "January":
     case "February":
-        // Because December and January have no 'break', they fall through here!
-        console.log("It is Winter."); 
+        console.log("Winter"); // Output: Winter
         break;
     case "March":
     case "April":
     case "May":
-        console.log("It is Spring.");
+        console.log("Spring");
         break;
     default:
-        console.log("It is Summer or Fall.");
+        console.log("Other month");
 }
 
+// Case labels are compared with strict equality, so case "1" does not match
+// the number 1. The default clause may appear anywhere, but it runs only when
+// no case matches.
+
+// ---------------------------------------------------------
+// 2.3 switch with blocks and declarations
+// ---------------------------------------------------------
+// All cases share one block scope unless braces are added. Declaring a lexical
+// binding in one case without braces can make it visible to later cases, which
+// is a SyntaxError if both cases declare the same name. Wrap each case body in
+// braces when it declares variables.
+
+switch (userRole) {
+    case "admin": {
+        const permissions = ["read", "write", "delete"];
+        console.log(permissions.length); // Output: 3
+        break;
+    }
+    case "editor": {
+        const permissions = ["read", "write"];
+        console.log(permissions.length); // Output: 2
+        break;
+    }
+    default:
+        console.log(0);
+}
 
 // ============================================================================
-// PART 3: THE 'for' LOOP (The Counter)
+// 3. The for statement
 // ============================================================================
+
 /*
- * The 'for' loop is best when you know EXACTLY how many times to repeat.
- * It has 3 parts separated by semicolons:
- * 1. INITIALIZATION: Setup a counter (let i = 0)
- * 2. CONDITION: Keep looping as long as this is true (i < 5)
- * 3. ITERATION/INCREMENT: What to do after each lap (i++)
+ * A for statement has three clauses: initialization, condition, and update.
+ * The initialization runs once before the first test; the condition is tested
+ * before each iteration; the update runs after each iteration.
  */
 
-console.log("--- Standard For Loop ---");
+// ---------------------------------------------------------
+// 3.1 Basic loop
+// ---------------------------------------------------------
+
 for (let i = 1; i <= 3; i++) {
-    console.log(`Lap number: ${i}`);
+    console.log(`Iteration ${i}`);
 }
+// Output:
+// Iteration 1
+// Iteration 2
+// Iteration 3
 
 // ---------------------------------------------------------
-// Advanced 'for' Loop Mechanics
+// 3.2 Multiple bindings and updates
 // ---------------------------------------------------------
-// You can declare multiple variables and do multiple increments in one loop!
+// The initialization and update clauses may contain comma-separated
+// expressions. The condition is a single expression.
+
 for (let i = 0, j = 10; i < j; i++, j--) {
-    console.log(`i is ${i}, j is ${j}`);
+    console.log(`i=${i}, j=${j}`);
 }
-// Output: i is 0, j is 10 | i is 1, j is 9 | i is 2, j is 8...
+// Output:
+// i=0, j=10
+// i=1, j=9
+// i=2, j=8
+// i=3, j=7
+// i=4, j=6
 
 // ---------------------------------------------------------
-// Block Scope in For Loops (Why we use 'let' instead of 'var')
+// 3.3 Loop variable scope
 // ---------------------------------------------------------
+// Declaring the counter with let creates a new binding for each iteration and
+// restricts it to the loop. Declaring it with var creates one function-scoped
+// binding that remains visible after the loop.
+
 for (let x = 0; x < 2; x++) {
-    // 'x' only exists INSIDE these curly braces.
+    console.log(x);
 }
-// console.log(x); // ERROR: x is not defined (This is good! Clean memory).
+// console.log(x); // ReferenceError: x is not defined
 
 for (var y = 0; y < 2; y++) {
-    // 'var' leaks out of the loop!
+    console.log(y);
 }
-console.log(y); // Output: 2. (This is bad! The variable leaked into global scope).
-
-
-// ============================================================================
-// PART 4: THE 'while' and 'do...while' LOOPS
-// ============================================================================
+console.log(y); // Output: 2
 
 // ---------------------------------------------------------
-// 4A. The 'while' Loop (The Unknown Repeater)
+// 3.4 Iterating downward and by more than one step
 // ---------------------------------------------------------
-// The 'while' loop keeps running AS LONG AS the condition remains TRUE.
-// Best used when you don't know how many times you need to loop.
+
+for (let i = 5; i > 0; i -= 2) {
+    console.log(i);
+}
+// Output: 5, 3, 1
+
+// ============================================================================
+// 4. while and do...while
+// ============================================================================
+
+/*
+ * A while loop tests its condition before each iteration. A do...while loop
+ * executes its body once before testing the condition, so the body always runs
+ * at least once.
+ */
+
+// ---------------------------------------------------------
+// 4.1 while
+// ---------------------------------------------------------
 
 let batteryLevel = 3;
 
 while (batteryLevel > 0) {
-    console.log(`Battery at ${batteryLevel}%.`);
-    
-    // FATAL WARNING: You MUST change the variable inside the loop!
-    // If we don't do batteryLevel--, it will stay > 0 forever.
-    // This is an "Infinite Loop" and will crash your app/browser.
-    batteryLevel--; 
+    console.log(`Battery at ${batteryLevel}%`);
+    batteryLevel--;
 }
+// Output:
+// Battery at 3%
+// Battery at 2%
+// Battery at 1%
+
+// The loop must change the condition variable; otherwise it runs forever.
+// A while loop is appropriate when the number of iterations is unknown.
 
 // ---------------------------------------------------------
-// 4B. The 'do...while' Loop (Act first, ask later)
+// 4.2 do...while
 // ---------------------------------------------------------
-// A 'do...while' loop is guaranteed to run the code at least ONE TIME, 
-// because it runs the code BEFORE it checks the condition.
 
 let attempts = 10;
 
 do {
-    console.log("Trying to connect to server..."); 
+    console.log("Attempting connection");
     attempts++;
-} while (attempts < 5); 
-
-// Notice: 10 is NOT less than 5. But "Trying to connect..." still printed 
-// exactly once before the loop realized the condition was false and stopped.
-
+} while (attempts < 5);
+// Output: Attempting connection (once; the condition is false afterwards)
 
 // ============================================================================
-// PART 5: NESTED LOOPS (Loops inside Loops)
+// 5. Nested loops
 // ============================================================================
-// You can put loops inside of loops. The inner loop will finish ALL of its 
-// iterations for EVERY SINGLE iteration of the outer loop.
 
-console.log("--- Nested Loops ---");
+/*
+ * A loop placed inside another loop completes all of its iterations for each
+ * iteration of the outer loop. The total number of iterations is the product
+ * of the iteration counts, which matters for complexity analysis.
+ */
+
 for (let outer = 1; outer <= 2; outer++) {
-    console.log(`Outer loop lap: ${outer}`);
-    
+    console.log(`Outer ${outer}`);
     for (let inner = 1; inner <= 3; inner++) {
-        console.log(`  Inner loop lap: ${inner}`);
+        console.log(`  Inner ${inner}`);
     }
 }
-/* Output:
-Outer loop lap: 1
-  Inner loop lap: 1
-  Inner loop lap: 2
-  Inner loop lap: 3
-Outer loop lap: 2
-  Inner loop lap: 1
-  Inner loop lap: 2
-  Inner loop lap: 3
-*/
-
+// Output:
+// Outer 1
+//   Inner 1
+//   Inner 2
+//   Inner 3
+// Outer 2
+//   Inner 1
+//   Inner 2
+//   Inner 3
 
 // ============================================================================
-// PART 6: LOOP CONTROL (Break, Continue, and Labels)
+// 6. Loop control
 // ============================================================================
 
+/*
+ * break exits the nearest enclosing loop or switch. continue skips the rest of
+ * the current iteration and proceeds to the update and next test. A label lets
+ * break and continue target an outer loop.
+ */
+
 // ---------------------------------------------------------
-// 6A. Break (The Emergency Exit)
+// 6.1 break
 // ---------------------------------------------------------
-// 'break' instantly destroys the loop. It will not run anymore.
+
 for (let i = 1; i <= 10; i++) {
     if (i === 4) {
-        console.log("Found 4! Breaking the loop.");
-        break; 
+        break;
     }
-    console.log(i); // Prints 1, 2, 3 and then stops completely.
+    console.log(i);
 }
+// Output: 1, 2, 3
 
 // ---------------------------------------------------------
-// 6B. Continue (The Skipper)
+// 6.2 continue
 // ---------------------------------------------------------
-// 'continue' stops the CURRENT lap and jumps immediately to the next lap.
+
 for (let i = 1; i <= 5; i++) {
     if (i === 3) {
-        console.log("Skipping 3!");
-        continue; 
+        continue;
     }
-    console.log(i); // Prints 1, 2, (Skipping 3!), 4, 5.
+    console.log(i);
 }
+// Output: 1, 2, 4, 5
 
 // ---------------------------------------------------------
-// 6C. Labeled Statements (Advanced Nested Loop Control)
+// 6.3 Labels
 // ---------------------------------------------------------
-// When you have nested loops, 'break' or 'continue' only affects the INNER loop.
-// What if you want the inner loop to stop the OUTER loop? You use a Label!
 
-console.log("--- Labeled Statement ---");
-
-// We name the outer loop "matrixLoop"
 matrixLoop: for (let row = 1; row <= 3; row++) {
     for (let col = 1; col <= 3; col++) {
         if (row === 2 && col === 2) {
-            console.log("Target found at 2,2! Stopping EVERYTHING.");
-            // We specifically tell JavaScript to break the outer loop!
-            break matrixLoop; 
+            break matrixLoop;
         }
-        console.log(`Checking ${row},${col}`);
+        console.log(`${row},${col}`);
+    }
+}
+// Output: 1,1 1,2 1,3 2,1
+
+// ============================================================================
+// 7. for...of and for...in
+// ============================================================================
+
+/*
+ * for...of iterates the values produced by an iterable (arrays, strings, maps,
+ * sets, generators). for...in iterates the enumerable string-keyed properties
+ * of an object, including properties inherited through the prototype chain.
+ */
+
+// ---------------------------------------------------------
+// 7.1 for...of
+// ---------------------------------------------------------
+
+let fruits = ["Apple", "Banana", "Cherry"];
+for (const fruit of fruits) {
+    console.log(fruit);
+}
+// Output: Apple, Banana, Cherry
+
+// for...of respects the iterable protocol, including break and continue.
+
+// ---------------------------------------------------------
+// 7.2 for...in
+// ---------------------------------------------------------
+
+let person = { name: "John", age: 30 };
+for (const key in person) {
+    console.log(`${key}: ${person[key]}`);
+}
+// Output:
+// name: John
+// age: 30
+
+// for...in also lists inherited enumerable properties. Filter them with
+// Object.hasOwn before reading, and do not use for...in to iterate arrays:
+// it enumerates index strings and any added properties, in no guaranteed
+// order relative to numeric order.
+
+const child = Object.create({ inherited: true });
+child.own = true;
+for (const key in child) {
+    if (Object.hasOwn(child, key)) {
+        console.log(key); // Output: own
     }
 }
 
+// ============================================================================
+// 8. Common errors and edge cases
+// ============================================================================
 
-// ============================================================================
-// PART 7: PREVIEW OF ADVANCED LOOPS (for...of & for...in)
-// ============================================================================
 /*
- * We will cover these deeply in the Arrays and Objects topics, but you should 
- * know they exist as part of JavaScript's Control Flow.
+ * 1. Off-by-one errors: decide whether the bound is inclusive.
+ * 2. Infinite loops: the loop body must move the condition toward false.
+ * 3. Missing break in switch: execution falls through to later cases.
+ * 4. Dangling else: else binds to the nearest unmatched if; use braces.
+ * 5. var in a loop: the counter remains visible after the loop.
+ * 6. Reassigning a const loop variable: the loop counter declared with const
+ *    in a for...of binding is fine because it is rebound each iteration, but a
+ *    const declared with for(;;) cannot be updated.
+ * 7. for...in over arrays: use for...of or index loops instead.
+ * 8. Mutating an array while iterating it can skip elements or visit them
+ *    twice; iterate over a copy when removal is required.
  */
 
-// 1. for...of (Used for iterating over Arrays or Strings)
-let fruits = ["Apple", "Banana", "Cherry"];
-for (let fruit of fruits) {
-    console.log(fruit); // Prints Apple, then Banana, then Cherry
-}
+// ============================================================================
+// 9. References
+// ============================================================================
 
-// 2. for...in (Used for iterating over Keys/Properties in an Object)
-let person = { name: "John", age: 30 };
-for (let key in person) {
-    console.log(`${key}: ${person[key]}`); // Prints "name: John", "age: 30"
-}
+/*
+ * MDN: if...else
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/if...else
+ *
+ * MDN: switch
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/switch
+ *
+ * MDN: for
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/for
+ *
+ * MDN: while and do...while
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/while
+ *
+ * MDN: break, continue, and labels
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/break
+ *
+ * MDN: for...of
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/for...of
+ *
+ * ECMA-262: Statements and declarations
+ * https://tc39.es/ecma262/#sec-ecmascript-language-statements-and-declarations
+ */
 
+// ============================================================================
+// 10. Review questions
+// ============================================================================
 
-/**
- * ============================================================================
- * SUMMARY OF TOPIC 3
- * ============================================================================
- * 1. IF / ELSE IF / ELSE: Standard decision making.
- * 2. SWITCH: Cleanly checking a single value against many strict (===) cases.
- * 3. FALL-THROUGH: Stacking switch cases by omitting the 'break' keyword.
- * 4. FOR LOOP: Best for running code a specific number of times.
- * 5. WHILE LOOP: Best for looping until a truthy/falsy condition is met.
- * 6. DO...WHILE: Guarantees the code runs at least once.
- * 7. NESTED LOOPS: Loops inside loops (inner loop finishes completely per outer lap).
- * 8. BREAK & CONTINUE: 'break' kills the loop, 'continue' skips the current lap.
- * 9. LABELS: Naming loops so an inner loop can break/continue an outer loop.
- * 
- * You have mastered Control Flow!
- * Whenever you are ready, paste your notes for Topic 4: Functions.
+/*
+ * 1. When does the else branch of an if statement execute?
+ * 2. Why does switch use strict equality, and what happens when break is
+ *    omitted?
+ * 3. Explain the three clauses of a for statement and their execution order.
+ * 4. What is the difference between while and do...while with respect to the
+ *    number of executions?
+ * 5. What does break do inside a nested loop, and how does a label change it?
+ * 6. Why should for...in not be used to iterate an array?
+ * 7. Write a loop that prints the numbers 1 to 10, skipping multiples of 3.
  */

@@ -1,4 +1,4 @@
-﻿import { useState, useDeferredValue } from "react";
+import { useState, useDeferredValue } from "react";
 import { REACT_INTERVIEW_BASIC } from "./1. ReactInterviewQuestionsBasic.js";
 import { REACT_INTERVIEW_ADVANCED } from "./2. ReactInterviewQuestionsAdvanced.js";
 
@@ -34,8 +34,8 @@ export default function InterviewPrepViewer() {
         200 React Interview Questions &amp; Answers
       </h1>
       <p>
-        Questions <strong>1â€“100</strong> cover Core React fundamentals, Hooks, Forms, and State.
-        Questions <strong>101â€“200</strong> cover Fiber, Concurrent React, React 19.2, Compiler, RSC, SSR, and Architecture.
+        Questions <strong>1–100</strong> cover Core React fundamentals, Hooks, Forms, and State.
+        Questions <strong>101–200</strong> cover Fiber, Concurrent React, React 19.2, Compiler, RSC, SSR, and Architecture.
       </p>
 
       <div style={{ display: "flex", gap: "10px", flexWrap: "wrap", margin: "20px 0", alignItems: "center" }}>

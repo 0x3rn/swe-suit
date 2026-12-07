@@ -1,37 +1,21 @@
 /* ============================================================================
-   LESSON 10: RUNTIME VALIDATION & TRUST BOUNDARIES
-   ============================================================================
-   THE MOST IMPORTANT REAL-WORLD TYPESCRIPT LESSON:
-   TypeScript ONLY checks your code BEFORE it runs.
-   When data arrives from the OUTSIDE WORLD:
-     - `fetch()` API JSON responses
-     - `JSON.parse(...)`
-     - User form inputs / URL query params
-     - `localStorage`
-     - `process.env` environment variables
-   TypeScript HAS NO IDEA whether the real runtime data actually matches your type!
+   TYPESCRIPT LESSON 10: RUNTIME VALIDATION AT TRUST BOUNDARIES
 
-   WRONG:
-     const user = JSON.parse(raw) as User; // LIES! Crashes if JSON is malformed!
-
-   RIGHT:
-     Treat every external input as `unknown`, validate it ONCE at the boundary,
-     and return a typed Discriminated Union `Result<T, E>` (or use Zod / Valibot)!
-
-   TOPICS COVERED:
-   1. The `Result<T, E>` pattern (`{ ok: true; value: T } | { ok: false; error: E }`)
-   2. Safe `unknown` object narrowing (avoiding `null`, arrays, and prototype pollution!)
-   3. Complete strict `parseUser(input: unknown)` boundary validator
-   4. Safe `parseJson(raw: string): Result<unknown, string>`
-   5. Validating Environment Variables safely at startup
-   6. How schema libraries (Zod / Valibot) automate this exact pattern
+   Scope: treating external input as unknown, the Result union, safe object
+   inspection, boundary parsers, safe JSON parsing, environment validation, and
+   schema libraries.
    ============================================================================ */
 
-// ----------------------------------------------------------------------------
-// 1. THE `Result<T, E>` DISCRIMINATED UNION
-// ----------------------------------------------------------------------------
-// Instead of throwing untyped exceptions for expected invalid input, return a Result
-// so the caller is FORCED by TypeScript to check `result.ok` before reading `result.value`!
+// ============================================================================
+// 1. Runtime trust boundaries and the Result union
+// ============================================================================
+// Static types describe the code, not the data that arrives at runtime. JSON
+// responses, form values, URL parameters, storage contents, and environment
+// variables must be treated as unknown and validated once at the boundary.
+//
+// A Result union makes the failure case explicit and forces the caller to check
+// it before reading a value.
+
 export type Result<T, E = string> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: E };
@@ -44,22 +28,28 @@ export function err<E>(error: E): Result<never, E> {
   return { ok: false, error };
 }
 
-// ----------------------------------------------------------------------------
-// 2. SAFE `isPlainRecord` HELPER
-// ----------------------------------------------------------------------------
-// Checks that an `unknown` value is a real non-null, non-array object.
+// ============================================================================
+// 2. Safe object inspection
+// ============================================================================
+// isPlainRecord rejects null and arrays and accepts other objects. A read of an
+// untrusted object must use own properties: inherited properties such as
+// toString and __proto__ are not part of the input data.
+
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-// Safe own-property read (ignores inherited prototype properties like `toString` or `__proto__`!)
 function getOwn(obj: Record<string, unknown>, key: string): unknown {
   return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
 }
 
-// ----------------------------------------------------------------------------
-// 3. STRICT BOUNDARY PARSER: `parseUser(input: unknown)`
-// ----------------------------------------------------------------------------
+// ============================================================================
+// 3. A boundary parser
+// ============================================================================
+// The parser validates each field, rejects prototype-pollution keys, and returns
+// a new object containing only the accepted fields. Extra properties in the
+// input are discarded.
+
 export type ValidatedRole = "admin" | "member" | "guest";
 
 export interface ValidatedUser {
@@ -81,7 +71,6 @@ export function parseUser(input: unknown): Result<ValidatedUser, string> {
     return err("Expected a JSON object for User");
   }
 
-  // Reject dangerous prototype-pollution keys if present as own properties
   if (
     Object.prototype.hasOwnProperty.call(input, "__proto__") ||
     Object.prototype.hasOwnProperty.call(input, "constructor")
@@ -114,7 +103,6 @@ export function parseUser(input: unknown): Result<ValidatedUser, string> {
     return err("Field 'role' must be 'admin', 'member', or 'guest'");
   }
 
-  // Return a clean, freshly constructed object (drops any unexpected extra keys!)
   return ok({
     id: id.trim(),
     name: name.trim(),
@@ -124,9 +112,16 @@ export function parseUser(input: unknown): Result<ValidatedUser, string> {
   });
 }
 
-// ----------------------------------------------------------------------------
-// 4. SAFE JSON PARSING (`JSON.parse` returns `any` by default!)
-// ----------------------------------------------------------------------------
+// The email check above is a structural check only. Address validity requires a
+// normalization step and, for deliverability, a verification service.
+
+// ============================================================================
+// 4. Safe JSON parsing
+// ============================================================================
+// JSON.parse is typed as returning any in the standard library. Annotate the
+// result as unknown, then validate it. A parse failure is a distinct case from a
+// validation failure.
+
 export function safeJsonParse(raw: string): Result<unknown, string> {
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -145,9 +140,13 @@ export function parseUserFromJson(rawJson: string): Result<ValidatedUser, string
   return parseUser(jsonResult.value);
 }
 
-// ----------------------------------------------------------------------------
-// 5. VALIDATING ENVIRONMENT VARIABLES AT STARTUP (FAIL FAST!)
-// ----------------------------------------------------------------------------
+// ============================================================================
+// 5. Environment validation at startup
+// ============================================================================
+// Environment variables are strings or undefined. Parse and validate them once
+// at startup so the rest of the program can use typed values. Fail fast rather
+// than letting an invalid value propagate.
+
 export interface AppEnv {
   readonly NODE_ENV: "development" | "test" | "production";
   readonly PORT: number;
@@ -174,12 +173,12 @@ export function parseEnv(rawEnv: Record<string, string | undefined>): Result<App
   return ok({ NODE_ENV: nodeEnv, PORT: port, API_URL: apiUrl });
 }
 
-// ----------------------------------------------------------------------------
-// 6. SCHEMA LIBRARIES IN PRODUCTION (ZOD / VALIBOT)
-// ----------------------------------------------------------------------------
-// In real production apps with 50+ endpoints, writing manual `parseX` functions
-// gets repetitive. Libraries like Zod or Valibot let you write ONE schema and
-// derive the TypeScript type automatically:
+// ============================================================================
+// 6. Schema libraries
+// ============================================================================
+// A schema library derives the static type from the runtime schema, so the two
+// cannot diverge. Zod and Valibot are common choices. The schema is the single
+// source of truth, and safeParse returns a discriminated result.
 //
 //   import { z } from "zod";
 //   const UserSchema = z.object({
@@ -187,5 +186,41 @@ export function parseEnv(rawEnv: Record<string, string | undefined>): Result<App
 //     email: z.string().email(),
 //     role: z.enum(["admin", "member", "guest"]),
 //   });
-//   type User = z.infer<typeof UserSchema>; // Single source of truth!
+//   type User = z.infer<typeof UserSchema>;
 //   const result = UserSchema.safeParse(untrustedData);
+//
+// Hand-written parsers remain appropriate for small boundaries or to avoid a
+// dependency. Both approaches must validate at runtime; neither replaces the
+// other with static types.
+
+// ============================================================================
+// 7. References
+// ============================================================================
+// TypeScript Handbook — Narrowing
+// https://www.typescriptlang.org/docs/handbook/2/narrowing.html
+//
+// MDN: JSON.parse
+// https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/parse
+//
+// OWASP: Prototype pollution
+// https://owasp.org/www-community/vulnerabilities/Prototype_Pollution
+//
+// Zod documentation
+// https://zod.dev/
+//
+// Valibot documentation
+// https://valibot.dev/
+
+// ============================================================================
+// 8. Review questions
+// ============================================================================
+// 1. Why is a type assertion on parsed JSON unsafe?
+// 2. What does the Result union make explicit?
+// 3. Why must reads from an untrusted object use own properties?
+// 4. Which input keys are rejected to reduce prototype-pollution risk?
+// 5. Why does the parser construct a new object instead of returning the input?
+// 6. What is the difference between a JSON parse failure and a validation
+//    failure?
+// 7. Why should environment variables be validated at startup?
+// 8. What does a schema library derive, and why does that prevent type drift?
+// 9. What does isPlainRecord not check, and what does that imply?

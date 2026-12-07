@@ -1,219 +1,296 @@
 /**
- * ============================================================================
- * JAVASCRIPT MASTERCLASS: TOPIC 16 - REGULAR EXPRESSIONS (RegExp)
- * ============================================================================
- * A Regular Expression (RegEx) is a pattern-matching mini-language built right
- * into JavaScript. Think of it like "Ctrl+F on steroids": instead of searching
- * for ONE exact word, you describe the SHAPE of text you want to find, validate,
- * extract, or replace (like emails, phone numbers, dates, or hashtags).
+ * JAVASCRIPT LESSON 16: REGULAR EXPRESSIONS
  *
- * In this exhaustive guide, we cover creating RegExes, flags, character classes,
- * quantifiers (greedy vs lazy), anchors, groups & named groups, lookarounds,
- * every JS RegEx method, the stateful `/g` trap, and safe escaping.
- * No external tutorials needed. Let's demystify RegEx forever.
+ * Scope: construction and flags, character classes, quantifiers, anchors,
+ * groups and backreferences, lookarounds, the RegExp and String methods, the
+ * stateful lastIndex behavior, and safe construction from user input.
  */
 
-
 // ============================================================================
-// PART 1: CREATING A REGEX & FLAGS
+// 1. Creating a regular expression and flags
 // ============================================================================
-
-// Way 1: RegEx Literal (Best when the pattern is fixed/known ahead of time)
-const literalRegex = /javascript/i;
-
-// Way 2: RegExp Constructor (Needed when building a pattern dynamically from a variable)
-const searchWord = "react";
-const dynamicRegex = new RegExp(searchWord, "gi");
 
 /*
- * COMMON FLAGS (placed right after the closing slash `/pattern/flags`):
- *  g  -> Global: find ALL matches, not just the first one.
- *  i  -> Case-insensitive: "JS" matches "js" and "Js".
- *  m  -> Multiline: ^ and $ match start/end of EACH LINE, not just whole string.
- *  s  -> DotAll: lets `.` match newline characters (\n) too.
- *  u  -> Unicode: properly handles emojis & Unicode properties like \p{L}.
- *  v  -> Unicode Sets (ES2024): upgraded `u` flag with set subtraction/intersection.
- *  y  -> Sticky: matches ONLY at exact `lastIndex` position.
- *  d  -> Indices (ES2022): includes start/end index positions of capture groups.
+ * A regular expression is a pattern used by RegExp methods and several String
+ * methods. A literal is compiled once; the constructor compiles a pattern from
+ * a string at runtime.
  */
-console.log("1. Basic test:", literalRegex.test("I love JavaScript!")); // true
 
+const literal = /javascript/i;
+const dynamic = new RegExp("react", "gi");
+
+console.log(literal.test("I use JavaScript")); // Output: true
+
+// ---------------------------------------------------------
+// 1.1 Flags
+// ---------------------------------------------------------
+// g  global: find all matches; also enables stateful lastIndex on exec and test
+// i  ignore case
+// m  multiline: ^ and $ match at line boundaries
+// s  dotAll: . matches line terminators
+// u  Unicode mode: code point semantics and \p{...} property escapes
+// v  Unicode sets: an upgrade of u with set operations (mutually exclusive with u)
+// y  sticky: match only at lastIndex
+// d  indices: match objects expose start and end indices for captures
+
+// Prefer the u flag for patterns that operate on user text:
+console.log(/^\p{L}+$/u.test("café")); // Output: true
 
 // ============================================================================
-// PART 2: CHARACTER CLASSES (Matching "Kinds" of Characters)
+// 2. Character classes and escapes
 // ============================================================================
+
 /*
- *  .      -> Any single character (except newline, unless /s flag is on)
- *  \d     -> Any digit (0-9)           | \D -> NOT a digit
- *  \w     -> Word char (a-z, A-Z, 0-9, _) | \W -> NOT a word char
- *  \s     -> Whitespace (space, tab, newline) | \S -> NOT whitespace
- *  [abc]  -> Match 'a', 'b', OR 'c'    | [^abc] -> Anything EXCEPT a, b, or c
- *  [a-z]  -> Any lowercase letter      | [0-9A-F] -> Hex characters
+ * .      any character except line terminators (with s: any character)
+ * \d     ASCII digit [0-9]           \D  not a digit
+ * \w     ASCII word character [A-Za-z0-9_]  \W  not a word character
+ * \s     whitespace                  \S  not whitespace
+ * [abc]  one of a, b, c              [^abc]  none of them
+ * [a-z]  range                       [0-9A-F]  hexadecimal digits
+ * \p{L}  Unicode letter (u flag)
  */
 
-console.log("2A. Digits:", "Order #4829".match(/\d+/)[0]);        // "4829"
-console.log("2B. Vowels:", "JavaScript".match(/[aeiou]/gi));      // ["a", "a", "i"]
-console.log("2C. Non-digits stripped:", "(555) 123-4567".replace(/\D/g, "")); // "5551234567"
+console.log("Order #4829".match(/\d+/)[0]); // Output: 4829
+console.log("JavaScript".match(/[aeiou]/gi)); // Output: [ 'a', 'a', 'i' ]
+console.log("(555) 123-4567".replace(/\D/g, "")); // Output: 5551234567
 
+// \d and \w are ASCII-only even in Unicode mode. Use \p{...} with the u flag
+// for Unicode categories.
 
 // ============================================================================
-// PART 3: QUANTIFIERS (How Many Times?) — GREEDY vs LAZY
+// 3. Quantifiers
 // ============================================================================
+
 /*
- *  *      -> 0 or more times
- *  +      -> 1 or more times
- *  ?      -> 0 or 1 time (optional!)
- *  {3}    -> Exactly 3 times
- *  {2,5}  -> Between 2 and 5 times
- *  {2,}   -> 2 or more times
+ * *      0 or more
+ * +      1 or more
+ * ?      0 or 1
+ * {n}    exactly n
+ * {n,}   n or more
+ * {n,m}  between n and m
+ *
+ * Quantifiers are greedy by default: they match as much as possible, then
+ * backtrack. Adding ? makes them lazy: they match as little as possible.
  */
 
-console.log("3A. Optional 'u':", /colou?r/.test("color"), /colou?r/.test("colour")); // true true
-console.log("3B. 4-digit year:", /\d{4}/.test("Year 2026")); // true
+console.log(/colou?r/.test("color")); // Output: true
+console.log(/colou?r/.test("colour")); // Output: true
+console.log(/\d{4}/.test("Year 2026")); // Output: true
 
-// GREEDY vs LAZY TRAP!
-// By default, `*` and `+` are GREEDY — they grab as much text as possible!
-// Adding `?` after a quantifier (`+?` or `*?`) makes it LAZY (stops ASAP).
 const html = "<b>Hello</b> and <b>World</b>";
-console.log("3C. Greedy <.+>:", html.match(/<b>.+<\/b>/)[0]);  // Grabs EVERYTHING to the last </b>!
-console.log("3D. Lazy  <.+?>:", html.match(/<b>.+?<\/b>/g));   // ["<b>Hello</b>", "<b>World</b>"]
-
+console.log(html.match(/<b>.+<\/b>/)[0]); // Output: <b>Hello</b> and <b>World</b>
+console.log(html.match(/<b>.+?<\/b>/g)); // Output: [ '<b>Hello</b>', '<b>World</b>' ]
 
 // ============================================================================
-// PART 4: ANCHORS & WORD BOUNDARIES (Positions, Not Characters)
+// 4. Anchors and boundaries
 // ============================================================================
+
 /*
- *  ^   -> Start of string (or line with /m)
- *  $   -> End of string (or line with /m)
- *  \b  -> Word boundary (edge between a word char and space/punctuation)
- *  \B  -> NOT a word boundary
+ * ^   start of input (or line with m)
+ * $   end of input (or line with m)
+ * \b  word boundary
+ * \B  not a word boundary
+ *
+ * Anchors assert a position; they do not consume characters.
  */
 
-// Without ^ and $, /\d{4}/ matches "123456" because it CONTAINS 4 digits!
-console.log("4A. Loose match '123456':", /\d{4}/.test("123456"));    // true (usually a bug!)
-console.log("4B. Exact match '123456':", /^\d{4}$/.test("123456"));  // false (must be ONLY 4 digits!)
-console.log("4C. Exact match '2026':",   /^\d{4}$/.test("2026"));    // true
+console.log(/\d{4}/.test("123456")); // Output: true (contains four digits)
+console.log(/^\d{4}$/.test("123456")); // Output: false
+console.log(/^\d{4}$/.test("2026")); // Output: true
 
-// Word boundary \b stops "cat" from matching inside "caterpillar":
-console.log("4D. Whole word 'cat':", "The caterpillar saw a cat.".match(/\bcat\b/g)); // ["cat"]
+console.log("The caterpillar saw a cat.".match(/\bcat\b/g)); // Output: [ 'cat' ]
 
+// In multiline mode, ^ and $ also match at line breaks:
+console.log(/^\w+$/m.test("first\nsecond")); // Output: true
 
 // ============================================================================
-// PART 5: GROUPS, NAMED GROUPS, ALTERNATION & BACKREFERENCES
+// 5. Groups, alternation, and backreferences
 // ============================================================================
+
 /*
- *  (abc)        -> Capturing group: saves what matched so you can extract it!
- *  (?:abc)      -> Non-capturing group: groups without saving.
- *  (?<name>abc) -> Named capturing group: access via `match.groups.name`!
- *  a|b          -> Alternation (OR): matches "a" OR "b".
- *  \1           -> Backreference: matches the EXACT same text captured by group #1.
+ * (abc)       capturing group
+ * (?:abc)     non-capturing group
+ * (?<name>abc) named capturing group
+ * a|b         alternation
+ * \1          backreference to group 1
+ * \k<name>    backreference to a named group
  */
 
-// 1. Named Capturing Groups (Cleanest way to parse structured strings!)
 const datePattern = /^(?<year>\d{4})-(?<month>\d{2})-(?<day>\d{2})$/;
 const dateMatch = "2026-11-27".match(datePattern);
-console.log("5A. Named groups:", dateMatch.groups);
-// { year: "2026", month: "11", day: "27" }
+console.log(dateMatch.groups); // Output: { year: '2026', month: '11', day: '27' }
 
-// 2. Alternation (OR)
-console.log("5B. Alternation:", /^(cat|dog)$/.test("dog")); // true
+console.log(/^(cat|dog)$/.test("dog")); // Output: true
 
-// 3. Backreference (\1) -> Catch repeated duplicate words like "the the"!
-const duplicateWord = /\b(\w+)\s+\1\b/i;
-console.log("5C. Duplicate word found:", "I went to the the store".match(duplicateWord)[0]); // "the the"
+const duplicate = /\b(\w+)\s+\1\b/i;
+console.log("I went to the the store".match(duplicate)[0]); // Output: the the
 
+// Named groups are also available in replacement strings with $<name>.
 
 // ============================================================================
-// PART 6: LOOKAHEAD & LOOKBEHIND (Match Only If Neighbor Matches!)
+// 6. Lookarounds
 // ============================================================================
+
 /*
- * Lookarounds check what is BEFORE or AFTER without consuming those characters!
- *  (?=...)  -> Positive Lookahead  ("must be followed by ...")
- *  (?!...)  -> Negative Lookahead  ("must NOT be followed by ...")
- *  (?<=...) -> Positive Lookbehind ("must be preceded by ...")
- *  (?<!...) -> Negative Lookbehind ("must NOT be preceded by ...")
+ * (?=...)  positive lookahead
+ * (?!...)  negative lookahead
+ * (?<=...) positive lookbehind
+ * (?<!...) negative lookbehind
+ *
+ * Lookarounds assert context without consuming it, so the surrounding text
+ * remains available to subsequent matches and replacements.
  */
 
-const prices = "Item A: $40, Item B: €25, Item C: $120";
-// Extract ONLY numbers that have a "$" right before them (without grabbing the "$")!
-console.log("6A. Dollar amounts (lookbehind):", prices.match(/(?<=\$)\d+/g)); // ["40", "120"]
+const priceText = "Item A: $40, Item B: €25, Item C: $120";
+console.log(priceText.match(/(?<=\$)\d+/g)); // Output: [ '40', '120' ]
 
-// Password strength check using Positive Lookaheads:
-// At least 8 chars, 1 uppercase, 1 lowercase, 1 number:
-const strongPassword = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{8,}$/;
-console.log("6B. Weak 'password':", strongPassword.test("password"));   // false
-console.log("6C. Strong 'Pass1234':", strongPassword.test("Pass1234")); // true
+// Password policy: at least 8 characters with lowercase, uppercase, and digit.
+const passwordPolicy = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{8,}$/;
+console.log(passwordPolicy.test("password")); // Output: false
+console.log(passwordPolicy.test("Pass1234")); // Output: true
 
-
-// ============================================================================
-// PART 7: ALL JAVASCRIPT REGEX METHODS & THE /g STATEFUL TRAP
-// ============================================================================
-
-const text = "Tags: #js, #react, #node";
-
-// 1. regex.test(str) -> true / false (fastest for validation)
-console.log("7A. test:", /#react/.test(text)); // true
-
-// 2. str.match(regex) -> array of matches (or null if none!)
-console.log("7B. match:", text.match(/#\w+/g)); // ["#js", "#react", "#node"]
-
-// 3. str.matchAll(regex) (ES2020) -> Returns an iterator of FULL match objects
-//    (including capture groups!) — MUST have /g flag!
-const tags = [...text.matchAll(/#(?<tag>\w+)/g)].map(m => m.groups.tag);
-console.log("7C. matchAll named tags:", tags); // ["js", "react", "node"]
-
-// 4. str.replace() with capture groups ($1, $<name>) or a callback function
-const swapped = "John Doe".replace(/(\w+)\s+(\w+)/, "$2, $1");
-console.log("7D. Reordered name:", swapped); // "Doe, John"
-
-const doubledNumbers = "Prices: 10 and 25".replace(/\d+/g, (num) => Number(num) * 2);
-console.log("7E. Callback replace:", doubledNumbers); // "Prices: 20 and 50"
-
-// 5. str.search(regex) -> Index of first match, or -1
-console.log("7F. search:", text.search(/#react/)); // 11
-
-// 6. str.split(regex) -> Split by flexible delimiters (e.g., comma OR semicolon + spaces)
-console.log("7G. split:", "a, b;  c,d".split(/[,;]\s*/)); // ["a", "b", "c", "d"]
-
-// THE FAMOUS /g TRAP WITH .test()!
-// A regex with the /g flag remembers `regex.lastIndex` between calls!
-const leakyGlobal = /abc/g;
-console.log("7H. Global .test() #1:", leakyGlobal.test("abc")); // true (lastIndex is now 3!)
-console.log("7I. Global .test() #2:", leakyGlobal.test("abc")); // FALSE!! (Starts searching at 3!)
-// RULE: Never use `/g` with `.test()` unless you intentionally reset `regex.lastIndex = 0`.
-
+// Lookbehind is supported in current engines. A regex password policy enforces
+// a character rule, not overall password strength; length and breach checks
+// matter more.
 
 // ============================================================================
-// PART 8: ESCAPING USER INPUT SAFELY (RegExp.escape — ES2025)
+// 7. RegExp and String methods
 // ============================================================================
+
 /*
- * If a user types "$10.00 (sale)" into a search box and you pass it straight
- * into `new RegExp(userInput)`, characters like $, ., and () act as RegEx syntax!
- * Always escape untrusted strings before building a dynamic RegExp.
+ * RegExp.prototype.test returns a boolean.
+ * RegExp.prototype.exec returns a match object or null.
+ * String.prototype.match returns an array or null; with g it returns all
+ * matches without capture groups.
+ * String.prototype.matchAll requires g and returns an iterator of match
+ * objects with groups and indices (d flag).
+ * String.prototype.replace and replaceAll substitute matches.
+ * String.prototype.search returns the first index or -1.
+ * String.prototype.split splits by a pattern.
  */
-function escapeRegExp(str) {
-    // Use native ES2025 RegExp.escape if available, otherwise fallback:
+
+const tags = "Tags: #js, #react, #node";
+
+console.log(/#react/.test(tags)); // Output: true
+console.log(tags.match(/#\w+/g)); // Output: [ '#js', '#react', '#node' ]
+
+const names = [...tags.matchAll(/#(?<tag>\w+)/g)].map((match) => match.groups.tag);
+console.log(names); // Output: [ 'js', 'react', 'node' ]
+
+const reordered = "John Doe".replace(/(\w+)\s+(\w+)/, "$2, $1");
+console.log(reordered); // Output: Doe, John
+
+const doubled = "Prices: 10 and 25".replace(/\d+/g, (value) => String(Number(value) * 2));
+console.log(doubled); // Output: Prices: 20 and 50
+
+console.log(tags.search(/#react/)); // Output: 11
+console.log("a, b;  c,d".split(/[,;]\s*/)); // Output: [ 'a', 'b', 'c', 'd' ]
+
+// ---------------------------------------------------------
+// 7.1 Stateful lastIndex
+// ---------------------------------------------------------
+// With the g or y flag, exec and test update lastIndex. Repeated calls continue
+// from that position, so a loop or a second test call can produce unexpected
+// results. Reset lastIndex or create a new RegExp for each independent test.
+
+const globalRegex = /abc/g;
+console.log(globalRegex.test("abc")); // Output: true, lastIndex is 3
+console.log(globalRegex.test("abc")); // Output: false, search starts at 3
+
+globalRegex.lastIndex = 0;
+console.log(globalRegex.test("abc")); // Output: true
+
+// ============================================================================
+// 8. Escaping and regular expression denial of service
+// ============================================================================
+
+/*
+ * A string passed to the RegExp constructor is pattern syntax, not literal
+ * text. Escape metacharacters before interpolating user input. Do not rely on
+ * string concatenation to build patterns from untrusted values.
+ */
+
+function escapeRegExp(text) {
     if (typeof RegExp.escape === "function") {
-        return RegExp.escape(str);
+        return RegExp.escape(text);
     }
-    return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const userQuery = "$10.00";
-const safeRegex = new RegExp(escapeRegExp(userQuery));
-console.log("8. Escaped match:", safeRegex.test("Total is $10.00 today")); // true
+const query = "$10.00";
+const safeRegex = new RegExp(escapeRegExp(query));
+console.log(safeRegex.test("Total is $10.00 today")); // Output: true
 
+// RegExp.escape is a recent addition; check runtime support. The fallback above
+// covers the metacharacters used by ordinary patterns.
 
-/**
- * ============================================================================
- * SUMMARY OF TOPIC 16
- * ============================================================================
- * 1. CREATION: /pattern/flags for static patterns, new RegExp(str, flags) for dynamic.
- * 2. CLASSES: \d (digit), \w (word), \s (space), [a-z], [^a-z].
- * 3. QUANTIFIERS: *, +, ?, {n,m}. Add ? (like +?) to make them LAZY instead of greedy.
- * 4. ANCHORS: ^ (start), $ (end), \b (word boundary) validate whole strings/words.
- * 5. GROUPS: (?<name>...) captures named values; \1 backreferences group 1.
- * 6. LOOKAROUNDS: (?=...), (?!...), (?<=...), (?<!...) check context without consuming.
- * 7. METHODS: test(), match(), matchAll(), replace(), search(), split().
- * 8. SAFETY: Avoid /g with .test() (stateful lastIndex), and always escape user input!
+// Catastrophic backtracking (ReDoS): nested quantifiers such as (a+)+ applied to
+// long non-matching input can take exponential time. Avoid nested quantifiers
+// over the same characters, bound input length, and test patterns against
+// adversarial strings. There is no general timeout for RegExp execution in
+// JavaScript; validation must happen before matching untrusted data.
+
+// ============================================================================
+// 9. Common errors and edge cases
+// ============================================================================
+
+/*
+ * 1. Assuming \d matches all Unicode digits; it matches ASCII digits.
+ * 2. Forgetting anchors when a whole-string match is required.
+ * 3. Using a greedy quantifier for tag-like delimiters; use the lazy form or a
+ *    character class.
+ * 4. Reusing a g-flagged regex across independent test calls; lastIndex
+ *    persists.
+ * 5. Passing a non-global regex to matchAll; it throws TypeError.
+ * 6. Accessing match.groups without checking that the match succeeded.
+ * 7. Building a pattern from user input without escaping; metacharacters change
+ *    the pattern.
+ * 8. Writing nested quantifiers that cause catastrophic backtracking.
+ * 9. Using regex to parse HTML or other recursive formats; use a parser.
+ * 10. Ignoring the difference between match (array of strings with g) and exec
+ *     (match object with groups).
+ */
+
+// ============================================================================
+// 10. References
+// ============================================================================
+
+/*
+ * MDN: Regular expressions
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Regular_expressions
+ *
+ * MDN: RegExp
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/RegExp
+ *
+ * MDN: String.prototype.matchAll
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String/matchAll
+ *
+ * MDN: RegExp.escape
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/RegExp/escape
+ *
+ * ECMA-262: RegExp objects
+ * https://tc39.es/ecma262/#sec-regexp-regular-expression-objects
+ *
+ * OWASP: Regular expression denial of service
+ * https://owasp.org/www-community/attacks/Regular_expression_Denial_of_Service_-_ReDoS
+ */
+
+// ============================================================================
+// 11. Review questions
+// ============================================================================
+
+/*
+ * 1. When should a regular expression be created with the constructor instead
+ *    of a literal?
+ * 2. What is the difference between the u and v flags?
+ * 3. Explain greedy and lazy quantifiers with the <b> tag example.
+ * 4. Why does /^\d{4}$/ reject "123456" while /\d{4}/ accepts it?
+ * 5. What does a named capturing group provide, and how is it read from a match
+ *    object?
+ * 6. What is the difference between a lookahead and a capturing group?
+ * 7. Why can calling test twice on the same g-flagged regex return true and
+ *    then false?
+ * 8. How is a literal string safely embedded in a RegExp pattern?
+ * 9. What input pattern causes catastrophic backtracking, and how is the risk
+ *    reduced?
  */

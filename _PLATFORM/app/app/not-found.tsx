@@ -11,20 +11,20 @@ export default function NotFound() {
         </p>
         <h1 className="text-3xl font-medium">We couldn&rsquo;t find that track or lesson</h1>
         <p className="text-sm text-[var(--neutral-600)] leading-relaxed">
-          The URL may have changed or belong to a module that hasn&rsquo;t been indexed yet.
+          The link may be broken, or this lesson may not exist yet.
         </p>
         <div className="flex justify-center gap-3 pt-2">
           <Link
             href="/dashboard"
             className="inline-flex min-h-[40px] px-4 items-center text-sm font-semibold text-white bg-[var(--accent-600)] hover:bg-[var(--accent-700)] rounded-[var(--radius-sm)]"
           >
-            Back to Workspace
+            Go to overview
           </Link>
           <Link
             href="/curriculum"
             className="inline-flex min-h-[40px] px-4 items-center text-sm font-medium text-[var(--neutral-800)] border border-[var(--neutral-300)] bg-white rounded-[var(--radius-sm)]"
           >
-            Browse Curriculum
+            Browse curriculum
           </Link>
         </div>
       </main>

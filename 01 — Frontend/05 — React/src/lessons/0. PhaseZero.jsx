@@ -1,11 +1,9 @@
-﻿
+
 /**
- * PHASE 0: ESSENTIAL TOOLS FOR REACT DEVELOPMENT
- * 
- * Instructions: 
- * Copy and paste this file into your React project. 
- * You can read it right here in your code editor, or render <PhaseZeroNotes /> 
- * in your App.jsx to view it in the browser!
+ * PHASE 0: REACT DEVELOPMENT ENVIRONMENT
+ *
+ * Scope: the command line, Node.js and package managers, and Git. This lesson
+ * establishes the tooling that the remaining React lessons assume.
  */
 
 export default function PhaseZeroNotes() {
@@ -29,45 +27,45 @@ export default function PhaseZeroNotes() {
   return (
     <div style={{ padding: "40px", fontFamily: "system-ui, sans-serif", lineHeight: "1.6", maxWidth: "900px", margin: "0 auto" }}>
       <h1 style={{ fontSize: "2.5rem", borderBottom: "3px solid #61dafb", display: "inline-block" }}>
-        Phase 0: The Dev Environment & Tools
+        React Development Environment and Tooling
       </h1>
       <p>
-        To build React applications, you must master the environment where React lives. 
-        React is not just a script tag you drop into HTML anymore; it requires a build process. 
-        Here is absolutely everything you need to know about the Terminal, Node.js, and Git.
+        React applications are built with a toolchain: a terminal, a JavaScript
+        runtime, a package manager, and version control. This lesson covers the
+        commands and configuration required before writing React code.
       </p>
 
       {/* =====================================================================
           SECTION 1: THE TERMINAL
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>1. The Terminal (Command Line Interface - CLI)</h2>
+        <h2>1. The command line</h2>
         <p>
-          You will use the terminal to create files, start your local development server, 
-          and install React libraries. You do not need the mouse for this.
+          The terminal creates files, starts the development server, and installs
+          dependencies. The commands below are the ones used in this track.
         </p>
 
-        <h3>Core Navigation Commands</h3>
+        <h3>1.1 Navigation</h3>
         <ul>
-          <li><strong>pwd</strong> (Print Working Directory): Tells you exactly what folder you are currently in.</li>
-          <li><strong>ls</strong> (List): Shows all files and folders in your current directory. Use <code>ls -la</code> to see hidden files (like .env or .git).</li>
-          <li><strong>cd [folder_name]</strong> (Change Directory): Moves you into a folder.</li>
-          <li><strong>cd ..</strong> : Moves you UP one folder level.</li>
-          <li><strong>cd ~</strong> : Moves you to your computer's root user directory.</li>
+          <li><strong>pwd</strong> prints the current directory.</li>
+          <li><strong>ls</strong> lists directory contents; <code>ls -la</code> includes hidden files such as <code>.env</code> and <code>.git</code>.</li>
+          <li><strong>cd [directory]</strong> changes the working directory.</li>
+          <li><strong>cd ..</strong> moves to the parent directory.</li>
+          <li><strong>cd ~</strong> moves to the user home directory.</li>
         </ul>
 
-        <h3>File & Folder Operations</h3>
+        <h3>1.2 File and directory operations</h3>
         <ul>
-          <li><strong>mkdir [name]</strong>: Creates a new folder (e.g., <code>mkdir my-react-app</code>).</li>
-          <li><strong>touch [name]</strong>: Creates a new file (e.g., <code>touch index.js</code>). <em>Note: On Windows CMD, use <code>type nul &gt; index.js</code></em>.</li>
-          <li><strong>rm [name]</strong>: Deletes a file permanently.</li>
-          <li><strong>rm -rf [folder_name]</strong>: Force-deletes a folder and everything inside it. Use with caution!</li>
-          <li><strong>mv [source] [destination]</strong>: Moves a file, or renames it if the destination is a new name.</li>
-          <li><strong>cp [source] [destination]</strong>: Copies a file.</li>
+          <li><strong>mkdir [name]</strong> creates a directory.</li>
+          <li><strong>touch [name]</strong> creates an empty file. On Windows Command Prompt, use <code>type nul &gt; index.js</code>.</li>
+          <li><strong>rm [name]</strong> deletes a file.</li>
+          <li><strong>rm -rf [directory]</strong> deletes a directory and its contents. This cannot be undone.</li>
+          <li><strong>mv [source] [destination]</strong> moves or renames a file.</li>
+          <li><strong>cp [source] [destination]</strong> copies a file.</li>
         </ul>
 
-        <h3>React Terminal Shortcut</h3>
-        <p>If you are in the terminal and want to open your current folder in VS Code, simply type:</p>
+        <h3>1.3 Opening the project in an editor</h3>
+        <p>From the project directory, open VS Code with the current directory:</p>
         <pre style={codeBlockStyle}><code>code .</code></pre>
       </section>
 
@@ -76,66 +74,67 @@ export default function PhaseZeroNotes() {
           SECTION 2: NODE.JS & PACKAGE MANAGERS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>2. Node.js & Package Managers (npm / yarn / pnpm)</h2>
+        <h2>2. Node.js and package managers</h2>
         <p>
-          React runs in the browser, but the tools used to <em>build</em> React run on your computer. 
-          Node.js is a JavaScript runtime that allows your computer to run JavaScript outside the browser. 
-          When you install Node.js, you automatically get <strong>npm</strong> (Node Package Manager).
+          React runs in the browser, but the build tools run on Node.js. Installing
+          Node.js also installs <strong>npm</strong>, its default package manager.
         </p>
 
-        <h3>Key Concepts</h3>
+        <h3>2.1 Project files</h3>
         <ul>
           <li>
-            <strong>Packages/Dependencies:</strong> Third-party code written by others that you use in your app 
-            (e.g., React itself, TailwindCSS, React Router).
+            <strong>Dependencies</strong> are third-party packages used by the
+            application, such as React, a router, or a styling library.
           </li>
           <li>
-            <strong>package.json:</strong> The "ID card" of your project. It lists all the packages your project needs to run, 
-            along with scripts to start or build your app.
+            <strong>package.json</strong> records the project metadata, dependencies,
+            and scripts.
           </li>
           <li>
-            <strong>node_modules/:</strong> A massive folder generated automatically. It contains the actual code of the 
-            packages listed in your package.json. <strong>NEVER modify files here, and NEVER push this folder to GitHub.</strong>
+            <strong>node_modules/</strong> contains the installed package code. Files
+            here are generated; do not edit them and do not commit the directory.
           </li>
           <li>
-            <strong>package-lock.json:</strong> Locks the exact versions of the packages you installed so other developers 
-            get the exact same setup. Don't edit this manually.
+            <strong>package-lock.json</strong> records the resolved dependency
+            versions. Commit it, and do not edit it manually.
           </li>
         </ul>
 
-        <h3>Essential npm Commands</h3>
+        <h3>2.2 npm commands</h3>
         <pre style={codeBlockStyle}>
           <code>
-{`# 1. Initialize a new project (creates an empty package.json)
+{`# Initialize a project (creates package.json)
 npm init -y
 
-# 2. Install a package (e.g., installing react)
-# This downloads it into node_modules and adds it to package.json
+# Install a runtime dependency
 npm install react
 
-# 3. Install a "Dev Dependency" (Tools needed only during development, e.g., Vite or testing tools)
+# Install a development-only dependency
 npm install vite --save-dev
 
-# 4. Install ALL dependencies (Used when you download someone else's code from GitHub)
+# Install all dependencies from package.json and lockfile
 npm install
 
-# 5. Uninstall a package
+# Remove a dependency
 npm uninstall react
 
-# 6. Run a script defined in your package.json (e.g., "start": "vite")
+# Run a script from package.json
 npm run start`}
           </code>
         </pre>
 
-        <h3>What is npx?</h3>
+        <h3>2.3 npx</h3>
         <p>
-          <strong>npx</strong> stands for Node Package Execute. While <code>npm</code> <em>installs</em> packages, 
-          <code>npx</code> <em>runs</em> packages without needing to install them globally on your computer. 
-          You will use this to create new React projects (e.g., <code>npx create-vite@latest</code>).
+          <strong>npx</strong> executes a package binary without a global install.
+          Project scaffolding such as <code>npx create-vite@latest</code> uses it.
         </p>
 
-        <h3>npm vs. yarn vs. pnpm</h3>
-        <p>They all do the exact same thing (manage packages). <strong>npm</strong> is the default. <strong>Yarn</strong> is slightly faster. <strong>pnpm</strong> is the fastest and saves hard drive space. Stick to <strong>npm</strong> while learning.</p>
+        <h3>2.4 npm, yarn, and pnpm</h3>
+        <p>
+          All three resolve and install packages. npm is the default; Yarn and pnpm
+          are alternatives with different installation and disk strategies. Use one
+          manager consistently within a project because lockfile formats differ.
+        </p>
       </section>
 
 
@@ -143,35 +142,33 @@ npm run start`}
           SECTION 3: GIT & GITHUB
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>3. Version Control: Git & GitHub</h2>
+        <h2>3. Version control with Git</h2>
         <p>
-          <strong>Git</strong> is a time machine for your code. It tracks every change you make locally. <br />
-          <strong>GitHub</strong> is a cloud service where you store your Git repositories to share, collaborate, or deploy.
+          <strong>Git</strong> records the history of a repository on the local
+          machine. <strong>GitHub</strong> hosts Git repositories and provides
+          collaboration features.
         </p>
 
-        <h3>The Git Workflow: Step-by-Step</h3>
-        
-        <h4>Step 1: Setting up the repository</h4>
+        <h3>3.1 Initialize a repository</h3>
         <pre style={codeBlockStyle}>
           <code>
-{`# Initialize Git in your project folder (Do this once per project)
+{`# Initialize Git once per project
 git init
 
-# Check the status of your files (Red = untracked, Green = tracked)
+# Show the working tree status
 git status`}
           </code>
         </pre>
 
-        <h4>Step 2: The .gitignore file (CRITICAL FOR REACT)</h4>
+        <h3>3.2 The .gitignore file</h3>
         <p>
-          Before committing, you MUST create a file named <code>.gitignore</code>. 
-          This tells Git which files to ignore. If you don't do this, Git will try to upload 
-          the massive <code>node_modules</code> folder, which will break everything.
+          <code>.gitignore</code> lists paths that Git must not track. At minimum,
+          ignore <code>node_modules</code>, build output, and local environment
+          files.
         </p>
         <pre style={codeBlockStyle}>
           <code>
-{`# Inside your .gitignore file, add these lines:
-node_modules/
+{`node_modules/
 .env
 dist/
 build/
@@ -179,98 +176,101 @@ build/
           </code>
         </pre>
 
-        <h4>Step 3: Saving your work (Add & Commit)</h4>
+        <h3>3.3 Stage and commit</h3>
         <pre style={codeBlockStyle}>
           <code>
-{`# Stage ALL your changed files (Prepare them to be saved)
+{`# Stage all changed files
 git add .
 
-# Save the files with a descriptive message (Think of this as taking a snapshot)
-git commit -m "Initial commit: Setup project structure"
+# Record a snapshot with a message
+git commit -m "Initial commit: project structure"
 
-# View your history of commits
+# Show the commit history
 git log`}
           </code>
         </pre>
 
-        <h4>Step 4: Branching (Working safely)</h4>
-        <p>Branches allow you to work on new features without breaking the main code.</p>
+        <h3>3.4 Branches</h3>
+        <p>
+          A branch isolates work in progress from the main line. Create a branch,
+          commit to it, then merge it.
+        </p>
         <pre style={codeBlockStyle}>
           <code>
-{`# Create a new branch and switch to it immediately
+{`# Create a branch and switch to it
 git checkout -b feature-login
 
 # Switch back to the main branch
 git checkout main
 
-# Merge the feature branch INTO the main branch (Make sure you are on 'main' first)
+# Merge the feature branch into main
 git merge feature-login`}
           </code>
         </pre>
 
-        <h4>Step 5: Connecting to GitHub</h4>
+        <h3>3.5 Remotes</h3>
         <pre style={codeBlockStyle}>
           <code>
-{`# 1. Create a blank repo on GitHub.com.
-# 2. Link your local folder to the GitHub repo (GitHub provides this exact link):
-git remote add origin https://github.com/yourusername/your-repo-name.git
+{`# Link the local repository to a GitHub repository
+git remote add origin https://github.com/username/repository.git
 
-# 3. Push (Upload) your code to GitHub
+# Push the main branch
 git push -u origin main
 
-# Future pushes just require:
-git push`}
-          </code>
-        </pre>
+# Push later commits
+git push
 
-        <h4>Step 6: Getting code from GitHub</h4>
-        <pre style={codeBlockStyle}>
-          <code>
-{`# Download a project from GitHub to your computer
-git clone https://github.com/username/repo-name.git
+# Clone an existing repository
+git clone https://github.com/username/repository.git
 
-# Download the latest changes someone else made to the project
+# Fetch and merge changes
 git pull origin main`}
           </code>
         </pre>
       </section>
 
-      {/* =====================================================================
-          SUMMARY / WHAT'S NEXT
-      ====================================================================== */}
-      <section>
-        <h2>Summary: Tying it all together</h2>
-        <p>When you start a typical React project, your terminal workflow will look exactly like this:</p>
+      <section style={sectionStyle}>
+        <h2>4. Reference workflow</h2>
+        <p>The sequence below creates and starts a Vite React project.</p>
         <pre style={codeBlockStyle}>
           <code>
-{`# 1. Open Terminal
-# 2. Go to your dev folder
-cd Desktop/dev
-
-# 3. Create a new React project using Vite (Uses npx!)
+{`# Create the project
 npx create-vite@latest my-app --template react
 
-# 4. Go into the new folder
 cd my-app
-
-# 5. Install the required packages (Downloads node_modules)
 npm install
 
-# 6. Initialize Git (Vite might do this automatically, but just in case)
 git init
 git add .
 git commit -m "Initial setup"
 
-# 7. Start the local development server
 npm run dev
-
-# 8. Open VS Code
 code .`}
           </code>
         </pre>
-        <p style={{ fontWeight: "bold", color: "#4CAF50" }}>
-          You are now completely ready for Phase 1. Let me know when you want to proceed!
-        </p>
+      </section>
+
+      <section style={sectionStyle}>
+        <h2>5. References</h2>
+        <ul>
+          <li>Node.js documentation: <code>https://nodejs.org/docs/latest/api/</code></li>
+          <li>npm documentation: <code>https://docs.npmjs.com/</code></li>
+          <li>Git reference: <code>https://git-scm.com/docs</code></li>
+          <li>Vite guide: <code>https://vite.dev/guide/</code></li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>6. Review questions</h2>
+        <ol>
+          <li>What does <code>package.json</code> record, and why is <code>package-lock.json</code> committed as well?</li>
+          <li>Why must <code>node_modules</code> not be committed?</li>
+          <li>What is the difference between <code>dependencies</code> and <code>devDependencies</code>?</li>
+          <li>Why does a project use one package manager consistently?</li>
+          <li>Which paths belong in a React project's <code>.gitignore</code>?</li>
+          <li>What does <code>git commit</code> record, and what does <code>git push</code> do differently?</li>
+          <li>When is <code>npx</code> preferable to a global install?</li>
+        </ol>
       </section>
     </div>
   );

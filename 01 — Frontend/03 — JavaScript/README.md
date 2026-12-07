@@ -1,54 +1,93 @@
-# 03 — JavaScript (Complete Learning Hub)
+# JavaScript
 
-This folder is your self-contained, **100% official-spec JavaScript learning hub** (covering the complete MDN JavaScript Guide & Reference and ECMAScript / ECMA-262 through ES2025/2026) in plain, beginner-friendly language with runnable code examples.
+This module teaches the JavaScript language as defined by ECMA-262, together with
+the browser APIs that the language is normally used with. It is the first module
+of the Frontend track and assumes no prior JavaScript.
 
-## Study Order
+## Prerequisites
 
-### [01 — Core Lessons](./01%20%E2%80%94%20Core%20Lessons)
+- Basic HTML and CSS (Frontend module 01 and 02).
+- Ability to run Node.js or open a browser console.
 
-#### Part 1: Fundamentals
-1. `1. variablesAndDataTypes.js` — `let`/`const`/`var`, scope, all 8 types, coercion, all 8 falsy values, hoisting & TDZ, Strict Mode, literals & ASI
-2. `2. operators.js` — Arithmetic, assignment, strict vs loose equality, short-circuiting, `??`, ternary, relational, precedence, bitwise
-3. `3. controlFlow(Conditionals and Loops).js` — `if`/`else`, `switch` (fall-through), `for`, `while`, `do...while`, nested loops, `break`/`continue`/labels, `for...of` & `for...in`
-4. `4. functions.js` + `callbacks.js` + `closures.js` + `variableScope.js` — Declarations, expressions, arrows, default/rest params, guard clauses, HOFs, callbacks, closures, IIFE
-5. `5. arrays.js` + `5.1. arrayForEach().js` + `array.js` + `arrayProperties.js` + `arrayFunctions(methods).js` + `arrayLoops.js` — Full Array mastery including ES2023–2025 (`toSorted`, `toReversed`, `toSpliced`, `with`, `at`, `findLast`, `Object.groupBy`, `Array.fromAsync`)
-6. `6. objects.js` + `Object Oriented JavaScript/objectOrientedJavaScript.js` + `json.js` + `JSON2.js` — Objects, `this` trap, `?.`, classes, inheritance, `#private` fields, getters/setters, `static`, JSON + `replacer`/`reviver`/`toJSON()`/`structuredClone()`
+## Learning outcomes
 
-#### Part 2: Browser, Errors, Async & Modules
-7. `7. domManipulation.js` — Selecting, traversing, content & XSS safety, `classList`, datasets, inserting & removing nodes
-8. `8. eventsAndEventsListeners.js` — Event listeners, Event object, `preventDefault`, bubbling, delegation, `once`, cleanup, `DOMContentLoaded`
-9. `9. errorHandling.js` — `try`/`catch`/`finally`, `throw`, native & custom `Error` classes, `Error.cause`, `AggregateError`, optional `catch`, global handlers
-10. `10. asynchronousJavaScript(Callbacks, Promises, Async-Await).js` — Event Loop, Microtasks vs Macrotasks, Promises, `all`/`allSettled`/`race`/`any`/`withResolvers`/`try`, `async`/`await`, timers, `AbortController`
-11. `11. ES6+Features.js` — Template literals, destructuring, spread/rest, `?.`, `??`, logical assignment, quick Map/Set intro
-12. `12. webAPIs(Fetch, Local Storage).js` — `localStorage`/`sessionStorage`, JSON serialization, `fetch()` GET/POST, `!response.ok` trap, `URL` builder
-13. `13. modules.js` — ES Modules (`export`/`import`), aliasing, `* as`, barrel files, dynamic `import()`, top-level `await`, `import.meta`, live bindings, Import Attributes, ESM vs CJS
+After this module, a learner can:
 
-#### Part 3: Complete Official JS Mastery (Deep & Modern JS)
-14. `14. stringsAndTextProcessing.js` — Immutability, all String methods, `localeCompare`, UTF-16/emoji traps, Unicode normalization, Tagged Template Literals & `String.raw`
-15. `15. numbersMathDatesAndIntl.js` — IEEE 754 precision, `BigInt`, full `Number` API, `Object.is()`, `Math`, `Date` & `Temporal`, full `Intl` API
-16. `16. regularExpressions(RegExp).js` — Flags, character classes, greedy vs lazy quantifiers, anchors, named groups, backreferences, lookarounds, all JS RegEx methods, `/g` trap & `RegExp.escape`
-17. `17. deepFunctions(This, CallApplyBind, Recursion, Functional).js` — All 5 `this` rules, `call`/`apply`/`bind`, Recursion, Pure Functions, Currying, `pipe()`, Memoize, Debounce & Throttle
-18. `18. prototypesClassesAndPropertyDescriptors.js` — Prototype Chain, `Object.create`, `Object.hasOwn`, what `new` does, `new.target`, Property Descriptors, `Object.fromEntries`, advanced `#private` methods, `static {}` blocks, brand checks, Mixins
-19. `19. keyedCollections(Map, Set, WeakMap, WeakSet).js` — Full `Map` + `Map.groupBy`, Full `Set` + ES2025 Set math (`union`, `intersection`, `difference`, etc.), `WeakMap` & `WeakSet`
-20. `20. iteratorsAndGenerators.js` — `[Symbol.iterator]`, `function*`, `yield`/`yield*`, lazy infinite sequences, `async function*` + `for await...of`, ES2025 Iterator Helpers
-21. `21. metaprogramming(Symbol, Proxy, Reflect).js` — Unique & global Symbols, Well-Known Symbols (`toPrimitive`, `toStringTag`, `hasInstance`), `Proxy` traps & reactivity, `Proxy.revocable`, `Reflect`
-22. `22. binaryDataAndTypedArrays.js` — `ArrayBuffer`, `TypedArrays` (`Uint8Array`, `Uint8ClampedArray`, etc.), `DataView`, `TextEncoder`/`TextDecoder`, `Blob`, Base64, `SharedArrayBuffer` & `Atomics`
-23. `23. memoryManagementAndModernJS.js` — Garbage Collection & 5 Memory Leaks, `WeakRef`/`FinalizationRegistry`, Strict Mode rules, remaining operators (`>>>`, `&&=`, `void`, `,`), Explicit Resource Management (`using`/`Symbol.dispose`), and Browser Platform APIs map
+1. Declare and scope bindings, and explain hoisting and the temporal dead zone.
+2. Use operators, coercion, and equality correctly.
+3. Write control flow, functions, closures, and object-oriented code.
+4. Work with arrays, strings, numbers, dates, regular expressions, maps, sets,
+   iterators, and generators.
+5. Read and write the DOM, attach event listeners, and handle errors.
+6. Use promises, async/await, fetch, and Web Storage.
+7. Organize code with ECMAScript modules.
+8. Explain prototypes, property descriptors, proxies, and memory behavior.
 
-*(Plus quick-reference recap files: `mainJS.js` and `advanced js.js`.)*
+## Lessons
 
----
+Lessons are numbered and use the structure defined in
+[CONTENT_STANDARD.md](../../CONTENT_STANDARD.md): scope, numbered sections,
+failure modes, references, and review questions.
 
-### [02 — Practice & Challenges](./02%20%E2%80%94%20Practice%20%26%20Challenges)
-- **`interactive-js-challenges.html`** — Double-click to open an offline **Interactive JS Arcade** in your browser (20-question Predict-the-Output Quiz + 8 live auto-graded coding challenges with hints & solutions!).
-- Plus 19 hands-on practice scripts and coding challenges (variables, control flow, loops, functions, arrays, and ATM closures).
+| # | Lesson | Main topics |
+| --- | --- | --- |
+| 1 | Variables and declarations | `let`/`const`/`var`, scope, TDZ, types, `typeof` |
+| 2 | Operators and expressions | arithmetic, assignment, equality, logical, nullish, bitwise |
+| 3 | Control flow | `if`, `switch`, loops, `break`/`continue`, labels |
+| 4 | Functions | declarations, parameters, arrows, closures, higher-order functions |
+| 5 | Arrays | mutation, search, iteration, `map`/`filter`/`reduce`, spread, ES2023+ methods |
+| 5.1 | `forEach` | callback signature, `thisArg`, iteration semantics |
+| 6 | Objects | literals, descriptors, `this`, optional chaining, destructuring, classes |
+| 7 | The DOM | selection, traversal, content, classes, attributes, insertion |
+| 8 | Events | listeners, propagation, delegation, defaults, timing |
+| 9 | Error handling | `try`/`catch`/`finally`, error types, async errors, global handlers |
+| 10 | Asynchronous JavaScript | event loop, timers, promises, combinators, async/await, abort |
+| 11 | ES2015+ features | template literals, destructuring, spread/rest, optional chaining, Map/Set |
+| 12 | Browser storage and network | Web Storage, JSON, fetch, URLs, CORS |
+| 13 | Modules | exports, imports, dynamic import, top-level await, ESM vs CommonJS |
+| 14 | Strings | indexing, search, slicing, replacement, Unicode, tagged templates |
+| 15 | Numbers, dates, Intl | IEEE 754, BigInt, Date, Intl formatters |
+| 16 | Regular expressions | flags, classes, quantifiers, groups, lookarounds, ReDoS |
+| 17 | Deep functions | `this` binding, call/apply/bind, recursion, memoization, throttling |
+| 18 | Prototypes and classes | prototype chain, `new`, classes, private fields, descriptors |
+| 19 | Keyed collections | Map, Set, set algebra, WeakMap, WeakSet |
+| 20 | Iterators and generators | iteration protocol, generators, async generators, helpers |
+| 21 | Metaprogramming | Symbols, well-known symbols, Proxy, Reflect |
+| 22 | Binary data | ArrayBuffer, typed arrays, DataView, TextEncoder, Blob, Atomics |
+| 23 | Memory and language edge cases | garbage collection, leaks, strict mode, `using` proposal |
 
-### [03 — Interview Prep](./03%20%E2%80%94%20Interview%20Prep)
-- `interview questions.js` (Questions 1–100: Core JS)
-- `interview questions advanced.js` (Questions 101–200: Under-the-Hood & Senior JS)
+## Practice
 
-### [_unrelated](./_unrelated)
-- `ai.tsx` — Preserved from the old `Learning JS` folder (unrelated TypeScript AI contract analyzer; safe to move or delete).
+- `02 — Practice & Challenges/interactive-js-challenges.html` is the graded quiz
+  for the module (20 questions with explanations). Challenge scripts in the same
+  folder are optional exercises.
+- `03 — Interview Prep/interview questions.js` and
+  `interview questions advanced.js` contain the interview bank (100 core and
+  100 advanced questions).
+- Interactive projects with automated checks are the platform labs
+  `js-async-rate-limiter` and `js-idempotent-ledger-project`. They run in the
+  browser and assert behavior; see the lab pages.
 
-### [AUDIT.md](./AUDIT.md)
-Complete before-and-after coverage audit against official MDN & ECMA-262 documentation.
+## Coverage against the official documentation
+
+The module covers the ECMA-262 language chapters and the MDN JavaScript Guide
+areas listed in [AUDIT.md](./AUDIT.md). Coverage is scoped to the language; deep
+browser platform APIs (workers, streams, IndexedDB, service workers, Canvas) are
+covered in the Browser & Web APIs module.
+
+Known gaps, recorded deliberately:
+
+- No standalone `JSON` lesson; serialization is covered in lesson 12 and in the
+  object-oriented reference files.
+- `Temporal` is a proposal and is described, not taught as a stable API.
+- Iterator helpers, set algebra, `using`, and `RegExp.escape` are documented, but
+  their availability depends on the runtime.
+- The event loop lesson covers microtasks and timers; rendering steps are not
+  covered in depth.
+
+## Verification
+
+- Lessons are generated by `_PLATFORM/scripts/build-content-index.mjs`.
+- The app's `npm run verify` covers type checking, tests, and the production
+  build.
+- Module content audit: [AUDIT.md](./AUDIT.md).

@@ -103,7 +103,7 @@ const htmlAdvancedInterviewQuestions = [
   { id: 197, category: "Architecture", q: "Why should you avoid putting inline `style=\"...\"` and `onclick=\"...\"` everywhere in production HTML?", a: "Inline handlers violate strict Content-Security-Policy (`script-src` without `'unsafe-inline'`), mix concerns, and are hard to maintain." },
   { id: 198, category: "Architecture", q: "What is an Image Map (`<map>` + `<area>`) and when is `<svg>` better?", a: "`<map>` defines clickable coordinate hotspots on a bitmap image, but inline `<svg>` scales responsively with crisp focus states and is almost always preferred today." },
   { id: 199, category: "Architecture", q: "What is Microdata (`itemscope`, `itemprop`) vs JSON-LD?", a: "Both encode Schema.org metadata; JSON-LD in `<script type=\"application/ld+json\">` is cleaner and recommended by Google because it stays decoupled from visual HTML markup." },
-  { id: 200, category: "Architecture", q: "What is the single best habit for writing world-class HTML?", a: "Before reaching for `<div>` or JavaScript, ask: 'Does HTML already have a native semantic element for this?' (`<button>`, `<nav>`, `<search>`, `<dialog>`, `<details name>`, `popover`, `inert`)." },
+  { id: 200, category: "Architecture", q: "What is the single best habit for writing strong HTML?", a: "Before reaching for `<div>` or JavaScript, ask: 'Does HTML already have a native semantic element for this?' (`<button>`, `<nav>`, `<search>`, `<dialog>`, `<details name>`, `popover`, `inert`)." },
 ];
 
 if (typeof module !== "undefined" && module.exports) {

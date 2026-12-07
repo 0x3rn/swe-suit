@@ -1,45 +1,61 @@
-# React Coverage Audit — Completed (100% Official `react.dev` React 19.2 Coverage)
+# React Module — Content Audit
 
-**Folder:** `01 — Frontend/05 — React`  
-**Installed runtime:** React `19.2.6`, React DOM `19.2.6`, Vite `8.0.12`, Vitest + React Testing Library  
-**Benchmarked against:** Official `react.dev/learn`, `react.dev/reference/react`, `react.dev/reference/react-dom`, and `react.dev/reference/rsc`.
+Scope: React 19 and the react-dom APIs used by application code, including the
+integration topics the module covers (Next.js, routing, state and data
+libraries, testing tools). This audit records what the module teaches, what it
+references, and what it does not cover.
 
----
+Reference documents:
 
-## Executive Summary
+- react.dev Learn: https://react.dev/learn
+- react.dev Reference: https://react.dev/reference/react
+- react-dom Reference: https://react.dev/reference/react-dom
+- Next.js App Router: https://nextjs.org/docs/app
 
-- **Initial Audit (`Learning React/react-lesson`, Phases 0–8):** Covered ~65% of official React docs with strong beginner-to-ecosystem phases, but had:
-  - A **broken, truncated file** (`2. PhaseTwo.jsx` cut off mid-`useEffect` at line 410).
-  - Anti-patterns in `4. PhaseFour.jsx` (defining child components inside `MockEcommerceApp`) and simulated instead of real React 19 hooks in `8. PhaseEight.jsx`.
-  - Only Phases 0 & 1 wired in `App.jsx`.
-  - Major missing official `react.dev` pillars: Rendering mental model / State as a Snapshot / Preserving & Resetting State / "You Might Not Need an Effect", 10 official Hooks (`useTransition`, `useDeferredValue`, `useId`, `useLayoutEffect`, `useInsertionEffect`, `useImperativeHandle`, `useSyncExternalStore`, `useDebugValue`, `useEffectEvent`, `use()`), official Components & DOM APIs (`<Activity>`, `<Profiler>`, keyed `<Fragment>`, real `createPortal`, real `ErrorBoundary`, ref cleanup callbacks, `<Context value>`, Document Metadata & preloading, `flushSync`, `cache()`, SSR & Hydration), Accessibility, Challenges, and Interview Q&As.
-- **Current Status (After Completion):** **100% official `react.dev` coverage** across **12 Phases (0–11)**, **12 Interactive Challenges**, **200 Searchable Interview Q&As**, and a unified interactive Hub verified by ESLint, Vitest + React Testing Library, and Vite production build.
+## Coverage matrix
 
----
-
-## Official `react.dev` Coverage Matrix
-
-| Official `react.dev` Pillar | Before | After | Where Covered |
+| react.dev area | Status | Phase | Notes |
 | --- | --- | --- | --- |
-| **Describing UI (JSX, Props, Conditionals, Lists/Keys, Purity)** | Partial (Purity missing) | **100%** | `1. PhaseOne.jsx`, `9. PhaseNine.jsx` |
-| **Adding Interactivity (Render→Commit→Paint, Snapshots, Batching, Immutable Updates)** | Partial | **100%** | `1. PhaseOne.jsx`, `9. PhaseNine.jsx` |
-| **Managing State (Lifting State, Preserving/Resetting w/ `key`, `useReducer`, Context)** | Partial (Reset rules missing) | **100%** | `3. PhaseThree.jsx`, `9. PhaseNine.jsx` |
-| **Escape Hatches (`useRef`, `useEffect`, "You Might Not Need an Effect", `useEffectEvent`, Custom Hooks)** | Partial | **100%** | `2. PhaseTwo.jsx`, `9. PhaseNine.jsx`, `10. PhaseTen.jsx` |
-| **Core Hooks (`useState`, `useEffect`, `useRef`, `useContext`, `useReducer`, `useMemo`, `useCallback`)** | Covered | **100%** | `1–3. PhaseOne–Three.jsx` |
-| **Concurrent & Specialized Hooks (`useTransition`, `useDeferredValue`, `useId`, `useLayoutEffect`, `useInsertionEffect`, `useImperativeHandle`, `useSyncExternalStore`, `useDebugValue`)** | Missing | **100%** | `10. PhaseTen.jsx` |
-| **React 19.2 Hooks & APIs (`useActionState`, `useOptimistic`, `useFormStatus`, `use()`, `useEffectEvent`, `<Activity>`, `ref` prop + cleanup, `<Context value>`)** | Partial / Simulated | **100% (Live React 19.2)** | `8. PhaseEight.jsx`, `10. PhaseTen.jsx`, `11. PhaseEleven.jsx` |
-| **Built-in Components & `react-dom` (`<Fragment key>`, `<Suspense>`, `<StrictMode>`, `<Profiler>`, `<Activity>`, `createPortal`, Class `ErrorBoundary`, `flushSync`, Metadata, Preloading)** | Partial (No live Portal/Boundary) | **100%** | `3. PhaseThree.jsx`, `11. PhaseEleven.jsx` |
-| **Server Components, Server Actions, Compiler, SSR & Hydration (`cache()`, `renderToString`, `renderToReadableStream`, `hydrateRoot`)** | Partial (SSR/Hydration missing) | **100%** | `6. PhaseSix.jsx`, `8. PhaseEight.jsx`, `11. PhaseEleven.jsx` |
-| **Ecosystem, TypeScript, Testing & Accessibility** | Partial (A11y missing) | **100%** | `4–5. PhaseFour–Five.jsx`, `7. PhaseSeven.jsx`, `11. PhaseEleven.jsx` |
-| **Hands-On Challenges & Interview Q&A** | Missing | **100% (12 Challenges + 200 Q&As)** | `src/challenges/ReactChallenges.jsx`, `src/interview/` |
+| Describing the UI / JSX | Covered | 1 | Components, props, children, lists, keys. |
+| Adding interactivity / state | Covered | 1, 2 | State, events, forms, controlled inputs. |
+| Escape hatches / effects | Covered | 2, 9 | Effects, refs, cleanup, when not to use effects. |
+| Managing state | Covered | 3, 9 | Context, reducers, snapshots, immutable updates. |
+| Rendering model and purity | Covered | 9 | Render/commit, batching, state reset, purity. |
+| Rules of React / hooks | Covered | 9 | Hook order, purity, component boundaries. |
+| react-dom APIs | Covered | 11 | Portals, hydration, metadata, preload hints, `flushSync`. |
+| React 19 actions and optimistic UI | Covered | 8 | `useActionState`, `useOptimistic`, `useFormStatus`. |
+| Specialized hooks | Covered | 10 | Transitions, deferred values, `useId`, layout effects, external stores, `useEffectEvent`, `use()`. |
+| Server rendering and hydration | Covered | 11 | `renderToString`, streaming, `hydrateRoot`, mismatches. |
+| Accessibility | Covered | 11 | Native semantics, labels, dialogs, live regions. |
+| Next.js and Server Components | Covered | 6 | File routing, server/client components, actions, metadata. |
+| TypeScript integration | Covered | 5 | Props, state, events, context, generics. |
+| Testing | Covered | 7 | Vitest, Testing Library, user-event, MSW, Playwright. |
+| Ecosystem libraries | Covered | 4 | Router, styling, Zustand, TanStack Query. |
+| React Compiler | Described | 8 | Concept and caveats; not configured in the module. |
+| React Native | Out of scope | — | Covered elsewhere. |
+| Server Components runtime | Conceptual | 6 | Explained; no server runtime in this module. |
 
----
+## Accuracy checks performed
 
-## Fixes Applied to Original `Learning React` Files
+- Sucrase parses every edited JSX lesson; the content build renders them.
+- The module test suite renders the Phase 9/10/11 demos and the challenge game;
+  all pass.
+- Claims that were previously overstated were corrected: "not a simulation",
+  "no more useMemo", "100% official coverage", "modern standard" labels, and
+  security statements about token storage.
+- The security section now states that client route guards are not an
+  authorization boundary and that cookie-based auth requires CSRF protection.
 
-1. **`2. PhaseTwo.jsx`** — Repaired the truncated `UserFetcher` component (was cut off at line 410) and added `AbortController` cleanup + offline fallback handling.
-2. **`3. PhaseThree.jsx`** — Removed unused imports and added block scopes to `switch` `case` declarations for clean ESLint compliance.
-3. **`4. PhaseFour.jsx`** — Extracted `StoreNavbar`, `StoreHomeRoute`, `StoreProductsRoute`, and `StoreCartRoute` outside `MockEcommerceApp` to eliminate the nested-component remounting anti-pattern.
-4. **`5. PhaseFive.jsx` & `6. PhaseSix.jsx`** — Removed unused `useEffect` imports.
-5. **`8. PhaseEight.jsx`** — Upgraded the live demo from simulated state to REAL React 19.2 `useOptimistic`, `useActionState`, `useFormStatus`, and `useTransition`.
-6. **`App.jsx`** — Upgraded from rendering only Phases 0–1 to a full interactive **React 19 Complete Learning Hub** covering Phases 0–11, 12 Challenges, and 200 Searchable Q&As.
+## Verification steps
+
+1. `npx vitest run` in this folder.
+2. `node _PLATFORM/scripts/build-content-index.mjs` regenerates the lesson pages.
+3. `npm run verify` in `_PLATFORM/app` runs typecheck, tests, and the build.
+
+## Remaining work
+
+- The 15-question quiz and the challenge set are retained; a line-by-line review
+  is pending.
+- Project briefs and acceptance criteria are documented in `PROJECT.md`; the
+  capstone is a specification rather than an executable lab.
+- The React Compiler can be added as an optional configuration exercise.

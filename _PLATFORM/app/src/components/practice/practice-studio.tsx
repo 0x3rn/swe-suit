@@ -108,7 +108,7 @@ export function PracticeStudio({
   if (error) {
     return (
       <div className="rounded-[var(--radius-md)] border border-[var(--error-border)] bg-[var(--error-bg)] p-6 text-sm text-[var(--error-text)]">
-        Could not load interview bank: {error}
+        Could not load the questions: {error}
       </div>
     );
   }
@@ -118,7 +118,7 @@ export function PracticeStudio({
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-[var(--neutral-200)] pb-5">
         <div className="space-y-1">
           <p className="text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
-            Review &amp; Recall
+            Interview practice
           </p>
           <h1 className="text-2xl sm:text-3xl font-medium">Interview Practice</h1>
         </div>
@@ -142,7 +142,7 @@ export function PracticeStudio({
                 setCardIndex(0);
                 setRevealed(false);
               }}
-              placeholder="e.g. N+1, Raft, Virtual Threads, Solid Queue, CSRF..."
+              placeholder="Try indexes, caching, authentication, or React state..."
               className="w-full min-h-[38px] pl-9 pr-3 rounded-[var(--radius-sm)] border border-[var(--neutral-300)] text-sm text-[var(--neutral-900)]"
             />
           </span>
@@ -201,8 +201,8 @@ export function PracticeStudio({
             className="min-h-[38px] px-2.5 rounded-[var(--radius-sm)] border border-[var(--neutral-300)] text-sm text-[var(--neutral-900)] bg-white"
           >
             <option value="all">All Levels</option>
-            <option value="Core">Core (Q1–100)</option>
-            <option value="Advanced">Advanced (Q101–200)</option>
+            <option value="Core">Core</option>
+            <option value="Advanced">Advanced</option>
           </select>
         </label>
       </div>
@@ -322,7 +322,7 @@ export function PracticeStudio({
                 className="min-h-[38px] px-4 rounded-[var(--radius-sm)] bg-[var(--accent-600)] hover:bg-[var(--accent-700)] text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                <span>Mark mastered &amp; next</span>
+                <span>Mark mastered</span>
               </button>
             </div>
           </div>

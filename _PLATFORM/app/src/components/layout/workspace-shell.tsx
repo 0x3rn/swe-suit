@@ -4,7 +4,6 @@ import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
-  BookOpen,
   Code2,
   Compass,
   HelpCircle,
@@ -16,6 +15,7 @@ import {
   PanelLeftOpen,
   Search,
   Terminal,
+  User,
   X,
 } from "lucide-react";
 import type { PublicUser } from "@/lib/auth/service";
@@ -244,7 +244,7 @@ export function WorkspaceShell({
 
         <div className="flex-1 overflow-y-auto p-3 space-y-6">
           {renderLinks("Learn", LEARN_NAV, collapsed)}
-          {renderLinks("Practice & Sandbox", PRACTICE_NAV, collapsed)}
+          {renderLinks("Practice", PRACTICE_NAV, collapsed)}
         </div>
 
         <div className="p-3 border-t border-[var(--neutral-200)]">
@@ -291,7 +291,7 @@ export function WorkspaceShell({
           ) : !collapsed ? (
             <div className="space-y-2 text-xs text-[var(--neutral-600)]">
               <div className="flex items-center gap-1.5 font-semibold text-[var(--neutral-800)]">
-                <BookOpen className="w-3.5 h-3.5 text-[var(--accent-600)]" />
+                <User className="w-3.5 h-3.5 text-[var(--accent-600)]" />
                 <span>Sign in</span>
               </div>
               <Link
@@ -299,7 +299,7 @@ export function WorkspaceShell({
                 className="w-full min-h-[34px] px-2.5 rounded-[var(--radius-sm)] bg-[var(--accent-600)] hover:bg-[var(--accent-700)] text-white font-semibold inline-flex items-center justify-center gap-1.5"
               >
                 <LogIn className="w-3.5 h-3.5" />
-                <span>Sign in or register</span>
+                <span>Sign in or create account</span>
               </Link>
             </div>
           ) : null}
@@ -331,7 +331,7 @@ export function WorkspaceShell({
             </div>
             <div className="p-3 space-y-6 flex-1 overflow-y-auto">
               {renderLinks("Learn", LEARN_NAV, false, () => setMobileOpen(false))}
-              {renderLinks("Practice & Sandbox", PRACTICE_NAV, false, () => setMobileOpen(false))}
+              {renderLinks("Practice", PRACTICE_NAV, false, () => setMobileOpen(false))}
             </div>
           </aside>
         </div>
@@ -379,8 +379,8 @@ export function WorkspaceShell({
               className="min-h-[36px] px-3 inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-white bg-[var(--accent-600)] hover:bg-[var(--accent-700)] rounded-[var(--radius-sm)] transition-colors"
             >
               <Terminal className="w-4 h-4" />
-              <span className="hidden sm:inline">Open Playground</span>
-              <span className="sm:hidden">Sandbox</span>
+              <span className="hidden sm:inline">Open playground</span>
+              <span className="sm:hidden">Playground</span>
             </a>
           </div>
         </header>

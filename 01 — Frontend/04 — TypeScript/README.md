@@ -1,51 +1,82 @@
-# 04 — TypeScript (100% Complete Learning Hub)
+# TypeScript
 
-A plain-English, zero-jargon, 100% complete TypeScript learning hub aligned with the official [TypeScript Handbook](https://www.typescriptlang.org/docs/handbook/intro.html), TSConfig Reference, and modern TypeScript 5.4–7.x features.
+This module teaches TypeScript as a typed layer over JavaScript: the type system,
+the compiler, and the integration points with the DOM, React, and Node.js. It
+assumes the JavaScript module (Frontend 03) or equivalent experience.
 
-Every single `.ts` lesson, challenge, and interview file is **strictly type-checked** (`strict: true`, `noUncheckedIndexedAccess: true`, `noImplicitOverride: true`, `verbatimModuleSyntax: true`) and **verified by automated tests**.
+## Prerequisites
 
----
+- JavaScript: values, functions, objects, classes, modules, promises.
+- A Node.js or browser environment for the examples.
 
-## Quick Commands
+## Learning outcomes
 
-Run from this folder (`01 — Frontend/04 — TypeScript`):
+After this module, a learner can:
+
+1. Annotate values and rely on inference where it is sufficient.
+2. Narrow unions with control-flow analysis and exhaustive checks.
+3. Type functions, overloads, objects, interfaces, and classes.
+4. Write generic functions, constraints, and type-level transformations.
+5. Use the built-in utility types correctly.
+6. Configure a project with `tsconfig.json` and module settings.
+7. Validate untrusted runtime data at system boundaries.
+8. Type DOM, React, and Node.js code without type assertions.
+
+## Lessons
+
+Lessons use the structure defined in
+[CONTENT_STANDARD.md](../../CONTENT_STANDARD.md): scope, numbered sections,
+failure modes, references, and review questions.
+
+| # | Lesson | Main topics |
+| --- | --- | --- |
+| 1 | Basic types and annotations | primitives, inference, arrays, tuples, `any`/`unknown`/`void`/`never`, unions, `as const`, `satisfies`, assertions |
+| 2 | Narrowing and control flow | `typeof`, truthiness, `in`, `instanceof`, discriminated unions, predicates, assertion functions |
+| 3 | Functions and overloads | function types, signatures, parameters, `void` callbacks, overloads, `this`, async |
+| 4 | Objects and interfaces | interfaces vs aliases, optional/readonly, extension, intersections, index signatures, branded types |
+| 5 | Generics | inference, defaults, constraints, `keyof`, `const` parameters, `NoInfer`, variance |
+| 6 | Type manipulation | `keyof`, `typeof`, indexed access, conditional types, `infer`, mapped types, template literals, recursion |
+| 7 | Utility types | object, union, function, promise, inference, and string transformations |
+| 8 | Classes and enums | visibility, runtime privacy, inheritance, `override`, abstract classes, static blocks, enum vs `as const` |
+| 9 | Modules and tsconfig | type-only imports, declaration files, augmentation, tsconfig options |
+| 10 | Runtime validation | `unknown` at boundaries, `Result`, safe JSON and environment parsing, schema libraries |
+| 11 | DOM, React, Node typing | element narrowing, React patterns, typed fetch, `unknown` catch variables |
+| 12 | Modern TypeScript and migration | `using`, JSDoc checking, migration playbook, anti-patterns |
+
+## Practice
+
+- `02 — Practice & Challenges/interactive-ts-challenges.html` is the module quiz
+  and practice environment (20-question quiz, type bug-hunt levels, cheat sheet).
+- `02 — Practice & Challenges/tsChallenges.ts` contains strict type-level and
+  runtime challenges; the module test suite runs them.
+- `03 — Interview Prep/` contains the 200-question interview bank.
+
+## Coverage against the official documentation
+
+The module covers the TypeScript Handbook chapters listed in
+[AUDIT.md](./AUDIT.md), the TSConfig reference, and the relevant release-note
+features. Coverage is scoped to TypeScript itself; React and Node.js are covered
+only as typing integration patterns.
+
+Known gaps, recorded deliberately:
+
+- React patterns are documented as reference code, not runnable components.
+- The React ecosystem (router, data fetching, server components) is covered in
+  the React and Next.js modules.
+- Node.js runtime APIs are covered in the Backend track; this module covers
+  typing only.
+- Feature availability for the explicit resource management proposal and other
+  recent additions depends on the compiler and runtime.
+
+## Verification
+
+Run from this folder:
 
 ```bash
-npm run typecheck   # Strict tsc --noEmit across all lessons, challenges, interviews & tests
-npm test            # Run the full Vitest test suite
-npm run verify      # Run typecheck + tests together
+npm run typecheck   # tsc --noEmit over lessons, challenges, and tests
+npm test            # module test suite
+npm run verify      # typecheck + tests
 ```
 
-Want the interactive browser game? Double-click:
-- `02 — Practice & Challenges/interactive-ts-challenges.html` (works 100% offline — 20-question Quiz, 10-level Type Bug-Hunt Arena, and searchable Cheat Sheet!)
-
----
-
-## Study Order
-
-### 1. Core Lessons (`01 — Core Lessons/`)
-Read and run these in order — every file explains concepts in plain English with runnable examples:
-
-1. `1. basicsAndEverydayTypes.ts` — Mental model (erasure), primitives, inference, arrays/tuples, `any` vs `unknown` vs `void` vs `never`, unions, literals, `as const`, `satisfies`, assertions.
-2. `2. narrowingAndControlFlow.ts` — `typeof`, truthiness/equality, `in`, `instanceof`, Discriminated Unions, custom type predicates, **TS 5.5 Inferred Type Predicates**, assertion functions, exhaustive `never`.
-3. `3. functionsAndOverloads.ts` — Function types, call & construct signatures, optional/default/rest params, contextual typing, the `void` callback quirk, overloads vs unions, `this`, `Promise<T>`.
-4. `4. objectsInterfacesAndTypes.ts` — `interface` vs `type`, `extends` vs `&`, excess property checks, `readonly`, index signatures, `Record`, declaration merging, structural vs **Branded Types**.
-5. `5. genericsMastery.ts` — Generic functions/interfaces, `extends` & `keyof` constraints, default type parameters, **`const` type parameters**, **`NoInfer<T>` (TS 5.4)**, variance (`in`/`out`), when NOT to use generics.
-6. `6. typeManipulation.ts` — `keyof`, type `typeof`, Indexed Access Types, Conditional Types, distribution & `[T] extends [U]`, `infer`, Mapped Types (`-?`, `-readonly`, `as` remapping), Template Literal Types, recursive types.
-7. `7. builtInUtilityTypes.ts` — All 19 official built-in utility types (`Awaited`, `Partial`, `Required`, `Readonly`, `Record`, `Pick`, `Omit`, `Exclude`, `Extract`, `NonNullable`, `Parameters`, `ConstructorParameters`, `ReturnType`, `InstanceType`, `NoInfer`, `ThisParameterType`, `OmitThisParameter`, `ThisType`, and intrinsic string types).
-8. `8. classesAndEnums.ts` — `public`/`protected`/`private` vs real JS `#private`, `implements`, `extends`, `override`, `abstract`, static blocks, generic classes, `enum` vs **`as const` objects** (`--erasableSyntaxOnly`).
-9. `9. modulesDeclarationsAndTsconfig.ts` — `import type`/`export type` (`verbatimModuleSyntax`), `.d.ts`, `@types/*`, module augmentation, `declare global`, `import defer`, and complete `tsconfig.json` flag guide.
-10. `10. runtimeValidationAndBoundaries.ts` — Why types disappear at runtime, `Result<T, E>`, strict `parseUser(input: unknown)` boundary (rejecting malformed inputs & prototype pollution), safe JSON & env parsing, Zod/Valibot pattern.
-11. `11. typescriptWithReactDomAndNode.ts` — DOM narrowing (`instanceof`), React 19 + TS patterns (props, `ReactNode`, `ComponentPropsWithoutRef`, `useState`, `useRef`, events, Context, generics), typed `fetchValidated`, `catch (err: unknown)`.
-12. `12. modernTSAndMigration.ts` — `using`/`Symbol.dispose`, JSDoc `@ts-check`, TS 5.4–7.x overview, step-by-step JS-to-TS migration playbook, and Top 6 TypeScript anti-patterns.
-
-### 2. Interactive Practice & Challenges (`02 — Practice & Challenges/`)
-- `interactive-ts-challenges.html` — Offline interactive browser arcade (20-question Mastery Quiz, 10-level Type Bug-Hunt Arena, searchable Cheat Sheet).
-- `tsChallenges.ts` — 12 hands-on strict TypeScript coding & type-level challenges with compile-time `Expect<Equal<A, B>>` assertions and Vitest runtime tests.
-
-### 3. Interview Prep (`03 — Interview Prep/`)
-- `1. TypeScriptInterviewBasic.ts` — Questions 1–100 (Fundamentals through Classes & Enums).
-- `2. TypeScriptInterviewAdvanced.ts` — Questions 101–200 (Type Manipulation, Variance, TSConfig, Modern TS 5.x–7.x, Runtime Boundaries, React/Node & Architecture).
-
-### 4. Coverage Audit
-- `AUDIT.md` — 100% topic-by-topic mapping against the official TypeScript documentation.
+The platform build (`_PLATFORM/app`) regenerates the lesson pages from these
+sources and runs its own verification.

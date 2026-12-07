@@ -24,12 +24,12 @@ const SCRATCHPAD_PROJECT: ImportedProject = {
   moduleSlug: "scratchpad",
   runtime: "webcontainer",
   startCommand: "node index.mjs",
-  description: "Free-form Node.js + interactive shell workspace. Create files, run `node`, or experiment freely.",
+  description: "A blank Node.js shell. Create files, run `node`, or try commands.",
   fileCount: 2,
   files: {
     "package.json": JSON.stringify({ name: "scratchpad", type: "module", scripts: { start: "node index.mjs" } }, null, 2) + "\n",
     "index.mjs":
-      "console.log('Welcome to the interactive Node.js + Shell Playground!');\nconsole.log('Node version:', process.version);\nconsole.log('Try editing this file, clicking Save, or typing any shell command below.');\n",
+      "console.log('Welcome to the Node.js shell.');\nconsole.log('Node version:', process.version);\nconsole.log('Try editing this file, clicking Save, or typing a command below.');\n",
   },
 };
 
@@ -88,7 +88,7 @@ export function TerminalPlayground({
   const [files, setFiles] = useState<Record<string, string>>(SCRATCHPAD_PROJECT.files);
   const [activeFile, setActiveFile] = useState<string>("index.mjs");
   const [status, setStatus] = useState<"idle" | "booting" | "ready" | "error">("idle");
-  const [statusMsg, setStatusMsg] = useState("Click Start Terminal to launch a live Node.js shell in your browser.");
+  const [statusMsg, setStatusMsg] = useState("Click Start terminal to open a Node.js shell in your browser.");
   const [savedNotice, setSavedNotice] = useState(false);
 
   const termMountRef = useRef<HTMLDivElement>(null);
@@ -183,7 +183,7 @@ export function TerminalPlayground({
     bootSeqRef.current += 1;
     cleanupShellResources();
     setStatus("idle");
-    setStatusMsg("Terminal stopped. Click Start Terminal to launch a fresh session.");
+    setStatusMsg("Terminal stopped. Click Start terminal to open a new one.");
   }, [cleanupShellResources]);
 
   useEffect(() => {
@@ -207,13 +207,13 @@ export function TerminalPlayground({
           return;
         }
         setStatus("error");
-        setStatusMsg("This terminal needs a secure isolated browser session. Reload the workspace to enable it.");
+        setStatusMsg("The terminal needs a secure page. Reload the page to start it.");
         return;
       }
 
       const seq = ++bootSeqRef.current;
       setStatus("booting");
-      setStatusMsg(`Starting workspace and loading ${projectTitle}...`);
+      setStatusMsg(`Starting and loading ${projectTitle}...`);
 
       try {
         const [{ WebContainer }, { Terminal }, { FitAddon }] = await Promise.all([
@@ -290,13 +290,13 @@ export function TerminalPlayground({
           resizeHandlerRef.current = onResize;
           window.addEventListener("resize", onResize);
         } else if (writerRef.current) {
-          xtermRef.current?.write(`\r\n\x1b[36m[Mounted ${projectTitle} — run \`ls\` to explore]\x1b[0m\r\n`);
+          xtermRef.current?.write(`\r\n\x1b[36m[Loaded ${projectTitle} — run \`ls\` to explore]\x1b[0m\r\n`);
           await writerRef.current.write("ls\n");
         }
 
         if (bootSeqRef.current !== seq) return;
         setStatus("ready");
-        setStatusMsg(`Interactive shell ready (${Object.keys(projectFiles).length} files mounted). Type any command below.`);
+        setStatusMsg(`Terminal ready. ${Object.keys(projectFiles).length} files loaded. Type any command below.`);
       } catch (err) {
         if (bootSeqRef.current !== seq) return;
         setStatus("error");
@@ -338,7 +338,7 @@ export function TerminalPlayground({
       <aside className="xl:col-span-3 border-b xl:border-b-0 xl:border-r border-[var(--neutral-200)] bg-white p-4 space-y-4">
         <div className="space-y-1.5">
           <label className="text-xs font-semibold uppercase tracking-wider text-[var(--neutral-500)] block">
-            Load Existing Project or Scratchpad
+            Project
           </label>
           <select
             value={selectedId}
@@ -396,7 +396,7 @@ export function TerminalPlayground({
                   className="min-h-[34px] px-3 inline-flex items-center gap-1.5 text-xs font-medium text-[var(--neutral-800)] border border-[var(--neutral-300)] bg-white hover:bg-[var(--neutral-100)] rounded-[var(--radius-sm)] cursor-pointer"
                 >
                   <Save className="w-3.5 h-3.5" />
-                  <span>{savedNotice ? "Saved" : "Save File"}</span>
+                <span>{savedNotice ? "Saved" : "Save file"}</span>
                 </button>
                 <button
                   type="button"
@@ -415,7 +415,7 @@ export function TerminalPlayground({
                 className="min-h-[34px] px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--error-text)] bg-white border border-[var(--error-border)] hover:bg-[var(--error-bg)] rounded-[var(--radius-sm)] cursor-pointer"
               >
                 <Square className="w-3 h-3 fill-current" />
-                <span>Stop Terminal</span>
+                <span>Stop terminal</span>
               </button>
             )}
             <button
@@ -427,10 +427,10 @@ export function TerminalPlayground({
               <TerminalIcon className="w-3.5 h-3.5" />
               <span>
                 {status === "booting"
-                  ? "Starting terminal..."
+                  ? "Starting..."
                   : status === "ready"
-                    ? "Reload Project"
-                    : "Start Terminal"}
+                    ? "Reload project"
+                    : "Start terminal"}
               </span>
             </button>
           </div>
@@ -453,7 +453,7 @@ export function TerminalPlayground({
                 onClick={() => window.location.reload()}
                 className="px-2.5 py-1 rounded bg-[#1e3a5f] hover:bg-[#162c49] text-white text-xs font-semibold cursor-pointer"
               >
-                Reload workspace
+                Reload page
               </button>
             )}
             {status === "ready" && (

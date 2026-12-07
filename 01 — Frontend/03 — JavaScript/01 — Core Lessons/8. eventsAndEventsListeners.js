@@ -1,263 +1,276 @@
 /**
- * ============================================================================
- * JAVASCRIPT MASTERCLASS: TOPIC 8 - EVENTS AND EVENT LISTENERS
- * ============================================================================
- * DOM Manipulation allows us to change the page, but EVENTS tell us WHEN to 
- * change it. Events are the bridge between user actions and JavaScript execution.
- * 
- * In this exhaustive guide, we will cover the anatomy of listeners, the Event 
- * Object, default behaviors, and the advanced mechanics that separate juniors 
- * from seniors: Event Bubbling, Event Capturing, and Event Delegation.
- * 
- * No external tutorials needed. Let's make the web interactive.
+ * JAVASCRIPT LESSON 8: EVENTS AND EVENT LISTENERS
+ *
+ * Scope: registering and removing listeners, the Event object, common event
+ * types, default actions, propagation phases, event delegation, and script
+ * timing. Examples guard against missing elements so they can run in isolation.
  */
 
 // ============================================================================
-// PART 1: THE ANATOMY OF AN EVENT LISTENER
+// 1. Registering listeners
 // ============================================================================
+
 /*
- * We attach listeners using the built-in method: addEventListener()
- * Syntax: element.addEventListener("eventType", callbackFunction);
+ * element.addEventListener(type, listener, options) registers a callback for
+ * an event type. The same function reference may be registered once per type
+ * and options combination; registering it twice does not add a second call.
  */
 
-// Pretend HTML: <button id="my-btn">Click Me!</button>
-let myButton = document.querySelector("#my-btn");
+// Assume <button id="my-btn">Click</button>.
+const myButton = document.querySelector("#my-btn");
 
-// ---------------------------------------------------------
-// 1A. Anonymous Functions (Written inline)
-// ---------------------------------------------------------
-myButton.addEventListener("click", function() {
-    console.log("Button was clicked! Opening the door...");
-    // document.body.style.backgroundColor = "lightblue";
+myButton?.addEventListener("click", function () {
+    console.log("Button clicked");
 });
 
 // ---------------------------------------------------------
-// 1B. Named Functions (Written separately)
+// 1.1 Function reference versus function call
 // ---------------------------------------------------------
+// Pass the function itself. Adding parentheses calls the function immediately
+// and passes its return value (usually undefined) as the listener.
+
 function makeTextRed() {
-    console.log("Making text red...");
+    console.log("Handler executed");
 }
 
-// THE BEGINNER TRAP: 
-// Notice we write makeTextRed, NOT makeTextRed() with parentheses!
-// If you add (), the function runs INSTANTLY when the page loads, instead of 
-// waiting for the click. We must pass the function itself, not its result.
-myButton.addEventListener("mouseenter", makeTextRed);
+myButton?.addEventListener("mouseenter", makeTextRed);
 
+// ---------------------------------------------------------
+// 1.2 Options
+// ---------------------------------------------------------
+// The third argument is a boolean (capture) or an options object:
+// capture, once, passive, and signal.
+
+myButton?.addEventListener(
+    "click",
+    () => console.log("Runs once"),
+    { once: true }
+);
+
+// passive: true promises that the listener will not call preventDefault(),
+// which allows the browser to scroll without waiting for the handler.
+
+document.addEventListener(
+    "touchmove",
+    () => {},
+    { passive: true }
+);
+
+// ---------------------------------------------------------
+// 1.3 Removing listeners
+// ---------------------------------------------------------
+// removeEventListener requires the same function reference, event type, and
+// capture flag. A function stored in a variable can be removed even if it was
+// defined inline.
+
+function trackMouse(event) {
+    console.log(event.clientX, event.clientY);
+}
+
+const tracker = document.querySelector("#tracker");
+tracker?.addEventListener("mousemove", trackMouse);
+tracker?.removeEventListener("mousemove", trackMouse);
 
 // ============================================================================
-// PART 2: THE EVENT OBJECT ('e' or 'event')
+// 2. The Event object
 // ============================================================================
+
 /*
- * Whenever an event fires, JS automatically creates a massive Object containing 
- * every detail about what just happened (mouse coordinates, keys pressed, etc.).
- * It passes this object into your function as the first argument.
+ * The listener receives an Event object. Its properties describe the event and
+ * the nodes involved. Event subclasses expose additional properties.
  */
 
-// Pretend HTML: <div class="box"></div>
-let box = document.querySelector(".box");
+const box = document.querySelector(".box");
 
-box.addEventListener("click", function(e) {
-    console.log(e); // Inspects the full MouseEvent object
-    console.log(`Event Type: ${e.type}`); // Output: "click"
-    console.log(`Mouse X Coordinate: ${e.clientX}`); // Where on screen?
-    console.log(`Mouse Y Coordinate: ${e.clientY}`);
+box?.addEventListener("click", function (event) {
+    console.log(event.type); // Output: click
+    console.log(event.target); // the element that dispatched the event
+    console.log(event.currentTarget); // the element the listener is attached to
+    console.log(event.clientX, event.clientY); // viewport coordinates
+    console.log(event.timeStamp); // time of occurrence
 });
 
+// ============================================================================
+// 3. Common event types
+// ============================================================================
 
-// ============================================================================
-// PART 3: COMMON EVENT TYPES (Mouse, Keyboard, Inputs)
-// ============================================================================
+/*
+ * Mouse events: click, dblclick, pointerdown, pointerup, pointermove.
+ * Keyboard events: keydown, keyup (keypress is deprecated).
+ * Form events: input, change, submit, reset.
+ * Document and viewport events: DOMContentLoaded, load, resize, scroll.
+ */
 
 // ---------------------------------------------------------
-// 3A. Keyboard Events (Attached to 'document' or input fields)
+// 3.1 Keyboard
 // ---------------------------------------------------------
-// 'keydown' fires the moment the key goes down. 'keyup' fires when released.
-document.addEventListener("keydown", (e) => {
-    console.log(`You pressed: ${e.key}`); // e.g., "Escape", "Enter", "a"
-    
-    // Combining keys (e.g., Ctrl + C)
-    if (e.ctrlKey && e.key === "c") {
-        console.log("Copy command detected!");
+
+document.addEventListener("keydown", (event) => {
+    console.log(event.key); // "Escape", "Enter", "a"
+    if (event.ctrlKey && event.key === "c") {
+        console.log("Copy shortcut");
     }
 });
 
 // ---------------------------------------------------------
-// 3B. Input Events (For text boxes)
+// 3.2 Input and change
 // ---------------------------------------------------------
-// Pretend HTML: <input type="text" id="username">
-let searchInput = document.querySelector("#username");
+// input fires after every value change. change fires when the value is
+// committed: for text inputs, on blur or Enter after a change; for checkboxes
+// and selects, immediately.
 
-// 'input' fires EVERY TIME a single character is typed or deleted.
-searchInput.addEventListener("input", (e) => {
-    console.log("Current text:", e.target.value); 
+const searchInput = document.querySelector("#username");
+
+searchInput?.addEventListener("input", (event) => {
+    console.log("Current value:", event.target.value);
 });
 
-// 'change' fires ONLY when the user clicks completely outside the input box.
-searchInput.addEventListener("change", (e) => {
-    console.log("Final locked-in text:", e.target.value);
+searchInput?.addEventListener("change", (event) => {
+    console.log("Committed value:", event.target.value);
 });
 
+// ============================================================================
+// 4. Default actions
+// ============================================================================
 
-// ============================================================================
-// PART 4: e.preventDefault() (Stopping Default Behaviors)
-// ============================================================================
 /*
- * Many HTML elements have ancient, built-in behaviors from the 1990s.
- * - Clicking a link (<a>) navigates to a new page.
- * - Submitting a <form> refreshes the ENTIRE webpage.
- * In modern JS (like React), we want to stop these and handle data ourselves.
+ * Some events trigger a default action: links navigate, forms submit and
+ * reload the page, checkboxes toggle. preventDefault() cancels the default
+ * action when the event is cancelable. It does not stop propagation.
  */
 
-// Pretend HTML: <form id="login-form">...</form>
-let loginForm = document.querySelector("#login-form");
+const loginForm = document.querySelector("#login-form");
 
-loginForm.addEventListener("submit", function(e) {
-    // THIS IS CRUCIAL: Stops the page from refreshing!
-    e.preventDefault(); 
-    
-    console.log("Form submission stopped! Sending data via JS instead...");
+loginForm?.addEventListener("submit", function (event) {
+    event.preventDefault();
+    console.log("Submission handled in script");
 });
 
+// defaultPrevented reports whether preventDefault() has been called.
 
 // ============================================================================
-// PART 5: EVENT PROPAGATION (Bubbling and Capturing)
+// 5. Propagation
 // ============================================================================
+
 /*
- * ADVANCED CONCEPT: When you click an element, you aren't JUST clicking that element.
- * You are also clicking its parent, and its grandparent, all the way up to the <body>.
- * 
- * THE BUBBLING PHASE:
- * Events start at the deepest target element and "bubble up" through the ancestors.
- * e.g., Click a <button> inside a <div>? The Button click fires first, then the Div!
+ * Event propagation has three phases: capture (from the root to the target),
+ * target, and bubble (from the target back to the root). addEventListener
+ * listens during bubbling by default; pass true or { capture: true } to listen
+ * during capture.
  */
 
-// Pretend HTML: <div id="outer"><button id="inner">Click</button></div>
-let outerDiv = document.querySelector("#outer");
-let innerBtn = document.querySelector("#inner");
+const outer = document.querySelector("#outer");
+const inner = document.querySelector("#inner");
 
-outerDiv.addEventListener("click", () => console.log("Outer Div Clicked!"));
+outer?.addEventListener("click", () => console.log("Outer bubble"));
+outer?.addEventListener("click", () => console.log("Outer capture"), true);
 
-innerBtn.addEventListener("click", (e) => {
-    console.log("Inner Button Clicked!");
-    
-    // THE FIX: e.stopPropagation()
-    // This stops the bubble from rising! The outerDiv will NEVER know a click happened.
-    e.stopPropagation(); 
+inner?.addEventListener("click", (event) => {
+    console.log("Inner");
+    event.stopPropagation(); // prevents listeners on ancestors from running
 });
-// If we click the button now, ONLY "Inner Button Clicked!" prints.
 
+// stopImmediatePropagation also prevents remaining listeners on the same node.
+
+// The order for a click on the inner element is:
+// Outer capture, Inner, Outer bubble.
 
 // ============================================================================
-// PART 6: e.target vs e.currentTarget (A Massive Source of Bugs)
+// 6. Event delegation
 // ============================================================================
+
 /*
- * Because of Bubbling, you need to know exactly WHAT you clicked.
- * 
- * - e.target: The EXACT element your mouse physically clicked.
- * - e.currentTarget: The element that the EventListener is ATTACHED to.
+ * Delegation attaches one listener to a common ancestor and uses the event
+ * target to decide what was activated. It handles elements added later and
+ * avoids one listener per child. Use closest() to find the matching ancestor
+ * because the direct target may be a child of the intended element.
  */
 
-outerDiv.addEventListener("click", function(e) {
-    // If you click the button inside the div:
-    console.log("You clicked on:", e.target);        // Output: <button>
-    console.log("Listener is on:", e.currentTarget); // Output: <div>
+const list = document.querySelector("#shopping-list");
+
+list?.addEventListener("click", (event) => {
+    const item = event.target.closest("li");
+    if (!item) return;
+    item.style.textDecoration = item.style.textDecoration === "line-through" ? "" : "line-through";
 });
 
+// For elements that are not elements (text nodes), event.target may be a Node;
+// closest exists on Element. Guard with instanceof Element when required.
 
 // ============================================================================
-// PART 7: EVENT DELEGATION (The Professional Pattern)
+// 7. Script timing and lifecycle
 // ============================================================================
+
 /*
- * What if you have a <ul> with 1000 <li> items?
- * Adding an EventListener to all 1000 items will consume massive memory and slow 
- * down your app. Also, if you add a NEW <li> later, it won't have a listener!
- * 
- * SOLUTION: EVENT DELEGATION
- * We put ONE listener on the parent (<ul>), and let the clicks "bubble up" to it.
- */
-
-// Pretend HTML: <ul id="shopping-list"> <li>Apples</li> <li>Bananas</li> </ul>
-let list = document.querySelector("#shopping-list");
-
-// We attach the listener to the <ul>, not the <li>s!
-list.addEventListener("click", function(e) {
-    // We check if the exact thing we clicked (e.target) was an <li>
-    // nodeName is always returned in ALL CAPS.
-    if (e.target.nodeName === "LI") {
-        console.log(`You crossed off: ${e.target.innerText}`);
-        e.target.style.textDecoration = "line-through";
-    }
-});
-// Now, even if we add 50 new <li> items later, they will instantly be clickable 
-// because the parent <ul> is handling all the logic!
-
-
-// ============================================================================
-// PART 8: LISTENER OPTIONS & REMOVAL
-// ============================================================================
-
-// ---------------------------------------------------------
-// 8A. The Options Object { once: true }
-// ---------------------------------------------------------
-// addEventListener takes an optional 3rd argument. 
-// If we set 'once' to true, the listener destroys itself after firing exactly ONE time.
-let promoBtn = document.querySelector("#promo-btn");
-promoBtn.addEventListener("click", () => {
-    console.log("10% Discount Applied!");
-}, { once: true }); 
-
-// ---------------------------------------------------------
-// 8B. removeEventListener (Manual Cleanup)
-// ---------------------------------------------------------
-// You can only remove a listener if you used a NAMED function. Anonymous () => {} 
-// functions cannot be targeted for removal because they have no name to reference.
-
-let tracker = document.querySelector("#tracker");
-
-function trackMouse(e) {
-    console.log(e.clientX, e.clientY);
-}
-
-// Turn it on:
-tracker.addEventListener("mousemove", trackMouse);
-
-// Turn it off (Maybe triggered by another button):
-tracker.removeEventListener("mousemove", trackMouse);
-
-
-// ============================================================================
-// PART 9: THE DOMContentLoaded EVENT (Timing is Everything)
-// ============================================================================
-/*
- * If you link your JS file in the <head> of your HTML, the JS runs BEFORE the 
- * browser has built the body. Your document.querySelector will return 'null' 
- * and your app will crash!
- * 
- * Fix 1: Put <script src="app.js"></script> at the very bottom of the <body>.
- * Fix 2: Use the 'defer' attribute: <script src="app.js" defer></script>
- * Fix 3: Wrap all your code in a DOMContentLoaded listener!
+ * A classic script in <head> runs before the body is parsed, so element
+ * queries return null. Solutions:
+ * 1. Place the script at the end of <body>.
+ * 2. Add `defer` to the script tag (executes after parsing, before
+ *    DOMContentLoaded).
+ * 3. Wrap initialization in a DOMContentLoaded listener.
+ *
+ * Module scripts are deferred by default.
  */
 
 document.addEventListener("DOMContentLoaded", () => {
-    console.log("The HTML is fully parsed and built! Safe to select elements.");
-    // All your selection and event listener code goes inside here!
+    console.log("DOM parsed and ready");
 });
 
+window.addEventListener("load", () => {
+    console.log("All resources loaded");
+});
 
-/**
- * ============================================================================
- * SUMMARY OF TOPIC 8
- * ============================================================================
- * 1. SYNTAX: element.addEventListener("event", callback).
- * 2. NAMED VS ANONYMOUS: Don't use () when passing named functions!
- * 3. THE EVENT OBJECT (e): Contains .type, .key, .clientX, etc.
- * 4. PREVENT DEFAULT: e.preventDefault() stops page reloads on forms/links.
- * 5. BUBBLING: Events rise up the DOM tree. Stop them with e.stopPropagation().
- * 6. TARGETS: e.target (what you clicked) vs e.currentTarget (where the listener is).
- * 7. DELEGATION: Putting one listener on a parent to handle multiple children.
- * 8. REMOVAL: removeEventListener() requires a named function.
- * 
- * Your webpages are now fully alive and responsive to users!
- * Whenever you are ready, paste your notes for Topic 9: Error Handling.
+// ============================================================================
+// 8. Common errors and edge cases
+// ============================================================================
+
+/*
+ * 1. Passing myHandler() instead of myHandler calls the handler immediately.
+ * 2. removeEventListener must receive the same reference and capture flag.
+ * 3. stopPropagation does not cancel default actions; use preventDefault.
+ * 4. Forgetting preventDefault on a submit handler reloads the page.
+ * 5. Delegation must account for child targets; use closest().
+ * 6. Document-level key listeners intercept keys in inputs; check the target.
+ * 7. Listeners on removed nodes remain reachable through their references;
+ *    remove or use AbortController signals for cleanup.
+ * 8. A passive listener must not call preventDefault; the browser ignores it.
+ * 9. Event handlers are not garbage collected while their target is reachable.
+ */
+
+// ============================================================================
+// 9. References
+// ============================================================================
+
+/*
+ * MDN: Introduction to events
+ * https://developer.mozilla.org/en-US/docs/Learn_web_development/Core/Scripting/Events
+ *
+ * MDN: EventTarget.addEventListener
+ * https://developer.mozilla.org/en-US/docs/Web/API/EventTarget/addEventListener
+ *
+ * MDN: Event
+ * https://developer.mozilla.org/en-US/docs/Web/API/Event
+ *
+ * MDN: Event reference
+ * https://developer.mozilla.org/en-US/docs/Web/Events
+ *
+ * WHATWG DOM Standard: Events
+ * https://dom.spec.whatwg.org/#events
+ */
+
+// ============================================================================
+// 10. Review questions
+// ============================================================================
+
+/*
+ * 1. What happens when a click listener is registered twice with the same
+ *    function and options?
+ * 2. Why does passing myHandler() to addEventListener execute immediately?
+ * 3. What is the difference between e.target and e.currentTarget?
+ * 4. List the three propagation phases and the listener option that selects
+ *    capture.
+ * 5. What is the difference between preventDefault and stopPropagation?
+ * 6. Why does event delegation use closest() rather than checking only
+ *    e.target?
+ * 7. How do defer and DOMContentLoaded differ in timing?
  */

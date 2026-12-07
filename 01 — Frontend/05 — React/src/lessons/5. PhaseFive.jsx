@@ -1,11 +1,12 @@
-﻿import { useState } from "react";
+import { useState } from "react";
 
 /**
  * PHASE 5: TYPESCRIPT WITH REACT
- * 
- * Instructions: 
- * Copy and paste this file into your React project. 
- * This covers Vite + TS Setup, Typing Props, State, Events, Context, and Generics.
+ *
+ * Scope: project setup, typing props, state, events, context, and generic
+ * components, with a live task-tracker project. The project component is
+ * written in JavaScript so it runs in this lesson; the TypeScript equivalents
+ * are noted inline.
  */
 
 export default function PhaseFiveNotes() {
@@ -33,17 +34,21 @@ export default function PhaseFiveNotes() {
         Phase 5: TypeScript with React
       </h1>
       <p>
-        In 2026, building React apps without TypeScript is considered legacy practice. 
-        TypeScript (TS) adds "static typing" to JavaScript, catching errors in your editor 
-        <strong>before</strong> you even run the code. Files containing JSX are saved as <code>.tsx</code> instead of <code>.jsx</code>.
+        TypeScript adds static types to JavaScript and checks JSX components at
+        compile time. Files that contain JSX are saved as .tsx. Types are erased at
+        runtime; data from APIs and forms still requires runtime validation.
       </p>
 
       {/* =====================================================================
           SECTION 1: SETUP
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>1. Setting Up Vite with TypeScript</h2>
-        <p>You no longer add TypeScript manually to a project. You let Vite do it for you from the very beginning.</p>
+        <h2>1. Setting up a TypeScript project</h2>
+        <p>
+          Vite provides a TypeScript template that configures the compiler and the
+          JSX transform. TypeScript is a build-time tool; the browser receives
+          JavaScript.
+        </p>
         
         <pre style={codeStyle}>
 {`# Create a new Vite React app, but specify the TypeScript template
@@ -54,8 +59,8 @@ cd my-ts-app
 npm install`}
         </pre>
         <p>
-          You will notice a <code>tsconfig.json</code> file. This is the configuration file for TypeScript. 
-          Vite sets this up perfectly for React automatically.
+          The generated tsconfig.json sets the compiler targets, the strictness
+          options, and the JSX mode used by the build.
         </p>
       </section>
 
@@ -63,10 +68,11 @@ npm install`}
           SECTION 2: TYPING PROPS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>2. Typing Props</h2>
+        <h2>2. Props</h2>
         <p>
-          In plain React, you can pass any prop to a component, and React won't complain until the app crashes. 
-          With TS, we define an <strong>Interface</strong> or a <strong>Type</strong> to enforce exactly what a component expects.
+          A props type defines the accepted properties. Required props are checked at
+          compile time, optional props use ?, and unions restrict a prop to specific
+          values. children is typed as React.ReactNode.
         </p>
 
         <pre style={codeStyle}>
@@ -99,12 +105,11 @@ export function UserCard({ name, age, isEmployed = false, role, children }: User
           SECTION 3: TYPING STATE (USESTATE)
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>3. Typing State (<code>useState</code>)</h2>
+        <h2>3. State</h2>
         <p>
-          TypeScript is smart. If you do <code>useState(0)</code>, it automatically knows the state is a number. 
-          You only need to explicitly type state when:
-          <br/>1. The state can be null/undefined initially.
-          <br/>2. The state is a complex object or array.
+          useState infers its type from the initial value. Provide an explicit type
+          argument when the initial value is null or undefined, or when the state is
+          an array whose element type cannot be inferred from an empty initializer.
         </p>
 
         <pre style={codeStyle}>
@@ -145,10 +150,11 @@ export function StateExample() {
           SECTION 4: TYPING EVENTS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>4. Typing Event Handlers</h2>
+        <h2>4. Event handlers</h2>
         <p>
-          When handling events (clicks, typing in inputs, submitting forms), the event object (<code>e</code>) 
-          must be typed so you can safely access <code>e.target.value</code> or <code>e.preventDefault()</code>.
+          React event types describe the synthetic event and its target element. Inline
+          handlers are inferred from the JSX attribute; extracted handlers need an
+          explicit type so target properties are typed.
         </p>
 
         <pre style={codeStyle}>
@@ -189,10 +195,11 @@ export function FormExample() {
           SECTION 5: TYPING CONTEXT & CUSTOM HOOKS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>5. Typing Context API</h2>
+        <h2>5. Context</h2>
         <p>
-          Context is tricky because it usually starts as <code>null</code> before the Provider wraps the app. 
-          We have to handle this potential null value gracefully.
+          A context created with createContext&lt;T | null&gt;(null) has no value until a
+          provider supplies one. A guarded consumer hook turns the missing-provider
+          case into an explicit error instead of a null dereference.
         </p>
 
         <pre style={codeStyle}>
@@ -237,15 +244,16 @@ export function useTheme() {
           SECTION 6: GENERIC COMPONENTS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>6. Generic Components</h2>
+        <h2>6. Generic components</h2>
         <p>
-          Sometimes you build a component that should work with <em>any</em> type of data, 
-          like a List component or a Table component. You can use TS Generics (<code>&lt;T&gt;</code>) to achieve this.
+          A generic component preserves the relationship between its data prop and its
+          callbacks. The type argument is inferred at the call site, so the render
+          callback receives the exact item type.
         </p>
 
         <pre style={codeStyle}>
-{`// Notice the <T,> syntax. The comma is required in .tsx files so React 
-// doesn't confuse it with an HTML tag!
+{`// The trailing comma in <T,> is required in .tsx files; without it the JSX
+// parser would read the type parameter as a tag.
 
 interface ListProps<T> {
   items: T[];
@@ -283,10 +291,11 @@ export const List = <T,>({ items, renderItem }: ListProps<T>) => {
           MILESTONE PROJECT: TYPED TASK TRACKER
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>Milestone Project: Type-Safe Task Tracker</h2>
+        <h2>7. Project: task tracker</h2>
         <p>
-          Below is a working implementation of a task tracker. If you were writing this in a <code>.tsx</code> file, 
-          you would enforce interfaces for the Tasks, typed event handlers for the inputs, and union types for the filters!
+          The live component below is the JavaScript equivalent of a typed task
+          tracker. In a .tsx file, the task shape would be an interface, the priority
+          would be a union, and the event handlers would carry React event types.
         </p>
         
         <div style={{ border: "2px solid #ccc", padding: "20px", borderRadius: "10px", backgroundColor: "#f9f9f9" }}>
@@ -294,13 +303,37 @@ export const List = <T,>({ items, renderItem }: ListProps<T>) => {
         </div>
       </section>
 
+      <section style={sectionStyle}>
+        <h2>8. References</h2>
+        <ul>
+          <li>React: TypeScript — https://react.dev/learn/typescript</li>
+          <li>React TypeScript Cheatsheets — https://react-typescript-cheatsheet.netlify.app/</li>
+          <li>TypeScript Handbook — JSX — https://www.typescriptlang.org/docs/handbook/jsx.html</li>
+          <li>Vite: React with TypeScript template — https://vite.dev/guide/</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>9. Review questions</h2>
+        <ol>
+          <li>Why are component props typed at compile time, and why is runtime validation still required for external data?</li>
+          <li>When does useState require an explicit type argument?</li>
+          <li>Why do extracted event handlers need an explicit type while inline handlers do not?</li>
+          <li>Why does a context created with null need a guarded consumer hook?</li>
+          <li>What does a generic component preserve that a union-typed prop does not?</li>
+          <li>Why is the trailing comma required in a generic arrow component in .tsx?</li>
+          <li>What does React.ReactNode accept for children?</li>
+        </ol>
+      </section>
+
     </div>
   );
 }
 
 /* ============================================================================
-   LIVE INTERACTIVE COMPONENT CODE (JAVASCRIPT EQUIVALENT OF THE TS PROJECT)
-   Note: Written in JS here so it doesn't crash your current .jsx file!
+   LIVE PROJECT COMPONENT
+   Written in JavaScript so it runs in this lesson; TypeScript equivalents are
+   noted inline.
    ============================================================================ */
 
 function TypedTaskTrackerDemo() {

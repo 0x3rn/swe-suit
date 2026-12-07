@@ -6,7 +6,7 @@ import { getAllTracks, getSuiteStats, labManifests } from "@/lib/content";
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "Workspace Overview",
+  title: "Overview",
 };
 
 export default async function DashboardPage() {

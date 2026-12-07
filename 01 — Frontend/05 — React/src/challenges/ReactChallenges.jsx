@@ -1,4 +1,4 @@
-﻿import { useState, useReducer, useEffect, useId, useDeferredValue, useActionState, useOptimistic, useTransition } from "react";
+import { useState, useReducer, useEffect, useId, useDeferredValue, useActionState, useOptimistic, useTransition } from "react";
 import { createPortal } from "react-dom";
 
 /**
@@ -29,7 +29,7 @@ function Challenge1Solution() {
 }
 
 // ----------------------------------------------------------------------------
-// CHALLENGE 2: Lifting State Up â€” Single-Open Accordion (Beginner)
+// CHALLENGE 2: Lifting State Up — Single-Open Accordion (Beginner)
 // ----------------------------------------------------------------------------
 const FAQ_ITEMS = [
   { id: "a", q: "Why lift state up?", a: "So sibling panels coordinate through their nearest shared parent." },
@@ -75,21 +75,21 @@ function Challenge3Solution() {
   };
   return (
     <div style={{ padding: "10px", borderRadius: "6px", background: profile.settings.darkMode ? "#1e293b" : "#fff", color: profile.settings.darkMode ? "#f8fafc" : "#0f172a", border: "1px solid #cbd5e1" }}>
-      <p style={{ margin: "0 0 8px 0" }}>{profile.name} â€” Theme: <strong>{profile.settings.darkMode ? "Dark" : "Light"}</strong></p>
+      <p style={{ margin: "0 0 8px 0" }}>{profile.name} — Theme: <strong>{profile.settings.darkMode ? "Dark" : "Light"}</strong></p>
       <button onClick={toggleDark}>Toggle Nested Dark Mode</button>
     </div>
   );
 }
 
 // ----------------------------------------------------------------------------
-// CHALLENGE 4: Derived State Without useEffect â€” Live Cart Summary (Intermediate)
+// CHALLENGE 4: Derived State Without useEffect — Live Cart Summary (Intermediate)
 // ----------------------------------------------------------------------------
 function Challenge4Solution() {
   const [items, setItems] = useState([
     { id: 1, name: "Notebook", price: 12, qty: 2 },
     { id: 2, name: "Pen Pack", price: 5, qty: 1 }
   ]);
-  // Derived directly during render â€” ZERO useEffect needed!
+  // Derived directly during render — ZERO useEffect needed!
   const totalCount = items.reduce((sum, item) => sum + item.qty, 0);
   const subtotal = items.reduce((sum, item) => sum + item.price * item.qty, 0);
 
@@ -116,7 +116,7 @@ function Challenge4Solution() {
 }
 
 // ----------------------------------------------------------------------------
-// CHALLENGE 5: Custom Hook â€” useLocalStorage (Intermediate)
+// CHALLENGE 5: Custom Hook — useLocalStorage (Intermediate)
 // ----------------------------------------------------------------------------
 function useLocalStorage(key, initialValue) {
   const [value, setValue] = useState(() => {
@@ -350,7 +350,7 @@ const CHALLENGES = [
   { id: 4, level: "Intermediate", title: "Derived Cart Totals (Zero useEffect)", prompt: "Compute `totalCount` and `subtotal` dynamically as quantities change, without extra state or `useEffect`.", hint: "Calculate both using `.reduce()` directly during render.", Demo: Challenge4Solution },
   { id: 5, level: "Intermediate", title: "Custom `useLocalStorage` Hook", prompt: "Create a reusable hook that initializes from `localStorage` lazily and syncs updates back automatically.", hint: "Pass a lazy initializer function `useState(() => ...)` and sync inside `useEffect`.", Demo: Challenge5Solution },
   { id: 6, level: "Intermediate", title: "Debounced Input with Cleanup", prompt: "Update a `debounced` value only after the user pauses typing for 400ms.", hint: "Start `setTimeout` in `useEffect` and return `() => clearTimeout(timer)`.", Demo: Challenge6Solution },
-  { id: 7, level: "Intermediate", title: "Key-Based Form Reset", prompt: "Reset an editor's input state whenever the user switches profiles â€” WITHOUT using `useEffect`.", hint: "Pass `key={selected.id}` to `<ProfileEditor />`.", Demo: Challenge7Solution },
+  { id: 7, level: "Intermediate", title: "Key-Based Form Reset", prompt: "Reset an editor's input state whenever the user switches profiles — WITHOUT using `useEffect`.", hint: "Pass `key={selected.id}` to `<ProfileEditor />`.", Demo: Challenge7Solution },
   { id: 8, level: "Advanced", title: "Undo / Redo History with `useReducer`", prompt: "Implement Undo and Redo stacks (`past`, `present`, `future`) using a pure reducer.", hint: "Handle `SET`, `UNDO`, and `REDO` actions immutably.", Demo: Challenge8Solution },
   { id: 9, level: "Advanced", title: "Accessible Portal Modal (`createPortal` + `useId`)", prompt: "Render a modal into `document.body` with `role='dialog'`, `aria-labelledby`, and `Escape`-to-close cleanup.", hint: "Combine `createPortal`, `useId()`, and a `keydown` listener in `useEffect`.", Demo: Challenge9Solution },
   { id: 10, level: "Advanced", title: "Non-Blocking Search (`useDeferredValue`)", prompt: "Filter 1,500 items smoothly while keeping the text input instant.", hint: "Pass `query` to `useDeferredValue(query)` and filter with the deferred value.", Demo: Challenge10Solution },

@@ -1,283 +1,366 @@
 /**
- * ============================================================================
- * JAVASCRIPT MASTERCLASS: TOPIC 11 - ES6+ FEATURES
- * ============================================================================
- * JavaScript's official name is ECMAScript (ES). 
- * In 2015, the language received a monumental update known as ES6 (ES2015). 
- * It revolutionized how we write JavaScript, making it cleaner and more powerful.
- * "ES6+" refers to that massive update and every annual update since.
- * 
- * In this exhaustive guide, we cover Template Literals, Advanced Destructuring,
- * Spread vs. Rest mechanics, Default Parameters, Optional Chaining, Nullish 
- * Coalescing, Logical Assignment, and a brief intro to Maps & Sets.
- * 
- * No external tutorials needed. Let's write modern, professional JavaScript.
+ * JAVASCRIPT LESSON 11: ES2015+ LANGUAGE FEATURES
+ *
+ * Scope: template literals, destructuring, spread and rest, default
+ * parameters, optional chaining, nullish coalescing, logical assignment, and
+ * the Map and Set collections. Edition years are those of the specifications
+ * that introduced each feature.
  */
 
+// ============================================================================
+// 1. Template literals
+// ============================================================================
 
-// ============================================================================
-// PART 1: TEMPLATE LITERALS (String Interpolation)
-// ============================================================================
 /*
- * Before ES6, combining strings and variables required messy plus signs (+).
- * Now, we use Backticks ( ` ` ) and the Dollar-Curly syntax ( ${} ) to inject 
- * variables and even run JavaScript logic directly inside strings!
+ * A template literal is delimited by backticks. It supports multiline text,
+ * embedded expressions with ${expression}, and tagged templates.
  */
 
 let hero = "Batman";
 let city = "Gotham";
 
-// 1. Variable Injection
-let greeting = `I am ${hero}, the protector of ${city}.`; 
-console.log(greeting); // Output: I am Batman, the protector of Gotham.
+const greeting = `I am ${hero}, protector of ${city}.`;
+console.log(greeting); // Output: I am Batman, protector of Gotham.
 
-// 2. Multi-line Strings
-// Backticks respect the "Enter" key! No need for the old '\n' newline character.
-let emailBody = `
-    Hello Bruce,
-    
-    The Joker has escaped.
-    
-    Regards,
-    Gordon
-`;
+// Multiline text preserves line breaks and indentation.
+const note = `Line one
+Line two`;
+console.log(note);
 
-// 3. Expression Interpolation
-// You can put ANY valid JavaScript expression inside the ${} (Math, Ternary operators, Functions).
-let price = 10;
-let tax = 0.05;
-console.log(`Your total is $${price + (price * tax)}.`); 
-// Output: Your total is $10.5.
+// Any expression may appear inside ${}; the result is converted to a string.
+const price = 10;
+const taxRate = 0.05;
+console.log(`Total: ${price + price * taxRate}`); // Output: Total: 10.5
 
-console.log(`Are you an admin? ${hero === "Batman" ? "Yes" : "No"}`); 
-// Output: Are you an admin? Yes
+// ---------------------------------------------------------
+// 1.1 Tagged templates
+// ---------------------------------------------------------
+// A tag function receives the literal strings and the evaluated expressions.
+// It can process or escape the interpolated values.
 
+function tag(strings, ...values) {
+    return strings.reduce((out, part, index) => {
+        return out + part + (index < values.length ? `[${values[index]}]` : "");
+    }, "");
+}
+
+console.log(tag`Name: ${hero}, City: ${city}`); // Output: Name: [Batman], City: [Gotham]
 
 // ============================================================================
-// PART 2: ADVANCED DESTRUCTURING (Unpacking the Boxes)
+// 2. Destructuring
 // ============================================================================
+
 /*
- * Destructuring instantly extracts values from Objects and Arrays and assigns 
- * them to variables in a single, incredibly clean line of code.
+ * Destructuring assigns values from objects or iterables to bindings. Object
+ * destructuring matches by property name; array destructuring matches by
+ * position and uses the iterator protocol. Defaults apply only when the
+ * source value is undefined.
  */
 
 // ---------------------------------------------------------
-// 2A. Object Destructuring (Extract by Key Name)
+// 2.1 Object destructuring
 // ---------------------------------------------------------
+
 const laptop = { brand: "Apple", model: "MacBook Pro", year: 2024, color: "Space Gray" };
 
-// Basic Extraction:
 const { brand, model } = laptop;
-console.log(`Brand: ${brand}, Model: ${model}`); 
+console.log(brand, model); // Output: Apple MacBook Pro
 
-// Renaming Variables (Using the colon ':'):
-// "Extract 'color' but save it in a variable named 'laptopColor'"
+// Renaming: property: binding
 const { color: laptopColor } = laptop;
-console.log(`Color: ${laptopColor}`); 
+console.log(laptopColor); // Output: Space Gray
 
-// Default Values (Using the equals '='):
-// If the property doesn't exist, use this fallback instead of 'undefined'.
+// Defaults: applies when the property is undefined
 const { storage = "512GB", year } = laptop;
-console.log(`Storage: ${storage}, Year: ${year}`); // Storage defaults to "512GB"
+console.log(storage, year); // Output: 512GB 2024
 
-// Deeply Nested Destructuring:
-const employee = { name: "John", contact: { email: "john@work.com", phone: "555-1234" } };
-const { contact: { email, phone } } = employee;
-console.log(`Email: ${email}`); // Output: john@work.com
+// Nested destructuring: the parent must exist unless a default is provided
+const employee = { name: "John", contact: { email: "john@work.com" } };
+const { contact: { email } } = employee;
+console.log(email); // Output: john@work.com
+
+const { contact: { phone = "unknown" } = {} } = { name: "Empty" };
+console.log(phone); // Output: unknown
 
 // ---------------------------------------------------------
-// 2B. Array Destructuring (Extract by Position)
+// 2.2 Array destructuring
 // ---------------------------------------------------------
-const podium =["Gold", "Silver", "Bronze"];
 
-// Basic Extraction (Order matters!):
+const podium = ["Gold", "Silver", "Bronze"];
 const [firstPlace, secondPlace] = podium;
-console.log(`1st: ${firstPlace}, 2nd: ${secondPlace}`);
+console.log(firstPlace, secondPlace); // Output: Gold Silver
 
-// Skipping items (Leave an empty space between commas):
+// Skips use consecutive commas.
 const [gold, , bronze] = podium;
-console.log(`1st: ${gold}, 3rd: ${bronze}`);
+console.log(gold, bronze); // Output: Gold Bronze
 
-// Swapping Variables (The ultimate Array Destructuring magic trick):
+// Swapping uses array destructuring.
 let a = 10;
 let b = 20;
-[a, b] = [b, a]; // Instantly swaps their values without a temporary 3rd variable!
-console.log(`a is now ${a}, b is now ${b}`); // a is 20, b is 10
+[a, b] = [b, a];
+console.log(a, b); // Output: 20 10
 
+// Array destructuring works with any iterable, including strings and Sets.
 
 // ============================================================================
-// PART 3: THE SPREAD OPERATOR (...) (The Unpacker)
+// 3. Spread syntax
 // ============================================================================
+
 /*
- * The Spread Operator (...) "pours out" the contents of an Array or Object.
- * It is primarily used to COPY or MERGE data safely without mutating the original.
+ * Spread expands an iterable or the own enumerable properties of an object
+ * into a list. In an array literal or object literal it creates a new value;
+ * in a call it expands arguments. The copy is shallow.
  */
 
 // ---------------------------------------------------------
-// 3A. Array Spread
+// 3.1 Array spread
 // ---------------------------------------------------------
+
 const fruits = ["Apple", "Banana"];
-const veggies =["Carrot", "Broccoli"];
+const vegetables = ["Carrot", "Broccoli"];
+const foods = [...fruits, ...vegetables, "Spinach"];
+console.log(foods); // Output: [ 'Apple', 'Banana', 'Carrot', 'Broccoli', 'Spinach' ]
 
-// Merging arrays
-const healthyFoods =[...fruits, ...veggies, "Spinach"];
-console.log(healthyFoods); //["Apple", "Banana", "Carrot", "Broccoli", "Spinach"]
+// Spread into function arguments:
+console.log(Math.max(...[3, 9, 4])); // Output: 9
 
 // ---------------------------------------------------------
-// 3B. Object Spread
+// 3.2 Object spread
 // ---------------------------------------------------------
+// Later properties overwrite earlier ones with the same key.
+
 const defaultSettings = { theme: "light", notifications: true };
-const userPreferences = { theme: "dark" }; // User wants dark mode!
-
-// Merging Objects (Order matters! The later ones overwrite the earlier ones).
-const finalSettings = { ...defaultSettings, ...userPreferences };
-console.log(finalSettings); // { theme: 'dark', notifications: true }
+const userSettings = { theme: "dark" };
+const settings = { ...defaultSettings, ...userSettings };
+console.log(settings); // Output: { theme: 'dark', notifications: true }
 
 // ---------------------------------------------------------
-// THE SPREAD TRAP (Shallow vs Deep Copy)
+// 3.3 Shallow copies
 // ---------------------------------------------------------
-// Spread creates a "Shallow Copy". If you have an Object INSIDE your Object, 
-// the inner object is still passed by reference (shared)!
+// Spread copies property values. Nested objects remain shared references.
+
 const user1 = { name: "Alice", stats: { level: 5 } };
-const user2 = { ...user1 }; // Shallow copy
+const user2 = { ...user1 };
 
-user2.name = "Bob";         // Safe! user1 name stays "Alice"
-user2.stats.level = 99;     // DANGER! user1 stats.level ALSO becomes 99!
-// To do a full "Deep Copy", modern JS provides: structuredClone(user1)
+user2.name = "Bob";
+console.log(user1.name); // Output: Alice
+user2.stats.level = 99;
+console.log(user1.stats.level); // Output: 99
 
+// structuredClone creates a deep copy of supported values.
+const user3 = structuredClone(user1);
+user3.stats.level = 1;
+console.log(user1.stats.level); // Output: 99
 
 // ============================================================================
-// PART 4: THE REST PARAMETER (...) (The Gatherer)
+// 4. Rest parameters
 // ============================================================================
+
 /*
- * If you use (...) in a function declaration, it's NOT Spread. It's Rest!
- * It "gathers up" an infinite amount of remaining arguments into an Array.
+ * A rest parameter appears in a function parameter list and collects the
+ * remaining arguments into an array. It must be the last parameter. It is the
+ * inverse of spread: spread expands values, rest collects them.
  */
 
 function calculateTotal(currency, ...prices) {
-    // 'currency' gets the first argument ("USD")
-    // '...prices' bundles everything else into a real Array:[10, 20, 30]
-    
-    // We can use Array methods (like reduce) on 'prices' because it's a real Array!
-    const total = prices.reduce((sum, price) => sum + price, 0);
+    const total = prices.reduce((sum, value) => sum + value, 0);
     return `${currency} ${total}`;
 }
 
 console.log(calculateTotal("USD", 10, 20, 30, 40)); // Output: USD 100
 
+// Rest elements also work in destructuring:
+const [head, ...tail] = [1, 2, 3, 4];
+console.log(head, tail); // Output: 1 [ 2, 3, 4 ]
 
 // ============================================================================
-// PART 5: DEFAULT PARAMETERS (The Backup Plan)
+// 5. Default parameters
 // ============================================================================
+
 /*
- * Prevent 'undefined' values by assigning defaults right in the function definition.
+ * A default parameter expression is evaluated at call time when the argument
+ * is undefined. It may reference earlier parameters. It is not applied for
+ * null.
  */
 
-function createProfile(username = "Guest", role = "User") {
-    console.log(`Profile: ${username} | Role: ${role}`);
+function createProfile(username = "guest", role = "user") {
+    return { username, role };
 }
 
-createProfile("AdminSteve", "Admin"); // Output: Profile: AdminSteve | Role: Admin
-createProfile();                      // Output: Profile: Guest | Role: User
-
+console.log(createProfile("AdminSteve", "admin")); // Output: { username: 'AdminSteve', role: 'admin' }
+console.log(createProfile()); // Output: { username: 'guest', role: 'user' }
+console.log(createProfile(undefined, "admin")); // Output: { username: 'guest', role: 'admin' }
+console.log(createProfile(null)); // Output: { username: null, role: 'user' }
 
 // ============================================================================
-// PART 6: OPTIONAL CHAINING (?.) (The Crash Preventer - ES2020)
+// 6. Optional chaining
 // ============================================================================
+
 /*
- * Safely access deeply nested object properties. If the property doesn't exist, 
- * it immediately stops and returns 'undefined' instead of throwing a fatal error.
+ * Optional chaining returns undefined when the value before ?. is null or
+ * undefined. The form ?.prop reads a property, ?.[expr] reads a computed
+ * property, and ?.(args) calls a function. The whole chain short-circuits.
  */
 
 const gameCharacter = {
     name: "Zelda",
     inventory: {
-        sword: "Master Sword"
-        // Notice: No 'shield' property exists!
-    }
+        sword: "Master Sword",
+    },
 };
 
-// 1. Standard Optional Chaining
-console.log(gameCharacter.inventory?.shield?.durability); // Output: undefined (No crash!)
+console.log(gameCharacter.inventory?.shield?.durability); // Output: undefined
+console.log(gameCharacter.attack?.()); // Output: undefined
 
-// 2. Optional Chaining with Functions (Method Calls)
-// Checks if the function exists before trying to run it.
-gameCharacter.attack?.(); // Returns undefined if attack() doesn't exist.
-
-// 3. Optional Chaining with Arrays
 const dataList = null;
 console.log(dataList?.[0]); // Output: undefined
 
+// Optional chaining does not suppress errors in other expressions:
+// dataList[0] // TypeError
 
 // ============================================================================
-// PART 7: NULLISH COALESCING (??) AND LOGICAL ASSIGNMENT
+// 7. Nullish coalescing and logical assignment
 // ============================================================================
 
-// ---------------------------------------------------------
-// 7A. Nullish Coalescing (??) - ES2020
-// ---------------------------------------------------------
 /*
- * The || operator looks for ANY Falsy value (like 0, "", false).
- * The ?? operator ONLY triggers on EXACTLY `null` or `undefined`.
- * This protects valid Falsy values like a score of 0!
+ * The nullish coalescing operator returns the right operand only when the left
+ * operand is null or undefined. Unlike ||, it preserves 0, "", and false.
  */
 
 const score = 0;
+console.log(score || 100); // Output: 100
+console.log(score ?? 100); // Output: 0
 
-const badFallback = score || 100; // Sees 0 as Falsy. Replaces with 100. (BUG!)
-const goodFallback = score ?? 100; // Sees 0 is not null/undefined. Keeps 0. (CORRECT!)
-console.log(`Score: ${goodFallback}`); 
+// ?? cannot be mixed with || or && without parentheses.
+// console.log(null ?? false || true); // SyntaxError
+console.log((null ?? false) || true); // Output: true
 
 // ---------------------------------------------------------
-// 7B. Logical Assignment Operators (??=, ||=, &&=) - ES2021
+// 7.1 Logical assignment operators
 // ---------------------------------------------------------
-// A shorthand way to assign a value conditionally.
+// ??= assigns when the left operand is null or undefined.
+// ||= assigns when the left operand is falsy.
+// &&= assigns when the left operand is truthy.
 
-let playerConfig = { volume: 0, difficulty: null };
-
-// "If difficulty is null/undefined, assign it 'Normal'."
-playerConfig.difficulty ??= "Normal"; 
-
-// "If volume is falsy (it's 0, so it is), assign it 50."
-playerConfig.volume ||= 50; 
-
-console.log(playerConfig); // { volume: 50, difficulty: 'Normal' }
-
+const playerConfig = { volume: 0, difficulty: null };
+playerConfig.difficulty ??= "normal";
+playerConfig.volume ||= 50;
+console.log(playerConfig); // Output: { volume: 50, difficulty: 'normal' }
 
 // ============================================================================
-// PART 8: SETS AND MAPS (Modern Data Structures)
+// 8. Map and Set
 // ============================================================================
+
 /*
- * Beyond Objects and Arrays, ES6 introduced Sets and Maps for specific use cases.
+ * A Set stores unique values. A Map stores key-value pairs and accepts any
+ * value as a key. Both preserve insertion order. Object keys are compared by
+ * reference; primitive keys by value with SameValueZero.
  */
 
-// 1. SET: Like an Array, but it CANNOT contain duplicates. Great for filtering!
-const rawData =[1, 1, 2, 2, 3, 4, 4, 5];
-const uniqueData =[...new Set(rawData)]; 
-console.log("Unique Data:", uniqueData); // Output:[1, 2, 3, 4, 5]
+// ---------------------------------------------------------
+// 8.1 Set
+// ---------------------------------------------------------
 
-// 2. MAP: Like an Object, but keys can be ANYTHING (even other objects or functions), 
-// and it remembers the exact insertion order.
-const myMap = new Map();
-myMap.set("name", "John");
-myMap.set(100, "Number Key"); // The number 100 is the key!
+const rawData = [1, 1, 2, 2, 3, 4, 4, 5];
+const uniqueData = [...new Set(rawData)];
+console.log(uniqueData); // Output: [ 1, 2, 3, 4, 5 ]
 
-console.log(myMap.get(100)); // Output: "Number Key"
+const tags = new Set(["js", "css"]);
+tags.add("js"); // ignored: already present
+console.log(tags.size, tags.has("css")); // Output: 2 true
 
+// Set iteration order is insertion order.
 
-/**
- * ============================================================================
- * SUMMARY OF TOPIC 11
- * ============================================================================
- * 1. TEMPLATE LITERALS: `${var}` makes combining strings/variables effortless.
- * 2. DESTRUCTURING: `{ a, b } = obj` unpacks data instantly. Allows renaming/defaults.
- * 3. SPREAD (...): Expands arrays/objects. Perfect for merging and shallow copying.
- * 4. REST (...): Gathers leftover function arguments into a neat array.
- * 5. DEFAULTS: `func(param = "fallback")` prevents undefined arguments.
- * 6. OPTIONAL CHAINING: `obj?.prop?.nested` prevents "Cannot read property" crashes.
- * 7. NULLISH (??): Replaces data ONLY if it is explicitly `null` or `undefined`.
- * 8. MAPS & SETS: New structures for unique lists (Set) and complex key-values (Map).
- * 
- * Your JavaScript is now modern, elegant, and professional!
- * Whenever you are ready, paste your notes for Topic 12: Web APIs (Fetch, Local Storage).
+// ---------------------------------------------------------
+// 8.2 Map
+// ---------------------------------------------------------
+
+const scores = new Map();
+scores.set("name", "John");
+scores.set(100, "numeric key");
+console.log(scores.get(100)); // Output: numeric key
+console.log(scores.size); // Output: 2
+
+for (const [key, value] of scores) {
+    console.log(key, value);
+}
+// Output:
+// name John
+// 100 numeric key
+
+// Object keys are compared by reference:
+const keyA = {};
+scores.set(keyA, "value for object key");
+console.log(scores.get({})); // Output: undefined
+
+// WeakMap and WeakSet hold keys weakly, allowing entry collection when the key
+// object is otherwise unreachable. Their keys must be objects and they are not
+// enumerable.
+
+// ============================================================================
+// 9. Common errors and edge cases
+// ============================================================================
+
+/*
+ * 1. Destructuring an undefined source throws unless a default is provided.
+ * 2. Object defaults apply only to undefined; null is kept.
+ * 3. Spread and object spread create shallow copies; nested values are shared.
+ * 4. Rest must be the last parameter.
+ * 5. Optional chaining does not make later operations safe; it short-circuits
+ *    the chain only.
+ * 6. ?? cannot be mixed with || or && without parentheses.
+ * 7. Map and Set use SameValueZero; NaN is a valid key, and objects compare by
+ *    identity.
+ * 8. A Set of objects does not deduplicate by content; construct a string key
+ *    when deduplication by value is required.
+ * 9. Mutating an object used as a Map key does not change its identity.
+ */
+
+// ============================================================================
+// 10. References
+// ============================================================================
+
+/*
+ * MDN: Template literals
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Template_literals
+ *
+ * MDN: Destructuring assignment
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Destructuring_assignment
+ *
+ * MDN: Spread syntax
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Spread_syntax
+ *
+ * MDN: Rest parameters
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Functions/rest_parameters
+ *
+ * MDN: Optional chaining
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Optional_chaining
+ *
+ * MDN: Nullish coalescing operator
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Nullish_coalescing
+ *
+ * MDN: Map
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Map
+ *
+ * MDN: Set
+ * https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Set
+ */
+
+// ============================================================================
+// 11. Review questions
+// ============================================================================
+
+/*
+ * 1. What two capabilities does a template literal provide that string
+ *    concatenation does not?
+ * 2. When does a destructuring default apply, and why does it not apply to
+ *    null?
+ * 3. Explain the difference between spread and rest, including their syntax
+ *    positions.
+ * 4. Why does a shallow copy not isolate nested objects? Which operation
+ *    creates a deep copy?
+ * 5. What does optional chaining short-circuit, and what does it not protect?
+ * 6. Why can ?? not be mixed with || without parentheses?
+ * 7. When are Map keys compared by reference rather than by value?
+ * 8. How does a Set determine whether two values are the same?
  */

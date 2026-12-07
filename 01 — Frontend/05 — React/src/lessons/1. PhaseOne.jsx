@@ -2,12 +2,10 @@
 
 /**
  * PHASE 1: REACT FUNDAMENTALS
- * 
- * Instructions: 
- * Copy and paste this file into your React project. 
- * This covers everything from Vite to State, Props, and Lists.
- * At the very bottom, there is a fully functional Milestone Project (To-Do App) 
- * built directly into this file so you can see it in action.
+ *
+ * Scope: project setup with Vite, the rendering model, JSX, components, props,
+ * state, events, conditional rendering, lists, and a task-list project. The
+ * project component at the end of the file is rendered live by the lesson runner.
  */
 
 export default function PhaseOneNotes() {
@@ -35,22 +33,22 @@ export default function PhaseOneNotes() {
         Phase 1: React Fundamentals
       </h1>
       <p>
-        React is a JavaScript library for building user interfaces. It allows you to build 
-        reusable UI components that react to changes in data. Here is everything you need to know 
-        to start writing React code.
+        React is a JavaScript library for building user interfaces from reusable
+        components. This lesson covers project setup, JSX, components, props, state,
+        events, conditional rendering, lists, and keys.
       </p>
 
       {/* =====================================================================
           SECTION 1: VITE VS CREATE REACT APP & HOW REACT WORKS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>1. Setting Up (Vite) & How React Works</h2>
-        
-        <h3>Forget "Create React App"</h3>
+        <h2>1. Setting up a project and the rendering model</h2>
+
+        <h3>1.1 Creating a project with Vite</h3>
         <p>
-          For years, developers used <code>npx create-react-app</code>. <strong>Do not use this anymore.</strong> 
-          It is officially deprecated, slow, and outdated. Today, the industry standard for creating 
-          Single Page Applications (SPAs) is <strong>Vite</strong>. Vite is a build tool that is incredibly fast.
+          Create React App is deprecated. Vite is the standard build tool for new React
+          single-page applications: it serves source files during development and
+          produces a production bundle.
         </p>
         <pre style={codeStyle}>
 {`# Create a new React project with Vite
@@ -64,14 +62,12 @@ npm install
 npm run dev`}
         </pre>
 
-        <h3>Virtual DOM vs Real DOM</h3>
+        <h3>1.2 Rendering and reconciliation</h3>
         <p>
-          The <strong>Real DOM</strong> (Document Object Model) is the browser's way of representing HTML. 
-          Updating the Real DOM is slow and expensive. <br/>
-          React solves this using the <strong>Virtual DOM</strong>. It is a lightweight copy of the Real DOM 
-          kept in memory. When data changes, React updates the Virtual DOM first, compares it to the previous 
-          version (a process called <em>Reconciliation</em> or "diffing"), and then only updates the exact 
-          elements in the Real DOM that changed. This is why React is fast.
+          React renders a description of the interface from component state and props.
+          On an update it builds the next element tree, compares it with the previous
+          tree (reconciliation), and applies the minimal set of changes to the browser
+          DOM. React does not avoid DOM work; it reduces and batches it.
         </p>
       </section>
 
@@ -79,13 +75,13 @@ npm run dev`}
           SECTION 2: JSX
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>2. JSX (JavaScript XML)</h2>
+        <h2>2. JSX</h2>
         <p>
-          JSX is a syntax extension that allows you to write HTML-like markup directly inside JavaScript. 
-          Under the hood, React compiles JSX into regular JavaScript functions.
+          JSX is a syntax extension that lets a function return markup. The JSX
+          compiler transforms it into function calls that create React elements.
         </p>
 
-        <h3>The 4 Golden Rules of JSX:</h3>
+        <h3>2.1 JSX syntax rules</h3>
         <ol>
           <li>
             <strong>Return a single root element:</strong> You cannot return two sibling elements. Wrap them in a <code>div</code> or a <strong>Fragment</strong> <code>&lt;&gt; ... &lt;/&gt;</code>.
@@ -127,11 +123,11 @@ npm run dev`}
           SECTION 3: COMPONENTS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>3. Functional Components</h2>
+        <h2>3. Components</h2>
         <p>
-          Components are independent, reusable bits of code. Think of them as Lego blocks. 
-          A React component is simply a JavaScript function that returns JSX.
-          <strong> Component names MUST start with a Capital letter.</strong>
+          A component is a function that returns JSX. Component names start with a
+          capital letter so the compiler distinguishes them from HTML tags. A
+          component returns a single root element.
         </p>
 
         <pre style={codeStyle}>
@@ -159,10 +155,10 @@ export default function App() {
           SECTION 4: PROPS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>4. Props (Properties)</h2>
+        <h2>4. Props</h2>
         <p>
-          Props are how we pass data from a Parent component to a Child component. 
-          <strong> Props are Read-Only!</strong> A child component cannot modify the props it receives.
+          Props pass data from a parent component to a child. Props are read-only:
+          a component must not mutate the props object it receives.
         </p>
 
         <pre style={codeStyle}>
@@ -188,7 +184,7 @@ export default function App() {
   );
 }`}
         </pre>
-        <h3>The <code>children</code> prop</h3>
+        <h3>4.1 The <code>children</code> prop</h3>
         <p>
           Sometimes you want to pass content <em>between</em> the opening and closing tags of a component. 
           React automatically passes this content in a special prop called <code>children</code>.
@@ -208,15 +204,10 @@ export default function App() {
           SECTION 5: STATE (useState)
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>5. State (useState Hook)</h2>
+        <h2>5. State with useState</h2>
         <p>
-          Props are data passed DOWN. <strong>State</strong> is data managed <strong>INSIDE</strong> the component. 
-          When state changes, React automatically re-renders the component to show the new data.
-        </p>
-        <p>
-          We use the <code>useState</code> hook. It returns an array with two items:
-          <br/>1. The current state value.
-          <br/>2. A function to update that state.
+          State is data owned by a component. A state update schedules a re-render.
+          The useState hook returns the current value and an updater function.
         </p>
 
         <pre style={codeStyle}>
@@ -239,11 +230,11 @@ export default function Counter() {
 }`}
         </pre>
 
-        <h3>Important Rule: Previous State</h3>
+        <h3>5.1 Functional updates</h3>
         <p>
-          If your new state depends on the old state (like adding 1 to a counter), 
-          always pass a callback function to the setter: <code>setCount(prev =&gt; prev + 1)</code>. 
-          This ensures you are working with the absolute latest state, preventing bugs in complex apps.
+          When the next state depends on the previous state, pass an updater function:
+          <code>setCount(prev =&gt; prev + 1)</code>. React applies updaters in order,
+          so a functional update always receives the latest value.
         </p>
       </section>
 
@@ -251,10 +242,11 @@ export default function Counter() {
           SECTION 6: EVENTS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>6. Handling Events</h2>
+        <h2>6. Event handling</h2>
         <p>
-          React events are named using camelCase (e.g., <code>onClick</code>, <code>onChange</code>, <code>onSubmit</code>). 
-          You pass a function as the event handler, not a string.
+          React event props use camelCase (onClick, onChange, onSubmit) and accept a
+          function reference. Passing an arrow function creates a handler per render;
+          passing a named function avoids that allocation.
         </p>
 
         <pre style={codeStyle}>
@@ -293,10 +285,10 @@ export default function Counter() {
           SECTION 7: CONDITIONAL RENDERING
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>7. Conditional Rendering</h2>
-        <p>You can render different UI based on conditions using standard JavaScript logic.</p>
+        <h2>7. Conditional rendering</h2>
+        <p>Conditional rendering uses ordinary JavaScript expressions inside JSX.</p>
 
-        <h3>1. The Ternary Operator (? :) - For If/Else</h3>
+        <h3>7.1 Ternary operator</h3>
         <pre style={codeStyle}>
 {`const [isLoggedIn, setIsLoggedIn] = useState(false);
 
@@ -307,7 +299,7 @@ return (
 );`}
         </pre>
 
-        <h3>2. Logical AND (&&) - For If (without Else)</h3>
+        <h3>7.2 Logical AND</h3>
         <pre style={codeStyle}>
 {`const [notifications, setNotifications] = useState(3);
 
@@ -324,14 +316,16 @@ return (
           SECTION 8: LISTS AND KEYS
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>8. Lists & Keys</h2>
+        <h2>8. Lists and keys</h2>
         <p>
-          To render a list of data from an array, we use the JavaScript <code>.map()</code> array method. 
-          Every element generated by <code>.map()</code> inside React MUST have a unique <code>key</code> prop.
+          Render a collection with map. Each element returned by the callback must
+          have a key that identifies it among its siblings. Keys let React match
+          elements across renders.
         </p>
         <p>
-          <strong>Why keys?</strong> React uses keys to track which items have changed, been added, or removed. 
-          Never use the array <code>index</code> as a key if the list can be reordered or items deleted, as it causes severe bugs.
+          Use a stable identifier from the data. An array index is only safe when the
+          list is static: after a reorder or deletion, index keys attach state and DOM
+          nodes to the wrong item.
         </p>
 
         <pre style={codeStyle}>
@@ -360,10 +354,10 @@ return (
           MILESTONE PROJECT: TO-DO LIST
       ====================================================================== */}
       <section style={sectionStyle}>
-        <h2>Milestone Project: Fully Functional To-Do App</h2>
+        <h2>9. Project: task list</h2>
         <p>
-          Here is a complete component utilizing <strong>State, Events, Forms, Conditional Rendering, and Lists</strong>. 
-          Because you are viewing this in a React component, you can actually interact with it below!
+          The component below combines state, events, forms, conditional rendering,
+          and lists. The lesson runner renders it directly, so it can be used below.
         </p>
         
         <pre style={codeStyle}>
@@ -438,9 +432,33 @@ export function TodoApp() {
 
         {/* ACTUAL WORKING COMPONENT RENDERED BELOW */}
         <div style={{ border: "2px solid #ccc", padding: "20px", borderRadius: "10px", backgroundColor: "#f9f9f9" }}>
-          <h3 style={{ marginTop: 0 }}>Interactive Demo: Try the To-Do App</h3>
+          <h3 style={{ marginTop: 0 }}>Task list demo</h3>
           <TodoApp />
         </div>
+      </section>
+
+      <section style={sectionStyle}>
+        <h2>10. References</h2>
+        <ul>
+          <li>React documentation: components and props — https://react.dev/learn/components-and-props</li>
+          <li>React documentation: state — https://react.dev/learn/state-a-components-memory</li>
+          <li>React documentation: rendering lists — https://react.dev/learn/rendering-lists</li>
+          <li>Vite guide — https://vite.dev/guide/</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>11. Review questions</h2>
+        <ol>
+          <li>What does a component return, and what is the component naming rule?</li>
+          <li>Why must JSX have a single root element, and when is a fragment used?</li>
+          <li>What is the difference between props and state?</li>
+          <li>When must the functional updater form of useState be used?</li>
+          <li>What does reconciliation compare, and what does React change in the DOM?</li>
+          <li>Why is an array index a poor key for a reorderable list?</li>
+          <li>How do the ternary operator and logical AND differ in conditional rendering?</li>
+          <li>Why are event handlers passed as functions rather than invoked calls?</li>
+        </ol>
       </section>
 
     </div>
