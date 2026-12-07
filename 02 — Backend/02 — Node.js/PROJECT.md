@@ -14,10 +14,9 @@ Rewrite the module overview and the ten core lessons so that each lesson is a st
 
 - `index.html` — module overview with purpose, prerequisites, learning outcomes, lesson table, practice assets, a consolidation exercise with acceptance criteria, a coverage table, out-of-scope notes, and notes on the demonstrations.
 - `01 — Core Lessons/1. …html` through `10. …html` — ten lessons in the standard format, each preserving its original demonstration identifiers and control behaviour.
-- `README.md` — scope, status, contents, usage, verification commands and results, coverage sources, known gaps.
+- `README.md` — scope, status, contents, usage, verification results, coverage sources, known gaps.
 - `AUDIT.md` — structure, voice, claim, demonstration, link, preserved-asset, and gap audit.
 - `PROJECT.md` — this brief, acceptance criteria, verification procedure, rubric, definition of done.
-- `verify-content.mjs` — a reproducible local verifier for structure, voice, preserved identifiers, local links, inline-script syntax, demonstration behaviour, and optional external-reference reachability.
 - `01 — Core Lessons/node-styles.css` — one additive `.skip-link` rule; all existing rules preserved.
 
 ## Constraints
@@ -34,11 +33,11 @@ Rewrite the module overview and the ten core lessons so that each lesson is a st
 
 | ID | Criterion | Evidence | Applies to |
 |---|---|---|---|
-| AC-1 | Every lesson has at least six numbered sections, numbered subsections, a failure-modes section, at least five authoritative references, and six to eight review questions. | `node verify-content.mjs` passes for the overview and all ten lessons. | Lessons 1–10 |
-| AC-2 | Lesson prose contains no exclamation marks, no first-person hortative phrasing, no second-person address outside exercises, and none of the banned marketing adjectives. | The verifier checks prose with script, style, and code blocks excluded. | Lessons 1–10 and overview |
-| AC-3 | The original demonstration identifiers and inline scripts are preserved, and every demonstration produces its expected output. | The verifier checks the identifiers, compiles each inline script, and executes all ten demonstrations against a DOM stub; Chrome 158 was also driven through the DevTools Protocol. | Lessons 1–10 |
-| AC-4 | Every external reference URL is reachable. | `node verify-content.mjs --links` reports 72/72 reachable after redirects. | Lessons 1–10 |
-| AC-5 | The overview links to all ten lessons, the practice page, both interview banks, and the runnable lab. | The verifier counts ten distinct lesson links and checks the practice, interview, and lab paths; local links must resolve. | `index.html` |
+| AC-1 | Every lesson has at least six numbered sections, numbered subsections, a failure-modes section, at least five authoritative references, and six to eight review questions. | The temporary verifier passed for the overview and all ten lessons; the counts are tabulated in `AUDIT.md`. | Lessons 1–10 |
+| AC-2 | Lesson prose contains no exclamation marks, no first-person hortative phrasing, no second-person address outside exercises, and none of the banned marketing adjectives. | The temporary verifier checked prose with script, style, and code blocks excluded; result recorded in `AUDIT.md`. | Lessons 1–10 and overview |
+| AC-3 | The original demonstration identifiers and inline scripts are preserved, and every demonstration produces its expected output. | The temporary verifier checked the identifiers, compiled each inline script, and executed all ten demonstrations against a DOM stub; Chrome 158 was also driven through the DevTools Protocol. | Lessons 1–10 |
+| AC-4 | Every external reference URL is reachable. | The link check reported 72/72 reachable after redirects. | Lessons 1–10 |
+| AC-5 | The overview links to all ten lessons, the practice page, both interview banks, and the runnable lab. | The temporary verifier counted ten distinct lesson links and checked the practice, interview, and lab paths; local links must resolve. | `index.html` |
 | AC-6 | Each major claim is traceable to an authoritative source, and the version boundaries for `require(esm)`, module detection, type stripping, the Permission Model, and `node:sqlite` are stated correctly. | The claim table in `AUDIT.md` lists the claim, evidence, and audit date; the probe record lists executed outputs. | Lessons 1–10 |
 | AC-7 | The pass modifies only files inside this module and does not touch `_PLATFORM`. | `git status` shows changes only under this module; no platform script was invoked. | Module |
 | AC-8 | README, AUDIT, and PROJECT describe the module honestly, including unverified areas, legacy assets, and deferred work. | Manual review of the three files; they name the practice and interview assets as outside the pass, the missing runnable capstone, the single-version execution, and the `DatabaseSync` alias. | Documentation |
@@ -46,20 +45,18 @@ Rewrite the module overview and the ten core lessons so that each lesson is a st
 
 ## Verification procedure
 
-From this directory:
+A temporary Node.js verifier was run from the module directory during the pass for AC-1 through AC-3 and AC-5, with an additional HTTP mode for AC-4. The verifier was removed after the pass, so its checks and results are recorded in `AUDIT.md` rather than shipped as a script. The runnable lab remains in the module and can be re-run:
 
 ```
-node verify-content.mjs
-node verify-content.mjs --links
 node --test "04 — Runnable Node Labs/node-labs.test.mjs"
 ```
 
-The first command covers AC-1, AC-2, AC-3 (identifiers, script compilation, and DOM-stub demonstration behaviour), and AC-5. The second adds AC-4. The third covers AC-9. AC-6 is covered by the claim table and runtime probe record in `AUDIT.md`. AC-7 is checked with `git status` and by confirming that no `_PLATFORM` file appears in the diff. AC-8 is a manual review.
+AC-6 is covered by the claim table and runtime probe record in `AUDIT.md`. AC-7 is checked with `git status` and by confirming that no `_PLATFORM` file was edited. AC-8 is a manual review. AC-9 is covered by the lab command above.
 
 Result on 2026-12-07 with Node.js 26.13.1:
 
-- `node verify-content.mjs` — 11/11 files pass.
-- `node verify-content.mjs --links` — 72/72 external references reachable.
+- Structural, voice, identifier, local-link, and demonstration checks — 11/11 files pass.
+- External reference check — 72/72 external references reachable.
 - `node --test "04 — Runnable Node Labs/node-labs.test.mjs"` — 9 tests pass, 0 fail.
 - Chrome 158 DevTools Protocol run at 390×844 mobile emulation and 1280×900 desktop: all ten demonstrations produced expected output; no page-level horizontal scrolling on the audited pages.
 
@@ -85,10 +82,10 @@ A criterion is either met or not met. There is no partial credit for a failing s
 
 The module is done for this pass when:
 
-1. The verifier passes with and without `--links`.
+1. The structural, voice, demonstration, local-link, and external-link checks have passed and are recorded in `AUDIT.md`.
 2. The runnable lab passes unchanged.
 3. The diff contains no change outside the module.
-4. The README, AUDIT, and PROJECT agree with each other and with the verifier output.
+4. The README, AUDIT, and PROJECT agree with each other and with the recorded check results.
 5. A browser pass has confirmed that the overview and lessons render at desktop and mobile widths and that every demonstration responds to its control.
 
 All five conditions were met on 2026-12-07. Keyboard traversal and screen-reader behaviour remain a separate accessibility task and are recorded as an open item.
@@ -98,6 +95,6 @@ All five conditions were met on 2026-12-07. Keyboard traversal and screen-reader
 - Rewriting the practice quiz, bug hunt, and event-loop predictor to the documentation standard, and re-verifying the 200 interview questions.
 - Updating the runnable lab from `DatabaseSync` to `Database` and extending it to cover worker threads, child processes, and the Permission Model.
 - Adding a runnable capstone with starter files, failing tests, and a learner-facing rubric.
-- Re-running the module verifier and lab on Node.js 22 and 24 LTS before stating support for those releases.
+- Re-running the module checks and lab on Node.js 22 and 24 LTS before stating support for those releases.
 - A keyboard and screen-reader accessibility pass, including focus order and focus visibility across the demonstrations.
 - Running the platform content-index rebuild and platform verification after the module is merged.

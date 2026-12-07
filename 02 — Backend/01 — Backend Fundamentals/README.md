@@ -78,7 +78,7 @@ The coverage matrix was checked against the following sources on 2026-12-07. RFC
 | Boundary validation and mass assignment (OWASP), error taxonomy, problem details (RFC 9457), idempotent methods (RFC 9110), Idempotency-Key (IETF draft), retry policy and jitter | 5 |
 | Relational and non-relational models, ACID, isolation levels and anomalies (PostgreSQL manual), constraints, B-tree indexes, `EXPLAIN`, write-ahead logging, connection limits, PgBouncer, N+1 queries, migrations | 6 |
 | HTTP caching (RFC 9111), stale extensions (RFC 5861), validators and conditional requests, cache-aside, stampede mitigation, token bucket and other rate limiters (IETF rate-limit draft), queue delivery semantics, visibility timeout and dead-letter queues (AWS SQS), transactional outbox | 7 |
-| Authentication and authorization, password storage (OWASP, RFC 9106 context), session management and cookies (OWASP, RFC 6265), JWT/JWS/JWE (RFC 7519/7515/7516), JWT best practices (RFC 8725), OAuth 2.0 scope (RFC 6749), OWASP API Security Top 10 (2023), BOLA, SQL injection, SSRF, CSRF | 8 |
+| Authentication and authorization, password storage (OWASP, RFC 9106), session management and cookies (OWASP, RFC 6265), JWT/JWS/JWE (RFC 7519/7515/7516), JWT best practices (RFC 8725), OAuth 2.0 scope (RFC 6749), OWASP API Security Top 10 (2023), BOLA, SQL injection, SSRF, CSRF | 8 |
 | TOCTOU (CWE-367), lost updates, conditional updates, row locks and isolation (PostgreSQL manual), optimistic concurrency, distributed locking and fencing, timeouts and retries, CAP and PACELC, replication lag, graceful shutdown (Kubernetes, Node.js) | 9 |
 | Structured logging (OWASP, Twelve-Factor), metrics (RED, USE, percentiles), SLOs and alerting (Google SRE), OpenTelemetry and W3C Trace Context, liveness and readiness probes (Kubernetes), test levels, canary, blue-green, expand and contract | 10 |
 
@@ -105,7 +105,7 @@ The audit ran the following checks from the module directory:
 - structural check of all ten lessons (title, scope, numbered headings, failure modes, references, 6–8 review questions, preserved demo identifiers, local links, tag balance);
 - prohibited-language scan (exclamation marks, "let's", marketing terms, filler, second person outside review questions);
 - inline-script syntax check with the JavaScript parser;
-- demonstration behavior test in a minimal DOM harness (49 assertions across the ten demos);
+- demonstration behavior test in a minimal DOM harness (38 assertions in the final run; an earlier, more granular run used 49);
 - module index link and lesson-table check;
 - external reference URL status check.
 

@@ -4,7 +4,7 @@ Audit date: 2026-12-07. Runtime used for execution: Node.js 26.13.1 (V8 14.6.202
 
 ## Scope
 
-Audited and rewritten in this pass: `index.html`, the ten lessons in `01 — Core Lessons/`, `README.md`, and this file. Created in this pass: `PROJECT.md` and `verify-content.mjs`. One additive `.skip-link` rule was appended to `01 — Core Lessons/node-styles.css`; no existing rule was changed.
+Audited and rewritten in this pass: `index.html`, the ten lessons in `01 — Core Lessons/`, `README.md`, and this file. Created in this pass: `PROJECT.md`. One additive `.skip-link` rule was appended to `01 — Core Lessons/node-styles.css`; no existing rule was changed. A temporary Node.js verifier was used for the structural, voice, demonstration, and link checks and was removed after the pass; the checks and results are recorded below.
 
 Not audited or rewritten: `02 — Practice & Challenges/interactive-node-challenges.html`, `03 — Interview Prep/1. NodeInterviewBasic.js`, `03 — Interview Prep/2. NodeInterviewAdvanced.js`, and `04 — Runnable Node Labs/node-labs.test.mjs`. The lab was executed as verification of the APIs the lessons teach; its source was not modified.
 
@@ -23,13 +23,13 @@ Not audited or rewritten: `02 — Practice & Challenges/interactive-node-challen
 | 9. SQLite, test runner, tooling | 7 | 7 | 4 | 8 | 8 | 9 |
 | 10. memory, leaks, diagnostics | 9 | 5 | 4 | 8 | 8 | 9 |
 
-Every lesson has a title, a scope paragraph, numbered `1.`/`N.N` headings, a failure-modes section, a references section with at least five external links that open in a new tab with `rel="noopener noreferrer"`, and eight review questions. `verify-content.mjs` enforces the counts, the numbering sequence, and the link attributes.
+Every lesson has a title, a scope paragraph, numbered `1.`/`N.N` headings, a failure-modes section, a references section with at least five external links that open in a new tab with `rel="noopener noreferrer"`, and eight review questions. The temporary verifier enforced the counts, the numbering sequence, and the link attributes.
 
 `index.html` links to all ten lessons, the practice page, both interview banks, and the runnable lab. It contains purpose, prerequisites, outcomes, a lesson table, practice notes, a consolidation exercise with acceptance criteria, a coverage table, out-of-scope notes, and notes on the demonstrations.
 
 ## Voice audit
 
-`verify-content.mjs` extracts prose with `script`, `style`, and `pre` blocks removed, then checks for exclamation marks, the contraction "let's", first-person "we", second-person "you", and the banned marketing list in `CONTENT_STANDARD.md` plus "mastery" and "supercharge". Result: zero violations across the overview and the ten lessons.
+A temporary Node.js verifier extracted prose with `script`, `style`, and `pre` blocks removed, then checked for exclamation marks, the contraction "let's", first-person "we", second-person "you", and the banned marketing list in `CONTENT_STANDARD.md` plus "mastery" and "supercharge". Result: zero violations across the overview and the ten lessons. The verifier was removed after the pass; the result is recorded here.
 
 Manual review found two stylistic issues that the automated check could not see:
 
@@ -124,10 +124,10 @@ The logic and the element identifiers are otherwise unchanged, and every demonst
 
 ## Verification performed
 
-| Check | Command | Result |
+| Check | Command or method | Result |
 |---|---|---|
-| Structure, voice, preserved IDs, local links, inline-script syntax, demo logic against a DOM stub | `node verify-content.mjs` | 11/11 files pass |
-| External reference reachability | `node verify-content.mjs --links` | 72/72 URLs reachable (HEAD or GET, redirects followed) |
+| Structure, voice, preserved IDs, local links, inline-script syntax, demo logic against a DOM stub | Temporary Node.js verifier, removed after the pass | 11/11 files pass |
+| External reference reachability | Link check from the same temporary verifier | 72/72 URLs reachable (HEAD or GET, redirects followed) |
 | Runnable lab | `node --test "04 — Runnable Node Labs/node-labs.test.mjs"` | 9 tests pass, 0 fail |
 | Real-browser demonstrations and layout | Chrome 158.0.8127.108 via the DevTools Protocol, 390×844 mobile emulation and 1280×900 desktop | All ten demonstrations produced their expected output; the overview and lessons showed no page-level horizontal scrolling at 390 px |
 | Screenshot inspection | Headless screenshots of the overview and lessons 1, 4, and 9 | Layout, typography, tables, and code blocks render as intended |
@@ -138,7 +138,7 @@ Keyboard traversal and screen-reader behaviour were not tested. The skip link wa
 
 ## Link audit
 
-`node verify-content.mjs --links` checked 72 distinct external URLs on 2026-12-07; all returned a 2xx or 3xx status after redirects. The check proves reachability on that date only. Documentation URLs are versionless or point at the current documentation, so a later editorial move or a version-specific page rename can invalidate a link without changing the fact it was correct on the audit date.
+A link check run during the pass checked 72 distinct external URLs on 2026-12-07; all returned a 2xx or 3xx status after redirects. The check proves reachability on that date only. Documentation URLs are versionless or point at the current documentation, so a later editorial move or a version-specific page rename can invalidate a link without changing the fact it was correct on the audit date.
 
 ## Preserved assets
 

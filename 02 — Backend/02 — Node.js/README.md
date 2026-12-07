@@ -4,7 +4,7 @@ Module 02 of the Backend track. Ten lessons on the Node.js runtime, the built-in
 
 ## Status
 
-A documentation-standard pass was completed on 2026-12-07. The module overview, the ten lessons, this README, and `AUDIT.md` were rewritten; `PROJECT.md` and `verify-content.mjs` were added. The shared style sheet received one additive `skip-link` rule for keyboard navigation; no existing rule was changed.
+A documentation-standard pass was completed on 2026-12-07. The module overview, the ten lessons, this README, and `AUDIT.md` were rewritten; `PROJECT.md` was added. The shared style sheet received one additive `skip-link` rule for keyboard navigation; no existing rule was changed. Verification used a temporary local script that was removed after the pass; its results and the checks it performed are recorded in `AUDIT.md`.
 
 Not rewritten in that pass:
 
@@ -26,7 +26,6 @@ Those three assets remain available as supporting material. Their claims and wor
 | `README.md` | Scope, status, usage, verification, coverage, known gaps |
 | `AUDIT.md` | Structure, voice, claim, demonstration, and link audit |
 | `PROJECT.md` | Brief, acceptance criteria, verification procedure, rubric |
-| `verify-content.mjs` | Reproducible structural, voice, demonstration, local-link, and external-link checks |
 
 ## How to use
 
@@ -44,23 +43,22 @@ Each lesson ends with references and review questions. The demonstrations are mo
 
 ## Verification
 
-Run from this directory:
+A temporary Node.js verifier was run from this directory during the pass and then removed. It checked the overview and the ten lessons for tag balance, the required structure, numbered sections and subsections, the failure-modes section, at least five external references per lesson, six to eight review questions, banned voice patterns, preserved demonstration identifiers, local link targets, inline-script syntax, and the demonstration logic against a DOM stub. A separate mode checked every external reference over HTTP. The checks and their results are recorded in `AUDIT.md`; the script is not part of the delivered module.
+
+The runnable lab remains in the module and can be re-run:
 
 ```
-node verify-content.mjs
-node verify-content.mjs --links
+node --test "04 — Runnable Node Labs/node-labs.test.mjs"
 ```
-
-The first command checks the overview and the ten lessons for tag balance, the required structure, numbered sections and subsections, the failure-modes section, at least five external references per lesson, six to eight review questions, banned voice patterns, preserved demonstration identifiers, local link targets, inline-script syntax, and the demonstration logic itself against a DOM stub. The second command adds an HTTP check of every external reference.
 
 Results on 2026-12-07, Node.js 26.13.1:
 
-- `node verify-content.mjs` — 11/11 files pass (overview and ten lessons).
-- `node verify-content.mjs --links` — 72/72 external references reachable.
+- Structural, voice, identifier, local-link, and demonstration checks — 11/11 files pass (overview and ten lessons).
+- External reference check — 72/72 references reachable.
 - `node --test "04 — Runnable Node Labs/node-labs.test.mjs"` — 9 tests pass, 0 fail.
 - Chrome 158 through the DevTools Protocol at 390×844 mobile emulation and 1280×900 desktop — all ten demonstrations produced their expected output, and the audited pages showed no page-level horizontal scrolling.
 
-Not run in this pass, by instruction: the platform content-index rebuild, the platform `verify` command, and the platform application build and tests. The module's own verifier and lab were run instead.
+Not run in this pass, by instruction: the platform content-index rebuild, the platform `verify` command, and the platform application build and tests. The module checks and the lab were run instead.
 
 ## Coverage
 

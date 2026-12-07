@@ -82,7 +82,7 @@ This document records what the module is expected to deliver and how that delive
 | --- | --- | --- |
 | A.1–A.10 | Automated structural scan of all ten lessons and the index | `AUDIT.md`, structural check results |
 | B.1–B.7 | Automated prohibited-language scan plus manual review against the referenced specifications | `AUDIT.md`, corrections list |
-| C.1–C.5 | JavaScript parse, DOM-harness behaviour test, local link resolution | `AUDIT.md`, 49 demo assertions |
+| C.1–C.5 | JavaScript parse, DOM-harness behaviour test, local link resolution | `AUDIT.md`, 38 final demo assertions (49 in the earlier granular run) |
 | D.1–D.4 | Manual review of `README.md`, `AUDIT.md`, `PROJECT.md` | This file, `AUDIT.md` |
 | E.1–E.4 | Session file-operation log and review of changed paths | `AUDIT.md` |
 

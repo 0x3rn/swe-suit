@@ -4,7 +4,7 @@ Module 12 of the Frontend track. Ten lessons on the decisions that shape a front
 
 ## Status
 
-A documentation-standard pass was completed on 2026-12-07 for the module overview, the ten lessons, this README, `AUDIT.md`, `PROJECT.md`, and `verify-content.mjs`.
+A documentation-standard pass was completed on 2026-12-07 for the module overview, the ten lessons, this README, `AUDIT.md`, and `PROJECT.md`.
 
 The supporting practice file (`02 — Practice & Challenges/interactive-arch-challenges.html`) and the two interview banks (`03 — Interview Prep/`) were not rewritten in that pass. They remain available as revision material and are not described as audited lesson content.
 
@@ -18,7 +18,6 @@ The supporting practice file (`02 — Practice & Challenges/interactive-arch-cha
 | `03 — Interview Prep/` | Two 100-question interview banks (basic and advanced) |
 | `AUDIT.md` | Structure, voice, coverage, claim, and link audit with known gaps |
 | `PROJECT.md` | Deliverables, acceptance criteria, verification procedure, rubric |
-| `verify-content.mjs` | Reproducible structural, voice, demo, and optional link checks |
 
 ## How to use
 
@@ -59,18 +58,11 @@ Deliberately out of scope: backend service architecture beyond the BFF contract,
 
 ## Verification
 
-Run from this directory:
+The 2026-12-07 pass used a temporary Node verifier that was not retained in the module. It checked the overview and all ten lessons for tag balance, numbered sections, a failure-modes section, references, review questions, the shared style sheet, the title, banned voice patterns (with code and preformatted blocks excluded), preserved demonstration identifiers, script-referenced identifiers, and local links. It compiled each inline script and executed all ten demonstrations against a DOM stub, with assertions for valid input, invalid input, boundary values, reset, dependency propagation, and a changed hash.
 
-```text
-node verify-content.mjs
-node verify-content.mjs --links
-```
+Results on 2026-12-07: the structural, voice, identifier, local-link, and demonstration checks passed for the overview and ten lessons, and 83 of 83 external links returned 2xx or 3xx. All 11 pages were rendered in headless Chrome 158 at 1280 × 2600 and inspected for missing styles, broken layout, and initial demonstration output.
 
-The first command checks the overview and all ten lessons for tag balance, numbered sections, a failure-modes section, references, review questions, the shared style sheet, the title, banned voice patterns (with code and preformatted blocks excluded), preserved demonstration identifiers, script-referenced identifiers, local links, inline script syntax, and the behavior of every demonstration against a DOM stub.
-
-The second command adds an HTTP check of every external reference URL.
-
-Last run on 2026-12-07: the structural, voice, identifier, local-link, and demonstration checks passed for the overview and ten lessons, and 83 of 83 external links returned 2xx or 3xx. All 11 pages were rendered in headless Chrome at 1280 × 2600 and inspected for missing styles, broken layout, and initial demonstration output.
+A future pass that needs an automated check should recreate the checks described in `AUDIT.md`; the module does not retain a verifier file.
 
 Not run in this pass, by instruction: the platform content-index rebuild, the platform `verify` command, and the platform application build and tests.
 
@@ -81,4 +73,4 @@ Not run in this pass, by instruction: the platform content-index rebuild, the pl
 - The demonstrations were executed in Node with a DOM stub. The overview and all ten lessons were rendered in headless Chrome and inspected; keyboard focus, screen-reader behavior, and pointer interaction were not automated.
 - Browser support statements and tool versions are date-sensitive. Each lesson links to the compatibility or release documentation, and support should be checked again at implementation time.
 - External reference URLs can move. The link check proves reachability on the audit date, not permanence.
-- The module does not include a screenshot baseline for its own lesson pages, so a visual-regression check of the curriculum pages is not part of the verifier.
+- The module does not include a screenshot baseline for its own lesson pages, so a visual-regression check of the curriculum pages was not performed.

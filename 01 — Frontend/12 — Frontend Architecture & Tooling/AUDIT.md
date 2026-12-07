@@ -1,6 +1,6 @@
 # Content and coverage audit — Frontend Architecture and Tooling
 
-Audit date: 2026-12-07. Scope: `index.html`, the ten lessons in `01 — Core Lessons/`, `README.md`, `PROJECT.md`, and `verify-content.mjs`. The practice file and the two interview banks are outside this audit and are not described as verified content.
+Audit date: 2026-12-07. Scope: `index.html`, the ten lessons in `01 — Core Lessons/`, `README.md`, and `PROJECT.md`. The practice file and the two interview banks are outside this audit and are not described as verified content.
 
 ## 1. Structure and voice
 
@@ -125,16 +125,15 @@ The lessons do not assert a specific build-time or bundle-size improvement for a
 
 ## 4. Reference link check
 
-`node verify-content.mjs --links` checks every external `<a>` in the overview and the ten lessons. On 2026-12-07, 83 of 83 unique URLs returned an HTTP status in the 2xx or 3xx range after redirects. Reachability does not prove that a page still contains the cited statement; the statements above were checked against the page content during the same pass.
+A temporary link checker requested every external `<a>` in the overview and the ten lessons. On 2026-12-07, 83 of 83 unique URLs returned an HTTP status in the 2xx or 3xx range after redirects. Reachability does not prove that a page still contains the cited statement; the statements above were checked against the page content during the same pass.
 
 ## 5. Verification results
 
-`node verify-content.mjs` on 2026-12-07:
+A temporary Node verifier (not retained in the module) ran on 2026-12-07:
 
 - 11 of 11 HTML files (the overview and ten lessons) passed tag balance, numbered-section, failure-mode, reference-count, review-question-count, style-sheet, title, voice, identifier, local-link, and inline-script syntax checks.
 - All ten demonstrations executed against a DOM stub and passed their assertions. The suite covers valid headers, an invalid commit header, layer-rule outcomes, requirement accumulation and reset, a changed hash, dependency propagation through the task graph, a large-organization branch, a kill switch, and an ADR status.
-
-`node verify-content.mjs --links` added the external check and passed with 83 of 83 URLs reachable.
+- The external check passed with 83 of 83 URLs reachable.
 
 All 11 HTML pages (the overview and ten lessons) were rendered in headless Chrome 158 at a viewport of 1280 × 2600 on 2026-12-07. Every page loaded the shared style sheet, the header and card layout rendered, and each demonstration displayed its initial output. The screenshots were inspected visually; they are not part of the repository.
 
@@ -150,6 +149,7 @@ Not run in this pass, by instruction: the platform content-index rebuild, the pl
 | Browser support statements and tool versions are date-sensitive | Recheck at implementation time | Support and release status change faster than the audit cycle; each lesson links to the relevant documentation |
 | No automated accessibility audit of the lesson pages | Not run | The pages use semantic headings, tables, labels, a skip-free navigation pattern, and no custom widgets; an axe pass was not performed |
 | No visual regression of the curriculum pages | Not run | The style sheet and structure were preserved, but the rewrite was not compared screenshot by screenshot |
+| No retained automated verifier | Temporary script used for this audit and removed after the pass | The results are recorded above, but a future pass must recreate the checks |
 | No live Sentry, OpenTelemetry, LaunchDarkly, or CI provider configuration | Not tested | The lessons describe the integration contracts; no accounts or services were supplied |
 | No real repository benchmark or full migration was run | Not applicable | The lessons explain mechanisms and use illustrative models; a benchmark depends on the specific repository |
 | Platform content-index rebuild, platform `verify`, and platform application tests | Not run, by instruction | They are outside this module and were explicitly excluded from the task |
@@ -164,4 +164,4 @@ Not run in this pass, by instruction: the platform content-index rebuild, the pl
 - Corrected version-sensitive claims: ESLint 9 to ESLint 10, Vite 8 and Rolldown release status, Turbopack as the Next.js 16 default, Storybook 11, Biome 2.6, pnpm 12, and Turborepo 2.11.
 - Removed unsupported or over-precise claims, including the Oxlint 50–100x multiplier, the Lightning CSS 100x multiplier, the font-subset 60–80% range, the Turborepo "50 ms" figure, the ADR "40% less boilerplate" figure, and the claim that Vite 8 eliminates all dev/production mismatch.
 - Replaced the previous full-coverage claim in the README and audit with a scoped coverage matrix and a gaps table.
-- Added `PROJECT.md` and `verify-content.mjs`.
+- Added `PROJECT.md`.
