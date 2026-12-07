@@ -141,7 +141,7 @@ Recorded deliberately; see `AUDIT.md` for the decision on each item.
 ## Verification
 
 The lesson pages are standalone HTML; the module has no test runner. This
-revision was checked with:
+revision was checked with temporary local scripts, not with a shipped suite:
 
 1. A static HTML audit using Python and `lxml`: well-formed markup, one `h1`
    per page, numbered section headings, a references section with external
@@ -153,7 +153,15 @@ revision was checked with:
 3. A Node DOM-stub harness that executes the four inline demo scripts
    (`scenarioPick`, the URL simulator, the optimistic like control, and the
    transition-table control) and checks their output after simulated events.
-4. Manual review of the versions and API names against the vendor
+4. Headless Chrome rendering at 1280 and 375 CSS pixels. The document
+   `scrollWidth` did not exceed the viewport at either width; wide tables
+   scroll inside their own container.
+5. Reference-link checks. All 85 external links in the lessons and overview
+   were requested. 84 returned a 2xx or 3xx response. The remaining URL
+   (`https://inria.hal.science/inria-00609399`) returned 200 through the fetch
+   tool but failed the local HTTP client's certificate-chain check, so it was
+   verified separately rather than counted as a failure.
+6. Manual review of the versions and API names against the vendor
    documentation linked in each lesson.
 
 The practice file and interview banks were not executed or audited in this

@@ -54,8 +54,9 @@ Functional requirements:
    before returning or mutating a ticket. Pages, actions, and route handlers call
    the layer; none of them trusts an id from the URL alone.
 3. A reply is submitted through a Server Action with `useActionState`. The form
-   validates the body length on the server, returns field errors as state, and
-   shows a pending state while the action runs.
+   validates the body length on the server, returns field errors as state, shows
+   a pending state while the action runs, and carries an idempotency key that the
+   action stores with the reply.
 4. A successful reply revalidates the ticket detail and the ticket list.
 5. `/api/webhooks/ticket` verifies an HMAC signature over the raw request body
    and rejects an invalid or missing signature with `401`.
@@ -97,8 +98,9 @@ Acceptance criteria:
    unrelated workspace's cache entry is untouched.
 8. `/tickets/[id]` metadata contains the ticket subject; an unknown id returns
    the not-found UI with a 404 status.
-9. `npm test` covers criteria 1–8 with route-handler and action-level tests, and
-   `npm run typecheck` passes.
+9. `npm test` covers the server-side behavior in criteria 1–7 with route-handler
+   and action-level tests; criterion 8 is checked with a request to the rendered
+   route. `npm run typecheck` passes.
 10. `npm run build` completes and reports the ticket routes in the route table.
 
 Lessons: 1 (file conventions), 2 (dynamic routes and params), 4 (Server/Client

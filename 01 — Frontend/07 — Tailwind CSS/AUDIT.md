@@ -46,7 +46,7 @@ Status values:
 | Transforms and 3D | Covered | 6 | Translate, scale, rotate, perspective, `transform-3d`, backface visibility, card-flip demonstration. |
 | Transitions and animations | Covered | 6 | Transition properties and durations, built-in `animate-*`, custom keyframes, `starting:`, reduced motion. |
 | Responsive design | Covered | 7 | Mobile-first `sm:`–`2xl:`, `max-*` variants, width-based adaptation. |
-| Container queries | Covered | 7 | `@container`, container variants, container units; the generated `container-type` is explained. |
+| Container queries | Covered | 7 | `@container`, container variants, container units; the inline-size containment established by the `@container` class is explained. |
 | Dark mode | Covered | 7 | System preference and `@custom-variant dark`, `color-scheme` interaction. |
 | State variants | Covered | 8 | Hover, focus, focus-visible, user-invalid, open, disabled, and related states. |
 | Relational variants | Covered | 8 | `group`, `peer`, `has-*`, child and descendant selectors, `in-*`, `not-*`, `data-*`, `aria-*`. |
@@ -67,12 +67,12 @@ Status values:
 ## Accuracy corrections made during the rebuild
 
 The rebuilt lessons replace the earlier analogy-driven narration. The corrections
-below are visible in the lesson text and were checked against the references
+below are visible in the lesson text and are consistent with the references
 above:
 
-- The "painted Lego brick" analogy and the "zero-config" framing were removed.
-  The lesson now explains the toolchain, the CSS-first configuration model, and
-  what v4 still supports through `@config`.
+- The "painted Lego brick" analogy and the claim that setup requires no
+  configuration were removed. The lesson now explains the toolchain, the
+  CSS-first configuration model, and what v4 still supports through `@config`.
 - The claim that generated CSS is "often under 10 KB" was removed; output size
   depends on the classes used and the build.
 - The claim that a lookup map always works was removed. The lesson states that
@@ -120,5 +120,5 @@ above:
 - Verify the style-builder target class sets against the installed Tailwind
   version when the engine is upgraded; a renamed utility can make a level
   unsolvable.
-- Replace the "complete" wording in the application shell and package metadata
-  with a scoped description if the module is presented publicly.
+- Replace the "complete" wording in the application title with a scoped
+  description if the module is presented publicly.

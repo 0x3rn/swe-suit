@@ -7,10 +7,11 @@ checked. It is a coverage map, not a claim of complete coverage.
 
 Reference documents:
 
-- Next.js documentation: https://nextjs.org/docs (checked 7 December 2026).
+- Next.js documentation: https://nextjs.org/docs (the site reported v16.5.0
+  when checked on 7 December 2026).
 - Installed framework version: `next@16.4.6` (`node_modules/next/package.json`).
-  The published documentation was at 16.x during the review; version-specific
-  behavior was checked against the installed version where the two could differ.
+  Version-specific behavior was checked against the installed version where the
+  published documentation and the installed version could differ.
 - Next.js security guidance: https://nextjs.org/docs/app/guides/data-security
 - Proxy file convention: https://nextjs.org/docs/app/api-reference/file-conventions/proxy
 - Cache Components: https://nextjs.org/docs/app/api-reference/directives/use-cache
@@ -47,7 +48,7 @@ Status values:
 | Production builds | Partial | 12 | `next build` phases, route-table symbols, Turbopack, `output: 'standalone'`, static export limits; the build was not run in this documentation pass. |
 | Deployment targets | Described | 12 | Node server, container, static export, and platform adapters; no deployment was exercised. |
 | Pages Router reference | Described | 12 | Data-fetching function mappings only; not a Pages Router course. |
-| Edge runtime | Described | 8 | Lesson 8 says the Edge runtime is deprecated in Next.js 16; the official documentation still documents it and limits the change to `proxy.ts`. Flagged as overbroad; not corrected in this pass. |
+| Edge runtime | Described | 8; challenge; advanced interview bank | Lesson 8, challenge quiz question 2, and an advanced interview entry say or imply that the Edge runtime is deprecated in Next.js 16; the official documentation still documents it and limits the change to `proxy.ts`. Flagged as overbroad; not corrected in this pass. |
 | Internationalization, MDX, AMP, draft mode, custom server | Out of scope | — | Not taught. |
 | Database, queues, rate limiting, durable jobs | Out of scope | — | The notes store is in memory; production persistence is out of scope. |
 | Authentication providers and session implementation | Out of scope | — | The module teaches the authorization boundary and DAL pattern, not a provider integration. |
@@ -58,7 +59,7 @@ Status values:
 ## Accuracy corrections made during the rebuild
 
 The rebuilt lessons replace the earlier analogy-driven narration. The corrections
-below are visible in the lesson text and were checked against the references
+below are visible in the lesson text and are consistent with the references
 above:
 
 - Template behavior was corrected: a template remounts when its segment or
@@ -109,8 +110,9 @@ above:
 
 ## Known gaps and remaining work
 
-- Correct or qualify the Edge runtime statement in Lesson 8; the official
-  documentation still supports Edge, while `proxy.ts` is Node.js only.
+- Correct or qualify the Edge runtime statements in Lesson 8, the challenge, and
+  the advanced interview bank; the official documentation still supports Edge,
+  while `proxy.ts` is Node.js only.
 - Add a Playwright configuration and at least one end-to-end flow (lessons,
   labs, search) if the testing lesson is to be exercised rather than described.
 - Run the production build and record the route table in this audit.

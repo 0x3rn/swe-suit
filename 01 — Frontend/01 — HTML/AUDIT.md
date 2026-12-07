@@ -53,7 +53,7 @@ Status values:
 ## Accuracy corrections made during the rebuild
 
 The rebuilt lessons replace the earlier tutorial narration. The corrections below
-are visible in the lesson text and were checked against the references above:
+are visible in the lesson text and are consistent with the references above:
 
 - Void elements were described as "self-closing"; the lesson now states that
   void elements must not have an end tag and that the self-closing slash is
@@ -100,9 +100,9 @@ this documentation change.
 4. Reviewed the coverage matrix against the HTML Living Standard table of
    contents and MDN's HTML element reference.
 5. Not run during this documentation pass: browser rendering, screen-reader
-   testing, the W3C Nu HTML Checker, and automated link checking. The lessons
-   were not opened in a browser, so no visual or assistive-technology behavior
-   is claimed here.
+   testing, the W3C Nu HTML Checker, automated link checking, the platform
+   content index, and the platform build. The lessons were not opened in a
+   browser, so no visual or assistive-technology behavior is claimed here.
 
 ## Known gaps and remaining work
 

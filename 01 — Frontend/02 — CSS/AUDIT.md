@@ -69,7 +69,7 @@ Status values:
 ## Accuracy corrections made during the rebuild
 
 The rebuilt lessons replace the earlier tutorial narration. The corrections below
-are visible in the lesson text and were checked against the references above:
+are visible in the lesson text and are consistent with the references above:
 
 - The earlier claim that colours at equal `oklch()` lightness have the same
   brightness and contrast was replaced with the precise model: OKLab is designed
@@ -111,8 +111,9 @@ are visible in the lesson text and were checked against the references above:
 4. Reviewed the coverage matrix against the MDN CSS reference and the CSS
    Working Group specification list.
 5. Not run during this documentation pass: browser rendering, computed-style
-   checks for the builder, contrast measurement, and automated link checking.
-   No visual or browser-behavior claim is made here.
+   checks for the builder, contrast measurement, automated link checking, the
+   platform content index, and the platform build. No visual or browser-behavior
+   claim is made here.
 
 ## Known gaps and remaining work
 

@@ -1,21 +1,89 @@
-# 02 — Node.js (100% Plain-English Hub — Node 22 / 24 / 26 LTS)
+# 02 — Node.js
 
-A complete, zero-dependency learning hub aligned with current official `nodejs.org` documentation (Node.js 22, 24, and 26 LTS), combining interactive browser lessons with a **real runnable `node --test` terminal lab suite**.
+Module 02 of the Backend track. Ten lessons on the Node.js runtime, the built-in modules used by backend services, and the production practices that keep a service correct under load: the event loop, module systems, files and paths, streams, events, HTTP, cryptography, concurrency, SQLite and testing, and diagnostics.
+
+## Status
+
+A documentation-standard pass was completed on 2026-12-07. The module overview, the ten lessons, this README, and `AUDIT.md` were rewritten; `PROJECT.md` and `verify-content.mjs` were added. The shared style sheet received one additive `skip-link` rule for keyboard navigation; no existing rule was changed.
+
+Not rewritten in that pass:
+
+- `02 — Practice & Challenges/interactive-node-challenges.html` — a 20-question quiz, a 10-level bug hunt, and an event-loop predictor;
+- `03 — Interview Prep/1. NodeInterviewBasic.js` and `2. NodeInterviewAdvanced.js` — 200 question-and-answer entries;
+- `04 — Runnable Node Labs/node-labs.test.mjs` — nine executable tests, preserved unchanged.
+
+Those three assets remain available as supporting material. Their claims and wording were not brought to the documentation standard, and the interview banks were not re-verified. The runnable lab was executed on Node.js 26.13.1 and all nine tests pass; it still imports `DatabaseSync`, which Node.js 26 documents as a deprecated alias for `Database` (the current class name).
 
 ## Contents
 
-- **`index.html`** — Visual hub dashboard.
-- **`01 — Core Lessons/`** — 10 plain-English lessons with live interactive browser demos:
-  1. `1. nodeRuntimeV8LibuvAndEventLoop.html` — V8, libuv, OS kernel vs. thread pool, Event Loop phases, `nextTick` vs. microtasks.
-  2. `2. modulesEsmCommonJsAndNativeTypeScript.html` — ESM vs. CommonJS, `node:` built-ins, `import.meta.dirname`, `require(esm)`, native TypeScript type stripping (`node app.ts`).
-  3. `3. fileSystemPathAndOsModules.html` — `node:fs/promises`, avoiding `*Sync` in HTTP servers, `node:path` traversal defense, `os.availableParallelism()`.
-  4. `4. buffersStreamsAndBackpressure.html` — `Buffer.alloc`, 4 stream types, `stream/promises` `pipeline()`, backpressure, Web Streams interop.
-  5. `5. eventsAsyncPatternsAndAsyncLocalStorage.html` — `EventEmitter` traps, `AbortController` / `AbortSignal.timeout()`, `AsyncLocalStorage` per-request tracing.
-  6. `6. httpServerFetchAndNetworking.html` — Hardened `node:http` servers, body size limits, timeouts, native Undici `fetch()`, native `WebSocket`, `SIGTERM` graceful shutdown.
-  7. `7. cryptoSecurityAndPermissionModel.html` — `node:crypto` (`randomBytes`, `scrypt`, HMAC + `timingSafeEqual`, AES-256-GCM), Node Permission Model (`--permission`, `--allow-fs-read`, `process.permission.has()`).
-  8. `8. childProcessesWorkerThreadsAndClustering.html` — Worker Threads & pools, safe `execFile`/`spawn` (preventing shell injection), `node:cluster` vs. containers.
-  9. `9. builtInSqliteTestingAndDevTooling.html` — Stable `node:sqlite` (`DatabaseSync`), `node:test` + mocking, `--watch`, `--env-file`, `util.parseArgs`.
-  10. `10. performanceMemoryLeaksDiagnosticsAndProduction.html` — V8 GC generations, top 4 memory leaks, `monitorEventLoopDelay`, heap snapshots, crash-and-restart policy.
-- **`02 — Practice & Challenges/interactive-node-challenges.html`** — 20-Q Mastery Quiz, 10-Level Node Bug Hunt, Live Event-Loop Predictor.
-- **`03 — Interview Prep/`** — 200 structured Q&As (`1. NodeInterviewBasic.js` Q1–100 + `2. NodeInterviewAdvanced.js` Q101–200).
-- **`04 — Runnable Node Labs/node-labs.test.mjs`** — Executable `node --test` lab suite proving core Node 26 APIs live in your terminal!
+| Path | Contents |
+|---|---|
+| `index.html` | Module overview: purpose, prerequisites, outcomes, lesson table, practice assets, consolidation exercise, coverage notes, out-of-scope notes |
+| `01 — Core Lessons/` | Ten standalone lessons and the shared style sheet |
+| `02 — Practice & Challenges/` | Existing practice page (quiz, bug hunt, event-loop predictor) |
+| `03 — Interview Prep/` | Two existing 100-question interview banks |
+| `04 — Runnable Node Labs/` | Existing zero-dependency `node:test` lab |
+| `README.md` | Scope, status, usage, verification, coverage, known gaps |
+| `AUDIT.md` | Structure, voice, claim, demonstration, and link audit |
+| `PROJECT.md` | Brief, acceptance criteria, verification procedure, rubric |
+| `verify-content.mjs` | Reproducible structural, voice, demonstration, local-link, and external-link checks |
+
+## How to use
+
+Open `index.html` from the file system. The lessons are standalone HTML files and require no server, package installation, or build step.
+
+Run the lab from this directory:
+
+```
+node --test "04 — Runnable Node Labs/node-labs.test.mjs"
+```
+
+The lab requires a Node.js release that provides `node:sqlite` (22.5 or later). It was verified on Node.js 26.13.1.
+
+Each lesson ends with references and review questions. The demonstrations are models: they describe an ordering, a rule, or a diagnostic path, and they do not measure the page, open sockets, or allocate the sizes they describe. The lab is the execution evidence for the APIs it covers.
+
+## Verification
+
+Run from this directory:
+
+```
+node verify-content.mjs
+node verify-content.mjs --links
+```
+
+The first command checks the overview and the ten lessons for tag balance, the required structure, numbered sections and subsections, the failure-modes section, at least five external references per lesson, six to eight review questions, banned voice patterns, preserved demonstration identifiers, local link targets, inline-script syntax, and the demonstration logic itself against a DOM stub. The second command adds an HTTP check of every external reference.
+
+Results on 2026-12-07, Node.js 26.13.1:
+
+- `node verify-content.mjs` — 11/11 files pass (overview and ten lessons).
+- `node verify-content.mjs --links` — 72/72 external references reachable.
+- `node --test "04 — Runnable Node Labs/node-labs.test.mjs"` — 9 tests pass, 0 fail.
+- Chrome 158 through the DevTools Protocol at 390×844 mobile emulation and 1280×900 desktop — all ten demonstrations produced their expected output, and the audited pages showed no page-level horizontal scrolling.
+
+Not run in this pass, by instruction: the platform content-index rebuild, the platform `verify` command, and the platform application build and tests. The module's own verifier and lab were run instead.
+
+## Coverage
+
+Coverage was checked against these sources on 2026-12-07:
+
+- the Node.js 26.x API documentation for events, modules, packages, TypeScript, fs, path, os, process, buffer, stream, web streams, string decoder, http, net, dns, tls, crypto, permissions, worker threads, child processes, cluster, sqlite, test, util, perf_hooks, v8, and report;
+- the Node.js Learn guides for the event loop, non-blocking work, `process.nextTick`, the event emitter, backpressure in streams, security best practices, the test runner, and memory diagnostics;
+- the libuv design overview and thread-pool documentation;
+- the V8 documentation, including the Orinoco garbage collector article;
+- the SQLite SQL language documentation;
+- the OWASP password-storage and command-injection cheat sheets, and NIST SP 800-38D for GCM;
+- RFC 9112 for HTTP/1.1.
+
+The coverage matrix and the claim-level record are in `AUDIT.md`. Coverage is scoped to the module title: the runtime model and the built-in modules used by a backend service. The module does not claim complete coverage of Node.js.
+
+Deliberately out of scope: web frameworks and their middleware, client-server databases, TypeScript compilation and bundlers, container orchestration and deployment platforms, TLS certificate provisioning, native addon development, browser and front-end APIs beyond the standards Node.js implements, and performance tuning of third-party libraries.
+
+## Known gaps
+
+- The practice page and the interview banks are legacy material. Their voice was not rewritten, their claims were not re-verified, and their question counts were not audited in this pass.
+- The module has no runnable capstone with starter files and acceptance tests. `index.html` includes a consolidation exercise with functional requirements and acceptance criteria; implementing and testing that project is deferred.
+- Only Node.js 26.13.1 was executed. Statements about Node.js 22 and 24 are taken from their documentation and release notes; version-specific defaults and flags can differ, so each lesson states the version boundary where one exists.
+- Default values stated in the lessons (timeouts, stream high-water marks, `maxBuffer`, permission and SQLite stability levels) are those documented for Node.js 26 on the audit date and can change in later releases.
+- The runnable lab uses `DatabaseSync`, a deprecated alias in Node.js 26. It passes on the audit date but should be updated to `Database` when the lab is next revised.
+- External reference URLs can move. The link check proves reachability on the audit date, not permanence.
+- The demonstrations were checked by rendering the pages and by executing their scripts against a DOM stub and in headless Chrome. Pointer interaction was exercised through the DevTools Protocol; keyboard focus order and screen-reader behaviour were not tested.

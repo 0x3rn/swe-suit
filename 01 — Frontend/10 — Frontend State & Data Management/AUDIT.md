@@ -128,9 +128,16 @@ Reference versions checked on 7 December 2026:
   canonical URL for a search term and page, the optimistic increment and
   rollback after a simulated failure, and the blocked transition for an
   unhandled event.
-- Reference URLs were requested with an HTTP client. The URLs used in the
-  lessons returned a successful response when checked; redirects were followed
-  to the current documentation location where the vendor had moved a page.
+- Reference URLs were requested with an HTTP client. Of the 85 external links,
+  84 returned a 2xx or 3xx response. The remaining URL
+  (`https://inria.hal.science/inria-00609399`) returned 200 through the fetch
+  tool but failed the local client's certificate verification, so it was
+  checked separately. Redirects were followed to the current documentation
+  location where the vendor had moved a page.
+- The module overview, lesson 2, and lesson 8 were rendered in headless Chrome
+  at 1280 and 375 CSS pixels. At 375 pixels the document `scrollWidth` was 360,
+  so the page itself did not overflow; wide tables remain scrollable inside
+  their container.
 
 ## Remaining work
 

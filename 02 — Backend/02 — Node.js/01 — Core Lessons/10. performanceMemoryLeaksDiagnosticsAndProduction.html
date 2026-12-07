@@ -3,101 +3,225 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 10: Memory Leaks, V8 GC, Diagnostics &amp; Production Hardening</title>
+  <title>Lesson 10: Memory, leaks, and production diagnostics</title>
   <link rel="stylesheet" href="node-styles.css">
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to main content</a>
   <nav class="topbar">
-    <a href="../index.html">&larr; Back to Node.js Hub</a>
+    <a href="../index.html">&larr; Back to Node.js overview</a>
     <div class="nav-links">
-      <a href="9. builtInSqliteTestingAndDevTooling.html">&larr; Prev</a>
+      <a href="9. builtInSqliteTestingAndDevTooling.html">&larr; Previous</a>
       <span>Lesson 10 of 10</span>
-      <a href="../02 — Practice & Challenges/interactive-node-challenges.html">Practice Arcade &rarr;</a>
+      <a href="../02 — Practice &amp; Challenges/interactive-node-challenges.html">Practice file &rarr;</a>
     </div>
   </nav>
 
-  <main class="container">
+  <main id="main" class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 10 &bull; Production Mastery</span>
-      <h1>V8 Memory Management, Leaks, Diagnostics &amp; Crash Recovery</h1>
-      <p>Keep Node servers running smoothly for months without mysterious Out-Of-Memory crashes, event-loop lag spikes, or zombie error states.</p>
+      <span class="lesson-badge">Lesson 10 &bull; Diagnostics</span>
+      <h1>Memory, leaks, and production diagnostics</h1>
+      <p>Scope: how V8 organises the heap, which application patterns retain memory, how to measure event-loop delay and CPU time, how to capture heap snapshots and diagnostic reports, and the failure policy for uncaught exceptions and rejections. The lesson assumes the event-loop model from lesson 1. Behaviour was checked on Node.js 26.13.1.</p>
     </header>
 
     <section class="card">
-      <h2>1. How V8 Garbage Collection Works</h2>
-      <p>V8 splits heap memory into two main generations because most objects (like request JSON) die within milliseconds:</p>
+      <h2>1. The V8 heap and garbage collection</h2>
+      <p>V8 manages JavaScript objects in a generational heap. Most objects are allocated in the young generation and die quickly; objects that survive collection are promoted to the old generation. Collection is automatic and not deterministic, so memory readings describe a moment, not a fixed allocation pattern.</p>
+      <table>
+        <thead>
+          <tr><th>Area</th><th>Contents</th><th>Collection</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Young generation (new space)</td><td>Newly allocated objects.</td><td>Scavenger: copies live objects between semi-spaces and promotes survivors.</td></tr>
+          <tr><td>Old generation</td><td>Long-lived objects promoted from the young generation.</td><td>Mark-sweep-compact, with concurrent and parallel phases.</td></tr>
+          <tr><td>Large object space</td><td>Objects above a size threshold.</td><td>Managed with the old generation.</td></tr>
+          <tr><td>External memory</td><td><code>Buffer</code> and <code>ArrayBuffer</code> storage, native addon allocations.</td><td>Not part of <code>heapUsed</code>; reported separately.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>1.1 Reading memory usage</h3>
+      <p><code>process.memoryUsage()</code> returns five values: <code>rss</code> (resident set size, including native and shared memory), <code>heapTotal</code> and <code>heapUsed</code> (V8 heap), <code>external</code> (memory for C++ objects associated with JavaScript objects), and <code>arrayBuffers</code> (storage for <code>ArrayBuffer</code> and <code>Buffer</code> instances).</p>
+      <pre><code>const usage = process.memoryUsage();
+console.log({
+  rssMb: Math.round(usage.rss / 1024 / 1024),
+  heapUsedMb: Math.round(usage.heapUsed / 1024 / 1024),
+  externalMb: Math.round(usage.external / 1024 / 1024),
+  arrayBuffersMb: Math.round(usage.arrayBuffers / 1024 / 1024)
+});</code></pre>
+      <p>A rising <code>heapUsed</code> that does not return after collection suggests JavaScript objects are being retained. A rising <code>rss</code> with flat <code>heapUsed</code> suggests external memory, such as buffers that are still referenced, native addon allocations, or memory fragmentation. A large <code>arrayBuffers</code> value with no application reason points at retained buffers or unread response bodies.</p>
+      <p>The old-generation limit can be set with <code>--max-old-space-size</code> in MiB, and the young generation with <code>--max-semi-space-size</code>. Raising the limit delays collection but increases memory use; lowering it forces more frequent collection. The default is derived from the available memory and the platform, and should be checked rather than assumed.</p>
+    </section>
+
+    <section class="card">
+      <h2>2. Patterns that retain memory</h2>
+      <p>A leak is a reference that keeps an object reachable after its logical lifetime has ended. Garbage collection cannot free an object while any live reference to it remains, so every leak is an unintended strong reference held somewhere.</p>
+
+      <h3>2.1 Unbounded caches and collections</h3>
+      <p>A <code>Map</code> or array that grows on every request and never evicts is the most common leak. A cache needs a maximum size and an eviction policy, such as least-recently-used order with a time-to-live. A <code>WeakMap</code> holds keys weakly, so entries disappear when the key object is no longer referenced, but it does not help when the keys are strings or numbers.</p>
+
+      <h3>2.2 Listeners, timers, and handles</h3>
+      <p>Listeners registered per request on a long-lived emitter retain their closures. Timers and intervals that are never cleared retain their callbacks and everything the callbacks reference; <code>unref()</code> stops a timer from keeping the process alive but does not release the timer or its closure. Open sockets, file handles, and streams that are never destroyed also keep resources allocated.</p>
+
+      <h3>2.3 Closures and buffer views</h3>
+      <p>A small callback that closes over a large object keeps the whole object alive. This is easy to miss when the callback is stored globally or retained by an event listener. <code>Buffer.subarray()</code> and typed-array views share the same underlying <code>ArrayBuffer</code>; retaining a 1 KB view of a 100 MB buffer keeps all 100 MB alive. Copy the required bytes with <code>Buffer.from(view)</code> before discarding the original.</p>
+      <pre><code>import { readFile } from 'node:fs/promises';
+
+const large = await readFile('export.bin');
+const header = large.subarray(0, 32);
+const headerCopy = Buffer.from(header); // separate 32-byte storage
+// Keep headerCopy; large can now be collected when no other reference exists.</code></pre>
+
+      <h3>2.4 Queues and native memory</h3>
+      <p>An unbounded work queue grows faster than its consumer can drain under load. Apply backpressure or a maximum queue length and reject work when the limit is reached. Native addons can allocate memory outside the V8 heap; it appears in <code>external</code> and <code>rss</code>, not in <code>heapUsed</code>, and requires the addon's own diagnostics.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Event-loop delay and CPU profiling</h2>
+      <p>Event-loop delay is the difference between when a timer was scheduled to run and when it ran. It measures how long the loop was unable to process callbacks, which is the symptom of long synchronous work, excessive microtasks, or a blocked thread pool.</p>
+      <pre><code>import { monitorEventLoopDelay } from 'node:perf_hooks';
+
+const delay = monitorEventLoopDelay({ resolution: 20 });
+delay.enable();
+
+setInterval(() =&gt; {
+  console.log({
+    p50Ms: delay.percentile(50) / 1e6,
+    p99Ms: delay.percentile(99) / 1e6,
+    maxMs: delay.max / 1e6
+  });
+  delay.reset();
+}, 60_000).unref();</code></pre>
+      <p>The histogram records nanoseconds, so divide by one million for milliseconds. <code>perf_hooks.performance.eventLoopUtilization()</code> reports the fraction of time the loop was active. Neither value identifies the cause; they identify that a problem exists and when it occurs.</p>
+      <table>
+        <thead>
+          <tr><th>Tool</th><th>Output</th><th>Use</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>node --cpu-prof app.mjs</code></td><td>A <code>.cpuprofile</code> file.</td><td>Sampled CPU profile that can be opened in Chrome DevTools.</td></tr>
+          <tr><td><code>node --prof app.mjs</code> then <code>node --prof-process</code></td><td>A processed text report.</td><td>Function-level tick distribution without DevTools.</td></tr>
+          <tr><td><code>node --inspect app.mjs</code></td><td>A debugger endpoint.</td><td>Live CPU profiling and heap inspection; must never be exposed publicly.</td></tr>
+          <tr><td><code>monitorEventLoopDelay()</code></td><td>Delay histogram.</td><td>Continuous production signal for responsiveness.</td></tr>
+        </tbody>
+      </table>
+      <p>A threshold for event-loop delay is a property of the service, not a universal constant. A p99 of a few milliseconds may be normal for an API with sub-100 ms targets, while a batch processor may tolerate much more. Alert on a sustained change from the service's baseline rather than on a single spike.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Heap snapshots and diagnostic reports</h2>
+      <p>A heap snapshot records every object reachable in the V8 heap, its size, and its retainer chain. The retainer chain answers the important question: which reference keeps this object alive. A single snapshot shows what is retained; comparing snapshots taken before and after an action shows what the action added.</p>
       <ul>
-        <li><strong>New Space (Young Generation):</strong> Fast, tiny (~1–32 MB) area cleaned in ~1ms by a quick Scavenger collector.</li>
-        <li><strong>Old Space (Tenured Generation):</strong> Objects that survive multiple cycles get promoted here; cleaned by slower Mark-Sweep-Compact cycles.</li>
+        <li><code>v8.writeHeapSnapshot(path)</code> writes a snapshot from application code.</li>
+        <li><code>node --inspect</code> exposes the Memory panel in Chrome DevTools, which can take snapshots and compare them.</li>
+        <li><code>node --heap-prof</code> writes a sampling heap profile that shows allocation sites.</li>
+        <li><code>process.report.getReport()</code> returns a JSON report that includes the JavaScript and native stacks, libuv handles, resource usage, and environment information.</li>
+        <li><code>--report-on-fatalerror</code> writes a report when the process aborts, such as on an out-of-memory condition.</li>
       </ul>
-      <p>Inspect live memory anytime with <code>process.memoryUsage()</code> (watch <code>heapUsed</code> vs. <code>rss</code>—if <code>rss</code> keeps climbing linearly while <code>heapUsed</code> is flat, you likely have an off-heap <code>Buffer</code> or native addon leak!).</p>
+      <p>The three-snapshot method is the standard workflow: take a baseline, perform the suspected action several times, force collection through DevTools, take a second snapshot, and compare the objects allocated between the snapshots. Filter by retained size and inspect the retainer path. A snapshot can be several hundred megabytes and contains application data, including secrets and personal data; treat snapshot files as sensitive and delete them after analysis. Diagnostic reports include environment variables for the same reason.</p>
     </section>
 
     <section class="card">
-      <h2>2. The Top 4 Node.js Memory Leaks</h2>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4>1. Unbounded In-Memory Caches</h4>
-          <p><code>const cache = new Map()</code> that inserts on every request and NEVER evicts! Always use a bounded <strong>LRU cache</strong> with a max entry count + TTL, or Redis.</p>
-        </div>
-        <div class="mini-card">
-          <h4>2. Forgotten Event Listeners</h4>
-          <p>Calling <code>bus.on('update', handler)</code> inside every HTTP request without <code>bus.off()</code> keeps the handler and every variable in its closure alive forever!</p>
-        </div>
-        <div class="mini-card">
-          <h4>3. Unclosed Streams &amp; Timers</h4>
-          <p>Creating <code>setInterval()</code> or legacy <code>.pipe()</code> streams without cleanup leaves handles pinned permanently in memory.</p>
-        </div>
-        <div class="mini-card">
-          <h4>4. Huge Closures Retaining Buffers</h4>
-          <p>A tiny callback retaining a reference to a 50 MB upload buffer inside its lexical scope prevents V8 from freeing the entire 50 MB!</p>
-        </div>
-      </div>
+      <h2>5. Failure policy for uncaught errors</h2>
+      <p>An exception that reaches the top of the stack without a handler terminates the process by default. Continuing after an uncaught exception is unsafe because the error may have interrupted a multi-step operation, leaving in-memory state inconsistent with the database or with other services. The Node.js documentation states that resuming normal operation after <code>uncaughtException</code> is not safe.</p>
+      <pre><code>// shutdown() performs the server-close sequence described in lesson 6.
+process.on('uncaughtException', (error) =&gt; {
+  console.error(JSON.stringify({ level: 'fatal', message: error.message, stack: error.stack }));
+  shutdown('uncaughtException');
+});
+process.on('unhandledRejection', (reason) =&gt; {
+  console.error(JSON.stringify({ level: 'fatal', reason: String(reason) }));
+  shutdown('unhandledRejection');
+});</code></pre>
+      <p>Since Node.js 15, an unhandled promise rejection is treated as an uncaught exception by default, so the process exits with a non-zero status. A handler should log the failure, stop accepting new work through the shutdown sequence from lesson 6, release resources, and set a non-zero exit code; the supervisor then starts a clean process. It should not swallow the error and continue serving traffic.</p>
+      <p>Crash recovery depends on statelessness or on durable state. Work that must survive a crash is committed before it is acknowledged, and requests that can be retried are made idempotent. Liveness and readiness endpoints let the orchestrator distinguish a process that is starting or draining from one that is stuck. Exit status, structured logs with request identifiers, and restart counts make the failure sequence observable.</p>
     </section>
 
     <section class="card">
-      <h2>3. Diagnostics, Event-Loop Lag &amp; Crash Policy</h2>
-      <ul>
-        <li><strong>Measure Event-Loop Lag:</strong> Use <code>monitorEventLoopDelay()</code> from <code>node:perf_hooks</code> to alert when synchronous blocking code pushes p99 Event Loop delay above ~50–100ms!</li>
-        <li><strong>Heap Snapshots &amp; CPU Profiles:</strong> Capture with <code>node --inspect</code> (Chrome DevTools Memory tab), <code>v8.writeHeapSnapshot()</code>, or <code>node --cpu-prof</code> and compare Snapshot 1 vs. Snapshot 2 ("Three-Snapshot Technique").</li>
-        <li><strong><code>uncaughtException</code> / <code>unhandledRejection</code> Policy:</strong> NEVER catch <code>uncaughtException</code> and blindly keep serving traffic! The process may be in a half-corrupted memory state. Log the fatal error cleanly, trigger graceful shutdown, and let your orchestrator (Docker/K8s/systemd) restart a fresh healthy instance!</li>
-      </ul>
-    </section>
-
-    <section class="card">
-      <h2>4. Live Demo: Diagnose the Production Memory / Event-Loop Issue</h2>
-      <p>Pick a real production symptom to see the exact Node.js diagnostic command and root-cause fix:</p>
+      <h2>6. Demonstration: symptom-to-diagnostic selector</h2>
+      <p>The selector maps four production symptoms to the diagnostic tool and the likely fix. It is a reference table with a control; it measures nothing and does not read the current process.</p>
       <div class="demo-box">
         <div class="controls">
-          <select id="diagSel">
-            <option value="saw">heapUsed climbs steadily from 120 MB -> 1.8 GB over 6 hours, then OOM crashes</option>
-            <option value="lag">CPU is 100% on 1 core and ALL simple /healthz requests suddenly take 3 seconds</option>
-            <option value="warn">Console prints MaxListenersExceededWarning: 11 listeners added to EventEmitter</option>
-            <option value="rss">heapUsed stays at 90 MB, but container RSS climbs to 2 GB</option>
+          <select id="diagSel" aria-label="Production symptom">
+            <option value="saw">heapUsed climbs steadily over hours, then the process is killed by the OOM killer</option>
+            <option value="lag">CPU is pegged on one core and every /healthz request takes seconds</option>
+            <option value="warn">The log shows MaxListenersExceededWarning from an EventEmitter</option>
+            <option value="rss">heapUsed stays flat while resident memory climbs to the container limit</option>
           </select>
-          <button class="btn" id="diagBtn" type="button">Diagnose Production Issue</button>
+          <button class="btn" id="diagBtn" type="button">Show the diagnosis</button>
         </div>
         <div id="diagOut" class="output-panel"></div>
       </div>
     </section>
 
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Interpreting one memory reading.</strong> Garbage collection is non-deterministic; compare trends over time and after forced collection.</li>
+        <li><strong>Confusing <code>rss</code> with the JavaScript heap.</strong> Native memory, buffers, and shared libraries are included in <code>rss</code> but not in <code>heapUsed</code>.</li>
+        <li><strong>Assuming <code>unref()</code> releases a timer.</strong> It only stops the timer from keeping the process alive; the closure remains reachable.</li>
+        <li><strong>Retaining a small buffer view.</strong> A typed-array view keeps the entire backing <code>ArrayBuffer</code> alive.</li>
+        <li><strong>Capturing a heap snapshot in production without a plan.</strong> Snapshot files are large, pause the process, and contain sensitive data.</li>
+        <li><strong>Attaching a diagnostic report to a public issue.</strong> Reports include environment variables and file paths.</li>
+        <li><strong>Continuing after <code>uncaughtException</code>.</strong> State may be partially updated; shut down and restart.</li>
+        <li><strong>Setting a fixed event-loop-delay threshold for every service.</strong> Acceptable delay depends on the workload and the latency target.</li>
+        <li><strong>Treating a restart as recovery.</strong> Without idempotent work and durable state, a crash loop repeats the same partial operation.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://nodejs.org/en/learn/diagnostics/memory" target="_blank" rel="noopener noreferrer">Memory diagnostics — Node.js Learn</a></li>
+        <li><a href="https://nodejs.org/en/learn/diagnostics/memory/using-heap-snapshot" target="_blank" rel="noopener noreferrer">Using heap snapshots — Node.js Learn</a></li>
+        <li><a href="https://nodejs.org/en/learn/diagnostics/poor-performance" target="_blank" rel="noopener noreferrer">Poor performance diagnostics — Node.js Learn</a></li>
+        <li><a href="https://nodejs.org/api/perf_hooks.html#perf_hooksmonitoreventloopdelayoptions" target="_blank" rel="noopener noreferrer"><code>monitorEventLoopDelay()</code> — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/v8.html" target="_blank" rel="noopener noreferrer">V8 — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/report.html" target="_blank" rel="noopener noreferrer">Diagnostic report — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/process.html#processmemoryusage" target="_blank" rel="noopener noreferrer"><code>process.memoryUsage()</code> — Node.js API documentation</a></li>
+        <li><a href="https://v8.dev/blog/trash-talk" target="_blank" rel="noopener noreferrer">Trash talk: the Orinoco garbage collector — V8</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>What is the difference between the young generation and the old generation, and which collector services each?</li>
+        <li>Which <code>process.memoryUsage()</code> fields include buffer storage, and why is that distinction useful?</li>
+        <li>Why is a <code>Map</code> used as a request cache a common leak, and what two bounds should it have?</li>
+        <li>How can a small <code>Buffer.subarray()</code> view retain a large amount of memory?</li>
+        <li>What does <code>monitorEventLoopDelay()</code> measure, and in which unit are its histogram values reported?</li>
+        <li>Which tool produces a sampled CPU profile, and which tool produces a heap snapshot?</li>
+        <li>Why is continuing to serve traffic after <code>uncaughtException</code> unsafe?</li>
+        <li>What information in a diagnostic report makes the file sensitive?</li>
+      </ol>
+    </section>
+
     <nav class="lesson-footer">
-      <a href="9. builtInSqliteTestingAndDevTooling.html">&larr; Lesson 9: Built-In SQLite &amp; node:test</a>
-      <a href="../02 — Practice & Challenges/interactive-node-challenges.html">Launch Node.js Arcade &rarr;</a>
+      <a href="9. builtInSqliteTestingAndDevTooling.html">&larr; Lesson 9: SQLite and testing</a>
+      <a href="../02 — Practice &amp; Challenges/interactive-node-challenges.html">Practice and challenges &rarr;</a>
     </nav>
   </main>
 
   <script>
     (function () {
       const map = {
-        saw: 'DIAGNOSIS: Classic JS Heap Memory Leak (unbounded Map/array/closure)\nTOOL: Take 3 heap snapshots via v8.writeHeapSnapshot() or --inspect; filter by "Objects allocated between Snapshot 1 and 2".\nFIX: Cap caches with an LRU max-size + TTL and remove per-request global references.',
-        lag: 'DIAGNOSIS: Synchronous Event Loop Blocking (heavy JSON/regex/loop/readFileSync)\nTOOL: Run node --cpu-prof (or perf_hooks monitorEventLoopDelay()) to pinpoint the exact blocking function.\nFIX: Replace *Sync calls with async fs/promises, fix catastrophic regex backtracking, or offload CPU work to Worker Threads.',
-        warn: 'DIAGNOSIS: EventEmitter Listener Leak (registering .on() per request without removing)\nTOOL: Run node --trace-warnings to see the exact line attaching repeated listeners.\nFIX: Remove listeners with .off() in finally/close handlers, or use .once().',
-        rss: 'DIAGNOSIS: Off-Heap / Native Memory Leak (Buffers, unclosed fetch bodies, native C++ addons)\nTOOL: Check process.memoryUsage().arrayBuffers & external; audit undrained fetch() responses and native image/compression libraries.\nFIX: Stream large payloads via pipeline() and always consume or cancel() fetch bodies.'
+        saw: 'DIAGNOSIS: JavaScript heap leak, such as an unbounded cache, a retained listener, or a closure holding a large object.\n' +
+             'TOOL: compare heap snapshots with v8.writeHeapSnapshot() or the DevTools Memory panel, filtering objects allocated between the baseline and the second snapshot.\n' +
+             'FIX: bound caches with a maximum size and a time-to-live, and remove references whose logical lifetime has ended.',
+        lag: 'DIAGNOSIS: synchronous work on the JavaScript thread, such as a large JSON parse, a backtracking regular expression, or a synchronous file read.\n' +
+             'TOOL: capture a CPU profile with node --cpu-prof or the DevTools Performance panel; monitorEventLoopDelay() shows when the delay started.\n' +
+             'FIX: replace synchronous calls, bound the input size, or move the work to a worker thread.',
+        warn: 'DIAGNOSIS: an EventEmitter listener leak (MaxListenersExceededWarning) from registering a listener per request without removing it.\n' +
+              'TOOL: run with --trace-warnings to locate the registration site, then inspect listenerCount() for the event.\n' +
+              'FIX: use once() for single events, remove listeners with off() in a finally block, or scope the emitter to the request.',
+        rss: 'DIAGNOSIS: external memory growth, such as retained Buffers, unread fetch() response bodies, or native addon allocations.\n' +
+             'TOOL: compare process.memoryUsage().arrayBuffers and external with rss over time; audit unread response bodies and large buffers.\n' +
+             'FIX: consume or cancel response bodies, stream large payloads, and release Buffer references when the request ends.'
       };
       const sel = document.getElementById('diagSel');
       const out = document.getElementById('diagOut');
-      function update() { out.textContent = map[sel.value]; }
+      function update() {
+        out.textContent = map[sel.value];
+      }
       document.getElementById('diagBtn').addEventListener('click', update);
       update();
     })();

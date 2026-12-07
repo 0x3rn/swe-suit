@@ -111,7 +111,7 @@ export async function POST(request: Request) {
       {
         heading: "3. Streaming responses",
         plainEnglish:
-          "A Route Handler can return a ReadableStream and can emit text/event-stream for Server-Sent Events. Streaming works on the default Node.js runtime. The Edge runtime is deprecated in Next.js 16, so a runtime export is not required for streaming and route files use the default Node.js runtime.",
+          "A Route Handler can return a ReadableStream and can emit text/event-stream for Server-Sent Events. Streaming works on the default Node.js runtime; a runtime export is not required. The proxy file also runs on Node.js in Next.js 16.",
         gotcha:
           "A streamed response commits its status and headers before the body finishes. An error after the first chunk cannot change the status code, so the stream reports failures in-band.",
       },
@@ -130,7 +130,7 @@ export async function POST(request: Request) {
       "A route file exports one function per supported HTTP method; an unexported method returns 405.",
       "Route Handlers are not cached by default and are separate from layouts and client navigation.",
       "cookies and headers are async in Next.js 15 and later.",
-      "Streaming responses work on the default Node.js runtime; the Edge runtime is deprecated in Next.js 16.",
+      "Streaming responses work on the default Node.js runtime; no runtime export is required.",
     ],
   },
   {

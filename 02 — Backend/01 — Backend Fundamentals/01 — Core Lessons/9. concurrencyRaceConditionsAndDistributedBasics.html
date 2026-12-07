@@ -3,80 +3,228 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 9: Concurrency, Race Conditions &amp; Distributed Resilience</title>
+  <title>Lesson 9 — Concurrency, race conditions and distributed basics | Backend Fundamentals</title>
   <link rel="stylesheet" href="backend-styles.css">
 </head>
 <body>
   <nav class="topbar">
-    <a href="../index.html">&larr; Back to Backend Fundamentals Hub</a>
+    <a href="../index.html">&larr; Back to Backend Fundamentals</a>
     <div class="nav-links">
-      <a href="8. authSessionsJwtAndBackendSecurity.html">&larr; Prev</a>
+      <a href="8. authSessionsJwtAndBackendSecurity.html">&larr; Previous</a>
       <span>Lesson 9 of 10</span>
-      <a href="10. loggingMonitoringTestingAndDeployments.html">Next: Observability &amp; Deployments &rarr;</a>
+      <a href="10. loggingMonitoringTestingAndDeployments.html">Next: Observability and deployments &rarr;</a>
     </div>
   </nav>
 
   <main class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 9 &bull; Surviving Real Traffic</span>
-      <h1>Concurrency, Race Conditions, Locking &amp; Graceful Shutdown</h1>
-      <p>A bug that never happens with 1 test user on localhost will steal money in production when 2 requests arrive at the exact same millisecond.</p>
+      <span class="lesson-badge">Lesson 9 &middot; Concurrent state</span>
+      <h1>Concurrency, race conditions and distributed basics</h1>
+      <p>Scope: how concurrent requests produce lost updates and time-of-check-to-time-of-use defects, the locking and atomicity techniques that prevent them, and the failure modes that appear when a backend is split across processes and machines. The lesson assumes transactions from lesson 6 and idempotency from lesson 5.</p>
     </header>
 
     <section class="card">
-      <h2>1. The Classic Double-Spend Race Condition (TOCTOU)</h2>
-      <p><strong>TOCTOU</strong> stands for <em>Time-Of-Check to Time-Of-Use</em>. Suppose Alice has <strong>\$100</strong> in her wallet and fires TWO concurrent <code>POST /withdraw { amount: 80 }</code> requests at the exact same millisecond:</p>
-      <div class="bad-box">
-        <strong>Broken Read-Then-Write Code:</strong>
-        <pre><code>// Request A reads balance = $100  (>= 80? Yes!)
-// Request B reads balance = $100  (>= 80? Yes!)
-// Request A writes balance = $20  -> dispenses $80
-// Request B writes balance = $20  -> dispenses ANOTHER $80!
-// Alice withdrew $160 from a $100 account!</code></pre>
-      </div>
+      <h2>1. Concurrency and race conditions</h2>
+      <p><strong>Concurrency</strong> is the interleaving of operations that overlap in time. <strong>Parallelism</strong> is simultaneous execution on multiple processors. A system can be concurrent without being parallel: a single-threaded event loop interleaves many in-flight requests. A <strong>race condition</strong> exists when the result depends on the order in which concurrent operations read and write shared state.</p>
+      <p>A backend has several kinds of shared state: rows in a database, keys in a cache, counters in memory, files on disk, and records at an external provider. A race on any of them can corrupt an invariant even when each individual operation is correct in isolation.</p>
 
-      <h3>Three Battle-Tested Fixes</h3>
+      <h3>1.1 Time-of-check to time-of-use</h3>
+      <p>The most common backend race is <strong>time-of-check to time-of-use</strong> (TOCTOU, CWE-367): the code checks a condition, then acts, and the condition changes between the two steps.</p>
+      <pre><code>const wallet = await db.getWallet(walletId);      // read balance = 100
+if (wallet.balance &lt; 80) throw new Error('insufficient'); // check
+wallet.balance -= 80;
+await db.saveWallet(wallet);                        // write balance = 20</code></pre>
+      <p>If two requests execute this sequence concurrently, both read 100, both pass the check, and both write 20. The account dispensed 160 and lost 80. This is a <strong>lost update</strong>: one transaction's write overwrites the other's without either observing the conflict.</p>
+
+      <h3>1.2 Why a single process does not remove the race</h3>
+      <p>In Node.js, synchronous JavaScript runs to completion, but every <code>await</code> yields control. Two requests can interleave between the read and the write even though the process has one JavaScript thread. With several processes, several containers, or a database shared by other services, the interleaving is unavoidable. The concurrency control must live where the state lives.</p>
+    </section>
+
+    <section class="card">
+      <h2>2. Preventing lost updates</h2>
+
+      <h3>2.1 Atomic conditional update</h3>
+      <p>The simplest fix is to make the check and the write one statement. The database evaluates the predicate and applies the update under a row lock.</p>
+      <pre><code>UPDATE wallets
+SET balance_cents = balance_cents - 8000
+WHERE id = $1 AND balance_cents &gt;= 8000
+RETURNING balance_cents;</code></pre>
+      <p>Under PostgreSQL's default Read Committed isolation, a concurrent update of the same row waits for the first transaction to commit or roll back. If the first commits, the second re-evaluates the <code>WHERE</code> clause against the updated row. When the balance is now 2000, the predicate is false and the statement affects zero rows. The application checks the affected row count and returns a conflict or validation error.</p>
+      <p>This pattern is the preferred fix for counters, balances and stock decrements because it is one round trip and does not require an explicit lock.</p>
+
+      <h3>2.2 Pessimistic locking</h3>
+      <p>A pessimistic lock acquires the right to modify a row before reading it. In PostgreSQL, <code>SELECT ... FOR UPDATE</code> locks the selected rows until the transaction ends. Other transactions that try to lock the same rows wait.</p>
+      <pre><code>BEGIN;
+SELECT balance_cents FROM wallets WHERE id = $1 FOR UPDATE;
+-- application checks the value, then updates it
+UPDATE wallets SET balance_cents = $2 WHERE id = $1;
+COMMIT;</code></pre>
+      <p>Pessimistic locking is appropriate when several statements must read and then write the same rows, or when the decision depends on a value that cannot be expressed as a conditional update. It reduces concurrency and requires a lock timeout so that a stuck transaction does not block others indefinitely.</p>
+      <p>Locks are held until commit or rollback. Two transactions that acquire locks in different orders can <strong>deadlock</strong>: each holds one row and waits for the other. PostgreSQL detects the deadlock and aborts one transaction with SQLSTATE <code>40P01</code>. Consistent lock ordering and short transactions reduce the frequency; the application still needs to retry the aborted transaction.</p>
+
+      <h3>2.3 Optimistic concurrency</h3>
+      <p>Optimistic concurrency does not lock. It records a version with each row and makes the update conditional on that version.</p>
+      <pre><code>UPDATE documents
+SET body = $1, version = version + 1
+WHERE id = $2 AND version = $3;</code></pre>
+      <p>If zero rows are updated, another writer changed the row first. The application returns <code>409 Conflict</code> or <code>412 Precondition Failed</code> and lets the client reload and retry. The HTTP <code>ETag</code> and <code>If-Match</code> mechanism is the standard expression of this pattern: the client sends the version it read, and the server rejects a stale write.</p>
+
+      <h3>2.4 Unique constraints</h3>
+      <p>Duplicate creation is a race that locking does not solve elegantly. Two requests check whether an email exists, both see that it does not, and both insert. A unique constraint on the normalized value makes the database choose one winner; the other receives a uniqueness violation, which the application maps to <code>409 Conflict</code>. The constraint is required even when the application checks first, because the check and the insert are separate statements.</p>
+
+      <h3>2.5 Serializable isolation</h3>
+      <p>Some invariants span multiple rows, such as "the sum of transfers in this batch must not exceed the limit" or "at least one doctor must remain on call". A conditional update on one row cannot express them, and snapshot isolation permits write skew. PostgreSQL's Serializable level detects serialization anomalies and aborts one transaction; the application must retry the whole transaction.</p>
+
+      <h3>2.6 Choosing a technique</h3>
+      <table>
+        <thead><tr><th>Situation</th><th>Technique</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr><td>Single-row counter or balance</td><td>Atomic conditional update</td><td>Check the affected row count; map zero rows to a conflict.</td></tr>
+          <tr><td>Multi-step read and write on the same rows</td><td><code>SELECT ... FOR UPDATE</code></td><td>Short transaction, lock timeout, consistent lock order.</td></tr>
+          <tr><td>Editable document with a version</td><td>Optimistic version or <code>ETag</code>/<code>If-Match</code></td><td>Client retries after reloading.</td></tr>
+          <tr><td>Duplicate prevention</td><td>Unique constraint</td><td>Map the violation to a conflict; do not rely on a pre-check.</td></tr>
+          <tr><td>Invariant across several rows</td><td>Serializable isolation</td><td>Retry on SQLSTATE <code>40001</code>.</td></tr>
+          <tr><td>Work across services</td><td>Idempotency, outbox, saga</td><td>Distributed locks alone do not make a transaction atomic.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. Distributed locks</h2>
+      <p>A distributed lock lets one process hold a lease while others wait or fail fast. It is needed only when the protected operation cannot be expressed as a database condition or a unique constraint. A lock service such as Redis or etcd stores a key with a time-to-live; the holder renews the lease, and others attempt to acquire it after the lease expires.</p>
+      <p>Leases have a fundamental hazard. A process can pause (a long garbage-collection pause, a slow network) after its lease expires and then continue writing as if it still held the lock. A <strong>fencing token</strong> fixes this: each acquisition returns a monotonically increasing number, and the storage rejects a write whose token is lower than the highest token it has already seen. Without fencing, a lock does not protect against a paused holder.</p>
+      <p>Distributed locks are not a substitute for idempotency or for database constraints. If the operation can be made naturally idempotent or can be guarded by a unique constraint or a conditional update, that mechanism is simpler and has fewer failure modes.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Distributed systems basics</h2>
+      <p>A distributed system is a set of processes that communicate over a network. The network introduces failure modes that a single process does not have: messages can be delayed, lost, duplicated, or delivered out of order, and a process can fail while it holds a lock or a lease.</p>
+
+      <h3>4.1 Timeouts and deadlines</h3>
+      <p>A timeout bounds how long a caller waits. Distinguish a connection timeout from a read timeout, and give the whole operation a deadline that is shorter than the caller's deadline. A client timeout does not cancel the server's work: the server may still commit after the client has given up. That is why a timeout followed by a retry requires idempotency.</p>
+      <pre><code>const controller = new AbortController();
+const timer = setTimeout(function () { controller.abort(); }, 3000);
+
+try {
+  const response = await fetch(providerUrl, { signal: controller.signal });
+  // ...
+} finally {
+  clearTimeout(timer);
+}</code></pre>
+
+      <h3>4.2 Retries, circuit breakers and bulkheads</h3>
+      <ul>
+        <li><strong>Retry</strong> only a transient failure on an idempotent or keyed operation. Use bounded attempts, exponential backoff with jitter, and respect <code>Retry-After</code>.</li>
+        <li><strong>Circuit breaker</strong> stops calling a dependency after a threshold of failures, fails fast for a cool-down period, then allows a limited probe. This protects the caller and gives the dependency time to recover.</li>
+        <li><strong>Bulkhead</strong> isolates resource pools so that one slow dependency cannot consume every connection or thread. Separate pools per dependency, or per priority class, contain the damage.</li>
+        <li><strong>Load shedding</strong> rejects low-priority work when the system is saturated. Serving fewer requests successfully is better than failing all of them slowly.</li>
+        <li><strong>Backpressure</strong> propagates saturation upstream: bounded queues, bounded concurrency, and explicit rejection rather than unbounded buffering.</li>
+      </ul>
+
+      <h3>4.3 CAP and PACELC</h3>
+      <p>The CAP theorem states that a distributed data store cannot, during a network partition, guarantee both linearizable consistency and availability for every request. It is a statement about behaviour during a partition, not a choice of two properties at all times. A system may be consistent and available while the network is healthy, and must choose during a partition.</p>
+      <p>PACELC extends the observation: if there is a Partition, choose Availability or Consistency; Else, choose Latency or Consistency. The extension explains why systems that are consistent in normal operation still trade latency for stronger coordination. The labels describe a design's priorities; they do not remove the need to understand the specific consistency guarantee of each operation.</p>
+
+      <h3>4.4 Replication and read consistency</h3>
+      <p>Replication copies data from a primary to one or more replicas. With asynchronous replication, a replica can lag behind the primary, so a read from the replica can return an older value than a write that the client completed before the read. This is the read-after-write consistency problem.</p>
+      <ul>
+        <li>Read from the primary for operations that must observe the latest write, such as a checkout confirmation.</li>
+        <li>Track a replication position and wait for a replica to reach it before reading.</li>
+        <li>Make the lag visible in monitoring and bound it; a replica that falls too far behind should be removed from the read set.</li>
+        <li>Do not use a read replica for a read-modify-write cycle that must be consistent.</li>
+      </ul>
+
+      <h3>4.5 Ordering and clocks</h3>
+      <p>Wall clocks on different machines are not identical and can move backwards when synchronized. A timestamp from one machine cannot establish the order of events across machines. Use a database sequence, a monotonic counter, or a logical clock when order matters, and treat timestamps as approximate for display and retention rather than as a total order.</p>
+
+      <h3>4.6 Exactly-once processing</h3>
+      <p>End-to-end exactly-once delivery is not achievable across a queue, a database and an external provider. A message can be delivered again after a crash, and a provider call can succeed while its response is lost. The practical target is <strong>effectively-once processing</strong>: at-least-once delivery combined with idempotent consumers and unique operation identifiers.</p>
+
+      <h3>4.7 Multi-service consistency</h3>
+      <p>A database transaction cannot span two services or a service and a payment provider. Distributed transactions with two-phase commit exist, but they are slow, brittle, and often unsupported across organisational boundaries. The common alternatives are the transactional outbox for reliable event publication, sagas with compensating actions for multi-step workflows, and idempotent operations keyed by a business identifier. Each of these accepts temporary inconsistency and defines how it is resolved.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Graceful shutdown</h2>
+      <p>A deployment replaces running processes. If a process is killed while it holds a request, a transaction, or a message, the work can be half done. <strong>Graceful shutdown</strong> is the coordinated sequence that lets a process stop without dropping in-flight work.</p>
       <ol>
-        <li><strong>Atomic Conditional Update (Simplest &amp; Fastest!):</strong><br>
-        <code>UPDATE wallets SET balance = balance - 80 WHERE id = $1 AND balance &gt;= 80 RETURNING balance;</code><br>
-        Postgres locks the row atomically—Request B sees <code>balance = 20</code> and updates 0 rows!</li>
-        <li><strong>Pessimistic Locking (<code>SELECT ... FOR UPDATE</code>):</strong> Inside a transaction, lock the row so Request B waits until Request A commits.</li>
-        <li><strong>Optimistic Locking (<code>version</code> column):</strong> <code>UPDATE docs SET body = $1, version = version + 1 WHERE id = $2 AND version = 5</code>. If 0 rows updated, someone else edited first—return <code>409 Conflict</code>!</li>
+        <li><strong>Receive the termination signal.</strong> Container platforms send <code>SIGTERM</code> and wait for a grace period before sending <code>SIGKILL</code>.</li>
+        <li><strong>Fail readiness.</strong> Mark the instance as not ready so the load balancer stops sending new requests. The platform's endpoint removal is not instantaneous, so the process should keep accepting for a short drain period.</li>
+        <li><strong>Stop accepting new work.</strong> Close the listening socket or stop the queue consumer after the drain period.</li>
+        <li><strong>Finish in-flight work within a deadline.</strong> Track active requests and jobs, and allow them to complete. Work that cannot finish should be cancelled and its state left recoverable.</li>
+        <li><strong>Close resources.</strong> Flush logs and traces, close database pools, close the message consumer, and release leases.</li>
+        <li><strong>Exit.</strong> Exit with a success status after cleanup. A process that ignores <code>SIGTERM</code> is eventually killed, losing whatever it was doing.</li>
+      </ol>
+      <p>The grace period must exceed the longest expected request plus the cleanup time. A worker should acknowledge a message only after the work completes; if the process dies first, the message must become visible again and the consumer must tolerate the repeat.</p>
+    </section>
+
+    <section class="card">
+      <h2>6. Demonstration: double-spend race</h2>
+      <p>The demonstration compares a read-then-write sequence with a single conditional update for two concurrent withdrawals of 8000 cents from a 10000-cent wallet. It models the database's row-lock behaviour under Read Committed; it does not execute SQL.</p>
+      <div class="demo-box">
+        <div class="controls">
+          <button class="btn btn-secondary" id="raceBadBtn" type="button">Run read-then-write withdrawals</button>
+          <button class="btn" id="raceGoodBtn" type="button">Run conditional-update withdrawals</button>
+        </div>
+        <div id="raceOut" class="output-panel" aria-live="polite">Select a mode to simulate two simultaneous withdrawals.</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Checking in application code and writing in a later statement.</strong> A change between the two steps invalidates the check. Use one conditional statement or a lock held across both steps.</li>
+        <li><strong>Locking in process memory.</strong> A mutex or a map of in-flight requests protects one process. It does not protect against another instance, another container, or another service.</li>
+        <li><strong>Lock without a timeout.</strong> A crashed holder can block the resource indefinitely. Set a lock timeout and a transaction timeout.</li>
+        <li><strong>Inconsistent lock order.</strong> Two transactions lock rows in opposite orders and deadlock. Define a global order and keep transactions short.</li>
+        <li><strong>Retrying without idempotency.</strong> A timeout followed by a retry can apply the operation twice. Retry only keyed or idempotent work.</li>
+        <li><strong>Retrying a serialization failure at the statement level.</strong> The whole transaction must be retried, because earlier reads participated in the conflict.</li>
+        <li><strong>Distributed lock without fencing.</strong> A paused holder resumes after its lease expired and writes over a newer holder's work. Use a fencing token checked by the storage.</li>
+        <li><strong>Timeout longer than the caller's deadline.</strong> The caller gives up, the server continues, and the work is retried. Budget the timeouts from the outside in.</li>
+        <li><strong>Retry storm.</strong> Many clients retry a failing dependency at once. Bound attempts, add jitter, and use a circuit breaker.</li>
+        <li><strong>Reading from a lagging replica after a write.</strong> The client does not see its own update. Read from the primary or wait for the replication position.</li>
+        <li><strong>Using wall-clock timestamps to order events across machines.</strong> Clock skew and clock adjustments produce an order that did not occur. Use a sequence or a logical clock.</li>
+        <li><strong>Assuming CAP is a permanent three-way choice.</strong> The theorem constrains behaviour during a partition; it does not describe normal operation or latency trade-offs.</li>
+        <li><strong>Abrupt process termination.</strong> In-flight requests, unacknowledged messages and open transactions are lost or retried. Drain before exiting.</li>
+        <li><strong>Queue acknowledgement before completion.</strong> The message is gone and the work is not done. Acknowledge after the work commits.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://cwe.mitre.org/data/definitions/367.html" target="_blank" rel="noopener noreferrer">CWE-367 — Time-of-check Time-of-use (TOCTOU) Race Condition</a></li>
+        <li><a href="https://www.postgresql.org/docs/current/explicit-locking.html" target="_blank" rel="noopener noreferrer">PostgreSQL documentation — Explicit Locking</a></li>
+        <li><a href="https://www.postgresql.org/docs/current/transaction-iso.html" target="_blank" rel="noopener noreferrer">PostgreSQL documentation — Transaction Isolation</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1" target="_blank" rel="noopener noreferrer">RFC 9110, section 13.1.1 — If-Match</a></li>
+        <li><a href="https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/" target="_blank" rel="noopener noreferrer">Amazon Builders' Library — Timeouts, retries, and backoff with jitter</a></li>
+        <li><a href="https://sre.google/sre-book/handling-overload/" target="_blank" rel="noopener noreferrer">Google SRE Book — Handling Overload</a></li>
+        <li><a href="https://www.comp.nus.edu.sg/~gilbert/pubs/BrewersConjecture-SigAct.pdf" target="_blank" rel="noopener noreferrer">Gilbert and Lynch — Brewer's Conjecture and the Feasibility of Consistent, Available, Partition-Tolerant Web Services</a></li>
+        <li><a href="https://www.cs.umd.edu/~abadi/papers/abadi-pacelc.pdf" target="_blank" rel="noopener noreferrer">Abadi — Consistency Tradeoffs in Modern Distributed Database System Design (PACELC)</a></li>
+        <li><a href="https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html" target="_blank" rel="noopener noreferrer">Martin Kleppmann — How to do distributed locking</a></li>
+        <li><a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination" target="_blank" rel="noopener noreferrer">Kubernetes documentation — Pod termination</a></li>
+        <li><a href="https://nodejs.org/api/process.html#signal-events" target="_blank" rel="noopener noreferrer">Node.js documentation — Signal events</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/timeout_static" target="_blank" rel="noopener noreferrer">MDN — AbortSignal.timeout()</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Define a race condition and explain how a lost update occurs in the read-then-write withdrawal example.</li>
+        <li>Under PostgreSQL Read Committed, what happens to a concurrent <code>UPDATE ... WHERE balance &gt;= 8000</code> on the same row?</li>
+        <li>When is pessimistic locking preferable to a conditional update, and what two costs does it add?</li>
+        <li>How does optimistic concurrency detect a conflicting write, and which HTTP mechanism expresses the same idea?</li>
+        <li>Why is a unique constraint necessary even when the application checks for an existing row before inserting?</li>
+        <li>State the CAP theorem precisely and explain why "pick two of three" is an incomplete description.</li>
+        <li>What problem does a fencing token solve for a distributed lock, and what failure does it cover that a lease alone does not?</li>
+        <li>List the steps of a graceful shutdown and state what happens if a worker acknowledges a message before completing it.</li>
       </ol>
     </section>
 
-    <section class="card">
-      <h2>2. Timeouts, Circuit Breakers &amp; Graceful Shutdown</h2>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4>Always Set Outbound Timeouts</h4>
-          <p>A hung third-party API without a timeout holds open sockets and threads forever until your entire server freezes. Set explicit timeouts (e.g. 3–10s via <code>AbortSignal.timeout()</code>).</p>
-        </div>
-        <div class="mini-card">
-          <h4>Circuit Breaker Pattern</h4>
-          <p>If an external email/AI provider is failing 100% of calls, a Circuit Breaker temporarily "opens" for 30s—failing fast with a fallback instead of piling up 10,000 hanging requests.</p>
-        </div>
-      </div>
-      <div class="tip">
-        <strong>Graceful Shutdown (<code>SIGTERM</code>):</strong> When Kubernetes/Railway/Render deploys a new version, it sends <code>SIGTERM</code> to your old process. Stop accepting NEW requests immediately, finish in-flight requests cleanly (within ~10–30s), close DB pools, then exit <code>0</code>—so zero users see dropped mid-flight payments!
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>3. Live Demo: Double-Spend Race Condition Simulator</h2>
-      <p>Fire two simultaneous \$80 withdrawals against a \$100 balance—compare Naive Read-Then-Write vs. Atomic Conditional SQL Update:</p>
-      <div class="demo-box">
-        <div class="controls">
-          <button class="btn btn-secondary" id="raceBadBtn" type="button">Run Unsafe Concurrent Withdrawals</button>
-          <button class="btn" id="raceGoodBtn" type="button">Run Atomic SQL Guarded Withdrawals</button>
-        </div>
-        <div id="raceOut" class="output-panel">Click a mode above to simulate 2 simultaneous $80 withdrawals from a $100 wallet.</div>
-      </div>
-    </section>
-
     <nav class="lesson-footer">
-      <a href="8. authSessionsJwtAndBackendSecurity.html">&larr; Lesson 8: Auth &amp; Security</a>
-      <a href="10. loggingMonitoringTestingAndDeployments.html">Lesson 10: Observability &amp; Deployments &rarr;</a>
+      <a href="8. authSessionsJwtAndBackendSecurity.html">&larr; Lesson 8: Authentication, sessions and backend security</a>
+      <a href="10. loggingMonitoringTestingAndDeployments.html">Lesson 10: Logging, monitoring, testing and deployments &rarr;</a>
     </nav>
   </main>
 
@@ -85,22 +233,24 @@
       const out = document.getElementById('raceOut');
       document.getElementById('raceBadBtn').addEventListener('click', function () {
         out.textContent =
-          '=== UNSAFE READ-THEN-WRITE (TOCTOU BUG) ===\n' +
-          'Initial Balance : $100\n' +
-          't=0ms : Req A reads balance ($100 >= $80 -> OK)\n' +
-          't=1ms : Req B reads balance ($100 >= $80 -> OK)\n' +
-          't=4ms : Req A sets balance = $20, dispenses $80\n' +
-          't=5ms : Req B sets balance = $20, dispenses $80\n\n' +
-          'DISASTER: $160 dispensed from a $100 account! Lost update bug!';
+          'Read-then-write under concurrency\n' +
+          'Initial balance : 10000 cents\n' +
+          't1 : request A reads 10000 (>= 8000)\n' +
+          't2 : request B reads 10000 (>= 8000)\n' +
+          't3 : request A writes 2000 and dispenses 8000\n' +
+          't4 : request B writes 2000 and dispenses 8000\n\n' +
+          'Result: 16000 cents dispensed from a 10000-cent wallet. The second write overwrote the first. Both checks passed because both ran before either write.';
       });
       document.getElementById('raceGoodBtn').addEventListener('click', function () {
         out.textContent =
-          '=== ATOMIC SQL UPDATE (WHERE balance >= 80) ===\n' +
-          'Initial Balance : $100\n' +
-          't=0ms : Req A acquires row lock, updates balance 100 -> 20 (1 row affected -> Dispenses $80)\n' +
-          't=1ms : Req B waits for row lock -> evaluates WHERE 20 >= 80 -> FALSE (0 rows affected!)\n' +
-          't=2ms : Req B returns HTTP 409 Conflict ("Insufficient funds")\n\n' +
-          'SAFE: Final balance = $20, total dispensed = $80. Zero race condition!';
+          'Atomic conditional update\n' +
+          'Initial balance : 10000 cents\n' +
+          't1 : request A executes UPDATE ... WHERE balance_cents >= 8000\n' +
+          't2 : A locks the row, sets balance to 2000, affects 1 row, dispenses 8000\n' +
+          't3 : request B waits for the row lock\n' +
+          't4 : A commits; B re-evaluates WHERE against balance 2000\n' +
+          't5 : the predicate is false; B affects 0 rows and returns 409 Conflict\n\n' +
+          'Result: final balance 2000, total dispensed 8000. The database enforced the invariant in one statement.';
       });
     })();
   </script>

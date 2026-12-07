@@ -150,10 +150,10 @@ testable observation.
 | Form validation, accessibility, draft lifecycle | 9 | 10% |
 | Realtime or offline path and conflict handling | 10 | 10% |
 
-The weights sum to more than the total because a submission may choose either a
-client-store path or a Redux path for the shared state and either a query-cache
-or RTK Query path for server state. The reviewer selects the applicable rows
-and normalizes them; the learner should document which path was chosen.
+The weights total 110 because a submission may legitimately use both a client
+store (lesson 6) and Redux Toolkit or RTK Query (lesson 7), and all rows can be
+assessed. Normalize the achieved total to 100, or drop the row for a path the
+submission does not use.
 
 ### What is not provided
 

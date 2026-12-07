@@ -3,76 +3,240 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 5: Validation, Error Handling &amp; Idempotency</title>
+  <title>Lesson 5 — Validation, error handling and idempotency | Backend Fundamentals</title>
   <link rel="stylesheet" href="backend-styles.css">
 </head>
 <body>
   <nav class="topbar">
-    <a href="../index.html">&larr; Back to Backend Fundamentals Hub</a>
+    <a href="../index.html">&larr; Back to Backend Fundamentals</a>
     <div class="nav-links">
-      <a href="4. architectureLayersMvcAndCleanBoundaries.html">&larr; Prev</a>
+      <a href="4. architectureLayersMvcAndCleanBoundaries.html">&larr; Previous</a>
       <span>Lesson 5 of 10</span>
-      <a href="6. databasesTransactionsAndPersistenceBasics.html">Next: Databases &amp; Transactions &rarr;</a>
+      <a href="6. databasesTransactionsAndPersistenceBasics.html">Next: Databases and transactions &rarr;</a>
     </div>
   </nav>
 
   <main class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 5 &bull; Defensive Backend Engineering</span>
-      <h1>Input Validation, Error Handling, Retries &amp; Idempotency Keys</h1>
-      <p>Assume every incoming request might be malformed, malicious, timed out, or sent twice. Learn how resilient backends protect money and data.</p>
+      <span class="lesson-badge">Lesson 5 &middot; Reliability</span>
+      <h1>Validation, error handling and idempotency</h1>
+      <p>Scope: server-side input validation, the error categories a backend must distinguish, the mechanics and failure modes of idempotency keys, and retry policy. The lesson assumes the request/response model from lessons 1 and 2 and the layered structure from lesson 4.</p>
     </header>
 
     <section class="card">
-      <h2>1. Boundary Validation &amp; Allowlisting</h2>
-      <p>Frontend validation is ONLY for user convenience—an attacker can bypass your React form with one <code>curl</code> command! Always validate on the server:</p>
+      <h2>1. Validation at the boundary</h2>
+      <p><strong>Validation</strong> is the process of deciding whether an input is acceptable before it is used. It happens at the system boundary: the HTTP handler, a queue consumer, a webhook receiver, or a command-line entry point. Validation inside the domain checks invariants that depend on stored state; validation at the boundary checks the shape, type and limits of the input.</p>
+
+      <h3>1.1 Client and server validation</h3>
+      <p>Client-side validation improves feedback: it can mark a field before a round trip. It is not a control. A client can be modified, bypassed with a direct request, or replaced entirely. The server repeats every check that matters and rejects input that fails.</p>
+
+      <h3>1.2 Syntactic and semantic validation</h3>
+      <table>
+        <thead><tr><th>Kind</th><th>Question</th><th>Typical failure response</th></tr></thead>
+        <tbody>
+          <tr><td>Syntactic</td><td>Is the message parseable and is each field of the declared type with acceptable length and range?</td><td><code>400 Bad Request</code> for an unparseable message; field errors otherwise</td></tr>
+          <tr><td>Semantic</td><td>Is the value valid given the current state, such as an existing account, an applicable coupon, or available stock?</td><td><code>422 Unprocessable Content</code> or <code>409 Conflict</code> depending on the rule</td></tr>
+          <tr><td>Authorization</td><td>May this principal perform this operation on this resource?</td><td><code>403 Forbidden</code>, or <code>404 Not Found</code> when existence must not be disclosed</td></tr>
+        </tbody>
+      </table>
+
+      <h3>1.3 Schema validation</h3>
+      <p>A schema makes the accepted shape explicit. JSON Schema is a standard vocabulary for describing JSON documents; libraries such as Zod (TypeScript), Pydantic (Python), Joi (Node.js) and Bean Validation (Java) implement equivalent checks in their ecosystems. A schema should declare required members, types, numeric bounds, string lengths, enumerations, and the maximum size of arrays.</p>
+      <p>A schema is not a complete validator. It cannot decide whether an account exists, whether a coupon is still valid, or whether a caller owns the resource. Those checks require data and belong in the application or domain layer.</p>
+
+      <h3>1.4 Allowlisting and mass assignment</h3>
+      <p><strong>Allowlisting</strong> means accepting only named fields and discarding or rejecting everything else. It is the required defence against <strong>mass assignment</strong> (also called over-posting), in which a client adds a field the server did not intend to accept:</p>
+      <pre><code>// Vulnerable: every member of the body reaches the update.
+await users.update(userId, req.body);
+
+// Allowlisted: only profile fields can change through this endpoint.
+const input = profileSchema.parse(req.body); // { displayName, bio }
+await users.updateProfile(userId, input);</code></pre>
+      <p>Mass assignment has caused privilege escalation when a client adds a role, a plan, a verified flag, or an account balance to a profile update. The fix is structural: a dedicated input type per operation, an explicit mapping to the fields that operation may change, and a database update that names those columns.</p>
+
+      <h3>1.5 Normalisation and limits</h3>
+      <p>Normalise before validating, then validate the normalised value. Trim surrounding whitespace where the format allows it, decode exactly once, compare identifiers with a documented case rule, and apply Unicode normalisation only if the domain requires it. Do not silently coerce a value from one type to another; accepting <code>"1"</code> where a number is expected hides a client defect and creates inconsistent data.</p>
+      <p>Every input needs a bound: body size, header size, string length, array length, object depth, numeric range, and the number of items in a batch. A schema that accepts an array of unbounded length is a denial-of-service vector.</p>
+    </section>
+
+    <section class="card">
+      <h2>2. Error handling</h2>
+      <p>An error is a failure to complete the requested operation. Error handling is the process of mapping that failure to a response, a retry, a fallback, or an operational signal. Silent suppression is not handling: an empty <code>catch</code> block converts a failure into an unexplained success or an unrelated later failure.</p>
+
+      <h3>2.1 Categories</h3>
+      <table>
+        <thead><tr><th>Category</th><th>Cause</th><th>Response</th><th>Retryable by client</th></tr></thead>
+        <tbody>
+          <tr><td>Malformed request</td><td>Unparseable JSON, invalid field syntax, missing header</td><td><code>400</code></td><td>No, until the request is corrected</td></tr>
+          <tr><td>Validation</td><td>Well-formed but violates a field rule</td><td><code>422</code> (or <code>400</code> by convention)</td><td>No</td></tr>
+          <tr><td>Authentication</td><td>Missing, expired or invalid credential</td><td><code>401</code> + <code>WWW-Authenticate</code></td><td>No, until credentials are renewed</td></tr>
+          <tr><td>Authorization</td><td>Authenticated but not permitted</td><td><code>403</code></td><td>No</td></tr>
+          <tr><td>Not found</td><td>Resource does not exist or is not visible</td><td><code>404</code></td><td>No</td></tr>
+          <tr><td>Conflict</td><td>State changed, unique value taken, version mismatch</td><td><code>409</code> or <code>412</code></td><td>Usually after reloading state</td></tr>
+          <tr><td>Rate limit</td><td>Quota exceeded</td><td><code>429</code> + <code>Retry-After</code></td><td>Yes, after the stated delay</td></tr>
+          <tr><td>Dependency failure</td><td>Provider timeout, unavailable upstream, bad gateway</td><td><code>502</code>, <code>503</code>, <code>504</code></td><td>Yes, if the operation is idempotent or keyed</td></tr>
+          <tr><td>Internal defect</td><td>Unhandled exception, broken invariant, configuration error</td><td><code>500</code></td><td>Only if the defect is transient, which is unusual</td></tr>
+        </tbody>
+      </table>
+
+      <h3>2.2 Expected and unexpected errors</h3>
+      <p>An <strong>expected error</strong> is a documented outcome that the code handles deliberately: a user is not found, a token expired, a payment provider declined. An <strong>unexpected error</strong> is a defect or an unmodelled condition: a null dereference, a failed assertion, a missing environment variable.</p>
+      <p>Expected errors are mapped to a specific status and a problem document. Unexpected errors are logged with their stack trace and a correlation identifier, and the client receives a generic <code>500</code> with that identifier. The response must not contain the stack trace, the SQL statement, an internal host name, or the provider's raw error body, because those disclose implementation details and sometimes secrets.</p>
+
+      <h3>2.3 Stable error identifiers</h3>
+      <p>Clients need to distinguish causes without parsing prose. A problem document should carry a stable <code>type</code> URI and, where useful, a machine-readable <code>code</code> per field. The prose <code>title</code> and <code>detail</code> may change; the identifiers should not.</p>
+      <pre><code>{
+  "type": "https://api.example.com/errors/insufficient-stock",
+  "title": "Insufficient stock",
+  "status": 409,
+  "detail": "The requested quantity exceeds available stock for SKU-14.",
+  "code": "insufficient_stock",
+  "available": 3
+}</code></pre>
+
+      <h3>2.4 Logging errors</h3>
+      <p>Log the error once, at the boundary that decides the response, with the request identifier, the operation, the principal, and the outcome. Do not log the same exception at every layer, because duplicate entries obscure the count. Never log passwords, bearer tokens, session identifiers, full card numbers, or complete request bodies that may contain any of those.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Idempotency</h2>
+      <p>A request is <strong>idempotent</strong> when repeating it has the same intended effect as sending it once. The HTTP methods <code>GET</code>, <code>HEAD</code>, <code>OPTIONS</code>, <code>PUT</code> and <code>DELETE</code> are idempotent; <code>POST</code> and <code>PATCH</code> are not. A <code>POST</code> that creates an order therefore creates a new order on every successful execution unless the server adds a duplicate-detection mechanism.</p>
+
+      <h3>3.1 Why retries happen</h3>
+      <p>A client cannot distinguish a request that never reached the server from one that committed and whose response was lost. The same ambiguity causes retries from clients, from load balancers, from proxies, and from queue consumers after a visibility timeout. Any of those retries can duplicate a non-idempotent operation.</p>
+
+      <h3>3.2 Idempotency keys</h3>
+      <p>An <strong>idempotency key</strong> is a client-generated value that identifies one logical operation across retries. The <code>Idempotency-Key</code> request header is defined in an IETF Internet-Draft (<code>draft-ietf-httpapi-idempotency-key-header</code>), not in RFC 9110. Payment providers and many large APIs implement the same idea under that header or a vendor-specific equivalent.</p>
+      <p>The server stores the key together with a fingerprint of the request and the outcome of the operation. The draft specifies the following behaviour.</p>
       <ul>
-        <li><strong>Schema Validation at the Door:</strong> Validate types, min/max lengths, numeric bounds (<code>quantity &gt;= 1 &amp;&amp; quantity &lt;= 100</code>), and enum values with Zod / Pydantic / Joi.</li>
-        <li><strong>Allowlist Fields (Stop Mass Assignment!):</strong> NEVER pass raw <code>req.body</code> directly into <code>db.users.update(req.body)</code>! An attacker can inject <code>{ "role": "admin", "plan": "enterprise" }</code>. Explicitly pick only allowed fields (<code>{ displayName, bio }</code>).</li>
+        <li><strong>First request:</strong> the operation executes normally.</li>
+        <li><strong>Duplicate after completion:</strong> the server returns a response consistent with the original result rather than executing the operation again. The stored status and body are normally replayed.</li>
+        <li><strong>Duplicate while the original is still running:</strong> the server responds with <code>409 Conflict</code>, because no result exists yet and the caller must not start a second execution.</li>
+        <li><strong>Same key with a different payload:</strong> the server responds with <code>422 Unprocessable Content</code>. Reusing a key for a different request is a client defect and must not silently return the old result.</li>
+        <li><strong>Missing key when the operation requires one:</strong> the server responds with <code>400 Bad Request</code>.</li>
+        <li><strong>Expiry:</strong> the server documents how long keys are retained. After expiry, a replay is treated as a new request, so the retention period must exceed the client's maximum retry window.</li>
+      </ul>
+      <p>Keys must be unique per operation and difficult to guess. The draft recommends a UUID. A key generated from a predictable counter allows one client to probe or collide with another client's records if the store is not scoped by principal. The implementation must therefore use a composite scope such as <code>(principal, key)</code>, validate the key's format, and never use it as a raw cache lookup without validation.</p>
+
+      <h3>3.3 Storing the key atomically</h3>
+      <p>The key record and the side effect must commit together. If the order is written and the process crashes before the key record is stored, a retry creates a second order. If the key record is stored before the side effect and the process crashes, a retry receives a result for work that never happened.</p>
+      <pre><code>BEGIN;
+
+INSERT INTO idempotency_keys (principal_id, key, fingerprint, state)
+VALUES ($1, $2, $3, 'in_progress')
+ON CONFLICT (principal_id, key) DO NOTHING
+RETURNING id;
+
+-- If no row was returned, a record already exists:
+--   state = 'completed' -&gt; return the stored response
+--   state = 'in_progress' -&gt; return 409
+--   fingerprint differs -&gt; return 422
+
+INSERT INTO orders (id, user_id, total_cents, status)
+VALUES ($4, $1, $5, 'created');
+
+UPDATE idempotency_keys
+SET state = 'completed', response_status = 201, response_body = $6
+WHERE principal_id = $1 AND key = $2;
+
+COMMIT;</code></pre>
+      <p>The unique constraint on <code>(principal_id, key)</code> is the concurrency control. Two simultaneous requests race to insert the same key; exactly one succeeds, and the other observes the existing record. Application-level checks alone cannot provide this guarantee across instances.</p>
+
+      <h3>3.4 Natural idempotency</h3>
+      <p>Some operations are idempotent without a separate key. A unique business identifier such as an order number, an upsert keyed on a natural key, or a conditional update with a version column can make a retry safe by construction. The choice depends on whether the client can supply a stable identifier for the logical operation; if it cannot, an idempotency key is the general mechanism.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Retries and backoff</h2>
+      <p>A retry is safe only when the operation is idempotent or carries an idempotency key, and when the failure is transient. Retrying a validation error or an authorization failure cannot succeed and adds load.</p>
+      <ul>
+        <li><strong>Retryable:</strong> connection reset before a response, connection timeout, <code>408</code>, <code>429</code>, <code>500</code> only when the server documents it as transient, <code>502</code>, <code>503</code>, <code>504</code>.</li>
+        <li><strong>Not retryable without a change:</strong> <code>400</code>, <code>401</code>, <code>403</code>, <code>404</code>, <code>405</code>, <code>409</code>, <code>412</code>, <code>415</code>, <code>422</code>.</li>
+        <li><strong>Backoff:</strong> wait longer after each attempt, with a maximum delay and a maximum number of attempts. Exponential backoff without jitter synchronises clients, so all of them retry at the same instant. Add random jitter, preferably full jitter between zero and the computed delay.</li>
+        <li><strong>Respect <code>Retry-After</code>:</strong> when a server sends it on <code>429</code> or <code>503</code>, the client should wait at least that long.</li>
+        <li><strong>Bound the total time:</strong> the sum of attempts, delays and timeouts must fit inside the caller's deadline. A retry that outlives the deadline is wasted work.</li>
+        <li><strong>Avoid retry amplification:</strong> if three layers each retry three times, one client request can become 27 attempts against a failing dependency. Retries belong at one layer, or they must share a budget.</li>
+      </ul>
+      <pre><code>function delayForAttempt(attempt, baseMs, capMs) {
+  const exponential = Math.min(capMs, baseMs * 2 ** (attempt - 1));
+  return Math.random() * exponential; // full jitter
+}
+
+// Attempt 1: 0-100 ms, attempt 2: 0-200 ms, attempt 3: 0-400 ms, capped at 5 s.
+</code></pre>
+      <p>The snippet is a backoff calculation, not a retry loop. A complete implementation also needs a deadline, a retryable-error predicate, and an idempotency guarantee for the operation.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: idempotency key ledger</h2>
+      <p>The demonstration stores one result per key and charges only when the key is new. It models the completed-duplicate rule only: it does not model request fingerprints, concurrent in-flight requests, expiry, or a per-principal scope. A real implementation needs all of those, as described above.</p>
+      <div class="demo-box">
+        <div class="controls">
+          <label for="idemKey">Idempotency-Key</label>
+          <input type="text" id="idemKey" value="pay_order_771">
+          <button class="btn" id="payBtn" type="button">POST /v1/charges (5000 cents)</button>
+          <button class="btn btn-secondary" id="newKeyBtn" type="button">Generate new key</button>
+          <button class="btn btn-secondary" id="resetPayBtn" type="button">Reset ledger</button>
+        </div>
+        <div id="idemOut" class="output-panel" aria-live="polite"></div>
+      </div>
+      <p>The ledger is in memory and the key is not scoped to a user. Both are simplifications; the prose above states the production requirements.</p>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Validating only on the client.</strong> A direct request bypasses the form. The server repeats the checks and applies limits.</li>
+        <li><strong>Mass assignment.</strong> Passing a parsed body directly to an update lets a client change fields the endpoint never intended to expose. Use an allowlisted input type per operation.</li>
+        <li><strong>Silent type coercion.</strong> Accepting <code>"true"</code> for a boolean or <code>"10"</code> for an integer hides client defects and produces inconsistent stored values. Reject the wrong type.</li>
+        <li><strong>Trusting <code>Content-Type</code> and content encoding.</strong> A body declared as JSON may be something else. Check the media type, enforce a size limit before parsing, and parse with a strict parser.</li>
+        <li><strong>Unbounded arrays and strings.</strong> A schema without maximum lengths allows a single request to consume memory or fill a column. Bound every collection and string.</li>
+        <li><strong>Leaking internal errors.</strong> Stack traces, SQL, provider payloads and file paths disclose implementation details and sometimes credentials. Return a problem document with a correlation identifier.</li>
+        <li><strong>Empty <code>catch</code> blocks.</strong> Swallowing an exception turns a failure into missing data or a later unrelated crash. Handle, translate, or rethrow with context.</li>
+        <li><strong>Reusing an idempotency key for a different request.</strong> Returning the old result for a new payment is a serious defect. Store a request fingerprint and reject a mismatch with <code>422</code>.</li>
+        <li><strong>Storing the key after the side effect.</strong> A crash between the two leaves a window for duplicate work. Commit the key and the side effect in one transaction.</li>
+        <li><strong>Ignoring concurrent duplicates.</strong> Two simultaneous requests with the same key must not both execute. The unique constraint and the in-progress state produce a <code>409</code> for the loser.</li>
+        <li><strong>Retrying a non-idempotent operation without a key.</strong> A client that times out and retries a bare <code>POST</code> can duplicate the effect. Add a key or make the operation naturally idempotent.</li>
+        <li><strong>Unbounded retries without jitter.</strong> Every client retries on the same schedule and the recovering dependency is hit by a synchronised wave. Cap attempts, add jitter, and respect <code>Retry-After</code>.</li>
+        <li><strong>Retry amplification across layers.</strong> Client, gateway and service each retry independently, multiplying load on a failing dependency. Use one retry owner or a shared budget.</li>
+        <li><strong>Assuming exactly-once delivery.</strong> Most queues deliver at least once. The consumer must be idempotent; delivery guarantees do not remove that requirement.</li>
       </ul>
     </section>
 
     <section class="card">
-      <h2>2. Operational Errors vs. Programmer Bugs</h2>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4>Operational Errors (Expected)</h4>
-          <p>Invalid user input (<code>422</code>), missing record (<code>404</code>), Stripe timeout (<code>503</code>), expired token (<code>401</code>). Catch cleanly, return a safe user-facing Problem JSON, and log structured context.</p>
-        </div>
-        <div class="mini-card">
-          <h4>Programmer Bugs (Unexpected)</h4>
-          <p><code>TypeError: Cannot read properties of undefined</code>. Log full stack trace internally, return a generic <code>500 Internal Server Error</code> with a <code>requestId</code>—<strong>NEVER leak raw SQL queries or stack traces to clients in production!</strong></p>
-        </div>
-      </div>
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2" target="_blank" rel="noopener noreferrer">RFC 9110, section 9.2.2 — Idempotent methods</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3" target="_blank" rel="noopener noreferrer">RFC 9110, section 10.2.3 — Retry-After</a></li>
+        <li><a href="https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header" target="_blank" rel="noopener noreferrer">IETF — The Idempotency-Key HTTP Header Field (Internet-Draft)</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9457" target="_blank" rel="noopener noreferrer">RFC 9457 — Problem Details for HTTP APIs</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP — Input Validation Cheat Sheet</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Mass_Assignment_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP — Mass Assignment Cheat Sheet</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Error_Handling_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP — Error Handling Cheat Sheet</a></li>
+        <li><a href="https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/" target="_blank" rel="noopener noreferrer">AWS Architecture Blog — Exponential Backoff and Jitter</a></li>
+        <li><a href="https://docs.stripe.com/api/idempotent_requests" target="_blank" rel="noopener noreferrer">Stripe — Idempotent requests</a></li>
+        <li><a href="https://json-schema.org/" target="_blank" rel="noopener noreferrer">JSON Schema</a></li>
+        <li><a href="https://nodejs.org/api/errors.html" target="_blank" rel="noopener noreferrer">Node.js documentation — Errors</a></li>
+      </ul>
     </section>
 
     <section class="card">
-      <h2>3. Idempotency Keys &amp; Safe Retries</h2>
-      <div class="analogy">
-        <strong>Reliability Guarantee:</strong> When a network interruption drops an HTTP response after a payment charge commits, client retries can duplicate mutations. Persisting an <code>Idempotency-Key</code> atomically with the operation ensures retries return the original stored result without re-executing side effects.
-      </div>
-      <div class="tip">
-        <strong>Retry Rule (Exponential Backoff + Jitter):</strong> Only retry <em>transient</em> failures (network timeouts, HTTP 429/503)—NEVER retry <code>400</code>/<code>401</code>/<code>403</code>/<code>422</code>! Wait <code>200ms &rarr; 400ms &rarr; 800ms</code> plus random <strong>jitter</strong> so 10,000 clients don't slam a recovering server at the exact same millisecond (thundering herd).
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>4. Live Demo: Idempotency Key Payment Deduplicator</h2>
-      <p>Click "Send Payment Request" multiple times with the SAME key vs. a NEW key to see how Stripe-style idempotency protects users from double charges:</p>
-      <div class="demo-box">
-        <div class="controls">
-          <label>Idempotency-Key: <input type="text" id="idemKey" value="pay_order_771"></label>
-          <button class="btn" id="payBtn" type="button">POST /v1/charges ($50)</button>
-          <button class="btn btn-secondary" id="newKeyBtn" type="button">Generate New Key</button>
-          <button class="btn btn-secondary" id="resetPayBtn" type="button">Reset Ledger</button>
-        </div>
-        <div id="idemOut" class="output-panel"></div>
-      </div>
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Distinguish syntactic, semantic and authorization validation, and give the status code each typically produces.</li>
+        <li>What is mass assignment, and why does an explicit input type per operation prevent it more reliably than deleting known-dangerous fields?</li>
+        <li>Why must an idempotency key be scoped to a principal rather than stored globally?</li>
+        <li>State the response for each of the following: a duplicate request after the original completed, a duplicate while the original is still running, and the same key with a different payload.</li>
+        <li>Why must the idempotency record and the side effect be committed in one transaction? Describe both failure windows if they are separate.</li>
+        <li>Which failures are safe to retry, and what must be true about the operation before any retry is attempted?</li>
+        <li>Why does exponential backoff need jitter, and what does <code>Retry-After</code> require of the client?</li>
+        <li>Why is exactly-once processing described as a property of the consumer rather than a delivery guarantee?</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">
-      <a href="4. architectureLayersMvcAndCleanBoundaries.html">&larr; Lesson 4: Layered Architecture</a>
-      <a href="6. databasesTransactionsAndPersistenceBasics.html">Lesson 6: Databases &amp; Transactions &rarr;</a>
+      <a href="4. architectureLayersMvcAndCleanBoundaries.html">&larr; Lesson 4: Layered architecture, MVC and clean boundaries</a>
+      <a href="6. databasesTransactionsAndPersistenceBasics.html">Lesson 6: Databases and transactions &rarr;</a>
     </nav>
   </main>
 
@@ -85,23 +249,27 @@
       const out = document.getElementById('idemOut');
 
       function sendCharge() {
-        const key = keyInput.value.trim() || 'missing-key';
-        if (store[key]) {
-          out.textContent =
-            '[IDEMPOTENCY CACHE HIT — ZERO EXTRA CHARGE!]\n' +
-            'Idempotency-Key : ' + key + '\n' +
-            'Returned Stored : ' + JSON.stringify(store[key]) + '\n' +
-            'Total Charged   : $' + totalCharged + ' (Protected from double-charge!)';
+        const key = keyInput.value.trim();
+        if (key === '') {
+          out.textContent = 'HTTP/1.1 400 Bad Request\n\n{ "title": "Idempotency-Key is required", "status": 400 }';
           return;
         }
-        const charge = { chargeId: 'ch_' + (1000 + seq++), amount: 50, status: 'succeeded' };
+        if (store[key]) {
+          out.textContent =
+            'Replay: the key already has a stored result.\n' +
+            'Idempotency-Key : ' + key + '\n' +
+            'Stored response : ' + JSON.stringify(store[key]) + '\n' +
+            'Total charged   : ' + totalCharged + ' cents';
+          return;
+        }
+        const charge = { chargeId: 'ch_' + (1000 + seq++), amountCents: 5000, status: 'succeeded' };
         store[key] = charge;
-        totalCharged += 50;
+        totalCharged += 5000;
         out.textContent =
-          '[NEW CHARGE EXECUTED]\n' +
+          'Executed once: no record existed for this key.\n' +
           'Idempotency-Key : ' + key + '\n' +
-          'Saved Response  : ' + JSON.stringify(charge) + '\n' +
-          'Total Charged   : $' + totalCharged;
+          'Stored response : ' + JSON.stringify(charge) + '\n' +
+          'Total charged   : ' + totalCharged + ' cents';
       }
 
       document.getElementById('payBtn').addEventListener('click', sendCharge);
@@ -113,9 +281,10 @@
         totalCharged = 0;
         seq = 1;
         keyInput.value = 'pay_order_771';
-        out.textContent = 'Ledger reset. Click "POST /v1/charges ($50)" twice with the same key to test deduplication!';
+        out.textContent = 'Ledger reset. The next request with a new key charges 5000 cents once.';
+        out.textContent += '\nA repeated request with the same key replays the stored result.';
       });
-      out.textContent = 'Click "POST /v1/charges ($50)" multiple times with the same key to test idempotency!';
+      out.textContent = 'Submit the same key twice to replay one charge; submit a new key to execute a new charge.';
     })();
   </script>
 </body>

@@ -3,84 +3,173 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 5: EventEmitter, AbortController &amp; AsyncLocalStorage</title>
+  <title>Lesson 5: Events, cancellation, and asynchronous context</title>
   <link rel="stylesheet" href="node-styles.css">
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to main content</a>
   <nav class="topbar">
-    <a href="../index.html">&larr; Back to Node.js Hub</a>
+    <a href="../index.html">&larr; Back to Node.js overview</a>
     <div class="nav-links">
-      <a href="4. buffersStreamsAndBackpressure.html">&larr; Prev</a>
+      <a href="4. buffersStreamsAndBackpressure.html">&larr; Previous</a>
       <span>Lesson 5 of 10</span>
-      <a href="6. httpServerFetchAndNetworking.html">Next: HTTP, Fetch &amp; Networking &rarr;</a>
+      <a href="6. httpServerFetchAndNetworking.html">Next: HTTP and networking &rarr;</a>
     </div>
   </nav>
 
-  <main class="container">
+  <main id="main" class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 5 &bull; Async Patterns</span>
-      <h1><code>EventEmitter</code>, <code>AbortController</code> &amp; <code>AsyncLocalStorage</code></h1>
-      <p>Master Node's event-driven core, cancel slow requests cleanly with <code>AbortSignal</code>, and propagate per-request trace IDs across async calls automatically.</p>
+      <span class="lesson-badge">Lesson 5 &bull; Events and context</span>
+      <h1>Events, cancellation, and asynchronous context</h1>
+      <p>Scope: <code>EventEmitter</code> semantics and its two common defects, cancellation with <code>AbortController</code> and <code>AbortSignal</code>, and per-request context propagation with <code>AsyncLocalStorage</code>. The lesson assumes working knowledge of promises. Behaviour was checked on Node.js 26.13.1.</p>
     </header>
 
     <section class="card">
-      <h2>1. <code>EventEmitter</code> &amp; Its Two Classic Traps</h2>
-      <p>Almost every core Node object (HTTP servers, streams, sockets, <code>process</code>) inherits from <code>EventEmitter</code>.</p>
-      <div class="warn">
-        <strong>Two Traps Every Node Dev Hits Once:</strong><br>
-        1. <strong>Unhandled <code>'error'</code> event crashes the process!</strong> If an emitter fires <code>emit('error', err)</code> with zero <code>.on('error')</code> listener, Node throws an uncaught exception immediately.<br>
-        2. <strong>Listener Memory Leaks:</strong> Adding <code>emitter.on('data', fn)</code> inside a request handler without removing it (<code>.off()</code> or <code>.once()</code>) triggers Node's <code>MaxListenersExceededWarning</code> and leaks memory forever!
-      </div>
+      <h2>1. <code>EventEmitter</code></h2>
+      <p><code>EventEmitter</code> is the base class for most event-producing Node.js objects: HTTP servers, sockets, streams, and the <code>process</code> object. A listener is a function registered for a named event. <code>emit(name, ...args)</code> calls every registered listener synchronously, in registration order, on the thread that called <code>emit</code>.</p>
+      <pre><code>import { EventEmitter } from 'node:events';
+
+const bus = new EventEmitter();
+bus.on('order.created', (order) =&gt; console.log(order.id));
+bus.emit('order.created', { id: 42 }); // 42</code></pre>
+
+      <h3>1.1 The <code>error</code> event</h3>
+      <p><code>EventEmitter</code> treats the <code>'error'</code> event specially. If an emitter emits <code>'error'</code> and no listener is registered, Node.js throws the error, prints a stack trace, and exits the process. Registering an <code>'error'</code> listener prevents that default and makes the error the application's responsibility. For server code, an unhandled <code>'error'</code> event is therefore a process-level failure, not a logged warning.</p>
+      <pre><code>import { EventEmitter, once } from 'node:events';
+
+const socket = new EventEmitter();
+try {
+  await once(socket, 'ready', { signal: AbortSignal.timeout(2000) });
+} catch (error) {
+  // Rejects with the emitted error or with an AbortError on timeout.
+}</code></pre>
+      <p><code>events.once(emitter, name, options)</code> returns a promise that resolves with the event arguments and rejects if the emitter emits <code>'error'</code> or the supplied signal aborts. The <code>events.on(emitter, name)</code> async iterator yields events and also rejects on <code>'error'</code>.</p>
+
+      <h3>1.2 Listener lifecycle</h3>
+      <p>Listeners are retained by the emitter. A listener added inside a request handler on a long-lived emitter is never released unless it is removed with <code>off()</code>, or registered with <code>once()</code>, or removed in a <code>finally</code> block. Retained listeners keep their closures and every object those closures reference alive. Node.js emits <code>MaxListenersExceededWarning</code> when one emitter has more than ten listeners for one event; the limit can be changed with <code>setMaxListeners()</code>. The warning is a signal to inspect the lifecycle, not a memory limit.</p>
+      <p>Use <code>once()</code> for events that occur once. Use <code>off()</code> with the same function reference in a <code>finally</code> block for events tied to a request. Use <code>removeAllListeners(name)</code> only when the emitter is being discarded, because it removes listeners owned by other parts of the program. Listeners added or removed during an <code>emit</code> do not affect the listeners for that emission.</p>
+
+      <h3>1.3 Asynchronous listeners</h3>
+      <p><code>emit</code> does not await an <code>async</code> listener. A rejected promise returned by a listener becomes an unhandled rejection unless the emitter was constructed with <code>{ captureRejections: true }</code>, in which case the rejection is forwarded to an <code>'error'</code> event. Even with that option, ordering is not preserved: later listeners run before the earlier listener's promise settles. Use an explicit queue or promise chain when order matters.</p>
     </section>
 
     <section class="card">
-      <h2>2. Cancellation &amp; Timeouts With <code>AbortController</code></h2>
-      <p>Modern Node APIs (<code>fetch</code>, <code>fs.readFile</code>, <code>timers/promises</code>, <code>events.once</code>, <code>http.request</code>) all accept a standard <code>signal</code>:</p>
-      <pre><code>// Built-in timeout without manual setTimeout cleanup!
-const res = await fetch('https://api.example.com/rates', {
+      <h2>2. Cancellation and timeouts</h2>
+      <p><code>AbortController</code> owns an <code>AbortSignal</code>. Calling <code>controller.abort(reason)</code> marks the signal as aborted and notifies every listener registered on it. APIs that accept a <code>signal</code> option observe the signal and reject or stop their work. Aborting does not cancel work in APIs that ignore the signal; support is per API.</p>
+      <table>
+        <thead>
+          <tr><th>API</th><th>How the signal is supplied</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>fetch()</code></td><td><code>fetch(url, { signal })</code></td></tr>
+          <tr><td><code>fs.promises.readFile</code></td><td><code>readFile(path, { signal })</code></td></tr>
+          <tr><td><code>timers/promises</code></td><td><code>setTimeout(ms, value, { signal })</code></td></tr>
+          <tr><td><code>events.once</code>, <code>events.on</code></td><td><code>once(emitter, name, { signal })</code>; <code>on(emitter, name, { signal })</code></td></tr>
+          <tr><td><code>http.request</code></td><td><code>request(url, { signal })</code></td></tr>
+          <tr><td><code>stream.pipeline</code></td><td><code>pipeline(..., { signal })</code></td></tr>
+        </tbody>
+      </table>
+      <pre><code>const response = await fetch('https://api.example.com/rates', {
   signal: AbortSignal.timeout(3000)
 });
 
-// Combine user-cancel + timeout cleanly:
 const signal = AbortSignal.any([userController.signal, AbortSignal.timeout(5000)]);</code></pre>
+      <p><code>AbortSignal.timeout(ms)</code> returns a signal that aborts after the delay with a <code>TimeoutError</code>. <code>AbortSignal.any(signals)</code> returns a signal that aborts when any input aborts, with the first abort reason. Combine signals when a request must stop on either a user cancel or a deadline. Register abort listeners with <code>{ once: true }</code>, and remove them when the operation finishes so that a long-lived controller does not retain request closures.</p>
     </section>
 
     <section class="card">
-      <h2>3. <code>AsyncLocalStorage</code> — Automatic Request Context</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong><br>
-        Suppose you want every log line deep inside <code>orderService &rarr; taxHelper &rarr; dbRepo</code> to include <code>requestId: "req_91a"</code> and <code>userId: "usr_42"</code>. Without <strong><code>AsyncLocalStorage</code></strong>, you'd have to pass <code>requestId</code> as an extra parameter into 40 functions! With <code>AsyncLocalStorage</code>, Node automatically attaches the context to the entire async call chain (even across <code>await</code>s and concurrent requests!) without polluting function signatures!
-      </div>
+      <h2>3. <code>AsyncLocalStorage</code></h2>
+      <p><code>AsyncLocalStorage</code> associates a value with the current asynchronous execution chain. Code running inside <code>storage.run(store, callback)</code> reads that store with <code>getStore()</code>, including code reached through <code>await</code>, timers, promises, and I/O callbacks created inside the callback. The store does not leak into concurrent chains that started outside it.</p>
       <pre><code>import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 
-export const reqContext = new AsyncLocalStorage();
+export const requestContext = new AsyncLocalStorage();
 
-// In HTTP middleware:
-reqContext.run({ requestId: crypto.randomUUID(), userId }, async () => {
-  await handleOrder(); // Any function called inside can read reqContext.getStore()!
-});
+export function logInfo(message) {
+  const context = requestContext.getStore();
+  console.log(JSON.stringify({ message, requestId: context?.requestId }));
+}
 
-// Deep inside logger.js (zero parameters needed!):
-export function logInfo(msg) {
-  const ctx = reqContext.getStore();
-  console.log(JSON.stringify({ msg, requestId: ctx?.requestId }));
-}</code></pre>
+async function handleOrder() {
+  logInfo('order handled'); // reads the store established by run()
+}
+
+// In an HTTP handler:
+requestContext.run({ requestId: randomUUID(), userId: 42 }, async () =&gt; {
+  await handleOrder();
+});</code></pre>
+      <table>
+        <thead>
+          <tr><th>Method</th><th>Effect</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>run(store, fn, ...args)</code></td><td>Runs <code>fn</code> with <code>store</code> bound to the current chain; returns the function's return value.</td></tr>
+          <tr><td><code>getStore()</code></td><td>Returns the store for the current chain, or <code>undefined</code>.</td></tr>
+          <tr><td><code>enterWith(store)</code></td><td>Sets the store for the current execution context and its subsequent operations. It affects code outside the intended scope and is easy to misuse.</td></tr>
+          <tr><td><code>exit(fn, ...args)</code></td><td>Runs <code>fn</code> outside any store.</td></tr>
+          <tr><td><code>snapshot()</code></td><td>Captures the current store so that a callback can be run with it later.</td></tr>
+          <tr><td><code>disable()</code></td><td>Disables the instance and clears its store; it cannot be re-enabled.</td></tr>
+        </tbody>
+      </table>
+      <p><code>AsyncLocalStorage</code> is built on <code>async_hooks</code> and adds bookkeeping to asynchronous resource creation. The Node.js documentation advises measuring the cost in hot paths rather than assuming it is free, and it is usually enabled once at the edge of the application for logging, tracing, and authorisation context rather than per function call. Stores are retained for as long as an asynchronous resource that references them is alive, so a store should not hold large request bodies after the request completes.</p>
     </section>
 
     <section class="card">
-      <h2>4. Live Demo: Concurrent <code>AsyncLocalStorage</code> Isolation Simulator</h2>
-      <p>Simulate two overlapping requests running concurrently—watch how each async chain automatically prints its own isolated <code>requestId</code> without mixing them up:</p>
+      <h2>4. Demonstration: concurrent context model</h2>
+      <p>The demonstration prints a scripted log for two overlapping requests with fixed context objects. It models the isolation that <code>AsyncLocalStorage</code> provides; it does not execute <code>AsyncLocalStorage</code> itself. The runnable lab in <code>04 — Runnable Node Labs</code> exercises the real API across overlapping <code>await</code> calls.</p>
       <div class="demo-box">
         <div class="controls">
-          <button class="btn" id="runAlsBtn" type="button">Run 2 Overlapping Async Requests</button>
+          <button class="btn" id="runAlsBtn" type="button">Run overlapping-request model</button>
         </div>
-        <div id="alsOut" class="output-panel">Click above to watch concurrent requests preserve isolated AsyncLocalStorage context across awaits!</div>
+        <div id="alsOut" class="output-panel">Select the button to display the modelled log lines.</div>
       </div>
+    </section>
+
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Emitting <code>'error'</code> with no listener.</strong> The process throws and exits; every emitter that can fail needs an error listener or a documented rejection path.</li>
+        <li><strong>Adding listeners per request.</strong> Without <code>off()</code> or <code>once()</code>, listeners and their closures accumulate; the warning appears only after the default limit of ten.</li>
+        <li><strong>Assuming <code>emit</code> waits for async listeners.</strong> It does not; rejected listener promises become unhandled rejections unless <code>captureRejections</code> is enabled.</li>
+        <li><strong>Relying on listener order for async work.</strong> Listener invocation order is synchronous, but completion order is not.</li>
+        <li><strong>Aborting a signal the API ignores.</strong> Check that the API documents <code>signal</code> support; otherwise the operation continues to completion.</li>
+        <li><strong>Reusing one <code>AbortController</code> for independent operations.</strong> Aborting one operation aborts all of them; create a controller per request or operation.</li>
+        <li><strong>Reading <code>getStore()</code> outside a <code>run</code> scope.</strong> It returns <code>undefined</code> in callbacks created before the store was established.</li>
+        <li><strong>Using <code>enterWith()</code> for request context.</strong> It mutates the current context and can leak the store into unrelated code; prefer <code>run()</code>.</li>
+        <li><strong>Retaining large objects in the store.</strong> The store lives as long as the asynchronous chain that holds it.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://nodejs.org/api/events.html" target="_blank" rel="noopener noreferrer">Events — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/async_context.html" target="_blank" rel="noopener noreferrer">Asynchronous context tracking — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/async_hooks.html" target="_blank" rel="noopener noreferrer">Async hooks — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/timers.html#timerspromisessettimeoutdelay-value-options" target="_blank" rel="noopener noreferrer">Timers with promises — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/globals.html" target="_blank" rel="noopener noreferrer">Global objects: <code>AbortController</code> and <code>AbortSignal</code> — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/en/learn/asynchronous-work/the-nodejs-event-emitter" target="_blank" rel="noopener noreferrer">The Node.js event emitter — Node.js Learn</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/API/AbortController" target="_blank" rel="noopener noreferrer">AbortController — MDN</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>What does an <code>emit('error')</code> call do when no <code>'error'</code> listener is registered?</li>
+        <li>How do <code>once()</code> and <code>off()</code> differ in how they bound a listener's lifetime?</li>
+        <li>Why does an asynchronous listener not preserve ordering with later listeners?</li>
+        <li>Which APIs accept an <code>AbortSignal</code>, and what must be true for an abort to stop work?</li>
+        <li>What is the difference between <code>AbortSignal.timeout()</code> and a manually created timeout with <code>AbortController</code>?</li>
+        <li>How does <code>AsyncLocalStorage</code> make a request identifier available deep in a call chain without parameters?</li>
+        <li>Why is <code>enterWith()</code> easier to misuse than <code>run()</code>?</li>
+        <li>What keeps an <code>AsyncLocalStorage</code> store in memory after a request has finished?</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">
-      <a href="4. buffersStreamsAndBackpressure.html">&larr; Lesson 4: Buffers &amp; Streams</a>
-      <a href="6. httpServerFetchAndNetworking.html">Lesson 6: HTTP, Fetch &amp; Networking &rarr;</a>
+      <a href="4. buffersStreamsAndBackpressure.html">&larr; Lesson 4: Buffers and streams</a>
+      <a href="6. httpServerFetchAndNetworking.html">Lesson 6: HTTP and networking &rarr;</a>
     </nav>
   </main>
 
@@ -88,19 +177,19 @@ export function logInfo(msg) {
     (function () {
       document.getElementById('runAlsBtn').addEventListener('click', function () {
         const out = document.getElementById('alsOut');
-        out.textContent = 'Running concurrent requests...';
+        out.textContent = 'Running overlapping-request model...';
         const logs = [];
-        function emit(ctx, step) {
-          logs.push(JSON.stringify({ t: step.t, requestId: ctx.requestId, user: ctx.user, event: step.msg }));
+        function emit(context, step) {
+          logs.push(JSON.stringify({ t: step.t, requestId: context.requestId, user: context.user, event: step.msg }));
           out.textContent = logs.join('\n');
         }
-        const ctxA = { requestId: 'req_A101', user: 'alice' };
-        const ctxB = { requestId: 'req_B202', user: 'bob' };
-        emit(ctxA, { t: '0ms', msg: 'HTTP POST /orders entered' });
-        setTimeout(function () { emit(ctxB, { t: '50ms', msg: 'HTTP GET /invoices entered (overlaps A!)' }); }, 50);
-        setTimeout(function () { emit(ctxA, { t: '140ms', msg: 'dbRepo.insertOrder() -> still knows ctxA!' }); }, 140);
-        setTimeout(function () { emit(ctxB, { t: '200ms', msg: 'dbRepo.listInvoices() -> still knows ctxB!' }); }, 200);
-        setTimeout(function () { emit(ctxA, { t: '280ms', msg: 'HTTP 201 Completed (zero cross-request bleed!)' }); }, 280);
+        const contextA = { requestId: 'req_A101', user: 'alice' };
+        const contextB = { requestId: 'req_B202', user: 'bob' };
+        emit(contextA, { t: '0ms', msg: 'HTTP POST /orders entered' });
+        setTimeout(function () { emit(contextB, { t: '50ms', msg: 'HTTP GET /invoices entered (overlaps request A)' }); }, 50);
+        setTimeout(function () { emit(contextA, { t: '140ms', msg: 'dbRepo.insertOrder() reads context A' }); }, 140);
+        setTimeout(function () { emit(contextB, { t: '200ms', msg: 'dbRepo.listInvoices() reads context B' }); }, 200);
+        setTimeout(function () { emit(contextA, { t: '280ms', msg: 'HTTP 201 completed; contexts are not mixed' }); }, 280);
       });
     })();
   </script>

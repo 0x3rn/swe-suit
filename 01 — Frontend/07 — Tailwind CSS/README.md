@@ -12,7 +12,7 @@ utilities, and accessibility. It is a runnable Vite + React application:
 - HTML and CSS fundamentals, including the box model, flexbox, grid, and
   cascade layers (Frontend modules 01 and 02).
 - React function components and props (Frontend module 05).
-- Node.js 20 or later and npm.
+- Node.js 20.19 or later (or 22.12 or later) and npm, as required by Vite 8.
 - No prior Tailwind CSS experience is required.
 
 ## Learning outcomes
@@ -97,8 +97,8 @@ Known gaps, recorded deliberately:
 - The challenge copy retains some earlier phrasing that does not fully follow
   the content standard's voice; the lessons were rebuilt, the challenge
   component was not.
-- The application shell and `package.json` use the word "complete"; that is not
-  a coverage claim made by this README.
+- The application title (`index.html` and `App.jsx`) uses the word "complete";
+  that is not a coverage claim made by this README.
 - There is no `04 — Runnable Capstone` folder; [PROJECT.md](./PROJECT.md) is a
   specification, not a graded lab.
 - Visual rendering was not verified in a browser during the documentation pass.

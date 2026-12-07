@@ -3,112 +3,203 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 8: Worker Threads, Child Processes &amp; Clustering</title>
+  <title>Lesson 8: Worker threads, child processes, and clustering</title>
   <link rel="stylesheet" href="node-styles.css">
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to main content</a>
   <nav class="topbar">
-    <a href="../index.html">&larr; Back to Node.js Hub</a>
+    <a href="../index.html">&larr; Back to Node.js overview</a>
     <div class="nav-links">
-      <a href="7. cryptoSecurityAndPermissionModel.html">&larr; Prev</a>
+      <a href="7. cryptoSecurityAndPermissionModel.html">&larr; Previous</a>
       <span>Lesson 8 of 10</span>
-      <a href="9. builtInSqliteTestingAndDevTooling.html">Next: Built-In SQLite &amp; node:test &rarr;</a>
+      <a href="9. builtInSqliteTestingAndDevTooling.html">Next: SQLite and testing &rarr;</a>
     </div>
   </nav>
 
-  <main class="container">
+  <main id="main" class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 8 &bull; Multi-Core Scaling</span>
-      <h1>Worker Threads, Child Processes &amp; Multi-Core Scaling</h1>
-      <p>Unlock all 8–64 CPU cores on your server without blocking the Event Loop—and avoid the #1 command-injection security trap in <code>child_process</code>.</p>
+      <span class="lesson-badge">Lesson 8 &bull; Concurrency and processes</span>
+      <h1>Worker threads, child processes, and clustering</h1>
+      <p>Scope: the mechanisms Node.js provides for using more than one CPU, when each is appropriate, how messages and memory are shared, and how to execute an external program without introducing shell injection. The lesson assumes understanding of the event loop from lesson 1. Behaviour was checked on Node.js 26.13.1.</p>
     </header>
 
     <section class="card">
-      <h2>1. Choosing the Right Multi-Core Tool</h2>
+      <h2>1. The available mechanisms</h2>
       <table>
         <thead>
-          <tr><th>Tool</th><th>Best For</th><th>Memory / Isolation</th></tr>
+          <tr><th>Mechanism</th><th>Unit of concurrency</th><th>Appropriate for</th><th>Memory model</th></tr>
         </thead>
         <tbody>
-          <tr>
-            <td><strong><code>node:worker_threads</code></strong></td>
-            <td>CPU-heavy JavaScript math (PDF layout, image transforms, massive JSON/CSV parsing, cryptography)</td>
-            <td>Lightweight threads inside one Node process; fast message passing &amp; <code>SharedArrayBuffer</code>.</td>
-          </tr>
-          <tr>
-            <td><strong><code>node:child_process</code></strong></td>
-            <td>Running external OS binaries (<code>ffmpeg</code>, <code>git</code>, Python ML scripts, ImageMagick)</td>
-            <td>Separate OS process; communicates via stdin/stdout streams.</td>
-          </tr>
-          <tr>
-            <td><strong><code>node:cluster</code> / Containers (K8s)</strong></td>
-            <td>Scaling an HTTP server across all CPU cores (<code>os.availableParallelism()</code>)</td>
-            <td>Multiple independent Node server processes sharing a port (in Docker/Kubernetes, run <strong>1 Node process per container</strong> and let K8s scale replicas!).</td>
-          </tr>
+          <tr><td>Event loop</td><td>Callbacks on one thread</td><td>Network and file I/O, timers, most request handling</td><td>One heap; shared objects</td></tr>
+          <tr><td><code>worker_threads</code></td><td>Thread with its own V8 isolate and event loop</td><td>CPU-heavy JavaScript: parsing, compression, image processing, cryptographic work</td><td>Separate heaps; messages copied; <code>SharedArrayBuffer</code> for shared bytes</td></tr>
+          <tr><td><code>child_process</code></td><td>Operating-system process</td><td>Running external programs or isolating a separate application</td><td>Separate process memory; communication through pipes or IPC</td></tr>
+          <tr><td><code>cluster</code></td><td>Several Node.js processes sharing a server port</td><td>Using every core for an HTTP server on one host</td><td>Separate processes; no shared JavaScript memory</td></tr>
+          <tr><td>Containers and orchestrators</td><td>Several application instances behind a load balancer</td><td>Horizontal scaling and independent failure domains</td><td>Separate hosts or containers</td></tr>
         </tbody>
       </table>
+      <p>The mechanisms are not interchangeable. A worker thread cannot make network I/O faster, because network I/O already runs asynchronously. A cluster worker cannot share an in-memory cache. A child process is the only option when the work is an external binary.</p>
     </section>
 
     <section class="card">
-      <h2>2. CRITICAL Security Rule: <code>execFile()</code> vs. <code>exec()</code></h2>
-      <div class="bad-box">
-        <strong>NEVER Pass User Input Into <code>child_process.exec()</code>!</strong><br>
-        <code>exec(`ffmpeg -i ${filename} out.mp4`)</code> spawns a shell (<code>/bin/sh</code> or <code>cmd.exe</code>). If an attacker sends <code>filename = "a.mp4; rm -rf /"</code>, the shell executes their command!
-      </div>
-      <div class="tip">
-        <strong>Always Use <code>execFile()</code> or <code>spawn()</code> With an Argument Array (No Shell!):</strong>
-        <pre><code>import { execFile } from 'node:child_process';
+      <h2>2. Worker threads</h2>
+      <p>A <code>worker_threads.Worker</code> runs a JavaScript file in a new thread with its own V8 isolate and event loop inside the same process. The worker can post messages to the parent and receive messages from it. Messages are passed by structured clone, which copies the value; an <code>ArrayBuffer</code> can be transferred instead of copied, and a <code>SharedArrayBuffer</code> can be used by both threads.</p>
+      <pre><code>import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
+
+if (isMainThread) {
+  const worker = new Worker(new URL(import.meta.url), {
+    workerData: { text: 'a'.repeat(1_000_000) }
+  });
+  worker.once('message', (result) =&gt; console.log(result));
+  worker.once('error', (error) =&gt; console.error(error));
+} else {
+  parentPort.postMessage(workerData.text.length);
+}</code></pre>
+
+      <h3>2.1 Costs and pooling</h3>
+      <p>Starting a worker creates an isolate, a heap, and an event loop. The cost is significant relative to a simple function call, so a worker is not created per request and is not a substitute for caching. The common pattern is a fixed-size pool created at startup, sized from <code>os.availableParallelism()</code>, with a bounded queue of jobs. The <code>piscina</code> package implements such a pool; a small application can implement one with a job queue and a set of workers.</p>
+      <p>Workers are well suited to work that is both CPU-heavy and parallelisable, such as hashing, compression, parsing large documents, or resizing images. Data transfer is the usual bottleneck: copying a 20 MB buffer to a worker and back can cost more than the work itself. Use transferable <code>ArrayBuffer</code>s for one-way ownership transfer, or <code>SharedArrayBuffer</code> with <code>Atomics</code> when both threads need the same bytes.</p>
+
+      <h3>2.2 Lifecycle</h3>
+      <p>A worker keeps the process alive until it exits or is terminated. <code>worker.unref()</code> removes it from the event-loop reference count, and <code>worker.terminate()</code> stops it abruptly, rejecting pending work. Errors in a worker are emitted as <code>'error'</code> events on the parent-side <code>Worker</code> object; an unhandled error can terminate the worker, and the parent must decide whether to restart it. A worker that enters an infinite loop cannot be interrupted from inside; only termination or a process boundary stops it.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Child processes</h2>
+      <p><code>node:child_process</code> runs another program. The four entry points differ in how they invoke it and how they return output.</p>
+      <table>
+        <thead>
+          <tr><th>Function</th><th>Invocation</th><th>Output</th><th>Use</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>spawn(command, args)</code></td><td>Executes the program directly, without a shell.</td><td>Streams on <code>stdout</code> and <code>stderr</code>.</td><td>Long-running programs and large output.</td></tr>
+          <tr><td><code>exec(command)</code></td><td>Runs the command through a shell.</td><td>Buffers output and calls back with it.</td><td>Short shell pipelines with no untrusted input.</td></tr>
+          <tr><td><code>execFile(file, args)</code></td><td>Executes the program directly, without a shell.</td><td>Buffers output up to <code>maxBuffer</code>.</td><td>Short commands with argument arrays.</td></tr>
+          <tr><td><code>fork(modulePath)</code></td><td>Starts another Node.js process with an IPC channel.</td><td>Messages through <code>send()</code> and <code>'message'</code>.</td><td>Separate Node.js applications that communicate.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>3.1 Avoiding shell injection</h3>
+      <p><code>exec</code> passes its command string to <code>/bin/sh</code> or <code>cmd.exe</code>. If the string contains user input, shell metacharacters such as <code>;</code>, <code>&amp;&amp;</code>, <code>|</code>, backticks, and <code>$(...)</code> are interpreted. A file name of <code>a.mp4; rm -rf /</code> becomes two commands. <code>execFile</code> and <code>spawn</code> pass each argument to the operating system as a separate value, so the shell never parses the input.</p>
+      <pre><code>import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+
 const execFileAsync = promisify(execFile);
 
-// Safe! Arguments are passed directly to the OS without shell interpolation!
 const { stdout } = await execFileAsync('ffmpeg', ['-i', safePath, 'out.mp4'], {
   timeout: 30_000,
-  shell: false
+  maxBuffer: 4 * 1024 * 1024
 });</code></pre>
-      </div>
-      <p>Use <strong><code>spawn()</code></strong> instead of <code>execFile()</code> when the child outputs huge streams (e.g., gigabytes of video/logs) so output streams cleanly instead of hitting <code>maxBuffer</code>!</p>
+      <p>Set <code>shell</code> to <code>false</code> explicitly when a configuration layer might set it otherwise; <code>execFile</code> and <code>spawn</code> default to no shell. Validate the executable and its arguments against an allowlist, and prefer absolute executable paths so that <code>PATH</code> cannot substitute a different binary. Restrict the environment passed to the child, and set a timeout so that a hung program does not accumulate.</p>
+
+      <h3>3.2 Output limits and streams</h3>
+      <p><code>exec</code> and <code>execFile</code> buffer the whole output and default <code>maxBuffer</code> to 1 MiB per stream. Exceeding it terminates the child and produces an <code>ERR_CHILD_PROCESS_STDIO_MAXBUFFER</code> error. <code>spawn</code> has no such limit because it exposes streams; use it for video, archives, logs, or any output whose size is not bounded. Always attach an <code>'error'</code> handler and handle a non-zero exit code, because both indicate that the work did not complete.</p>
     </section>
 
     <section class="card">
-      <h2>3. Worker Pool Rule (Don't Spawn 1,000 Workers Per Second!)</h2>
-      <p>Spawning a brand-new <code>new Worker()</code> starts a fresh V8 isolate (~30–50ms + ~10 MB RAM). Never spawn a new worker on every HTTP request—reuse a fixed-size <strong>Worker Pool</strong> (like <code>piscina</code>) capped at your CPU cores!</p>
+      <h2>4. Clustering</h2>
+      <p><code>node:cluster</code> starts a primary process that forks worker processes running the same entry file. Workers can listen on the same port: the primary distributes incoming connections to them. The default distribution is round-robin on all platforms except Windows, where the operating system handles the shared handle. <code>cluster.schedulingPolicy</code> can select the policy explicitly.</p>
+      <pre><code>import cluster from 'node:cluster';
+import { availableParallelism } from 'node:os';
+import { createServer } from 'node:http';
+
+if (cluster.isPrimary) {
+  for (let index = 0; index &lt; availableParallelism(); index += 1) {
+    cluster.fork();
+  }
+  cluster.on('exit', (worker, code, signal) =&gt; {
+    console.error({ pid: worker.process.pid, code, signal });
+  });
+} else {
+  createServer((_req, res) =&gt; res.end('ok')).listen(3000);
+}</code></pre>
+      <p>Each worker is a separate process with its own memory. In-memory sessions, rate-limit counters, and caches are not shared, so a cluster needs an external store or sticky routing for stateful protocols. A worker crash does not stop the others, but restarting it requires an explicit policy; an unconditional restart loop can hide a persistent failure.</p>
+      <p>On a container platform, the usual design is one Node.js process per container and several replicas behind a load balancer, with the orchestrator supplying restarts and scaling. Clustering inside a container multiplies memory use and complicates per-process observability; it is most useful on a single virtual machine that has several cores and no orchestrator.</p>
     </section>
 
     <section class="card">
-      <h2>4. Live Demo: Node Concurrency Tool Picker</h2>
-      <p>Pick a workload below to see the exact Node.js concurrency primitive to reach for:</p>
+      <h2>5. Demonstration: concurrency-tool selector</h2>
+      <p>The selector maps four workloads to the mechanism that fits each one. It returns guidance only; it does not start a worker, a child process, or a cluster.</p>
       <div class="demo-box">
         <div class="controls">
-          <select id="concSel">
-            <option value="http">10,000 concurrent Postgres + Redis HTTP API calls</option>
-            <option value="cpu">Heavy JS CPU task taking 600ms (report crunching)</option>
-            <option value="ffmpeg">Transcoding uploaded video using OS ffmpeg binary</option>
-            <option value="scale">Utilizing an 8-core bare-metal VM for an Express/Fastify API</option>
+          <select id="concSel" aria-label="Workload">
+            <option value="http">10,000 concurrent HTTP requests that wait on a database and a cache</option>
+            <option value="cpu">A CPU-bound JavaScript task that takes 600 ms</option>
+            <option value="ffmpeg">Transcoding an uploaded video with an operating-system ffmpeg binary</option>
+            <option value="scale">Using an 8-core virtual machine for an HTTP API</option>
           </select>
-          <button class="btn" id="concBtn" type="button">Recommend Architecture</button>
+          <button class="btn" id="concBtn" type="button">Show the recommendation</button>
         </div>
         <div id="concOut" class="output-panel"></div>
       </div>
     </section>
 
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Creating a worker per request.</strong> Isolate startup dominates the work and multiplies memory; use a bounded pool.</li>
+        <li><strong>Copying large buffers to workers.</strong> Structured clone duplicates the data; transfer or share it instead.</li>
+        <li><strong>Ignoring worker <code>'error'</code> and <code>'exit'</code>.</strong> A failed worker leaves its job unresolved unless the parent tracks both events.</li>
+        <li><strong>Using worker threads for I/O.</strong> Async I/O already runs outside the JavaScript thread; workers add overhead without throughput.</li>
+        <li><strong>Passing user input to <code>exec()</code>.</strong> The shell interprets metacharacters; use <code>execFile</code> or <code>spawn</code> with an argument array.</li>
+        <li><strong>Assuming <code>spawn</code> succeeds.</strong> It emits <code>'error'</code> when the executable cannot be found and reports a non-zero exit code for failure; both must be handled.</li>
+        <li><strong>Exceeding <code>maxBuffer</code>.</strong> <code>exec</code> and <code>execFile</code> terminate the child; use <code>spawn</code> for unbounded output.</li>
+        <li><strong>Orphaning children.</strong> A parent that exits without killing or detaching its children leaves processes behind; manage the lifecycle explicitly.</li>
+        <li><strong>Keeping state in cluster workers.</strong> Memory is per process; sessions, counters, and caches require a shared store.</li>
+        <li><strong>Restarting crashed workers without a limit.</strong> A persistent bug then produces a restart loop instead of a visible failure.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://nodejs.org/api/worker_threads.html" target="_blank" rel="noopener noreferrer">Worker threads — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/child_process.html" target="_blank" rel="noopener noreferrer">Child processes — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/cluster.html" target="_blank" rel="noopener noreferrer">Cluster — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/os.html#osavailableparallelism" target="_blank" rel="noopener noreferrer"><code>os.availableParallelism()</code> — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/en/learn/concurrency/comparing-nodejs-concurrency-models" target="_blank" rel="noopener noreferrer">Comparing Node.js concurrency models — Node.js Learn</a></li>
+        <li><a href="https://www.owasp.org/www-community/attacks/Command_Injection" target="_blank" rel="noopener noreferrer">Command injection — OWASP</a></li>
+        <li><a href="https://github.com/piscinajs/piscina" target="_blank" rel="noopener noreferrer">Piscina worker pool — GitHub</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>What does a worker thread have in common with the main thread, and what does it not share?</li>
+        <li>Why is creating a worker per request a poor design?</li>
+        <li>How do structured clone, transferable objects, and <code>SharedArrayBuffer</code> differ?</li>
+        <li>Why does <code>exec()</code> permit command injection while <code>execFile()</code> does not?</li>
+        <li>What is the default <code>maxBuffer</code> for <code>exec</code> and <code>execFile</code>, and which function avoids the limit?</li>
+        <li>How does a cluster distribute incoming connections, and which platform uses a different policy?</li>
+        <li>Why can a cluster not keep sessions in process memory?</li>
+        <li>When is clustering inside a container less appropriate than scaling container replicas?</li>
+      </ol>
+    </section>
+
     <nav class="lesson-footer">
-      <a href="7. cryptoSecurityAndPermissionModel.html">&larr; Lesson 7: Crypto &amp; Permission Model</a>
-      <a href="9. builtInSqliteTestingAndDevTooling.html">Lesson 9: Built-In SQLite &amp; node:test &rarr;</a>
+      <a href="7. cryptoSecurityAndPermissionModel.html">&larr; Lesson 7: Cryptography and permissions</a>
+      <a href="9. builtInSqliteTestingAndDevTooling.html">Lesson 9: SQLite and testing &rarr;</a>
     </nav>
   </main>
 
   <script>
     (function () {
       const map = {
-        http: 'TOOL: Standard Async/Await on Main Event Loop (NO workers needed!)\nWHY: Network I/O is non-blocking at the OS kernel level—one single Node process handles thousands of concurrent I/O queries effortlessly.',
-        cpu: 'TOOL: Worker Threads Pool (node:worker_threads / piscina)\nWHY: Offloads 600ms blocking JS math off the main Event Loop so other HTTP requests stay at <5ms latency.',
-        ffmpeg: 'TOOL: child_process.spawn("ffmpeg", [...args], { shell: false })\nWHY: Streams binary video output safely without shell injection or maxBuffer OOM crashes.',
-        scale: 'TOOL: node:cluster (or PM2 / 8 Docker replicas behind a Load Balancer)\nWHY: Runs os.availableParallelism() independent Node processes across all 8 cores with automatic crash isolation.'
+        http: 'TOOL: asynchronous I/O on the event loop; no workers required\n' +
+              'WHY: Waiting on a database or cache does not occupy the JavaScript thread. Capacity depends on per-request CPU work and on the size of the database and cache connection pools.',
+        cpu: 'TOOL: a fixed-size worker pool from node:worker_threads (or piscina)\n' +
+             'WHY: The 600 ms task would block every other request on the main thread. A worker pool bounds concurrency and isolates the isolate startup cost.',
+        ffmpeg: 'TOOL: child_process.spawn("ffmpeg", [...args]) with the default shell disabled\n' +
+                'WHY: ffmpeg is an external binary. spawn streams its output without a shell, so argument values are not interpreted as shell syntax and large output does not hit maxBuffer.',
+        scale: 'TOOL: node:cluster, or several container replicas behind a load balancer\n' +
+               'WHY: Each process has its own event loop and can use one core. Cluster shares the listening port on one host; container replicas provide independent failure domains on a platform that already supplies restarts and scaling.'
       };
       const sel = document.getElementById('concSel');
       const out = document.getElementById('concOut');
-      function update() { out.textContent = map[sel.value]; }
+      function update() {
+        out.textContent = map[sel.value];
+      }
       document.getElementById('concBtn').addEventListener('click', update);
       update();
     })();

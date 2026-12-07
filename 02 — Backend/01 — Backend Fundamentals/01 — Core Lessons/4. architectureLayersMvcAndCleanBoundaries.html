@@ -3,116 +3,223 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 4: Backend Architecture Layers &amp; Clean Boundaries</title>
+  <title>Lesson 4 — Layered architecture, MVC and clean boundaries | Backend Fundamentals</title>
   <link rel="stylesheet" href="backend-styles.css">
 </head>
 <body>
   <nav class="topbar">
-    <a href="../index.html">&larr; Back to Backend Fundamentals Hub</a>
+    <a href="../index.html">&larr; Back to Backend Fundamentals</a>
     <div class="nav-links">
-      <a href="3. restApisRoutingSerializationAndVersioning.html">&larr; Prev</a>
+      <a href="3. restApisRoutingSerializationAndVersioning.html">&larr; Previous</a>
       <span>Lesson 4 of 10</span>
-      <a href="5. validationErrorHandlingAndIdempotency.html">Next: Validation &amp; Idempotency &rarr;</a>
+      <a href="5. validationErrorHandlingAndIdempotency.html">Next: Validation and idempotency &rarr;</a>
     </div>
   </nav>
 
   <main class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 4 &bull; Maintainable Server Code</span>
-      <h1>Layered Backend Architecture, Services &amp; Dependency Injection</h1>
-      <p>Never cram SQL queries, Stripe API calls, email sending, and HTTP status codes into one 400-line route handler. Learn clean layered separation.</p>
+      <span class="lesson-badge">Lesson 4 &middot; Code structure</span>
+      <h1>Layered architecture, MVC and clean boundaries</h1>
+      <p>Scope: how to separate HTTP handling, domain rules, persistence and external integrations; the dependency rule that keeps domain code independent of frameworks; the Model-View-Controller pattern and its relationship to layered architecture; and dependency injection and middleware as composition mechanisms. The lesson assumes familiarity with at least one server framework.</p>
     </header>
 
     <section class="card">
-      <h2>1. The 4 Clean Layers of a Backend Feature</h2>
-      <div class="analogy">
-        <strong>Separation of Concerns:</strong> Controllers handle HTTP parsing and response serialization, Services enforce domain business rules and invariants, and Repositories encapsulate database queries—keeping business logic decoupled and independently unit-testable.
-      </div>
-      <pre><code>HTTP Request
-  &darr;
-1. Router / Controller (HTTP Layer)
-   - Reads req.params / req.body / req.user
-   - Validates input schema (Zod / Pydantic / Bean Validation)
-   - Calls Service &rarr; maps result/errors to HTTP Status Codes (201, 404, 409)
-  &darr;
-2. Service Layer (Business Logic — ZERO req/res objects!)
-   - Enforces domain rules (authorization, balance checks, discounts, state transitions)
-   - Coordinates transactions and external providers
-  &darr;
-3. Repository / Data Access Layer (Persistence)
-   - Runs parameterized SQL / ORM queries (Postgres, Prisma, Drizzle, SQLAlchemy)
-  &darr;
-4. Database / External APIs</code></pre>
-      <div class="tip">
-        <strong>Why Keep <code>req</code> &amp; <code>res</code> Out of Services?</strong><br>
-        If <code>createOrder(userId, items)</code> takes plain typed arguments instead of Express's <code>req, res</code>, you can call it from an HTTP route, a background queue worker, a CLI script, AND unit tests—with zero HTTP mocking!
-      </div>
+      <h2>1. Why separate layers</h2>
+      <p>A <strong>layer</strong> is a set of modules with a shared responsibility and a defined interface to the layers around it. Layering exists to make change local. A change to the payment provider should not require editing route handlers; a change to the HTTP framework should not require editing pricing rules; a domain rule should be testable without starting a server or a database.</p>
+      <p>The cost of layering is indirection. A small application with five endpoints does not need five layers; a single handler that validates input, applies a rule and writes a row can be correct and easier to read. The layers become justified when the same rule is called from more than one entry point, when the persistence mechanism may change, or when the domain logic is complex enough to test on its own.</p>
+
+      <h3>1.1 The dependency rule</h3>
+      <p>In a layered design with a domain core, source-code dependencies point inward: the HTTP layer depends on the application layer, the application layer depends on the domain, and infrastructure implements interfaces declared by the inner layers. The domain must not import the web framework, the database driver, or a vendor SDK.</p>
+      <pre><code>HTTP layer        controllers, request/response mapping, middleware
+    |
+Application layer use cases, transaction boundaries, authorization decisions
+    |
+Domain layer      entities, value objects, invariants, domain services
+    ^
+Infrastructure    repositories, SQL, provider adapters, message publishers
+</code></pre>
+      <p>The arrow from infrastructure to domain represents <strong>dependency inversion</strong>: the domain declares a port such as <code>OrderRepository</code> or <code>PaymentGateway</code>, and infrastructure supplies an adapter that implements it. Hexagonal architecture (Cockburn) and clean architecture (Martin) are names for variants of this arrangement. They differ in vocabulary and in how strictly they separate use cases from entities, not in the core rule that policy does not depend on mechanism.</p>
     </section>
 
     <section class="card">
-      <h2>2. Dependency Injection</h2>
-      <p><strong>Dependency Injection (DI)</strong> sounds intimidating, but it simply means <em>passing dependencies in as parameters instead of hardcoding globals inside a function</em>:</p>
-      <pre><code>// Hard to test (hardcoded real Stripe &amp; Postgres):
+      <h2>2. The layers and their responsibilities</h2>
+      <table>
+        <thead><tr><th>Layer</th><th>Owns</th><th>Must not own</th></tr></thead>
+        <tbody>
+          <tr><td>HTTP / presentation</td><td>Parsing the request, media types, status codes, headers, cookies, response serialization, request limits.</td><td>Domain rules, SQL, provider calls, transaction control.</td></tr>
+          <tr><td>Application / use case</td><td>Orchestration: load the aggregate, authorize the operation, invoke domain rules, call ports, commit the transaction, return a result or a typed error.</td><td>HTTP objects, SQL strings, framework-specific request context.</td></tr>
+          <tr><td>Domain</td><td>Entities, value objects, invariants, state transitions, pricing and eligibility rules, domain events.</td><td>I/O, clocks read from the environment without injection, framework annotations, persistence concerns.</td></tr>
+          <tr><td>Infrastructure</td><td>Repository implementations, SQL and ORM mappings, external provider clients, queue publishers, cache clients, file storage.</td><td>Business decisions; it translates and transports, it does not decide.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>2.1 Controllers</h3>
+      <p>A <strong>controller</strong> translates between the transport and the application. It reads the method, path, headers, authenticated principal and body; validates their shape; calls one application operation; maps the result to a status code and a representation; and maps a typed error to a problem response. It should not contain the business rule itself, because the same rule is usually needed from a background worker, an administrative tool, or a test.</p>
+      <p>A controller that grows beyond translation usually signals a misplaced rule. The signal is concrete: the handler contains arithmetic on money, conditional stock checks, or a sequence of database writes that must succeed together.</p>
+
+      <h3>2.2 Application services and use cases</h3>
+      <p>An <strong>application service</strong> or <strong>use case</strong> represents one operation that the system supports, such as <code>PlaceOrder</code>, <code>RefundPayment</code> or <code>SuspendUser</code>. It accepts plain typed input, not a request object. It loads the state it needs through ports, invokes domain behaviour, persists the result, and returns a result or a typed error.</p>
+      <pre><code>async function placeOrder({ userId, items, idempotencyKey }, deps) {
+  const { orders, inventory, payments, clock } = deps;
+
+  const existing = await orders.findByIdempotencyKey(userId, idempotencyKey);
+  if (existing) return { replayed: true, order: existing };
+
+  const priced = priceItems(items);
+  await inventory.reserve(priced);
+
+  const order = await orders.create({
+    userId,
+    lines: priced.lines,
+    totalCents: priced.totalCents,
+    createdAt: clock.now()
+  });
+
+  return { replayed: false, order };
+}</code></pre>
+      <p>The function above has no <code>req</code> or <code>res</code>, so it can be called from an HTTP handler, a queue consumer, a command-line repair tool, and a unit test. Dependencies are parameters, so a test can supply a fake inventory and a fixed clock.</p>
+
+      <h3>2.3 Domain models</h3>
+      <p>The domain layer holds the rules that remain true regardless of transport or storage: an order cannot be shipped before payment, a discount cannot exceed the subtotal, a wallet balance cannot become negative. These rules belong in entity methods or domain services that return explicit results or throw typed domain errors.</p>
+      <p>A domain model that contains only fields and getters, with all behaviour in services, is called an <strong>anemic domain model</strong>. It is not always wrong, particularly in simple CRUD systems, but it tends to duplicate invariants across services and to let invalid states be constructed.</p>
+
+      <h3>2.4 Repositories</h3>
+      <p>A <strong>repository</strong> presents collection-like access to aggregates: <code>findById</code>, <code>findByIdempotencyKey</code>, <code>save</code>, <code>delete</code>. It hides whether the store is PostgreSQL, an in-memory map or a remote service. It is not a generic data-access object with a query builder exposed to callers; if callers can compose arbitrary SQL through the repository, the persistence detail has leaked.</p>
+      <p>Repositories should return domain objects or explicit read models, not ORM entities that remain attached to a session. Returning an attached entity allows lazy loading to trigger queries from the domain layer, which produces hidden I/O, N+1 queries, and failures after the session closes.</p>
+
+      <h3>2.5 External provider adapters</h3>
+      <p>An <strong>adapter</strong> wraps a provider SDK or protocol behind an interface the application defines. The adapter owns timeouts, retries, authentication, request mapping, response validation, and provider-specific error translation. The application sees a method such as <code>payments.refund(chargeId, amountCents)</code> and a small set of errors it can handle.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Model-View-Controller</h2>
+      <p>Model-View-Controller (MVC) is a presentation pattern introduced by Trygve Reenskaug at Xerox PARC in 1979 for Smalltalk-80. It divides an interactive application into three roles.</p>
+      <ul>
+        <li><strong>Model:</strong> the application data and the rules that operate on it. It notifies observers when it changes.</li>
+        <li><strong>View:</strong> the presentation of the model. It renders state and forwards user input.</li>
+        <li><strong>Controller:</strong> the input handler that interprets user actions and updates the model or selects a view.</li>
+      </ul>
+      <p>Server-side frameworks adapt the pattern to HTTP. In Spring MVC and Rails, a controller action receives a request, invokes model objects, and selects a view or serializer. Django uses the name Model-Template-View (MTV): its "view" is a request handler comparable to a controller, and its "template" is the view in the original sense.</p>
+      <p>MVC is not a substitute for layered architecture. It describes how presentation is organised; it says nothing about transactions, repositories or provider adapters. A codebase can use MVC at the HTTP boundary and still need the application, domain and infrastructure layers underneath. Conversely, a layered backend can expose a JSON API with no view layer at all, in which case the "view" is the serializer.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Dependency injection</h2>
+      <p><strong>Dependency injection</strong> means supplying a component's dependencies from outside rather than constructing them inside the component. The common form is constructor injection: a function or class receives the collaborators it needs as arguments and stores them.</p>
+      <pre><code>// Constructed internally: the test must replace module state or intercept the network.
 function refundOrder(orderId) {
-  const order = realDb.find(orderId);
+  const order = realDb.findOrder(orderId);
   return realStripe.refund(order.chargeId);
 }
 
-// Clean Dependency Injection (trivial to test with fakes!):
-function createOrderService({ db, payments }) {
+// Injected: the test supplies a fake repository and a fake gateway.
+function createOrderService({ orders, payments }) {
   return {
-    async refundOrder(orderId) {
-      const order = await db.findOrder(orderId);
+    async refund(orderId) {
+      const order = await orders.findById(orderId);
       return payments.refund(order.chargeId);
     }
   };
 }</code></pre>
+      <p>The <strong>composition root</strong> is the single place where real implementations are constructed and wired: the process entry point, a framework module, or a dependency-injection container. Containers are optional; passing objects explicitly is sufficient for many applications and makes the dependency graph readable.</p>
+      <p>Avoid the <strong>service locator</strong> pattern, in which a function reaches into a global container at call time. It hides dependencies, makes tests order-dependent, and turns a missing registration into a runtime failure instead of a startup failure.</p>
     </section>
 
     <section class="card">
-      <h2>3. Middleware Pipeline Pattern</h2>
-      <p>Cross-cutting concerns that apply to many routes shouldn't be copy-pasted into every handler. Wrap routes in composable <strong>Middleware</strong>:</p>
+      <h2>5. Middleware and cross-cutting concerns</h2>
+      <p><strong>Middleware</strong> is a function in a request pipeline that can inspect or modify the request, end the response, or pass control to the next function. Cross-cutting concerns that apply to many routes belong there rather than in every handler.</p>
+      <p>Order matters because each middleware sees the request after the preceding ones. A typical order is:</p>
       <ol>
-        <li><strong>Request ID + Structured Logger</strong> (runs first so every log has a trace ID)</li>
-        <li><strong>Security Headers + CORS + Body Size Limit</strong></li>
-        <li><strong>Rate Limiter</strong></li>
-        <li><strong>Authentication</strong> (attaches verified <code>ctx.user</code>)</li>
-        <li><strong>Route Handler</strong> &rarr; <strong>Centralized Error Handler</strong> (catches thrown errors cleanly at the end!)</li>
+        <li><strong>Request identifier and access log.</strong> Runs first so every later log line and error can be correlated.</li>
+        <li><strong>Protocol and security limits.</strong> Body size, header size, timeouts, security headers, CORS policy.</li>
+        <li><strong>Rate limiting.</strong> Applied before expensive parsing or authentication where possible.</li>
+        <li><strong>Authentication.</strong> Verifies the credential and attaches a principal. It does not decide whether the principal may perform a particular action.</li>
+        <li><strong>Route handler.</strong> Executes the application operation.</li>
+        <li><strong>Central error handler.</strong> Registered last; converts thrown or returned errors into the documented problem response and logs the internal detail.</li>
       </ol>
+      <p>An error handler registered before the routes will not catch errors from them. Authentication placed after the route handler provides no protection. These are order defects, not logic defects, and they are invisible in a unit test of the handler.</p>
     </section>
 
     <section class="card">
-      <h2>4. Live Demo: Where Does This Code Belong?</h2>
-      <p>Pick a backend responsibility to verify which layer owns it (and why):</p>
+      <h2>6. Demonstration: assign a responsibility to a layer</h2>
+      <p>The demonstration maps a responsibility to the layer that owns it. The answer depends on a conventional layered design; a different architecture may place the same responsibility elsewhere, but the boundary must remain explicit.</p>
       <div class="demo-box">
         <div class="controls">
+          <label for="layerQ">Responsibility</label>
           <select id="layerQ">
-            <option value="http">Reading req.headers['idempotency-key'] and returning HTTP 201</option>
-            <option value="domain">Checking if a coupon expired and computing 15% pro-rata discount</option>
-            <option value="repo">Executing SELECT * FROM orders WHERE id = $1 AND user_id = $2</option>
-            <option value="mw">Attaching X-Request-Id and timing how long every request took</option>
-            <option value="adapter">Retrying a flaky Stripe HTTP timeout with exponential backoff</option>
+            <option value="http">Reading Idempotency-Key and returning 201 Created</option>
+            <option value="domain">Checking whether a coupon has expired and computing a pro-rata discount</option>
+            <option value="repo">Executing <code>SELECT * FROM orders WHERE id = $1 AND user_id = $2</code></option>
+            <option value="mw">Attaching a request identifier and timing each request</option>
+            <option value="adapter">Retrying a provider timeout with exponential backoff</option>
           </select>
-          <button class="btn" id="layerBtn" type="button">Check Proper Layer</button>
+          <button class="btn" id="layerBtn" type="button">Show owner</button>
         </div>
-        <div id="layerOut" class="output-panel"></div>
+        <div id="layerOut" class="output-panel" aria-live="polite"></div>
       </div>
     </section>
 
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Fat controllers.</strong> A handler that parses, authorizes, prices, writes and emails is difficult to test and impossible to reuse from a queue consumer. Move the operation into an application service.</li>
+        <li><strong>Anemic domain with duplicated rules.</strong> The same discount formula appears in three services and diverges. Put the rule in one domain function and call it from each use case.</li>
+        <li><strong>Returning ORM entities across boundaries.</strong> An attached entity triggers lazy queries, leaks internal columns, and fails when the session closes. Map to a domain object or a response model.</li>
+        <li><strong>Transaction control in the controller.</strong> A handler that begins a transaction around an entire request commits partial work when a later call fails, or holds a connection during a slow provider call. Put the transaction boundary around the application operation and keep external calls outside it where possible.</li>
+        <li><strong>Hidden I/O in the domain.</strong> A domain method that reads the current time, opens a connection, or calls a provider cannot be tested deterministically. Inject a clock and a port.</li>
+        <li><strong>Circular dependencies.</strong> Service A depends on service B, which depends on A. The usual cause is a missing domain concept or a misplaced responsibility. Split the concept or invert the dependency; do not hide it with a lazy import.</li>
+        <li><strong>Container-managed everything.</strong> Registering every function in a container adds configuration and runtime failure for no benefit. Use explicit construction until the graph is large enough to justify a container.</li>
+        <li><strong>Middleware order defects.</strong> Authentication after routing, error handling before routing, or rate limiting after body parsing. Assert the pipeline order in an integration test.</li>
+        <li><strong>Leaking framework types into the domain.</strong> A domain function that accepts a framework request or returns an HTTP response cannot be called from a worker or a test without the framework. Pass plain data and return plain results.</li>
+        <li><strong>Mocking everything.</strong> Replacing every collaborator with a mock tests the mocks, not the behaviour. Test domain logic directly, test adapters against a real dependency in isolation, and test the HTTP boundary end to end.</li>
+        <li><strong>Treating MVC as the whole architecture.</strong> A controller-model-view split does not define transaction boundaries, persistence interfaces or provider isolation. Those decisions still have to be made.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://martinfowler.com/eaaCatalog/" target="_blank" rel="noopener noreferrer">Martin Fowler — Patterns of Enterprise Application Architecture catalog (Layered Architecture)</a></li>
+        <li><a href="https://alistair.cockburn.us/hexagonal-architecture/" target="_blank" rel="noopener noreferrer">Alistair Cockburn — Hexagonal Architecture (Ports and Adapters)</a></li>
+        <li><a href="https://blog.cleancoder.com/uncle-bob/2012/08/13/the-clean-architecture.html" target="_blank" rel="noopener noreferrer">Robert C. Martin — The Clean Architecture</a></li>
+        <li><a href="https://web.archive.org/web/2019/http://heim.ifi.uio.no/~trygver/1979/mvc-2/1979-12-MVC.pdf" target="_blank" rel="noopener noreferrer">Trygve Reenskaug — Models-Views-Controllers (1979; archived copy)</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Glossary/MVC" target="_blank" rel="noopener noreferrer">MDN — MVC (Model-View-Controller)</a></li>
+        <li><a href="https://expressjs.com/en/guide/using-middleware.html" target="_blank" rel="noopener noreferrer">Express — Using middleware</a></li>
+        <li><a href="https://docs.nestjs.com/providers" target="_blank" rel="noopener noreferrer">NestJS — Providers and dependency injection</a></li>
+        <li><a href="https://docs.spring.io/spring-framework/reference/web/webmvc.html" target="_blank" rel="noopener noreferrer">Spring Framework — Web MVC</a></li>
+        <li><a href="https://docs.djangoproject.com/en/stable/faq/general/" target="_blank" rel="noopener noreferrer">Django — General FAQ (MTV terminology)</a></li>
+        <li><a href="https://guides.rubyonrails.org/action_controller_overview.html" target="_blank" rel="noopener noreferrer">Ruby on Rails — Action Controller overview</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>State the dependency rule and explain why a domain module must not import the web framework.</li>
+        <li>Which layer owns transaction boundaries, and why should a slow external provider call usually not be inside the transaction?</li>
+        <li>What distinguishes a repository from a generic data-access object that exposes a query builder?</li>
+        <li>Name the three roles of MVC and explain why MVC is not a complete backend architecture.</li>
+        <li>What is the composition root, and what problem does dependency injection solve for tests?</li>
+        <li>Why must the central error handler be registered after the routes?</li>
+        <li>Give two symptoms of a misplaced business rule in an HTTP controller.</li>
+        <li>Why does returning an attached ORM entity across a layer boundary create hidden queries and failures?</li>
+      </ol>
+    </section>
+
     <nav class="lesson-footer">
-      <a href="3. restApisRoutingSerializationAndVersioning.html">&larr; Lesson 3: REST API Design</a>
-      <a href="5. validationErrorHandlingAndIdempotency.html">Lesson 5: Validation &amp; Idempotency &rarr;</a>
+      <a href="3. restApisRoutingSerializationAndVersioning.html">&larr; Lesson 3: REST APIs, serialization and versioning</a>
+      <a href="5. validationErrorHandlingAndIdempotency.html">Lesson 5: Validation, error handling and idempotency &rarr;</a>
     </nav>
   </main>
 
   <script>
     (function () {
       const map = {
-        http: 'OWNER: Controller / Route Handler (HTTP Layer)\nWHY: Only the HTTP boundary should know about HTTP headers, status codes, and JSON serialization.',
-        domain: 'OWNER: Service / Domain Layer\nWHY: Pure business rules belong in framework-free functions that can be unit-tested in 2ms without starting an HTTP server.',
-        repo: 'OWNER: Repository / Data Access Layer\nWHY: Isolating SQL/ORM queries prevents SQL syntax from leaking across business logic and makes indexing/optimization easy.',
-        mw: 'OWNER: Cross-Cutting Middleware\nWHY: Logging, CORS, auth parsing, and rate limiting apply consistently across dozens of routes.',
-        adapter: 'OWNER: External Provider Adapter (Integration Layer)\nWHY: Wrapping Stripe/Twilio/OpenAI behind a thin internal interface isolates timeouts, retries, and SDK quirks.'
+        http: 'OWNER: Controller / HTTP layer\nWHY: The transport boundary is the only place that knows about headers, status codes, media types and request objects. The application operation receives plain values.',
+        domain: 'OWNER: Domain layer\nWHY: Expiry and pro-rata discount are business rules. They can be unit-tested without an HTTP server, a database or a provider.',
+        repo: 'OWNER: Repository / infrastructure layer\nWHY: The query and its parameter binding are persistence details. The application depends on an interface, and the adapter owns the SQL.',
+        mw: 'OWNER: Cross-cutting middleware\nWHY: Request identifiers, timing and access logs apply to every route. Implementing them per handler guarantees inconsistency.',
+        adapter: 'OWNER: External provider adapter\nWHY: Timeouts, retries, authentication and provider error translation are integration concerns. The application sees a small internal interface.'
       };
       const sel = document.getElementById('layerQ');
       const out = document.getElementById('layerOut');

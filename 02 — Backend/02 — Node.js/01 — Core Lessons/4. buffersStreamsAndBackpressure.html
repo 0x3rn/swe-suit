@@ -3,85 +3,170 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 4: Buffers, Streams &amp; Backpressure</title>
+  <title>Lesson 4: Buffers, streams, and backpressure</title>
   <link rel="stylesheet" href="node-styles.css">
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to main content</a>
   <nav class="topbar">
-    <a href="../index.html">&larr; Back to Node.js Hub</a>
+    <a href="../index.html">&larr; Back to Node.js overview</a>
     <div class="nav-links">
-      <a href="3. fileSystemPathAndOsModules.html">&larr; Prev</a>
+      <a href="3. fileSystemPathAndOsModules.html">&larr; Previous</a>
       <span>Lesson 4 of 10</span>
-      <a href="5. eventsAsyncPatternsAndAsyncLocalStorage.html">Next: Events &amp; AsyncLocalStorage &rarr;</a>
+      <a href="5. eventsAsyncPatternsAndAsyncLocalStorage.html">Next: Events and async context &rarr;</a>
     </div>
   </nav>
 
-  <main class="container">
+  <main id="main" class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 4 &bull; High-Throughput Binary Data</span>
-      <h1>Buffers, Streams, <code>pipeline()</code> &amp; Backpressure</h1>
-      <p>Process a 5 GB video upload or CSV export using only 20 MB of RAM—without ever crashing your server with Out-Of-Memory errors.</p>
+      <span class="lesson-badge">Lesson 4 &bull; Binary data and streaming</span>
+      <h1>Buffers, streams, and backpressure</h1>
+      <p>Scope: the <code>Buffer</code> type, the four stream categories, the high-water-mark mechanism that bounds buffering, the difference between <code>pipe()</code> and <code>pipeline()</code>, and the conversion between Node.js streams and Web streams. The lesson assumes familiarity with binary data and promises. Behaviour was checked on Node.js 26.13.1.</p>
     </header>
 
     <section class="card">
-      <h2>1. What Is a <code>Buffer</code>?</h2>
-      <p>JavaScript strings are UTF-16 text, while networks and files deal in raw binary bytes (images, PDFs, encrypted payloads, TCP packets). Node's <strong><code>Buffer</code></strong> (a subclass of <code>Uint8Array</code>) holds raw bytes outside V8's normal string heap.</p>
+      <h2>1. Buffers</h2>
+      <p>A <code>Buffer</code> is a fixed-length sequence of bytes. It is a subclass of <code>Uint8Array</code>, so it can be passed to APIs that accept typed arrays, and it adds encoding-aware methods such as <code>toString('utf8')</code> and <code>writeUInt32BE()</code>. Buffers hold bytes; JavaScript strings hold UTF-16 code units. Network protocols and file formats are defined in bytes, so encoding and decoding happen at the boundary.</p>
+
+      <h3>1.1 Creating buffers</h3>
+      <table>
+        <thead>
+          <tr><th>Call</th><th>Result</th><th>Use</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>Buffer.from(string, encoding)</code></td><td>Encodes the string into a new buffer.</td><td>Converting text to bytes.</td></tr>
+          <tr><td><code>Buffer.alloc(size[, fill])</code></td><td>Allocates and zero-fills the buffer.</td><td>The default choice for new buffers.</td></tr>
+          <tr><td><code>Buffer.allocUnsafe(size)</code></td><td>Allocates without zeroing; the contents are whatever was in the pool.</td><td>Only when every byte is overwritten before the buffer is read.</td></tr>
+          <tr><td><code>Buffer.concat(list[, totalLength])</code></td><td>Copies the input buffers into one buffer.</td><td>Joining chunks that have all been received.</td></tr>
+          <tr><td><code>Buffer.byteLength(string, encoding)</code></td><td>The encoded size in bytes without allocating.</td><td>Sizing limits such as a maximum body length.</td></tr>
+        </tbody>
+      </table>
       <pre><code>const buf = Buffer.from('Hello Node', 'utf8');
-console.log(buf.length);            // 10 bytes
-console.log(buf.toString('base64')); // "SGVsbG8gTm9kZQ=="
-// SECURITY: Always use Buffer.alloc(64) (zero-filled), NEVER Buffer.allocUnsafe() for untrusted output!</code></pre>
+console.log(buf.length);              // 10
+console.log(buf.toString('base64'));  // SGVsbG8gTm9kZQ==
+console.log(Buffer.byteLength('é', 'utf8')); // 2</code></pre>
+      <p>The maximum buffer length is platform-dependent and exposed as <code>buffer.constants.MAX_LENGTH</code>. Allocating close to that limit is likely to fail or exhaust memory; streaming is the appropriate design for inputs of unknown size.</p>
+
+      <h3>1.2 Security and text decoding</h3>
+      <p><code>Buffer.allocUnsafe</code> can return memory that previously held another request's data. It is safe only when the code writes every byte before reading the buffer; otherwise it can disclose secrets. Default to <code>Buffer.alloc</code>.</p>
+      <p>A multi-byte UTF-8 character can be split across two chunks. Calling <code>chunk.toString('utf8')</code> on each chunk independently can produce replacement characters at the boundary. <code>node:string_decoder</code> holds the incomplete bytes until the next chunk, and <code>TextDecoder</code> supports the same behaviour with <code>{ stream: true }</code>.</p>
     </section>
 
     <section class="card">
-      <h2>2. Streams &amp; Backpressure</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong><br>
-        <code>fs.readFile('5gb.mp4')</code> tries to pour an entire 5 GB lake into your server's 512 MB RAM bucket all at once &rarr; <strong>BOOM! Out-of-Memory crash!</strong><br>
-        A <strong>Stream</strong> reads tiny <strong>64 KB chunks</strong> one at a time, compresses each chunk, and writes it out immediately—keeping RAM flat at ~20 MB no matter how huge the file is!
-      </div>
-      <p><strong>What is Backpressure?</strong> Suppose reading from fast NVMe disk produces 500 MB/s, while sending over a slow client's 3G phone only accepts 2 MB/s. Without backpressure, unread chunks pile up in RAM until Node crashes. With <strong><code>stream/promises</code> <code>pipeline()</code></strong>, Node automatically pauses the fast reader whenever the slow writer's buffer fills up, then resumes once it drains—AND automatically cleans up file handles on errors!</p>
+      <h2>2. Streams</h2>
+      <p>A stream is an object that produces or consumes data incrementally instead of holding it all at once. The four categories are <code>Readable</code>, <code>Writable</code>, <code>Duplex</code>, and <code>Transform</code>; <code>PassThrough</code> is a transform that forwards each chunk unchanged.</p>
+      <table>
+        <thead>
+          <tr><th>Type</th><th>Role</th><th>Examples</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>Readable</code></td><td>Produces data.</td><td><code>fs.createReadStream</code>, an HTTP request body</td></tr>
+          <tr><td><code>Writable</code></td><td>Consumes data.</td><td><code>fs.createWriteStream</code>, an HTTP response</td></tr>
+          <tr><td><code>Duplex</code></td><td>Independent readable and writable sides.</td><td>A TCP socket</td></tr>
+          <tr><td><code>Transform</code></td><td>Reads input, produces transformed output.</td><td><code>zlib.createGzip()</code>, a cipher</td></tr>
+        </tbody>
+      </table>
+      <p>Readable streams can be consumed with events (<code>data</code>, <code>end</code>), with <code>readable.pipe()</code>, or with <code>for await (const chunk of stream)</code>. Async iteration applies backpressure through the stream's internal buffering. Streams can operate in object mode, where each chunk is an arbitrary JavaScript value and the high-water mark counts objects rather than bytes.</p>
+
+      <h3>2.1 High-water marks</h3>
+      <p>Each stream has a <code>highWaterMark</code>, the amount of data it buffers before it signals that the producer should stop. For byte streams the default is 16,384 bytes on <code>Readable</code>, <code>Writable</code>, and <code>Transform</code> streams and on <code>fs.createWriteStream</code>, and 65,536 bytes on <code>fs.createReadStream</code>. The value is a threshold for when <code>write()</code> returns <code>false</code>, not a hard cap: a single write larger than the high-water mark is still accepted, and the buffer can exceed the mark.</p>
+
+      <h3>2.2 Backpressure</h3>
+      <p>Backpressure is the mechanism by which a slow consumer slows a fast producer. <code>writable.write(chunk)</code> returns <code>false</code> when the internal buffer has reached the high-water mark. The producer should stop writing until the <code>drain</code> event fires. A readable stream's <code>pipe()</code> calls <code>pause()</code> on the source when the destination reports backpressure and <code>resume()</code> on <code>drain</code>. Code that ignores the return value and keeps writing grows the buffer in memory until the process runs out of memory.</p>
+      <pre><code>import { Writable } from 'node:stream';
+
+const sink = new Writable({
+  highWaterMark: 1024,
+  write(chunk, _encoding, callback) {
+    setTimeout(callback, 10);
+  }
+});
+
+console.log(sink.write(Buffer.alloc(2048))); // false: above the high-water mark
+sink.once('drain', () =&gt; console.log('drained'));</code></pre>
+
+      <h3>2.3 <code>pipe()</code> and <code>pipeline()</code></h3>
+      <p><code>readable.pipe(writable)</code> connects the streams and manages backpressure, but it does not propagate errors. If a transform or destination fails, the source is not destroyed automatically, and file descriptors can remain open. The promise-based <code>pipeline()</code> from <code>node:stream/promises</code> connects every stage, destroys all streams when any stage fails, forwards the first error, and resolves when the destination finishes.</p>
       <pre><code>import { createReadStream, createWriteStream } from 'node:fs';
 import { createGzip } from 'node:zlib';
 import { pipeline } from 'node:stream/promises';
 
-// Safe, backpressure-aware, zero-leak streaming compression!
 await pipeline(
-  createReadStream('huge-report.csv'),
+  createReadStream('report.csv'),
   createGzip(),
-  createWriteStream('huge-report.csv.gz')
+  createWriteStream('report.csv.gz')
 );</code></pre>
-      <div class="warn">
-        <strong>Avoid Legacy <code>a.pipe(b)</code> in Production!</strong> <code>.pipe()</code> does NOT forward errors or destroy upstream streams when a downstream stream fails—causing silent file-descriptor leaks. Always prefer <code>await pipeline(...)</code> from <code>node:stream/promises</code>!
-      </div>
+      <p><code>pipeline()</code> accepts async iterables and generator functions as stages, which allows transformation logic to be written with <code>for await</code> and <code>yield</code>. It also accepts an <code>AbortSignal</code>, so a request cancellation can destroy the whole chain. The callback form <code>stream.pipeline(source, destination, callback)</code> exists for code that does not use promises.</p>
+
+      <h3>2.4 Node.js streams and Web streams</h3>
+      <p>The global <code>fetch()</code> returns a Web <code>ReadableStream</code>, while most Node.js APIs use Node.js streams. The bridge functions are <code>Readable.fromWeb()</code> and <code>Readable.toWeb()</code>, with corresponding <code>Writable.fromWeb()</code> and <code>Writable.toWeb()</code>. A response body that is never consumed or cancelled keeps the underlying connection occupied; see lesson 6.</p>
+      <pre><code>import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createWriteStream } from 'node:fs';
+
+const response = await fetch('https://example.com/archive.tar');
+if (!response.ok) throw new Error(`HTTP ${response.status}`);
+await pipeline(Readable.fromWeb(response.body), createWriteStream('archive.tar'));</code></pre>
     </section>
 
     <section class="card">
-      <h2>3. The 4 Stream Types + Web Streams Interop</h2>
-      <ul>
-        <li><strong>Readable:</strong> Source of data (<code>fs.createReadStream</code>, HTTP <code>req</code>). Supports clean <code>for await (const chunk of stream)</code>!</li>
-        <li><strong>Writable:</strong> Destination (<code>fs.createWriteStream</code>, HTTP <code>res</code>).</li>
-        <li><strong>Duplex:</strong> Both readable &amp; writable independently (TCP socket).</li>
-        <li><strong>Transform:</strong> Modifies chunks passing through (<code>zlib.createGzip()</code>, encryption ciphers).</li>
-        <li><strong>Web Streams Interop:</strong> Native <code>fetch()</code> returns standard Web <code>ReadableStream</code>; convert cleanly with <code>Readable.fromWeb()</code> and <code>Readable.toWeb()</code>.</li>
-      </ul>
-    </section>
-
-    <section class="card">
-      <h2>4. Live Demo: Buffered Load vs. Streaming Memory Simulator</h2>
-      <p>Choose a file size and concurrent users to compare peak server RAM usage with <code>readFile()</code> vs. <code>pipeline()</code> streaming:</p>
+      <h2>3. Demonstration: buffered and streaming memory model</h2>
+      <p>The model contrasts a design that reads each file into memory with a pipeline that holds bounded buffers. It is arithmetic, not a measurement: actual memory depends on the high-water marks, compression state, response buffering, and the runtime's allocation behaviour.</p>
       <div class="demo-box">
         <div class="controls">
-          <label>File Size (MB): <input type="number" id="fSize" value="250" min="1" max="5000" style="width:90px;"></label>
-          <label>Concurrent Downloads: <input type="number" id="fUsers" value="10" min="1" max="200" style="width:80px;"></label>
-          <button class="btn" id="calcStreamBtn" type="button">Compare Peak RAM</button>
+          <label>File size (MB): <input type="number" id="fSize" value="250" min="1" max="5000" style="width:90px;"></label>
+          <label>Concurrent downloads: <input type="number" id="fUsers" value="10" min="1" max="200" style="width:80px;"></label>
+          <button class="btn" id="calcStreamBtn" type="button">Compare the two models</button>
         </div>
         <div id="streamOut" class="output-panel"></div>
       </div>
     </section>
 
+    <section class="card">
+      <h2>4. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Ignoring a <code>false</code> return from <code>write()</code>.</strong> The writable buffer grows without bound; backpressure is only effective when the producer waits for <code>drain</code>.</li>
+        <li><strong>Using <code>pipe()</code> without error handling.</strong> A failed destination does not destroy the source, so handles and memory can leak. Use <code>pipeline()</code>.</li>
+        <li><strong>Reading large files with <code>readFile</code>.</strong> The whole file is allocated in memory before the first byte is processed.</li>
+        <li><strong>Treating the high-water mark as a maximum.</strong> A single oversized chunk, a transform's internal state, or an unread socket buffer can push memory above the mark.</li>
+        <li><strong>Decoding each chunk as UTF-8 separately.</strong> Characters split across chunks become replacement characters; use <code>StringDecoder</code> or a streaming <code>TextDecoder</code>.</li>
+        <li><strong>Exposing <code>Buffer.allocUnsafe</code> output.</strong> Uninitialised bytes can contain data from previous allocations.</li>
+        <li><strong>Forgetting to consume or cancel a <code>fetch()</code> body.</strong> The connection is not returned to the pool while the body is unread; see lesson 6.</li>
+        <li><strong>Assuming object mode uses byte limits.</strong> In object mode the high-water mark counts chunks, and large objects are not sized in bytes.</li>
+        <li><strong>Destroying one stage without the others.</strong> Manual stream graphs require explicit teardown; <code>pipeline()</code> performs it automatically.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>5. References</h2>
+      <ul>
+        <li><a href="https://nodejs.org/api/buffer.html" target="_blank" rel="noopener noreferrer">Buffer — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/stream.html" target="_blank" rel="noopener noreferrer">Stream — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/stream.html#streampipelinesource-transforms-destination-callback" target="_blank" rel="noopener noreferrer"><code>stream.pipeline()</code> — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/webstreams.html" target="_blank" rel="noopener noreferrer">Web Streams API — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/string_decoder.html" target="_blank" rel="noopener noreferrer">String decoder — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/en/learn/modules/backpressuring-in-streams" target="_blank" rel="noopener noreferrer">Backpressuring in streams — Node.js Learn</a></li>
+        <li><a href="https://nodejs.org/api/zlib.html" target="_blank" rel="noopener noreferrer">Zlib — Node.js API documentation</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. Review questions</h2>
+      <ol>
+        <li>How does a <code>Buffer</code> relate to <code>Uint8Array</code>, and why does the distinction matter for API compatibility?</li>
+        <li>When is <code>Buffer.allocUnsafe</code> safe, and what is the risk of exposing its output?</li>
+        <li>Name the four stream categories and give one API that produces each.</li>
+        <li>What does <code>writable.write()</code> return, and what should the producer do with that value?</li>
+        <li>What does the high-water mark control, and why is it not a hard memory limit?</li>
+        <li>Which failure does <code>pipeline()</code> handle that <code>pipe()</code> does not?</li>
+        <li>How are Node.js streams converted to and from Web streams, and which one does <code>fetch()</code> return?</li>
+        <li>Why can decoding each stream chunk independently corrupt UTF-8 text?</li>
+      </ol>
+    </section>
+
     <nav class="lesson-footer">
-      <a href="3. fileSystemPathAndOsModules.html">&larr; Lesson 3: File System &amp; Path</a>
-      <a href="5. eventsAsyncPatternsAndAsyncLocalStorage.html">Lesson 5: Events &amp; AsyncLocalStorage &rarr;</a>
+      <a href="3. fileSystemPathAndOsModules.html">&larr; Lesson 3: Files, paths, and the OS</a>
+      <a href="5. eventsAsyncPatternsAndAsyncLocalStorage.html">Lesson 5: Events and async context &rarr;</a>
     </nav>
   </main>
 
@@ -92,15 +177,17 @@ await pipeline(
       const out = document.getElementById('streamOut');
 
       function calc() {
-        const mb = Math.max(1, Number(fSize.value) || 250);
-        const users = Math.max(1, Number(fUsers.value) || 10);
+        const rawSize = Number(fSize.value);
+        const rawUsers = Number(fUsers.value);
+        const mb = Number.isFinite(rawSize) && rawSize > 0 ? rawSize : 250;
+        const users = Number.isFinite(rawUsers) && rawUsers > 0 ? rawUsers : 10;
         const bufferedRam = mb * users;
-        const streamRam = (users * 0.128).toFixed(2); // ~128 KB highWaterMark buffer per stream
+        const streamRam = users * 0.5;
         out.textContent =
-          'Scenario: ' + users + ' concurrent users downloading a ' + mb + ' MB file\n\n' +
-          'fs.readFile() (Buffered) : ~' + bufferedRam.toLocaleString() + ' MB RAM' + (bufferedRam > 512 ? '  <-- OOM CRASH on 512 MB container!' : '') + '\n' +
-          'stream.pipeline()        : ~' + streamRam + ' MB RAM (constant ~64–128 KB chunk buffer per user!)\n\n' +
-          'Memory Saved: ' + (bufferedRam / Math.max(0.1, Number(streamRam))).toFixed(0) + 'x less peak RAM!';
+          'Scenario: ' + users + ' concurrent downloads of a ' + mb + ' MB file\n\n' +
+          'readFile() design   : at least ' + bufferedRam.toLocaleString() + ' MB held in memory\n' +
+          'pipeline() design   : about ' + streamRam.toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' MB in this model\n\n' +
+          'Model assumptions: each active pipeline holds about 512 KiB across its stages, so streaming memory grows with concurrency, not with file size. The real figure depends on highWaterMark values, compression state, response buffering, and socket buffers. This is an illustrative model, not a measurement.';
       }
 
       document.getElementById('calcStreamBtn').addEventListener('click', calc);

@@ -12,7 +12,7 @@ describe also exist as working code in `src/`.
   05).
 - TypeScript at the level of typing props, function parameters, and return
   values (Frontend module 04).
-- Node.js 20 or later and npm.
+- Node.js 20.9 or later and npm.
 - HTML, CSS, and HTTP basics.
 
 ## Learning outcomes
@@ -80,12 +80,12 @@ references, review questions, and takeaways.
 
 ## Coverage
 
-Coverage was checked against the installed Next.js 16.4.6 documentation
-(`nextjs.org/docs`, latest published 16.x at the time of review) and the
-Next.js security guidance in December 2026. The mapping from documentation area
-to lesson is recorded in [AUDIT.md](./AUDIT.md). Coverage is scoped to the App
-Router and the production concerns the twelve lessons teach; it is not a complete
-reference for every Next.js API, configuration option, or deployment adapter.
+Coverage was checked against the Next.js 16 documentation (`nextjs.org/docs`
+reported v16.5.0 during the review) and the installed framework version 16.4.6,
+in December 2026. The mapping from documentation area to lesson is recorded in
+[AUDIT.md](./AUDIT.md). Coverage is scoped to the App Router and the production
+concerns the twelve lessons teach; it is not a complete reference for every
+Next.js API, configuration option, or deployment adapter.
 
 Known gaps, recorded deliberately:
 
@@ -98,12 +98,13 @@ Known gaps, recorded deliberately:
   Policy is not covered.
 - The notes store is in memory. Database persistence, queues, rate limiting, and
   multi-instance cache backends are out of scope.
-- Lesson 8 states that the Edge runtime is deprecated in Next.js 16. The
-  official documentation still documents the Edge Runtime and says `proxy.ts`
-  runs on Node.js; the general deprecation wording is broader than the source
-  and should be corrected to "`proxy.ts` does not support the Edge runtime;
-  keep `middleware.ts` if Edge is required." The lesson was not edited in this
-  documentation pass.
+- Lesson 8, the challenge quiz, and one advanced interview entry state or imply
+  that the Edge runtime is deprecated in Next.js 16. The official documentation
+  still documents the Edge Runtime and says `proxy.ts` runs on Node.js; the
+  general deprecation wording is broader than the source and should be corrected
+  to "`proxy.ts` does not support the Edge runtime; keep `middleware.ts` if Edge
+  is required." The lesson and challenge were not edited in this documentation
+  pass.
 - The Pages Router is covered as a migration reference, not as a full course.
 - The challenge and interview copy retains some earlier phrasing that does not
   fully follow the content standard's voice; the lessons were rebuilt, those

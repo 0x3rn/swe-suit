@@ -3,90 +3,166 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 1: Node.js Runtime, V8, libuv &amp; the Event Loop</title>
+  <title>Lesson 1: The Node.js runtime, V8, libuv, and the event loop</title>
   <link rel="stylesheet" href="node-styles.css">
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to main content</a>
   <nav class="topbar">
-    <a href="../index.html">&larr; Back to Node.js Hub</a>
+    <a href="../index.html">&larr; Back to Node.js overview</a>
     <div class="nav-links">
       <span>Lesson 1 of 10</span>
-      <a href="2. modulesEsmCommonJsAndNativeTypeScript.html">Next: Modules &amp; Native TypeScript &rarr;</a>
+      <a href="2. modulesEsmCommonJsAndNativeTypeScript.html">Next: Modules and TypeScript &rarr;</a>
     </div>
   </nav>
 
-  <main class="container">
+  <main id="main" class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 1 &bull; Under the Hood</span>
-      <h1>Node.js Runtime: V8, libuv, Thread Pool &amp; the Event Loop</h1>
-      <p>Understand how a single JavaScript thread handles 10,000 simultaneous network connections easily—and the exact mistake that freezes an entire Node server.</p>
+      <span class="lesson-badge">Lesson 1 &bull; Runtime model</span>
+      <h1>The Node.js runtime, V8, libuv, and the event loop</h1>
+      <p>Scope: the components of the Node.js runtime, which work runs on the JavaScript thread, which work runs on the libuv thread pool, and the order in which the event loop and the microtask queues execute callbacks. The lesson assumes working knowledge of JavaScript functions, callbacks, and promises. Behaviour was checked on Node.js 26.13.1 with libuv 1.52.1.</p>
     </header>
 
     <section class="card">
-      <h2>1. What Is Node.js Made Of?</h2>
-      <p>Node.js is NOT a programming language—it is a <strong>JavaScript runtime built on Chrome's V8 engine + libuv</strong> that lets JavaScript run outside the browser with full OS access (files, TCP sockets, crypto, SQLite, child processes).</p>
-      <div class="analogy">
-        <strong>Execution Model:</strong> JavaScript executes on a single V8 event-loop thread. Blocking I/O operations (network sockets, filesystem calls via libuv) are offloaded asynchronously to OS non-blocking kernels and the libuv worker pool, allowing the event loop to process thousands of concurrent requests without idle thread blocking.
-      </div>
-      <div class="bad-box">
-        <strong>The #1 Rule of Node.js — NEVER Block the Event Loop!</strong><br>
-        If the single waiter decides to hand-chop 10,000 onions in the dining room (a giant <code>while</code> loop, <code>fs.readFileSync()</code> on a huge file, or synchronous crypto hashing), <strong>EVERY OTHER TABLE FREEZES</strong> until that loop finishes!
-      </div>
+      <h2>1. The components of the runtime</h2>
+      <p>Node.js is a JavaScript runtime, not a language and not a browser. It combines four parts: the V8 JavaScript engine, which executes JavaScript; libuv, the C library that provides the event loop and asynchronous I/O; a set of internal bindings that expose operating-system facilities; and the built-in modules that JavaScript code imports, such as <code>node:fs</code>, <code>node:net</code>, <code>node:crypto</code>, and <code>node:zlib</code>.</p>
+      <p>The distinction that matters for performance is between the JavaScript execution thread and the rest of the process. All JavaScript callbacks for one Node.js instance run on one thread, but the process uses additional threads for garbage collection, compilation, and some blocking system calls.</p>
+
+      <h3>1.1 One JavaScript thread per isolate</h3>
+      <p>V8 executes JavaScript inside an <em>isolate</em>, which owns a heap and an execution context. A Node.js process starts with one isolate on one thread. Each <code>worker_threads</code> worker creates another isolate with its own event loop, and each process created by <code>node:cluster</code> or <code>child_process</code> has its own isolates. JavaScript objects are not shared between isolates unless they are explicitly transferred or placed in a <code>SharedArrayBuffer</code>.</p>
+
+      <h3>1.2 The threads that exist beside the JavaScript thread</h3>
+      <table>
+        <thead>
+          <tr><th>Thread or component</th><th>Role</th><th>Consequence</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>JavaScript thread</td><td>Runs all JavaScript callbacks, including route handlers and promise continuations.</td><td>A long synchronous function delays every pending callback.</td></tr>
+          <tr><td>libuv thread pool</td><td>Runs blocking file-system operations, DNS lookups that use <code>getaddrinfo</code>, zlib work, and several asynchronous crypto operations.</td><td>The pool has a small fixed size; saturating it delays unrelated work.</td></tr>
+          <tr><td>V8 helper threads</td><td>Concurrent and parallel garbage collection, background compilation, and profiling.</td><td>They reduce pauses but do not execute application callbacks.</td></tr>
+          <tr><td>Operating-system kernel</td><td>Reports socket readiness and performs network I/O.</td><td>Network waiting does not occupy a JavaScript thread.</td></tr>
+        </tbody>
+      </table>
+      <div class="warn"><strong>Precision.</strong> The statement that Node.js is single-threaded refers to JavaScript execution, not to the process. The runtime is multi-threaded; application JavaScript is confined to one thread per isolate.</div>
     </section>
 
     <section class="card">
-      <h2>2. Where Async Work Actually Runs (OS Kernel vs. libuv Thread Pool)</h2>
+      <h2>2. Where asynchronous work runs</h2>
+      <p>An asynchronous API returns control to the caller before its result exists. The work behind the API is performed by one of three mechanisms: the kernel poller, the libuv thread pool, or the JavaScript thread itself.</p>
+
+      <h3>2.1 Network I/O and the kernel</h3>
+      <p>libuv performs network I/O on non-blocking sockets and waits for readiness with the platform mechanism: <code>epoll</code> on Linux, <code>kqueue</code> on macOS and the BSDs, event ports on Solaris, and I/O completion ports on Windows. A single loop thread can monitor thousands of sockets because the kernel holds the waiting state. The libuv design document states that network I/O is always performed on the loop's thread, not on the thread pool.</p>
+
+      <h3>2.2 Blocking operations and the thread pool</h3>
+      <p>File-system operations have no portable asynchronous kernel interface, so libuv runs them on a global thread pool. The same pool serves <code>getaddrinfo</code> and <code>getnameinfo</code> requests, and Node.js also queues some zlib and crypto work on it. The pool defaults to four threads and can be sized with the <code>UV_THREADPOOL_SIZE</code> environment variable before startup; libuv documents a maximum of 1024. The pool is shared by every event loop in the process.</p>
+      <p>Because the pool is small and shared, four concurrent slow operations can occupy every worker. A fifth file read waits even though the JavaScript thread is idle. Increasing the pool size raises throughput for blocking work but also raises memory use and context switching; it does not help CPU-bound JavaScript, which runs on the JavaScript thread regardless.</p>
+
+      <h3>2.3 CPU-bound JavaScript</h3>
+      <p>A loop that runs for 300 milliseconds, a large <code>JSON.parse</code> call, a catastrophic regular expression, or a synchronous cryptographic function executes on the JavaScript thread. No asynchronous API can interleave with it. Such work must be reduced, chunked with yielding, or moved to a worker thread.</p>
       <table>
         <thead>
-          <tr><th>Operation Type</th><th>Who Does the Waiting?</th><th>Notes</th></tr>
+          <tr><th>Operation</th><th>Executes on</th><th>Notes</th></tr>
         </thead>
         <tbody>
-          <tr><td><strong>Network I/O (HTTP, TCP, Postgres, Redis)</strong></td><td>OS Kernel (<code>epoll</code> / <code>kqueue</code> / <code>IOCP</code>)</td><td>Zero extra threads needed! Scales to 10,000+ sockets easily.</td></tr>
-          <tr><td><strong>File System, Crypto (<code>scrypt</code>), Zlib, <code>dns.lookup</code></strong></td><td><strong>libuv Thread Pool</strong> (default 4 threads, configurable via <code>UV_THREADPOOL_SIZE</code>)</td><td>Runs off the main JS thread so HTTP traffic keeps flowing.</td></tr>
-          <tr><td><strong>Heavy JS CPU Math (JSON 50MB, image resize)</strong></td><td>Main JS Thread (BLOCKS!)</td><td>Offload to <strong><code>node:worker_threads</code></strong> (Lesson 8)!</td></tr>
+          <tr><td>HTTP, TCP, TLS, UDP sockets</td><td>Loop thread plus kernel poller</td><td>No pool thread per connection.</td></tr>
+          <tr><td><code>fs.promises.readFile</code>, <code>fs.readFile</code></td><td>libuv thread pool</td><td>The callback runs on the loop thread after the read completes.</td></tr>
+          <tr><td><code>dns.lookup</code></td><td>libuv thread pool</td><td><code>dns.resolve</code> uses the DNS resolver instead.</td></tr>
+          <tr><td><code>crypto.scrypt</code>, <code>crypto.pbkdf2</code></td><td>libuv thread pool</td><td>The asynchronous forms; the <code>Sync</code> forms block the loop.</td></tr>
+          <tr><td><code>zlib.gzip</code></td><td>libuv thread pool</td><td>The callback runs on the loop thread.</td></tr>
+          <tr><td><code>JSON.parse</code>, array loops, regex matching</td><td>JavaScript thread</td><td>A worker thread is the standard remedy for long tasks.</td></tr>
         </tbody>
       </table>
     </section>
 
     <section class="card">
-      <h2>3. The Event Loop Phases &amp; Microtask Priority</h2>
-      <p>Each tick of Node's Event Loop visits these main phases in order—and <strong>between every phase</strong> it drains the Microtask queues completely:</p>
-      <pre><code>  [ Priority Microtasks drained between EVERY phase! ]
-    1. process.nextTick() queue   (Highest priority — runs before Promises!)
-    2. Promise / queueMicrotask() (Runs right after nextTick!)
+      <h2>3. The event loop</h2>
+      <p>The event loop is a libuv loop that repeatedly runs phases, executes ready callbacks, and blocks in the poll phase when no work is ready. Node.js starts the loop after the entry module has been evaluated.</p>
 
-  [ Main libuv Event Loop Phases ]
-    Phase 1: Timers          &rarr; setTimeout() &amp; setInterval() ready callbacks
-    Phase 2: Pending I/O     &rarr; Deferred OS TCP error callbacks
-    Phase 3: Poll            &rarr; Incoming HTTP requests, file reads, DB replies
-    Phase 4: Check           &rarr; setImmediate() callbacks
-    Phase 5: Close callbacks &rarr; socket.on('close') cleanup</code></pre>
-      <div class="tip">
-        <strong><code>setTimeout(fn, 0)</code> vs. <code>setImmediate(fn)</code>:</strong><br>
-        Inside an I/O callback (like <code>fs.readFile</code>), we are currently in the <strong>Poll</strong> phase, so the very next phase is <strong>Check</strong>—meaning <code>setImmediate</code> ALWAYS fires BEFORE <code>setTimeout(fn, 0)</code>! At the top level of a script, their order is non-deterministic.
+      <h3>3.1 Phases</h3>
+      <table>
+        <thead>
+          <tr><th>Phase</th><th>Callbacks</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Timers</td><td><code>setTimeout</code> and <code>setInterval</code> callbacks whose threshold has elapsed.</td></tr>
+          <tr><td>Pending callbacks</td><td>Deferred system callbacks, such as some TCP errors.</td></tr>
+          <tr><td>Idle, prepare</td><td>Internal libuv work; not exposed to application code.</td></tr>
+          <tr><td>Poll</td><td>I/O readiness callbacks; the loop blocks here when no timers or immediates are pending.</td></tr>
+          <tr><td>Check</td><td><code>setImmediate</code> callbacks.</td></tr>
+          <tr><td>Close callbacks</td><td>Close events such as <code>socket.on('close')</code>.</td></tr>
+        </tbody>
+      </table>
+      <p>Since libuv 1.45.0, which Node.js 20 uses, due timers also run after the poll phase in each iteration, with one timer pass before the loop starts. This change affects the relative timing of timers and immediates in some programs; the Node.js event-loop guide records it explicitly.</p>
+
+      <h3>3.2 Microtasks and <code>process.nextTick</code></h3>
+      <p>After each callback and between phases, Node.js drains the <code>process.nextTick</code> queue and the promise microtask queue before continuing. Both queues can starve the loop: a callback that keeps scheduling microtasks prevents timers and I/O from running. In a CommonJS entry module and inside I/O callbacks, callbacks queued with <code>process.nextTick</code> run before promise reactions queued in the same turn. In an ES module entry module on Node.js 26, promise reactions queued during evaluation ran before <code>process.nextTick</code> callbacks; the ordering at that boundary is therefore not a rule that portable code should depend on.</p>
+
+      <h3>3.3 <code>setTimeout</code> and <code>setImmediate</code></h3>
+      <p><code>setTimeout(fn, 0)</code> schedules <code>fn</code> for the timers phase after a minimum delay of one millisecond, not immediately. <code>setImmediate(fn)</code> schedules <code>fn</code> for the check phase, which follows the poll phase in the same iteration. In the main module the relative order of the two is not guaranteed and depends on process timing. Inside an I/O callback the check phase follows the current poll callback, so <code>setImmediate</code> runs before a zero-delay timer.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Demonstration: execution-order trace</h2>
+      <p>The trace below is a model of the order observed on Node.js 26.13.1 for the snippet shown. It is not a live run: the button prints recorded orders and the caveats that apply to them. The order of <code>setImmediate</code> and a zero-delay timer at the top level is not guaranteed.</p>
+      <pre><code>console.log('sync start');
+setTimeout(() =&gt; console.log('timeout'), 0);
+setImmediate(() =&gt; console.log('immediate'));
+Promise.resolve().then(() =&gt; console.log('promise'));
+process.nextTick(() =&gt; console.log('nextTick'));
+console.log('sync end');</code></pre>
+      <div class="demo-box">
+        <div class="controls">
+          <button class="btn" id="runLoopBtn" type="button">Show observed orders</button>
+        </div>
+        <div id="loopOut" class="output-panel">Select the button to display the recorded orders and their caveats.</div>
       </div>
     </section>
 
     <section class="card">
-      <h2>4. Live Demo: Node.js Event Loop Execution Order Visualizer</h2>
-      <p>Predict the console output of this classic Node.js interview snippet, then click "Run Trace" to watch the exact execution order step-by-step:</p>
-      <div class="demo-box">
-        <pre><code>console.log('1. Sync start');
-setTimeout(() => console.log('2. setTimeout 0'), 0);
-setImmediate(() => console.log('3. setImmediate (Check phase)'));
-Promise.resolve().then(() => console.log('4. Promise.then (Microtask)'));
-process.nextTick(() => console.log('5. process.nextTick (Highest Microtask)'));
-console.log('6. Sync end');</code></pre>
-        <div class="controls">
-          <button class="btn" id="runLoopBtn" type="button">Run Execution Trace</button>
-        </div>
-        <div id="loopOut" class="output-panel">Click "Run Execution Trace" to verify the exact Node.js output order.</div>
-      </div>
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Blocking the loop with CPU work.</strong> A handler that sorts one million records or runs a backtracking regular expression delays every other request. Move the work to a worker thread or split it into chunks that yield.</li>
+        <li><strong>Using synchronous file APIs in a request handler.</strong> <code>readFileSync</code> blocks the JavaScript thread for the full read, including disk latency.</li>
+        <li><strong>Assuming the thread pool is unbounded.</strong> Four concurrent slow crypto or file operations can occupy the default pool; later operations queue behind them.</li>
+        <li><strong>Assuming <code>nextTick</code> always runs before promises.</strong> The observed order differs between a CommonJS entry module, an ES module entry module, and an I/O callback. Do not build correctness on that difference.</li>
+        <li><strong>Assuming a timer fires on time.</strong> A timer threshold is a minimum; a busy loop or a long poll callback delays it.</li>
+        <li><strong>Recursive <code>process.nextTick</code>.</strong> A callback that schedules itself starves timers and I/O indefinitely because the nextTick queue is drained to empty.</li>
+        <li><strong>Expecting workers to speed up I/O.</strong> Network I/O already runs asynchronously on the loop thread; workers primarily help CPU-bound JavaScript.</li>
+        <li><strong>Relying on server and client running in one process.</strong> The event loop serialises JavaScript callbacks; multiple cores require workers, cluster processes, or multiple containers.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://nodejs.org/en/learn/asynchronous-work/event-loop-timers-and-nexttick" target="_blank" rel="noopener noreferrer">The Node.js event loop — Node.js Learn</a></li>
+        <li><a href="https://nodejs.org/en/learn/asynchronous-work/dont-block-the-event-loop" target="_blank" rel="noopener noreferrer">Don't block the event loop — Node.js Learn</a></li>
+        <li><a href="https://nodejs.org/en/learn/asynchronous-work/understanding-processnexttick" target="_blank" rel="noopener noreferrer">Understanding <code>process.nextTick()</code> — Node.js Learn</a></li>
+        <li><a href="https://docs.libuv.org/en/v1.x/design.html" target="_blank" rel="noopener noreferrer">Design overview — libuv documentation</a></li>
+        <li><a href="https://docs.libuv.org/en/v1.x/threadpool.html" target="_blank" rel="noopener noreferrer">Thread pool work scheduling — libuv documentation</a></li>
+        <li><a href="https://nodejs.org/api/cli.html#uv_threadpool_size" target="_blank" rel="noopener noreferrer"><code>UV_THREADPOOL_SIZE</code> — Node.js CLI documentation</a></li>
+        <li><a href="https://nodejs.org/api/timers.html" target="_blank" rel="noopener noreferrer">Timers — Node.js API documentation</a></li>
+        <li><a href="https://v8.dev/docs" target="_blank" rel="noopener noreferrer">V8 documentation</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>Name the four components of the Node.js runtime and state one responsibility of each.</li>
+        <li>In what sense is Node.js single-threaded, and which parts of the process are not single-threaded?</li>
+        <li>Which operations run on the libuv thread pool, and what is the default pool size?</li>
+        <li>Why can a saturated thread pool delay an operation even when the JavaScript thread is idle?</li>
+        <li>List the event loop phases in execution order and name the callbacks associated with the timers, poll, and check phases.</li>
+        <li>What is the guaranteed order of <code>setImmediate</code> and <code>setTimeout(fn, 0)</code> in the main module, and what changes inside an I/O callback?</li>
+        <li>How can a chain of promise reactions or <code>process.nextTick</code> callbacks starve the event loop?</li>
+        <li>Give two techniques for handling a CPU-bound task in an HTTP handler.</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">
-      <a href="../index.html">&larr; Hub Home</a>
-      <a href="2. modulesEsmCommonJsAndNativeTypeScript.html">Lesson 2: Modules &amp; Native TypeScript &rarr;</a>
+      <a href="../index.html">&larr; Module overview</a>
+      <a href="2. modulesEsmCommonJsAndNativeTypeScript.html">Lesson 2: Modules and TypeScript &rarr;</a>
     </nav>
   </main>
 
@@ -94,13 +170,23 @@ console.log('6. Sync end');</code></pre>
     (function () {
       document.getElementById('runLoopBtn').addEventListener('click', function () {
         document.getElementById('loopOut').textContent =
-          '=== NODE.JS EXECUTION ORDER ===\n' +
-          '1) 1. Sync start              (Call Stack — synchronous)\n' +
-          '2) 6. Sync end                (Call Stack — synchronous)\n' +
-          '3) 5. process.nextTick        (NextTick queue — drains FIRST after call stack!)\n' +
-          '4) 4. Promise.then            (Microtask queue — drains immediately after nextTick!)\n' +
-          '5) 2. setTimeout 0            (Timers phase — note: inside an I/O callback, setImmediate runs before setTimeout!)\n' +
-          '6) 3. setImmediate            (Check phase)';
+          'Observed orders on Node.js 26.13.1. These are observations, not guarantees.\n\n' +
+          'CommonJS entry module:\n' +
+          '  1. synchronous code\n' +
+          '  2. process.nextTick callbacks\n' +
+          '  3. Promise reactions and queueMicrotask callbacks\n' +
+          '  4. setImmediate (check phase)\n' +
+          '  5. setTimeout(..., 0) (timers phase)\n\n' +
+          'ES module entry module:\n' +
+          '  1. synchronous code\n' +
+          '  2. Promise reactions and queueMicrotask callbacks\n' +
+          '  3. process.nextTick callbacks\n' +
+          '  4. setImmediate (check phase)\n' +
+          '  5. setTimeout(..., 0) (timers phase)\n\n' +
+          'Inside an I/O callback:\n' +
+          '  synchronous code, then process.nextTick, then Promise reactions,\n' +
+          '  then setImmediate, then setTimeout(..., 0).\n\n' +
+          'The order of setImmediate and setTimeout(..., 0) at the top level is not guaranteed.';
       });
     })();
   </script>

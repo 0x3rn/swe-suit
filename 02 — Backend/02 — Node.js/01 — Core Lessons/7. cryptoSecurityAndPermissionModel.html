@@ -3,97 +3,229 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 7: node:crypto Security &amp; the Node Permission Model</title>
+  <title>Lesson 7: Cryptography and the permission model</title>
   <link rel="stylesheet" href="node-styles.css">
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to main content</a>
   <nav class="topbar">
-    <a href="../index.html">&larr; Back to Node.js Hub</a>
+    <a href="../index.html">&larr; Back to Node.js overview</a>
     <div class="nav-links">
-      <a href="6. httpServerFetchAndNetworking.html">&larr; Prev</a>
+      <a href="6. httpServerFetchAndNetworking.html">&larr; Previous</a>
       <span>Lesson 7 of 10</span>
-      <a href="8. childProcessesWorkerThreadsAndClustering.html">Next: Workers &amp; Clustering &rarr;</a>
+      <a href="8. childProcessesWorkerThreadsAndClustering.html">Next: Workers and processes &rarr;</a>
     </div>
   </nav>
 
-  <main class="container">
+  <main id="main" class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 7 &bull; Built-In Cryptography &amp; Sandboxing</span>
-      <h1><code>node:crypto</code>, Password Hashing, AES-GCM &amp; Permission Model</h1>
-      <p>Use Node's battle-tested OpenSSL cryptography properly—never confuse encoding, hashing, HMAC, and encryption—and lock down processes with Node's Stable Permission Model.</p>
+      <span class="lesson-badge">Lesson 7 &bull; Security primitives</span>
+      <h1>Cryptography and the permission model</h1>
+      <p>Scope: selecting the correct <code>node:crypto</code> primitive for a security goal, password storage, authenticated encryption, webhook signature verification, and the process-level Permission Model. The lesson assumes familiarity with hashing and symmetric encryption at a conceptual level and does not teach cryptographic design. Examples were executed on Node.js 26.13.1 with OpenSSL 3.5.9.</p>
     </header>
 
     <section class="card">
-      <h2>1. Pick the Right <code>node:crypto</code> Tool Every Time</h2>
+      <h2>1. Matching the primitive to the goal</h2>
+      <p>A cryptographic primitive solves one narrow problem. Using the wrong primitive is a design error even when the call succeeds: a hash is not encryption, encryption is not authentication, and encoding is neither.</p>
       <table>
         <thead>
-          <tr><th>Security Goal</th><th>Exact <code>node:crypto</code> API</th><th>Critical Rule</th></tr>
+          <tr><th>Goal</th><th>Primitive</th><th><code>node:crypto</code> API</th><th>Rule</th></tr>
         </thead>
         <tbody>
-          <tr><td><strong>Secure Tokens / Session IDs</strong></td><td><code>randomBytes(32).toString('hex')</code> or <code>randomUUID()</code></td><td>NEVER use <code>Math.random()</code> for tokens!</td></tr>
-          <tr><td><strong>Password Storage</strong></td><td><code>scrypt(password, salt, 64)</code> (or Argon2id package)</td><td>Unique 16-byte random salt per user; NEVER SHA-256!</td></tr>
-          <tr><td><strong>Webhook Signature Verification</strong></td><td><code>createHmac('sha256', secret)</code> + <code>timingSafeEqual()</code></td><td>Always compare MACs with <code>timingSafeEqual</code> (prevents timing attacks!).</td></tr>
-          <tr><td><strong>Encrypting Sensitive Data</strong></td><td><code>createCipheriv('aes-256-gcm', key, iv)</code></td><td><strong>Unique 12-byte random IV/nonce every single time!</strong> Save IV + AuthTag alongside ciphertext.</td></tr>
-          <tr><td><strong>File Integrity Fingerprint</strong></td><td><code>createHash('sha256')</code></td><td>One-way deterministic digest (NOT encryption!).</td></tr>
+          <tr><td>Unpredictable token or session identifier</td><td>Cryptographically secure random bytes</td><td><code>randomBytes(32)</code>, <code>randomUUID()</code>, <code>randomInt()</code></td><td><code>Math.random()</code> is not suitable.</td></tr>
+          <tr><td>Password storage</td><td>Memory-hard key derivation</td><td><code>scrypt()</code>; Argon2id from a maintained package</td><td>Unique random salt; never a bare hash.</td></tr>
+          <tr><td>File or message integrity</td><td>Cryptographic hash</td><td><code>createHash('sha256')</code></td><td>Detects change; does not hide content.</td></tr>
+          <tr><td>Message authenticity with a shared secret</td><td>Message authentication code</td><td><code>createHmac('sha256', secret)</code></td><td>Compare with <code>timingSafeEqual()</code>.</td></tr>
+          <tr><td>Confidentiality with tamper detection</td><td>Authenticated encryption with associated data</td><td><code>createCipheriv('aes-256-gcm', key, iv)</code> or ChaCha20-Poly1305</td><td>Fresh IV per encryption; store the tag.</td></tr>
+          <tr><td>Signature verification with a public key</td><td>Digital signature</td><td><code>sign()</code>, <code>verify()</code> with Ed25519 or ECDSA</td><td>The private key never leaves the signing service.</td></tr>
         </tbody>
       </table>
-      <div class="bad-box">
-        <strong>NEVER Reuse an IV/Nonce With AES-GCM!</strong> Reusing the same key + IV twice in AES-256-GCM catastrophically breaks confidentiality and lets attackers forge authenticated messages. Always generate <code>crypto.randomBytes(12)</code> fresh per encryption!
-      </div>
+      <p>Encoding such as hexadecimal, Base64, and Base64URL is a representation, not protection. <code>Buffer.from(secret, 'base64')</code> neither encrypts nor authenticates anything.</p>
     </section>
 
     <section class="card">
-      <h2>2. The Node.js Permission Model (Stable in Node 22 / 24 / 26!)</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong><br>
-        Normally, any single npm package inside your Node process can read your entire hard drive (<code>~/.ssh/id_rsa</code>), spawn shell commands, and upload secrets to the internet! With Node's <strong>Permission Model</strong> (<code>--permission</code>), you lock down the entire process by default and grant ONLY exact explicit capabilities:
-      </div>
-      <pre><code># Allow reading ONLY ./data, zero writes, zero child processes, zero workers!
+      <h2>2. Randomness and password storage</h2>
+      <h3>2.1 Random values</h3>
+      <p><code>crypto.randomBytes(size)</code> returns bytes from the operating system's cryptographically secure generator. <code>crypto.randomUUID()</code> returns a version 4 UUID with 122 random bits; it is suitable as an identifier, but a 122-bit identifier is not a substitute for a secret token when the identifier is exposed. <code>crypto.randomInt(min, max)</code> returns an integer without modulo bias.</p>
+      <pre><code>import { randomBytes, randomUUID } from 'node:crypto';
+
+const sessionToken = randomBytes(32).toString('base64url'); // 256 bits
+const requestId = randomUUID();</code></pre>
+
+      <h3>2.2 Password hashing</h3>
+      <p>Passwords require a slow, salted, memory-hard key derivation function. <code>crypto.scrypt()</code> is built in. The asynchronous form runs on the libuv thread pool; the <code>scryptSync</code> form blocks the JavaScript thread and must not be used in a request handler. Each password needs a unique random salt, and the parameters used to derive it must be stored with the record so that verification still works after the parameters are raised.</p>
+      <pre><code>import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
+
+const scryptAsync = promisify(scrypt);
+
+export async function hashPassword(password) {
+  const salt = randomBytes(16);
+  const derived = await scryptAsync(password, salt, 64);
+  return { salt: salt.toString('base64'), hash: derived.toString('base64') };
+}
+
+export async function verifyPassword(password, stored) {
+  const salt = Buffer.from(stored.salt, 'base64');
+  const expected = Buffer.from(stored.hash, 'base64');
+  const derived = await scryptAsync(password, salt, expected.length);
+  return derived.length === expected.length &amp;&amp; timingSafeEqual(derived, expected);
+}</code></pre>
+      <p>The documented <code>scrypt</code> defaults are cost 16384, block size 8, parallelization 1, and a 32 MiB <code>maxmem</code>. Raising the cost or memory requirement increases resistance to offline guessing and also increases the work per login. <code>timingSafeEqual</code> requires two buffers of the same length and throws a <code>RangeError</code> otherwise, so the length check must come first. Argon2id is an acceptable alternative when supplied by a maintained native package; a plain SHA-256 digest of a password is not.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Authenticated encryption</h2>
+      <p>AES-256-GCM encrypts data and produces an authentication tag over both the ciphertext and optional additional authenticated data (AAD). Decryption verifies the tag before returning plaintext; a modified ciphertext, tag, IV, or AAD causes <code>final()</code> to throw.</p>
+      <pre><code>import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
+
+export function encrypt(plaintext, key) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  return { iv, tag: cipher.getAuthTag(), ciphertext };
+}
+
+export function decrypt({ iv, tag, ciphertext }, key) {
+  const decipher = createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+}</code></pre>
+      <p>The key is 32 bytes for AES-256. A 12-byte IV is the recommended size for GCM, and every encryption under a given key must use a new IV. Reusing a key and IV pair with GCM breaks confidentiality and allows forgery; random 12-byte IVs are standard because the probability of collision remains negligible for a bounded number of messages. Store the IV, tag, and ciphertext together, and keep the key in a separate key-management system or secret store, never in the same record as the ciphertext. AAD binds context, such as a user identifier, to the ciphertext without encrypting it, and the same AAD must be supplied at decryption.</p>
+      <p>Key rotation requires a version or key identifier stored with the ciphertext, so old records can be decrypted with the old key and re-encrypted with the new one. Losing the key makes the data unrecoverable; there is no recovery path in the ciphertext.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Webhook signatures</h2>
+      <p>A webhook sender authenticates a payload by computing a MAC over the exact bytes sent and including it in a header. The receiver must verify the MAC over the raw body before parsing it, because reserialising JSON changes whitespace and key order.</p>
+      <pre><code>import { createHmac, timingSafeEqual } from 'node:crypto';
+
+export function verifySignature(rawBody, signatureHex, secret) {
+  const expected = createHmac('sha256', secret).update(rawBody).digest();
+  const received = Buffer.from(signatureHex, 'hex');
+  if (received.length !== expected.length) return false;
+  return timingSafeEqual(received, expected);
+}</code></pre>
+      <p><code>rawBody</code> must be the <code>Buffer</code> collected from the request before any JSON parsing. Comparing with <code>===</code> on the hexadecimal strings leaks timing information; <code>timingSafeEqual</code> compares in constant time for equal-length buffers. A signature alone does not prevent replay: include a timestamp in the signed material, reject timestamps outside a short window, and record event identifiers so a repeated delivery is processed idempotently.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. The Node.js Permission Model</h2>
+      <p>The Permission Model restricts what a Node.js process may access. It is enabled with <code>--permission</code>, which denies each available scope by default, and individual scopes are granted with <code>--allow-*</code> flags. The feature is documented as stable since Node.js 22.13 and 23.5.</p>
+      <pre><code># Read the application and its data directory; no writes, no child processes, no network.
 node --permission --allow-fs-read=./data app.mjs
 
-# Query capabilities safely inside code:
+# Check a scope at run time:
 if (process.permission.has('fs.write', './exports/out.csv')) {
-  // safe to write
+  // write the file
 }</code></pre>
-      <p>Flags include <code>--allow-fs-read</code>, <code>--allow-fs-write</code>, <code>--allow-child-process</code>, <code>--allow-worker</code>, and <code>--allow-net</code>—giving Node strong least-privilege defense-in-depth!</p>
+      <table>
+        <thead>
+          <tr><th>Scope</th><th>Flag</th><th>Controls</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>fs.read</code>, <code>fs.write</code></td><td><code>--allow-fs-read</code>, <code>--allow-fs-write</code></td><td>File-system access through <code>node:fs</code>, limited to the listed paths.</td></tr>
+          <tr><td><code>child</code></td><td><code>--allow-child-process</code></td><td>Spawning child processes.</td></tr>
+          <tr><td><code>worker</code></td><td><code>--allow-worker</code></td><td>Creating worker threads.</td></tr>
+          <tr><td><code>net</code></td><td><code>--allow-net</code></td><td>Network access.</td></tr>
+          <tr><td><code>addon</code></td><td><code>--allow-addons</code></td><td>Loading native addons.</td></tr>
+          <tr><td><code>wasi</code>, <code>ffi</code>, <code>inspector</code></td><td><code>--allow-wasi</code>, <code>--allow-ffi</code>, <code>--allow-inspector</code></td><td>WASI, FFI, and the inspector protocol.</td></tr>
+        </tbody>
+      </table>
+      <p>When the model is enabled, <code>process.permission</code> is added to the process object; without the flag the property is <code>undefined</code>. <code>process.permission.has(scope[, reference])</code> reports a grant, and <code>process.permission.drop(scope[, reference])</code> irreversibly removes one. The entry point passed on the command line is automatically readable, which is why <code>node --permission index.mjs</code> can start at all.</p>
+      <p><code>--permission-audit</code> performs the checks and reports denials through the <code>node:diagnostics_channel</code> channels without blocking access. It is used to discover the grants an application needs before enforcement is enabled.</p>
+      <div class="warn"><strong>Security boundary.</strong> The Permission Model restricts accidental access by trusted code; it is not a sandbox for untrusted code. The Node.js documentation states that malicious code can bypass it. It also does not cover every path: symbolic links are followed even when they point outside granted paths, file access through <code>node:sqlite</code> is not restricted, and watch mode starts the application in a child process, so <code>--watch</code> together with <code>--permission</code> additionally requires <code>--allow-child-process</code>. Untrusted code requires operating-system isolation such as a separate user, container, or virtual machine.</div>
     </section>
 
     <section class="card">
-      <h2>3. Live Demo: Cryptography &amp; Permission Primitive Picker</h2>
-      <p>Select a backend security requirement below to get the exact safe Node.js implementation pattern:</p>
+      <h2>6. Demonstration: primitive selector</h2>
+      <p>The selector returns the recommended primitive and the rule that governs it for five common backend requirements. It is a reference table with a control, not a cryptographic implementation.</p>
       <div class="demo-box">
         <div class="controls">
-          <select id="crySel">
+          <select id="crySel" aria-label="Security requirement">
             <option value="pw">Hash a user's login password</option>
-            <option value="hook">Verify an incoming Stripe/GitHub HMAC webhook</option>
-            <option value="enc">Encrypt a user's OAuth refresh token in Postgres</option>
+            <option value="hook">Verify an incoming webhook with a shared secret</option>
+            <option value="enc">Encrypt an OAuth refresh token at rest</option>
             <option value="tok">Generate a single-use password reset token</option>
-            <option value="perm">Run an untrusted CSV parser without disk/shell access</option>
+            <option value="perm">Restrict what a trusted application process can access</option>
           </select>
-          <button class="btn" id="cryBtn" type="button">Show Safe Pattern</button>
+          <button class="btn" id="cryBtn" type="button">Show the pattern</button>
         </div>
         <div id="cryOut" class="output-panel"></div>
       </div>
     </section>
 
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Hashing a password with a fast hash.</strong> SHA-256 or MD5 digests are cheap to test at scale; use scrypt or Argon2id with a unique salt.</li>
+        <li><strong>Sharing one salt across accounts.</strong> A per-user random salt prevents precomputed tables and makes identical passwords produce different hashes.</li>
+        <li><strong>Comparing secrets with <code>===</code>.</strong> String comparison can reveal length and prefix information through timing; use <code>timingSafeEqual</code> on equal-length buffers.</li>
+        <li><strong>Calling <code>timingSafeEqual</code> with different lengths.</strong> It throws <code>RangeError</code> rather than returning <code>false</code>; compare lengths first.</li>
+        <li><strong>Reusing an AES-GCM key and IV pair.</strong> The failure breaks confidentiality and authenticity; it is not a minor weakness.</li>
+        <li><strong>Storing the encryption key with the ciphertext.</strong> A database dump then contains both halves of the protection.</li>
+        <li><strong>Verifying a webhook after parsing JSON.</strong> Reserialisation changes bytes; verify the raw request body.</li>
+        <li><strong>Treating the Permission Model as a sandbox.</strong> It does not stop malicious code and does not cover symbolic links, <code>node:sqlite</code> file access, or all operator flags.</li>
+        <li><strong>Enabling <code>--watch</code> with <code>--permission</code>.</strong> Watch mode needs <code>--allow-child-process</code>; without it, startup fails with <code>ERR_ACCESS_DENIED</code>.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://nodejs.org/api/crypto.html" target="_blank" rel="noopener noreferrer">Crypto — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/permissions.html" target="_blank" rel="noopener noreferrer">Permissions — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/api/cli.html#--permission" target="_blank" rel="noopener noreferrer"><code>--permission</code> — Node.js CLI documentation</a></li>
+        <li><a href="https://nodejs.org/api/webcrypto.html" target="_blank" rel="noopener noreferrer">Web Crypto API — Node.js API documentation</a></li>
+        <li><a href="https://nodejs.org/en/learn/getting-started/security-best-practices" target="_blank" rel="noopener noreferrer">Security best practices — Node.js Learn</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">Password storage cheat sheet — OWASP</a></li>
+        <li><a href="https://doi.org/10.6028/NIST.SP.800-38D" target="_blank" rel="noopener noreferrer">NIST SP 800-38D: Galois/Counter Mode (DOI)</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Why is a cryptographic hash unsuitable for storing passwords, and which primitive should be used?</li>
+        <li>What does a unique per-user salt protect against?</li>
+        <li>What are the documented default parameters of <code>crypto.scrypt</code>?</li>
+        <li>Why does <code>timingSafeEqual</code> require a length check before it is called?</li>
+        <li>What three values must be stored with an AES-GCM ciphertext, and why must the IV never repeat under one key?</li>
+        <li>Why must a webhook signature be verified against the raw request body rather than a parsed object?</li>
+        <li>Name three limitations of the Permission Model and the isolation mechanism suited to untrusted code.</li>
+        <li>What does <code>--permission-audit</code> do, and when is it useful?</li>
+      </ol>
+    </section>
+
     <nav class="lesson-footer">
-      <a href="6. httpServerFetchAndNetworking.html">&larr; Lesson 6: HTTP &amp; Networking</a>
-      <a href="8. childProcessesWorkerThreadsAndClustering.html">Lesson 8: Workers &amp; Clustering &rarr;</a>
+      <a href="6. httpServerFetchAndNetworking.html">&larr; Lesson 6: HTTP and networking</a>
+      <a href="8. childProcessesWorkerThreadsAndClustering.html">Lesson 8: Workers and processes &rarr;</a>
     </nav>
   </main>
 
   <script>
     (function () {
       const map = {
-        pw: 'USE: crypto.scrypt (async) + crypto.randomBytes(16) salt + crypto.timingSafeEqual()\nWHY: Memory-hard key derivation slows GPU cracking dramatically; async scrypt runs on libuv thread pool without blocking HTTP!',
-        hook: 'USE: crypto.createHmac("sha256", webhookSecret).update(rawBodyBuffer).digest()\n     + check length match + crypto.timingSafeEqual(expectedBuf, actualBuf)\nWHY: Constant-time comparison eliminates byte-by-byte timing side-channel leaks.',
-        enc: 'USE: AES-256-GCM (crypto.createCipheriv("aes-256-gcm", key32, randomBytes(12)))\n     Store: iv + authTag + ciphertext. On decrypt, setAuthTag() detects ANY tampering!',
-        tok: 'USE: const token = crypto.randomBytes(32).toString("base64url");\n     Store ONLY sha256(token) in DB with a 15-min expiry so a DB dump cannot hijack accounts!',
-        perm: 'RUN: node --permission --allow-fs-read=./input.csv parser.mjs\nWHY: Blocks all unauthorized file writes, ~/.ssh reads, and child_process shell spawns with ERR_ACCESS_DENIED!'
+        pw: 'USE: crypto.scrypt (asynchronous) + crypto.randomBytes(16) salt + timingSafeEqual()\n' +
+            'WHY: The derivation is slow and memory-hard, which raises the cost of offline guessing. The asynchronous form runs on the libuv thread pool instead of blocking the JavaScript thread. Store the salt and the parameters with the hash.',
+        hook: 'USE: crypto.createHmac("sha256", secret).update(rawBodyBuffer).digest()\n' +
+              '     Compare with crypto.timingSafeEqual() after checking that both buffers have equal length.\n' +
+              'WHY: Constant-time comparison avoids leaking how many leading bytes matched. Verify before JSON.parse, and reject stale timestamps to limit replay.',
+        enc: 'USE: AES-256-GCM with a 32-byte key and a fresh random 12-byte IV per encryption.\n' +
+             '     Store iv + authTag + ciphertext, and keep the key in a separate secret store.\n' +
+             'WHY: Decryption verifies the tag and rejects modified ciphertext. Never reuse a key and IV pair.',
+        tok: 'USE: crypto.randomBytes(32).toString("base64url")\n' +
+             '     Store only a SHA-256 digest of the token, with an expiry and a single-use marker.\n' +
+             'WHY: A database dump then does not expose usable reset tokens. The token itself travels only in the reset link.',
+        perm: 'USE: node --permission --allow-fs-read=./input.csv parser.mjs\n' +
+              'WHY: The Permission Model denies file writes, network access, child processes, and worker threads by default.\n' +
+              'LIMIT: It guards against accidental access by trusted code; it is not a sandbox. Malicious code can bypass it; run untrusted code in a separate OS process, container, or virtual machine.'
       };
       const sel = document.getElementById('crySel');
       const out = document.getElementById('cryOut');
-      function update() { out.textContent = map[sel.value]; }
+      function update() {
+        out.textContent = map[sel.value];
+      }
       document.getElementById('cryBtn').addEventListener('click', update);
       update();
     })();
