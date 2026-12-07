@@ -1,54 +1,99 @@
 # Module 06 — Git & GitHub
 
-A 100% plain-English, zero-setup, offline-ready learning hub for mastering **Git** from its internal object database up through **GitHub** team collaboration, hardened CI/CD automation, and production security.
+This module teaches Git from its object model through GitHub collaboration, automation, and security. It is a static, offline-readable set of HTML lessons with in-browser simulators, plus a practice arcade and two interview question banks.
 
-## Quick Start (Zero Setup!)
+## How to study
 
-1. Double-click **`index.html`** in this folder to open the interactive visual hub in any browser (Chrome, Edge, Firefox, Safari).
-2. Work through **Lessons 1–10** in order—every lesson includes diagrams, comparison tables, production warnings, and an interactive in-browser simulator.
-3. Reinforce your reflexes in **`02 — Practice & Challenges/interactive-git-challenges.html`** (20-Question Mastery Quiz, 10-Level Git Disaster Recovery Hunt, and Exact Git Command Generator).
-4. Drill technical interviews using the **200 structured Q&As** in `03 — Interview Prep/`.
+1. Open `index.html` in a browser. The module requires no server and no build step.
+2. Read Lessons 1–10 in order. Each lesson states its scope, defines the terms it introduces, and ends with references and review questions.
+3. Run the simulator in each lesson after reading its relevant section. The simulators model state transitions; they do not execute Git.
+4. Use `02 — Practice & Challenges/interactive-git-challenges.html` for graded practice.
+5. Use the two files in `03 — Interview Prep/` for question drilling. Each exports an array of `{ id, topic, question, answer }` objects.
 
----
-
-## Learning Path (10 Core Lessons)
-
-| # | Lesson | Core Topics & Interactive Simulator |
-|---|---|---|
-| 01 | `1. gitInternalsDagSnapshotsBlobsTreesAndCommits.html` | Snapshots vs diffs, `.git/objects` (blobs, trees, commits, annotated tags), SHA-1/SHA-256, `HEAD`, Three Trees + **Three-Tree & Object Graph Visualizer** |
-| 02 | `2. dailyWorkflowStatusAddCommitDiffLogAndIgnore.html` | `git status`, `git add -p`, `git diff` vs `--staged`, Conventional/atomic commits, `.gitignore` + `git rm --cached`, `.gitattributes` + **Staging & `.gitignore` Simulator** |
-| 03 | `3. branchingSwitchingDetachedHeadAndWorktrees.html` | 41-byte branch pointers, `git switch`/`git restore`, Detached `HEAD` rescue, `git worktree` + **Branch Pointer & Detached HEAD Visualizer** |
-| 04 | `4. mergingRebasingCherryPickAndConflictResolution.html` | Fast-forward vs 3-way vs squash, `git rebase` & `rebase -i`, Golden Rule of Rebasing, conflict markers (`zdiff3`), `rerere`, `cherry-pick` + **Merge vs Rebase History Visualizer** |
-| 05 | `5. undoingSafelyRestoreResetRevertStashAndReflog.html` | `git restore`, `reset --soft/--mixed/--hard`, safe `git revert`, `stash push -u`, 30-day `git reflog` + **"How Do I Undo This?" Decision Tool** |
-| 06 | `6. remotesFetchPullPushAndForceWithLease.html` | `origin`, `origin/main` tracking refs, `fetch` vs `pull --rebase`, `push -u`, `--force-with-lease`, fork/upstream sync + **Remote Sync & Force-Push Safety Simulator** |
-| 07 | `7. debuggingWithGitBlameLogSearchAndBisect.html` | `log --oneline --graph`, pickaxe `log -S`/`-G`, function history `log -L`, `blame -w -C`, `git bisect` & `bisect run` + **`git bisect` Binary Search Simulator** |
-| 08 | `8. githubCollaborationPrsCodeReviewsBranchProtectionAndIssues.html` | Small focused PRs, Draft PRs, `CODEOWNERS`, Repository Rulesets, Merge Queues, Merge vs Squash vs Rebase policies, Issues & Projects + **PR Strategy & Merge Policy Selector** |
-| 09 | `9. githubActionsCiCdHooksAndReleaseAutomation.html` | Workflow YAML (`on`, `jobs`, `steps`, `uses`, `run`, `needs`, `matrix`), dep caching, OIDC, full-SHA Action pinning, Husky hooks, semantic Releases + **GitHub Actions YAML Builder** |
-| 10 | `10. gitSecuritySignedCommitsSecretLeakRemediationAndLargeRepos.html` | SSH `ed25519` commit signing (`Verified`), Push Protection, Revoke-first + `git-filter-repo`, Git LFS, shallow/partial/sparse clones + **Secret Leak Incident Response Simulator** |
-
----
-
-## Using the Interview Prep Banks Locally (Node.js)
-
-Both JavaScript question banks export clean arrays of `{ id, topic, question, answer }` objects with zero external dependencies:
+The interview banks can be loaded with Node.js:
 
 ```powershell
-node -e "const b = require('./03 — Interview Prep/1. GitGithubBasic.js'); console.log('Basic Q&As:', b.length, b[0]);"
-node -e "const a = require('./03 — Interview Prep/2. GitGithubAdvanced.js'); console.log('Advanced Q&As:', a.length, a[0]);"
+node -e "const b = require('./03 — Interview Prep/1. GitGithubBasic.js'); console.log(b.length, b[0].id);"
+node -e "const a = require('./03 — Interview Prep/2. GitGithubAdvanced.js'); console.log(a.length, a[0].id);"
 ```
 
----
+Both currently return 100 entries, with IDs starting at 1 and 101 respectively.
 
-## Folder Structure
+## Prerequisites
+
+- A terminal and a text editor.
+- Git 2.28 or later. The lessons use `git switch` and `git restore` (Git 2.23) and `git init -b` (Git 2.28); later lessons mention options added in later releases.
+- A GitHub account for Lessons 8–10. Lessons 1–7 use local repositories only.
+
+No prior Git knowledge is assumed.
+
+## Lesson map
+
+| # | File | Focus |
+|---|---|---|
+| 01 | `01 — Core Lessons/1. gitInternalsDagSnapshotsBlobsTreesAndCommits.html` | Objects, content addressing, the commit DAG, refs, `HEAD`, the three trees |
+| 02 | `01 — Core Lessons/2. dailyWorkflowStatusAddCommitDiffLogAndIgnore.html` | `status`, `diff`, hunk staging, commit messages, ignore and attribute rules |
+| 03 | `01 — Core Lessons/3. branchingSwitchingDetachedHeadAndWorktrees.html` | Branch refs, detached `HEAD`, `switch`/`restore`, linked worktrees |
+| 04 | `01 — Core Lessons/4. mergingRebasingCherryPickAndConflictResolution.html` | Fast-forward, three-way, squash, rebase, rewrite safety, conflicts, cherry-pick |
+| 05 | `01 — Core Lessons/5. undoingSafelyRestoreResetRevertStashAndReflog.html` | `restore`, `reset` modes, `revert`, `stash`, `reflog` |
+| 06 | `01 — Core Lessons/6. remotesFetchPullPushAndForceWithLease.html` | Remotes, tracking refs, fetch/pull/push, force-with-lease, forks |
+| 07 | `01 — Core Lessons/7. debuggingWithGitBlameLogSearchAndBisect.html` | Log queries, pickaxe, `-L`, blame, `git bisect` |
+| 08 | `01 — Core Lessons/8. githubCollaborationPrsCodeReviewsBranchProtectionAndIssues.html` | Pull requests, reviews, `CODEOWNERS`, merge methods, rulesets, issues |
+| 09 | `01 — Core Lessons/9. githubActionsCiCdHooksAndReleaseAutomation.html` | Hooks, Actions, permissions, OIDC, tag and release conventions |
+| 10 | `01 — Core Lessons/10. gitSecuritySignedCommitsSecretLeakRemediationAndLargeRepos.html` | Signing, secret scanning and response, LFS, partial and sparse clones |
+
+## What this rewrite changed
+
+Rewritten in this pass:
+
+- all ten lessons in `01 — Core Lessons/`;
+- `index.html`;
+- this README;
+- `AUDIT.md`;
+- added `PROJECT.md`.
+
+Unchanged in this pass:
+
+- `01 — Core Lessons/git-styles.css`;
+- `02 — Practice & Challenges/interactive-git-challenges.html`;
+- `03 — Interview Prep/1. GitGithubBasic.js` and `2. GitGithubAdvanced.js`.
+
+## Verification status
+
+The following checks were run after the rewrite:
+
+- every lesson and `index.html` starts with `<!DOCTYPE html>`, declares `lang="en"`, and ends with `</body></html>`;
+- section tags and closing tags balance, and each lesson has exactly one `<h1>` and one inline `<script>`;
+- every `getElementById` target referenced by each lesson's script exists in that lesson's HTML;
+- each lesson has a References section with 7–11 entries and a Review questions section with 8 items;
+- visible lesson text was scanned for banned marketing and tutorial language; the only exclamation marks in the module's lesson text are the literal `!` character in Conventional Commits syntax.
+
+Not run in this pass:
+
+- browser rendering or interaction tests for the simulators;
+- an exhaustive external link check;
+- the platform build, content index, or test suite, which were explicitly out of scope;
+- a review of the practice arcade or the interview banks.
+
+The simulators were preserved at the script level: their DOM ids and control attributes are unchanged, and the script-to-DOM check above passes. Their visual behavior has not been re-tested in a browser.
+
+## Scope and limitations
+
+Coverage is scoped to using Git and GitHub as a developer, checked against the Git 2.56 reference manual and the GitHub Docs pages cited in each lesson. Deliberately out of scope: Git server administration and protocol internals, submodules and subtrees, `git am` and email-patch workflows, `git svn`, custom diff and merge drivers, and self-hosted Actions runner operations.
+
+Defaults and plan availability change between releases. Each lesson cites the documentation it relies on. Verify current behavior before encoding it in automation.
+
+## Folder structure
 
 ```text
 06 — Git & GitHub/
 ├── index.html
 ├── README.md
 ├── AUDIT.md
+├── PROJECT.md
 ├── 01 — Core Lessons/
 │   ├── git-styles.css
-│   └── 1. ...html  through  10. ...html
+│   └── 1. ...html through 10. ...html
 ├── 02 — Practice & Challenges/
 │   └── interactive-git-challenges.html
 └── 03 — Interview Prep/

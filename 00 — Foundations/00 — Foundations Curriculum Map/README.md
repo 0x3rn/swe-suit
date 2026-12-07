@@ -1,74 +1,83 @@
 # 00 — Foundations Curriculum Map
 
-Welcome to **Module 00 — Foundations Curriculum Map**, the master roadmap, dependency compass, and engineering mental-model hub for all 15 modules in `00 — Foundations` (`00` through `14`).
+Study guide for the entry module of the Foundations track. This module is a map: it fixes the vocabulary, states the prerequisite order of the fifteen Foundations modules, summarises what each one contains, and defines the criteria by which each is considered learned. It does not teach the technical material of those modules.
 
-## Why Start Here?
+## Scope
 
-Frameworks and cloud interfaces change every 2–3 years. **Foundations**—Operating Systems, Computer Science, Command Line, Package Managers, How the Web Works, Git, Data Structures & Algorithms, Networking, Data Representation, Reproducible Environments, Security, Performance, and Engineering Math/Testing/Communication—stay relevant for 20–50+ years.
+In scope:
 
-This module requires **zero installation, zero build step, and zero internet access**. Open `index.html` directly in any modern browser to begin.
+- The naming rule that separates a Foundations **module** (a directory inside `00 — Foundations`, numbered 00–14) from a curriculum **track** (a top-level directory, numbered 00–14).
+- The definitions of every term and abbreviation used in the module's lessons.
+- The dependency graph of Modules 01–14, with an explicit edge list and a worked valid study order.
+- A summary of each module at the level needed to place it, including the four clusters.
+- The mapping from Foundations modules to the tracks that rely on them.
+- A debugging method, a study method, and a mastery criterion per module.
 
----
+Out of scope, by design:
 
-## All 15 Foundations Modules Covered
+- The mechanics of each subject. Sockets are named here and taught in Module 08; UTF-8 is named here and taught in Module 09.
+- Benchmarks and measurements. No performance number in this module is presented as a measurement of the reader's system.
+- Exploit techniques and full security practice; those belong to Track 05 and Module 11.
 
-| Module | Name | Cluster |
-|---|---|---|
-| **00** | Foundations Curriculum Map | Navigation & Mental Models |
-| **01** | Computer & Operating System Fundamentals | Cluster 1 — Machine & System Bedrock |
-| **02** | Computer Science Fundamentals | Cluster 1 — Machine & System Bedrock |
-| **03** | Command Line & Shell | Cluster 1 — Machine & System Bedrock |
-| **04** | Package Managers & Dependency Management | Cluster 2 — Daily Software Delivery |
-| **05** | How the Web Works | Cluster 2 — Daily Software Delivery |
-| **06** | Git & GitHub | Cluster 2 — Daily Software Delivery |
-| **07** | Data Structures & Algorithms | Cluster 3 — Core Problem Solving |
-| **08** | Networking, Processes & Resource Reasoning | Cluster 3 — Core Problem Solving |
-| **09** | Programming Models, Data Representation & Problem Solving | Cluster 3 — Core Problem Solving |
-| **10** | Development Environments, Reproducibility & Tooling | Cluster 4 — Production Discipline |
-| **11** | Security, Privacy & Threat Foundations | Cluster 4 — Production Discipline |
-| **12** | Performance, Complexity & Capacity Reasoning | Cluster 4 — Production Discipline |
-| **13** | Engineering Mathematics, Testing & Technical Communication | Cluster 4 — Production Discipline |
-| **14** | Foundations Capstone | Integration & Mastery Gate |
+## Prerequisites
 
----
+None. Lessons define every term at first use and assume no prior technical knowledge. The module precedes Module 01 — Computer &amp; Operating System Fundamentals.
 
-## Folder & File Map
+## Structure
 
-- `index.html` — Visual learning dashboard linking all lessons, arcade, interview prep, and docs.
-- `README.md` — This quick-start study guide.
-- `AUDIT.md` — 100% syllabus coverage matrix and verification checklist.
-- `01 — Core Lessons/`
-  - `foundations-map-styles.css` — Responsive Deep Slate / Cyan-Blue stylesheet.
-  - `1. whyFoundationsMatterAndTheFullStackStackMap.html` (+ Interactive Layer Tracer)
-  - `2. dependencyGraphAndOptimalLearningOrder.html` (+ Interactive Prerequisite & Study Order Advisor)
-  - `3. hardwareOsCsAndCommandLineCluster.html` (+ Interactive Stack Linker)
-  - `4. webGitAndPackageEcosystemCluster.html` (+ Interactive Delivery Flow Simulator)
-  - `5. dsaNetworkingAndProgrammingModelsCluster.html` (+ Interactive Problem-to-Foundation Matcher)
-  - `6. devEnvSecurityPerformanceAndMathCluster.html` (+ Interactive Production Readiness Scorer)
-  - `7. howFoundationsMapToFrontendBackendAndCloud.html` (+ Interactive Career-Goal Mapper)
-  - `8. mentalModelsDebuggingAndFirstPrinciplesThinking.html` (+ Interactive Bug Triage Decision Tree)
-  - `9. studySchedulesActiveRecallAndRetentionSystems.html` (+ Interactive Study Schedule Builder)
-  - `10. readinessChecklistsAndCapstonePreview.html` (+ Interactive Self-Assessment Readiness Audit)
-- `02 — Practice & Challenges/`
-  - `interactive-foundations-map-challenges.html` — 3-tab Offline Arcade (20-Q Mastery Quiz, 10-Level Mistake Hunt, Exportable Custom Roadmap Generator).
-- `03 — Interview Prep/`
-  - `1. FoundationsMapBasic.js` — 100 structured Basic Q&As (`id: 1..100`).
-  - `2. FoundationsMapAdvanced.js` — 100 structured Advanced Q&As (`id: 101..200`).
+| Path | Contents |
+|---|---|
+| `index.html` | Module overview: purpose, prerequisites, learning outcomes, lesson list, practice and interview links, coverage notes. |
+| `README.md` | This file: scope, structure, study workflow, file map. |
+| `AUDIT.md` | Review record: checks performed, coverage matrix, known gaps. |
+| `PROJECT.md` | Acceptance criteria that this module is checked against. |
+| `01 — Core Lessons/` | Ten lessons plus `foundations-map-styles.css`. Each lesson contains one browser lab. |
+| `02 — Practice &amp; Challenges/` | `interactive-foundations-map-challenges.html`: a 20-question quiz, a 10-level mistake hunt, and a roadmap generator. |
+| `03 — Interview Prep/` | `1. FoundationsMapBasic.js` (100 questions, ids 1–100) and `2. FoundationsMapAdvanced.js` (100 questions, ids 101–200). Both export a CommonJS array. |
 
----
+### The ten lessons
 
-## How to Study Locally (Recommended Workflow)
+| Lesson | File | Subject | Lab |
+|---|---|---|---|
+| 1 | `1. whyFoundationsMatterAndTheFullStackStackMap.html` | Vocabulary, durability of foundational knowledge, leaky abstractions, the six-layer map | Full-stack layer tracer |
+| 2 | `2. dependencyGraphAndOptimalLearningOrder.html` | Dependency graph and prerequisite table | Study order advisor |
+| 3 | `3. hardwareOsCsAndCommandLineCluster.html` | Cluster 1: Modules 01–03 | Stack linker |
+| 4 | `4. webGitAndPackageEcosystemCluster.html` | Cluster 2: Modules 04–06 | Delivery failure simulator |
+| 5 | `5. dsaNetworkingAndProgrammingModelsCluster.html` | Cluster 3: Modules 07–09 | Symptom-to-module matcher |
+| 6 | `6. devEnvSecurityPerformanceAndMathCluster.html` | Cluster 4: Modules 10–13 | Readiness scorer |
+| 7 | `7. howFoundationsMapToFrontendBackendAndCloud.html` | Foundations to tracks, T-shaped profile | Role mapper |
+| 8 | `8. mentalModelsDebuggingAndFirstPrinciplesThinking.html` | Debugging method, primary sources | Bug triage tree |
+| 9 | `9. studySchedulesActiveRecallAndRetentionSystems.html` | Retrieval practice, spacing, artifacts | Schedule builder |
+| 10 | `10. readinessChecklistsAndCapstonePreview.html` | Mastery criteria, Module 14 preview | Readiness audit |
 
-1. **Open `index.html`** in Chrome, Edge, Firefox, or Safari.
-2. **Work through Lessons 1–10 in order** and interact with every built-in browser simulator.
-3. **Complete the 3-Tab Interactive Arcade** (`02 — Practice & Challenges/interactive-foundations-map-challenges.html`):
-   - Score 18+/20 on the Mastery Quiz.
-   - Diagnose all 10 engineering & study traps in the Mistake Hunt.
-   - Generate and save your personalized Markdown Foundations roadmap in Tab 3.
-4. **Drill Active Recall via Node.js (Optional CLI Practice):**
-   You can inspect or quiz yourself from the CommonJS interview banks directly in Node:
-   ```powershell
-   node -e "const q = require('./03 — Interview Prep/1. FoundationsMapBasic.js'); console.log('Loaded', q.length, 'Basic Q&As');"
-   node -e "const q = require('./03 — Interview Prep/2. FoundationsMapAdvanced.js'); console.log('Loaded', q.length, 'Advanced Q&As');"
-   ```
-5. **Proceed immediately to `01 — Computer & Operating System Fundamentals`** following your custom roadmap.
+## Study workflow
+
+1. Open `index.html` in a browser. No installation, build step, or network access is required; the files are static HTML, CSS, and JavaScript.
+2. Read Lessons 1–10 in order. Each lesson states its prerequisites and begins with the definitions it uses.
+3. Complete the lab in a lesson before continuing. The labs are interactive checks, not assessments.
+4. Complete `02 — Practice &amp; Challenges/interactive-foundations-map-challenges.html`: the graded quiz (target 18 of 20 or better), the 10-level mistake hunt, and the roadmap generator.
+5. Use the two question banks for recall practice at the intervals described in Lesson 9.
+6. Start Module 01 — Computer &amp; Operating System Fundamentals, following the prerequisite order from Lesson 2.
+
+## Optional command-line inspection
+
+The question banks are CommonJS modules, so they can be loaded from a terminal. Run these commands from this module's directory:
+
+```powershell
+node -e "const q=require('./03 — Interview Prep/1. FoundationsMapBasic.js'); console.log('Basic questions:', q.length)"
+node -e "const q=require('./03 — Interview Prep/2. FoundationsMapAdvanced.js'); console.log('Advanced questions:', q.length)"
+```
+
+Expected output: `Basic questions: 100` and `Advanced questions: 100`.
+
+## Interpretation notes
+
+Three conventions are used in the lessons and are stated here because they affect how the numbers in the module should be read.
+
+- **Naming.** "Module 05" is the Foundations module *How the Web Works*. "Track 05" is the track *Authentication &amp; Security*. The two sequence numbers are independent.
+- **Study-time estimates.** Lesson 2's advisor uses 6, 12, and 20 hours per module; Lesson 9's builder uses 7, 12, and 20 with a background multiplier. Both are planning estimates and do not agree exactly.
+- **Convention versus evidence.** The 40 / 40 / 20 study split and the 1 / 3 / 7 / 21 review schedule are curriculum conventions. Lesson 9 distinguishes them from the claims that the cited research supports.
+
+## Verification status
+
+The lessons and labs were checked for structure and for preserved interactive behaviour; see `AUDIT.md` for the checks performed and for the items that remain unverified. No claim of complete coverage of any technology is made by this module.

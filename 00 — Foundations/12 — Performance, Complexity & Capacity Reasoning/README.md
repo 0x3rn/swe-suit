@@ -1,34 +1,82 @@
 # Module 12 — Performance, Complexity & Capacity Reasoning
 
-A complete, zero-setup, 100% offline learning hub teaching software performance engineering, hardware latency mental models, cache-friendly algorithms, queueing theory, caching strategies, database performance, scaling laws, capacity planning, profiling & load testing, and SLO/FinOps reasoning in plain English.
+A static, ten-lesson module on performance and capacity reasoning for web systems. Each lesson is a single HTML file with an inline calculator or simulator. There is no build step and no server; the lessons open directly from disk.
 
-## What Is Inside
+## Requirements
 
-- **`index.html`** — Visual module dashboard linking all 10 lessons, the Practice Arcade, both Interview Prep banks, and documentation.
-- **`01 — Core Lessons/`** — 10 progressive plain-English lessons (`1.` through `10.`) styled with `perf-styles.css`, each featuring a working browser calculator/simulator:
-  1. `1. latencyThroughputPercentilesAndTailLatencyAmplification.html` — Latency vs Throughput vs Concurrency, why Averages lie (`p50`/`p95`/`p99`/`p99.9`), Tail Latency Amplification (`1 - (1 - p)^N`), Coordinated Omission + *Interactive Tail-Latency Amplification & Percentile Calculator*
-  2. `2. numbersEveryEngineerShouldKnowAndHardwareLatencies.html` — L1/L2/L3 cache, RAM, NVMe SSD, Same-AZ network, Cross-region RTT, human-scale analogies + *Interactive Latency Scale Comparator*
-  3. `3. algorithmicComplexityVsConstantFactorsAndCacheLocality.html` — Big-O in practice, CPU cache lines & spatial locality (arrays vs linked lists), N+1 queries, unbounded payloads & ReDoS + *Interactive Algorithmic vs Constant-Factor Estimator*
-  4. `4. queueingTheoryLittlesLawUtilizationAndSaturationKnees.html` — Little's Law (`L = λ × W`), M/M/1 saturation knee (80%–95% utilization explosion), head-of-line blocking, backpressure & load shedding + *Interactive Utilization Hockey-Stick & Little's Law Simulator*
-  5. `5. cachingHierarchiesHitRatesEvictionAndStampedes.html` — Browser/CDN/App/DB cache tiers, effective latency math, LRU/LFU/FIFO/TTL eviction, cache-aside/write-through/write-behind, invalidation & stampedes + *Interactive Cache Hit-Ratio & Stampede Calculator*
-  6. `6. databasePerformanceIndexesQueryPlansPaginationAndPools.html` — Full table scan vs B-tree (`O(N)` vs `O(log N)`), composite leftmost-prefix rule, covering indexes, `EXPLAIN ANALYZE`, offset vs cursor pagination, connection pool sizing + *Interactive Index Scan vs B-Tree Cost Calculator*
-  7. `7. scalingLawsAmdahlsLawUniversalScalabilityAndHorizontalScale.html` — Vertical vs Horizontal scaling, Amdahl's Law, Gunther's Universal Scalability Law (contention & coherency), stateless vs stateful tiers, sharding & read replicas + *Interactive Amdahl's Law Speedup Calculator*
-  8. `8. backOfTheEnvelopeCapacityPlanningQpsStorageAndBandwidth.html` — DAU to average & peak QPS, storage growth with replication, egress bandwidth (`Mbps`/`Gbps`), working-set RAM sizing + *Interactive Back-of-the-Envelope Capacity Estimator*
-  9. `9. profilingBenchmarkingLoadTestingAndObservability.html` — Measure-first engineering, CPU & memory flamegraphs, micro-benchmark pitfalls (JIT warmup, DCE), Load/Stress/Soak/Spike tests (k6/Locust), RED & USE methods + *Interactive Load-Test Profile & Metric Chooser*
-  10. `10. slisSlosErrorBudgetsFinopsAndPragmaticOptimization.html` — SLIs, SLOs, SLAs, Availability Nines math (99.9% vs 99.99%), Error Budgets, FinOps cost-per-million requests, premature optimization vs high-leverage bottlenecks + *Interactive Availability Nines & Error Budget Calculator*
-- **`02 — Practice & Challenges/interactive-perf-challenges.html`** — 3-tab offline Performance Arcade:
-  - Tab 1: 20-Question Mastery Quiz with instant scoring and plain-English explanations
-  - Tab 2: 10-Level Performance & Capacity Disaster Hunt ("Spot the Bottleneck / Trap")
-  - Tab 3: Live 3-in-1 Capacity + Tail-Latency + Availability Nines Calculator Workbench
-- **`03 — Interview Prep/`** — 200 structured interview Q&As in CommonJS format (`1. PerformanceCapacityBasic.js` for Q1–Q100 and `2. PerformanceCapacityAdvanced.js` for Q101–Q200).
-- **`AUDIT.md`** — Full syllabus coverage verification matrix.
+- A current version of Chrome, Edge, Firefox, or Safari.
+- No package installation, framework, or network connection is required to read the lessons or run the inline labs.
+- External reference links require internet access.
+- Node.js 18 or later is optional, and is only needed to inspect the two interview question banks.
 
-## How to Study (Zero Setup)
+## Contents
 
-1. Open `index.html` directly in any modern browser (Chrome, Edge, Firefox, Safari) — no server, build step, or internet connection required.
-2. Read Lessons 1 through 10 in sequence, experimenting with every interactive calculator to build intuition for orders of magnitude and nonlinear knees.
-3. Complete all three tabs in `02 — Practice & Challenges/interactive-perf-challenges.html`.
-4. Drill the 200 interview questions directly in Node.js or your editor:
-   ```powershell
-   node -e "const b = require('./03 — Interview Prep/1. PerformanceCapacityBasic.js'); console.log(b.length, b[0]);"
-   ```
+| Path | Contents |
+| :--- | :--- |
+| `index.html` | Module overview, lesson table, practice links, and documents |
+| `01 — Core Lessons/1. …html` | Latency, throughput, percentiles, fan-out amplification, coordinated omission |
+| `01 — Core Lessons/2. …html` | Time units, approximate hardware latencies, bandwidth, round trips |
+| `01 — Core Lessons/3. …html` | Big-O, constant factors, amortized cost, cache locality, N+1, ReDoS |
+| `01 — Core Lessons/4. …html` | Queueing, Little's law, M/M/1, saturation, backpressure, load shedding |
+| `01 — Core Lessons/5. …html` | Cache layers, hit rate, eviction, write policies, stampede and penetration |
+| `01 — Core Lessons/6. …html` | Full scan and B-tree access, composite and covering indexes, plans, pagination, pools |
+| `01 — Core Lessons/7. …html` | Vertical and horizontal scaling, Amdahl's law, USL, replicas, sharding |
+| `01 — Core Lessons/8. …html` | QPS, peak multiplier, storage, egress bandwidth, working set, headroom |
+| `01 — Core Lessons/9. …html` | Profiling, flamegraphs, benchmark errors, load-test shapes, RED and USE |
+| `01 — Core Lessons/10. …html` | SLI, SLO, SLA, nines, error budgets, dependency composition, FinOps |
+| `02 — Practice & Challenges/interactive-perf-challenges.html` | 20-question quiz, 10-level disaster hunt, and a three-part workbench |
+| `03 — Interview Prep/1. PerformanceCapacityBasic.js` | 100 basic questions in CommonJS format |
+| `03 — Interview Prep/2. PerformanceCapacityAdvanced.js` | 100 advanced questions in CommonJS format |
+| `AUDIT.md` | Coverage, source support, simplifications, and known gaps |
+| `PROJECT.md` | Scoped capacity and SLO project with executable acceptance criteria |
+
+The lesson files are named with numeric prefixes so that the order is stable in a file browser. The module index displays the order positionally.
+
+## Study path
+
+1. Open `index.html` and read the ten lessons in order.
+2. Work through each inline lab at its default values, then at the extremes of every slider and field. Record which formula produces which output.
+3. Complete the quiz and the disaster hunt in `02 — Practice & Challenges/interactive-perf-challenges.html`.
+4. Use the basic and advanced question banks for recall. Each file exports an array of objects with `id`, `topic`, `question`, and `answer`.
+5. Complete the project in `PROJECT.md` if a written deliverable is required.
+
+## Optional Node.js check
+
+The interview banks are CommonJS modules. From the module directory:
+
+```powershell
+node -e "const basic = require('./03 — Interview Prep/1. PerformanceCapacityBasic.js'); console.log(basic.length, basic[0]);"
+node -e "const advanced = require('./03 — Interview Prep/2. PerformanceCapacityAdvanced.js'); console.log(advanced.length, advanced[0]);"
+```
+
+No other file in this module requires Node.js.
+
+## Coverage and sources
+
+The lessons cover the topics listed in `AUDIT.md`. The main claims were checked against the following sources:
+
+- Google SRE Book and SRE Workbook: monitoring, overload, service-level objectives, and error-budget policy.
+- Jeff Dean's latency table and Brendan Gregg's material on flamegraphs and the USE method.
+- Gil Tene's material on coordinated omission and latency measurement.
+- Dean and Barroso, *The Tail at Scale*.
+- Little's law, the M/M/1 model, Amdahl's law, and Gunther's Universal Scalability Law.
+- PostgreSQL documentation for indexes, `EXPLAIN`, index-only scans, and connection sizing.
+- MDN for HTTP caching, status codes, and the Performance API.
+- k6 and OpenTelemetry documentation for load testing and observability.
+
+The module does not claim complete coverage of performance engineering. Distributed tracing internals, compiler optimization, GPU performance, and production incident management are out of scope and are named as gaps in `AUDIT.md`.
+
+## Verification status
+
+- Every HTML file was written directly and checked for a document type declaration, a closing `html` tag, balanced section markup, and the absence of placeholder or corrupted tokens.
+- The numeric examples in the lessons were recalculated by hand: the fan-out percentages, nines and downtime table, Amdahl and USL examples, M/M/1 values, hit-rate ratios, storage example, and bandwidth example.
+- The inline JavaScript was reviewed for the same formulas, but it was not executed in a browser as part of this rewrite. The lessons can be checked by opening them and changing the controls.
+- External links were not crawled. They point to stable canonical pages, but a link can move or change after publication.
+- No production database, profiler, or load generator was used. Numbers that depend on hardware or workload are labeled as approximations or as model assumptions.
+
+## Known limitations
+
+- Hardware latency figures are order-of-magnitude estimates, not specifications. They vary by device, cloud instance type, and network path.
+- The M/M/1 and USL models are simplifications. They illustrate the shape of the utilization and scaling curves; they do not replace measurement.
+- The capacity estimator assumes that every request returns the average payload, that index overhead is 1.3 times raw data, and that one application instance has a capacity of 1,000 requests per second with a 65% target utilization. These assumptions are visible in the lab and should be replaced with measured values.
+- The lesson labs are teaching models. They are not load-testing tools and should not be used to size production capacity without validation.

@@ -1,68 +1,120 @@
-# AUDIT.md — Module 00: Foundations Curriculum Map Coverage Matrix
+# AUDIT.md — 00 — Foundations Curriculum Map
 
-This audit verifies 100% syllabus coverage, structural completeness, technical accuracy, and offline interactivity for **Milestone 00 (`00 — Foundations Curriculum Map`)**.
+Review record for the content revision of this module. The previous version of this file claimed complete syllabus coverage and summarised a verification run. That claim was not reproducible from the files and is withdrawn. This record states what was checked, how, and what remains unchecked.
 
----
+## 1. Scope of this revision
 
-## 1. Deliverable Inventory Checklist
+Rewritten in this revision:
 
-| Deliverable | Path | Status | Verification Criteria |
-|---|---|---|---|
-| Hub Dashboard | `index.html` | Complete | Deep Slate / Cyan-Blue theme (`#0f172a`, `#0284c7`, `#0369a1`), stats row, links to all 10 lessons, Arcade, both Interview Prep files, `README.md`, `AUDIT.md`. |
-| Study Guide | `README.md` | Complete | Plain-English overview, 15-module table, file map, offline/local study workflow. |
-| Coverage Audit | `AUDIT.md` | Complete | Full syllabus coverage matrix mapping lessons, labs, arcade, and Q&As. |
-| Stylesheet | `01 — Core Lessons/foundations-map-styles.css` | Complete | Responsive, accessible focus states, balanced `{}` braces. |
-| Core Lessons (1–10) | `01 — Core Lessons/1. ...` through `10. ...` | Complete | Sticky topbars, URL-encoded relative links, analogies, tables, callouts, working inline JS labs, Prev/Next footers. |
-| Interactive Arcade | `02 — Practice & Challenges/interactive-foundations-map-challenges.html` | Complete | 3 tabs: 20-Q Mastery Quiz, 10-Level Mistake Hunt, Live Exportable Custom Foundations Roadmap Generator. |
-| Basic Interview Prep | `03 — Interview Prep/1. FoundationsMapBasic.js` | Complete | 100 structured Q&As (`id: 1..100`, `topic`, `question`, `answer`), `module.exports`. |
-| Advanced Interview Prep | `03 — Interview Prep/2. FoundationsMapAdvanced.js` | Complete | 100 structured Q&As (`id: 101..200`, `topic`, `question`, `answer`), `module.exports`. |
+- `index.html` — restructured as a module overview with purpose, prerequisites, learning outcomes, study order, practice links, and coverage notes.
+- Ten lesson files in `01 — Core Lessons/` — rewritten prose, numbered sections, defined terminology, failure-mode sections, reference lists, and six to eight review questions per lesson.
+- `README.md` — rewritten with an explicit scope statement and scope limits.
+- `AUDIT.md` — this file.
+- `PROJECT.md` — added; it did not exist before.
 
----
+Deliberately unchanged:
 
-## 2. Lesson-by-Lesson Syllabus & Interactive Lab Coverage
+- `01 — Core Lessons/foundations-map-styles.css` — no rule was added or changed.
+- Every inline `<script>` block in the ten lessons — preserved byte for byte, because the labs depend on their identifiers and data and because this revision is a content revision, not a behaviour change.
+- All interactive element identifiers and attributes used by those scripts: `data-scenario`, `tracer-output`, `mod-select`, `track-select`, `dag-output`, `data-cmd`, `linker-output`, `fail-lockfile`, `fail-git`, `fail-cors`, `run-sim-btn`, `reset-sim-btn`, `sim-output`, `bug-select`, `data-guess`, `matcher-output`, `prod-checks`, `prod-output`, `triage-output`, `hours-input`, `depth-select`, `exp-select`, `build-sched-btn`, `sched-output`, `audit-checks`, `check-all-btn`, `clear-all-btn`, `audit-output`.
+- `02 — Practice & Challenges/` and `03 — Interview Prep/` — not edited. Their content is described accurately in `README.md` and `index.html`, and the counts quoted there were verified against the files.
+- The platform directory `_PLATFORM`, and the platform build, content index, and test commands — not touched, per instruction.
 
-| Lesson | File | Domain Topics Covered | Interactive Browser Lab |
-|---|---|---|---|
-| **01** | `1. whyFoundationsMatterAndTheFullStackStackMap.html` | Lindy Effect, leaky abstractions, AI-era verification, 6-layer full-stack map of Modules 00–14 | Full-Stack Layer Tracer (5 real production events) |
-| **02** | `2. dependencyGraphAndOptimalLearningOrder.html` | Prerequisite DAG (00–14), topological sort, parallel pairs, Fast-Track / Balanced / Deep Mastery routes | Prerequisite & Study Order Advisor (dynamic DFS topological path + hour estimator) |
-| **03** | `3. hardwareOsCsAndCommandLineCluster.html` | Cluster 1 (Modules 01–03): L1/RAM/SSD/network latency hierarchy, processes/threads/signals, stack/heap/compilation, shell pipes & exit codes | Hardware &rarr; CS &rarr; Shell Stack Linker (4 live command breakdowns) |
-| **04** | `4. webGitAndPackageEcosystemCluster.html` | Cluster 2 (Modules 04–06): SemVer, lockfiles & integrity hashes, DNS/TCP/TLS 1.3/HTTP/CORS, Git DAG & branch protection | Software Delivery Flow Simulator (interactive failure injection across Mods 04/05/06) |
-| **05** | `5. dsaNetworkingAndProgrammingModelsCluster.html` | Cluster 3 (Modules 07–09): Big-O, hash maps/B-trees/graphs, sockets/EMFILE/event loops, IEEE 754 floats, UTF-8/graphemes, UTC/DST | Production Bug &rarr; Foundation Matcher (6 interactive diagnostic cases) |
-| **06** | `6. devEnvSecurityPerformanceAndMathCluster.html` | Cluster 4 (Modules 10–13): reproducible dev envs, STRIDE/authn/authz/hashing, p50/p95/p99 & Little's Law, De Morgan/sets/SLA math/testing/RFCs | Production Readiness Scorer (8-point live weighted audit & gap locator) |
-| **07** | `7. howFoundationsMapToFrontendBackendAndCloud.html` | Direct cross-curriculum bridge to `01 — Frontend`, `02 — Backend`, `03 — Databases`, `05 — Security`, `07 — DevOps`, `08 — System Design`, `10 — AI`, T-shaped engineering | Career-Goal Foundations Mapper (6 target engineering roles) |
-| **08** | `8. mentalModelsDebuggingAndFirstPrinciplesThinking.html` | 6-step scientific debugging loop, shotgun debugging trap, O(log n) `git bisect`, rubber-ducking, reading RFCs (9110, 8446), avoiding cargo-culting | Interactive Bug Triage Decision Tree (branching multi-step production incident) |
-| **09** | `9. studySchedulesActiveRecallAndRetentionSystems.html` | Breaking tutorial hell, active recall, spaced repetition (1/3/7/21), Feynman technique, 40/40/20 weekly ratio, tiny verifiable artifacts | Personalized Study Schedule Builder (custom hours, depth, background -> phased timeline) |
-| **10** | `10. readinessChecklistsAndCapstonePreview.html` | Concrete "Prove It" mastery rubric for all 13 core modules (01–13) and full preview of Module 14 Foundations Capstone rubric | Interactive Self-Assessment Readiness Audit (13-module tracker + weakest-cluster advisor) |
+## 2. Checks performed
 
----
+| Check | Method | Result |
+|---|---|---|
+| Inline scripts preserved | Extracted each lesson's `<script>…</script>` block from the committed revision; re-extracted it from the rewritten file and compared by string equality, after normalising line endings to LF | 10 of 10 identical |
+| Inline scripts parse | `node --check` on each extracted block | 10 of 10 parse without error |
+| Script non-ASCII characters intact | Scanned every file for the UTF-8-decoded-as-CP1252 pattern (`â€`, `Ã¢`, `Ã©`) and reported each occurrence with its position | One defect found and corrected (see below); final count: one intentional `Ã©` pair inside the Lesson 1 lab, which is the defect the demonstration describes |
+| Section numbering | Listing of every `<h2>`/`<h3>` in each rewritten lesson, read in order | Numbered sequence, no gaps or repeats in Lessons 1–10 |
+| Required sections present | Each lesson ends with a failure-mode section, a references section, and a review-questions section | Present in 10 of 10 |
+| Review question count | Counted `<li>` items in each review-questions list | Lesson 1: 8; Lesson 2: 8; Lesson 3: 8; Lesson 4: 8; Lesson 5: 8; Lesson 6: 8; Lesson 7: 8; Lesson 8: 8; Lesson 9: 8; Lesson 10: 8 |
+| References resolve to listed domains | Read each `href` and check its host and path against the document it names | 80 entries (51 external, 29 local curriculum documents); none is a search result or a placeholder |
+| Local link targets exist | Resolved every local `href` in the eleven rewritten files against the filesystem | 0 broken local links after correction; the four track-level links originally written in Lesson 7 pointed at directories with no `index.html` and were replaced with links to that track's first module |
+| Links preserved | Compared the per-file set of unique `href` values before and after the rewrite | 0 removed; unique href slots rose from 55 to 136 |
+| Voice scan | Regex scan of tag-stripped prose, excluding `<script>` blocks, for banned marketing words, exclamation marks, and first/second-person pronouns | 0 banned words; 0 exclamation marks outside the `<!DOCTYPE html>` declaration; 0 occurrences of "you" or "we" |
+| Interview bank counts | Loaded both CommonJS modules with `node` and read `.length` | 100 and 100 |
+| Practice page tabs | Read the tab controls in `interactive-foundations-map-challenges.html` | Three tabs: quiz, mistake hunt, roadmap generator |
+| Tag balance | Counted opening and closing `<section>`, `<div>`, `<table>`, `<ul>` in each rewritten file | Balanced in 11 of 11 files |
+| Character encoding | Read each rewritten file as UTF-8 and listed every non-ASCII character present | No replacement characters. Non-ASCII characters are: en dash, em dash, the `Ã©` pair described above, and the emoji used in a Lesson 5 review question. |
 
-## 3. Foundations 00–14 Cross-Module Coverage Verification
+The checks above are structural and syntactic. They establish that the files are well formed, that required sections exist, and that the labs' scripts are unchanged. They do not establish that the prose is correct, which is why section 4 lists the specific factual claims that were cross-checked against the cited sources.
 
-| Foundations Module | Explicitly Mapped in Lessons | Tested in Arcade | Tested in Interview Q&As |
-|---|---|---|---|
-| **00 — Foundations Curriculum Map** | L1, L2, L8, L9, L10 | Quiz + Traps + Generator | Basic Q1–20, Q71–100; Adv Q111–120, Q181–190 |
-| **01 — Computer & OS Fundamentals** | L1, L2, L3, L7, L10 | Quiz Q5, Q6 + Trap 2, 4 | Basic Q21–26; Adv Q101, Q102, Q106, Q121, Q122 |
-| **02 — Computer Science Fundamentals** | L1, L2, L3, L7, L10 | Quiz Q4 + Generator | Basic Q22, Q27; Adv Q113, Q121, Q156 |
-| **03 — Command Line & Shell** | L1, L2, L3, L7, L10 | Quiz Q4 + Trap 2 | Basic Q28–30; Adv Q107, Q136 |
-| **04 — Package Managers & Dependencies** | L1, L2, L4, L7, L10 | Quiz Q7, Q8 + Trap 3 | Basic Q31–34; Adv Q109, Q143, Q144 |
-| **05 — How the Web Works** | L1, L2, L4, L7, L10 | Quiz Q7 + Generator | Basic Q35–37; Adv Q103, Q123, Q145, Q149, Q150 |
-| **06 — Git & GitHub** | L1, L2, L4, L8, L10 | Quiz Q17 + Trap 9 | Basic Q38–40, Q74; Adv Q141, Q142, Q146–148 |
-| **07 — Data Structures & Algorithms** | L1, L2, L5, L7, L10 | Quiz Q10, Q15 | Basic Q42–44; Adv Q152, Q155, Q159, Q175 |
-| **08 — Networking, Processes & Resources** | L1, L2, L5, L7, L10 | Quiz Q11 + Trap 2 | Basic Q45–46; Adv Q104, Q123, Q124, Q180 |
-| **09 — Programming Models & Data Rep** | L1, L2, L5, L7, L10 | Quiz Q9, Q12 + Trap 7 | Basic Q47–50; Adv Q110, Q151, Q153, Q154, Q160 |
-| **10 — Dev Environments & Tooling** | L1, L2, L6, L7, L10 | Quiz Q13 + Generator | Basic Q52–53; Adv Q116, Q164 |
-| **11 — Security, Privacy & Threats** | L1, L2, L6, L7, L10 | Quiz Q13 + Trap 4, 5 | Basic Q54–56; Adv Q125, Q126, Q161–165 |
-| **12 — Performance, Complexity & Capacity** | L1, L2, L6, L7, L10 | Quiz Q14 + Trap 6 | Basic Q57–58; Adv Q104, Q108, Q171–179 |
-| **13 — Eng Math, Testing & Communication** | L1, L2, L6, L7, L10 | Quiz Q15 + Trap 10 | Basic Q59–60; Adv Q128, Q130, Q166–169 |
-| **14 — Foundations Capstone** | L1, L2, L10 | Quiz Q20 + Generator | Basic Q97–99; Adv Q118, Q191–200 |
+### 2.1 Defect found and corrected during this revision
 
----
+The script-preservation step initially read the committed files through a Windows PowerShell 5.1 `Get-Content` call, which decoded UTF-8 content as the system code page. This replaced every em dash and curly quote inside the ten script blocks with mojibake (`â€”` and similar), while leaving the rewritten prose correct. The defect was found by the non-ASCII scan in the table above, not by inspection of the rendered pages.
 
-## 4. Technical Accuracy & Engineering Standards Verified
+The correction re-extracted each script from the committed revision with explicit UTF-8 handling and replaced the corrupted block in place. The verification then re-ran the string comparison and `node --check`; both pass for all ten lessons. Two consequences are recorded here because they affect how the result should be trusted:
 
-- **HTTP Semantics:** Aligned with IETF RFC 9110 (methods, idempotency, status codes 400/401/403/429/502/503/504, caching).
-- **TLS 1.3:** Aligned with IETF RFC 8446 (ECDHE forward secrecy, X.509 certificate verification, 1-RTT/0-RTT).
-- **Data Representation:** Aligned with IEEE 754 binary64 (`Number.MAX_SAFE_INTEGER = 2^53 - 1`), Unicode UTF-8 / UTF-16 grapheme clusters (`Intl.Segmenter`), and IANA Timezone + UTC storage rules.
-- **POSIX / Linux:** Accurate exit code signal offset (`128 + signal`, e.g., `137 = SIGKILL`), `SIGTERM` (15) vs `SIGKILL` (9), pipes, file descriptors (`EMFILE`), and cgroup OOM behavior.
-- **Security:** Aligned with OWASP principles (authn vs. authz, Argon2id/bcrypt password hashing, constant-time signature checks, least privilege, STRIDE, zero secrets in Git).
-- **Automated Verification:** Verified via Node script for HTML validity, balanced CSS/style braces, clean JS syntax parsing (`new Function`), zero broken relative links, and all 200 CommonJS Q&As loaded cleanly (`errorCount: 0`).
+- The final script blocks are identical to the committed revision; the intermediate corrupted state does not affect the delivered files.
+- The scan that found the problem checks for one specific corruption pattern. A different encoding error introduced by a different tool would not necessarily match it, which is why the check also lists the complete set of non-ASCII characters present instead of only reporting "no mojibake".
+
+## 3. Lesson inventory
+
+| # | File | Sections | Lab | Review questions |
+|---|---|---|---|---|
+| 1 | `1. whyFoundationsMatterAndTheFullStackStackMap.html` | 9 | Full-stack layer tracer (5 prepared events) | 8 |
+| 2 | `2. dependencyGraphAndOptimalLearningOrder.html` | 9 | Study order advisor (14 targets, 3 paces) | 8 |
+| 3 | `3. hardwareOsCsAndCommandLineCluster.html` | 9 | Stack linker (4 prepared commands) | 8 |
+| 4 | `4. webGitAndPackageEcosystemCluster.html` | 9 | Delivery simulator (3 injectable failures) | 8 |
+| 5 | `5. dsaNetworkingAndProgrammingModelsCluster.html` | 8 | Symptom matcher (6 symptoms, 3 candidate causes) | 8 |
+| 6 | `6. devEnvSecurityPerformanceAndMathCluster.html` | 7 | Readiness scorer (8 practices) | 8 |
+| 7 | `7. howFoundationsMapToFrontendBackendAndCloud.html` | 8 | Role mapper (6 roles) | 8 |
+| 8 | `8. mentalModelsDebuggingAndFirstPrinciplesThinking.html` | 7 | Bug triage decision tree (11 nodes) | 8 |
+| 9 | `9. studySchedulesActiveRecallAndRetentionSystems.html` | 9 | Schedule builder (3 depths, 3 backgrounds) | 8 |
+| 10 | `10. readinessChecklistsAndCapstonePreview.html` | 7 | Readiness audit (13 criteria) | 8 |
+
+## 4. Factual claims cross-checked
+
+Each claim below was checked against the source named in the lesson's reference list, not against a secondary summary.
+
+- **HTTP status code semantics** (400, 401, 403, 404, 500; the meaning of a response arriving at all) — RFC 9110.
+- **TLS 1.3 version and role** — RFC 8446.
+- **Cookie mechanism and the `Cache-Control` directives `private` and `public`** — RFC 6265 and RFC 9110.
+- **UTF-8 as a variable-width encoding of one to four bytes per code point** — RFC 3629.
+- **IEEE 754 binary64 as the representation behind the JavaScript `number` type, and the `0.1 + 0.2` result** — MDN `Number` reference and the Goldberg survey.
+- **UTF-16 code units as the reason `"😀".length === 2`** — MDN `String.prototype.length` and `Intl.Segmenter` pages.
+- **IANA time zone database as the source of zone rules, and UTC as the standard without daylight saving** — IANA registry and RFC 3339.
+- **`SIGTERM` = 15 and `SIGKILL` = 9; exit status 137 as 128 + 9** — Linux `signal(7)` and `kill(2)`.
+- **SemVer range meanings for `^` and `~`; lockfile integrity digests as SHA-512 in npm** — semver.org and npm documentation.
+- **STRIDE categories and the CIA goals** — Microsoft Learn threat-modeling page and OWASP material.
+- **Availability arithmetic: 99.9 percent of a 365-day year is about 8.76 hours** — computed, not quoted: `365 × 24 × 0.001`.
+- **Little's Law statement `L = λW` and its steady-state condition; Amdahl's Law limit** — encyclopedia entries, as stated in the reference list; both are mathematical statements whose primary sources are textbooks.
+- **Bisection step counts: `log₂(1024) = 10` and `log₂(64) = 6`** — computed.
+
+## 5. Structural defects fixed
+
+| Defect (previous version) | Change |
+|---|---|
+| Two different prerequisite tables: the Lesson 2 table listed different unlocks from the data used by the lesson's own lab | The table in Lesson 2 now reproduces the lab's data exactly, and an edge list was added so both can be checked line by line |
+| A hand-drawn graph in Lesson 2 that contradicted the table | Replaced by the edge list plus a worked topological order that can be verified against the table |
+| "Module NN" used for both Foundations modules and top-level tracks (for example "Module 05" and "01 — Frontend" in the same sentence) | Naming rule defined in Lesson 1, restated in Lessons 7 and 10 and on `index.html`; track references now name the track number and title |
+| Lesson 7 listed "Tracks 01 through 10" while its table used tracks 01, 02, 03, 05, 07, and 08 with no key | Added a fifteen-row track table and a detailed bridge table; every track number is paired with its directory name |
+| Lesson 7's prose cited Module 08 in a row whose module tags omitted it | Prose now lists only modules that the row's tags contain |
+| Lesson 10's rubric referred to "13 core modules" while the track has fourteen numbered modules before the capstone | Criteria are now stated for Modules 01–13 and the count is explicit |
+| Lesson 9's schedule total counted fifteen modules while the prose spoke of "every Foundations module (01 through 13)" | The lesson states that the builder counts all fifteen Foundations modules, including 00 and 14 |
+| Study-time constants differed between Lesson 2 (6/12/20) and Lesson 9 (7/12/20 with a background multiplier), with no note | Each lesson states its own constants and the inconsistency is documented as a planning estimate, in both lessons and in `README.md` |
+| Duplicate "key takeaways" section in Lesson 1 restated section 2 | Removed; replaced by a short "how to use this module" section that adds the study sequence |
+| Undefined abbreviations throughout | Every term and abbreviation is defined at first use in its own lesson, with a dedicated terms table as section 1 of each lesson |
+| Fabricated or unsupported figures: "reduces debugging time by 80 percent", "at least 8 modules in under 300 milliseconds", durability ranges presented as measurements | Removed or relabelled as estimates and heuristics |
+| Marketing register: "superpower", "compound interest for your brain", "bravo", "zero-setup command center", "blazing-fast" | Rewritten in neutral documentation voice. Exclamation marks remain only inside the preserved lab scripts |
+| Four track-level links in the new Lesson 7 reference list pointed at track directories that contain no `index.html` | Replaced with links to the first module of those tracks, or removed where that module is empty; the local link check reports zero broken targets |
+| A preserved script block was corrupted by the extraction step (encoding, not content) | Detected by the non-ASCII scan, corrected by re-extraction from the committed revision, re-verified by string comparison and `node --check` |
+
+## 6. Known gaps and accepted limitations
+
+1. **Lab output strings were not rewritten.** The instruction for this revision was to preserve scripts exactly. Several scripts contain display text with exclamation marks and informal phrasing (for example the final node of the Lesson 8 tree, and the "CORRECT DIAGNOSIS!" verdict in Lesson 5). They are visible in the labs but are not part of the lesson prose. Removing them would require editing the scripts and was therefore deferred.
+2. **Lab labels use "Mod 04" style abbreviations.** The checkboxes in Lessons 4 and 6 and the output headers in Lesson 2 refer to modules as "Mod 04" or "Module 07". The surrounding prose defines both forms, but the labels themselves were preserved with the markup.
+3. **References were not fetched.** Each reference was checked for a plausible host and path against the document it names. No HTTP request was made, so a moved page or a changed URL fragment would not have been detected. Five entries are encyclopedia articles: directed acyclic graphs and topological sorting in Lesson 2, Little's Law and Amdahl's Law in Lesson 6, and acceptance testing in Lesson 10. They are used where the primary source is a textbook without a canonical URL. Three entries are DOI links whose resolution was not tested.
+4. **No browser run.** The labs were not opened in a browser during this revision, and no automated browser test was run. Confidence that they still work rests on scripts that are identical to the committed revision plus unchanged element identifiers, which is strong but is not the same as having executed them.
+5. **No laboratory verification of the numeric examples.** Values such as `0.1 + 0.2`, `"😀".length`, exit status 137, and the latency ratios are stated from specification and documentation, not produced by running the commands in this session.
+6. **Coverage is scoped.** This module maps fifteen modules and teaches none of their mechanics. It makes no claim of complete coverage of any technology, and `index.html` states the boundaries explicitly.
+7. **The study-science claims are deliberately hedged.** The claim is limited to the ranking reported in the cited review (practice testing and distributed practice above rereading and massed practice). The specific review intervals are labelled as convention. The two DOI links were not resolved during this revision.
+
+## 7. What would raise confidence
+
+- Open each of the ten lessons from the local filesystem and exercise every lab control once (10 labs, 5 + 14 + 4 + 3 + 6 + 8 + 6 + 11 + 3 + 13 states).
+- Run a link checker over the 80 reference entries and over the local curriculum links, including the deeper module pages of tracks 01 and 02.
+- Re-read the ten lessons against the primary sources named in section 4, with the source open in a second window.
+- If the scripts are ever revised, add the output strings to the voice pass and re-run the byte-comparison check described in section 2.

@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 3 — TCP Handshake, Congestion Control, TIME_WAIT &amp; UDP</title>
+  <title>Lesson 3 — TCP connection setup, congestion control, TIME_WAIT and UDP</title>
   <link rel="stylesheet" href="net-styles.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="topbar-brand"><span class="topbar-badge">Lesson 3 / 10</span>
-        <span>TCP Handshake, Congestion Control, TIME_WAIT &amp; UDP</span>
+        <span>TCP setup, congestion control, TIME_WAIT and UDP</span>
       </div>
       <nav class="topbar-nav" aria-label="Lesson navigation">
         <a href="2.%20ipAddressingSubnetsCidrNatAndIpv6.html">&larr; Lesson 2</a>
@@ -23,116 +23,151 @@
   <main class="page-shell">
     <section class="hero">
       <span class="hero-kicker">Module 08 • Lesson 03</span>
-      <h1>TCP Handshake, Congestion Control, TIME_WAIT &amp; UDP</h1>
+      <h1>TCP connection setup, congestion control, TIME_WAIT and UDP</h1>
       <p>
-        IP only promises "best-effort" delivery — packets can arrive out of order, duplicated, or vanish completely. TCP turns that chaotic packet network into an ordered, reliable byte stream. Understanding its handshake, congestion window, and <code>TIME_WAIT</code> state explains why servers stall under bursty load.
+        Scope: how TCP turns an unreliable packet network into an ordered byte stream, how the handshake, flow control and congestion control interact, why a closed connection lingers in <code>TIME_WAIT</code>, and when UDP is the correct transport. The lesson assumes IP addressing from Lesson 2.
       </p>
       <div class="hero-meta">
-        <span class="hero-pill">3-Way SYN/SYN-ACK/ACK</span>
-        <span class="hero-pill">Flow vs Congestion Control</span>
-        <span class="hero-pill">CUBIC &amp; BBR</span>
-        <span class="hero-pill">TIME_WAIT, UDP &amp; QUIC</span>
+        <span class="hero-pill">SYN, SYN-ACK, ACK</span>
+        <span class="hero-pill">Flow vs congestion control</span>
+        <span class="hero-pill">CUBIC and BBR</span>
+        <span class="hero-pill">TIME_WAIT, UDP, QUIC</span>
       </div>
     </section>
 
     <section class="section-card">
-      <h2>1. The TCP 3-Way Handshake &amp; Sequence Numbers</h2>
+      <h2>1. Definitions</h2>
       <p>
-        Before sending a single byte of HTTP or SQL, TCP establishes bidirectional agreement on starting byte numbers (Initial Sequence Numbers, or <strong>ISN</strong>) and buffer sizes in <strong>1 Round-Trip Time (1 RTT)</strong>:
+        <strong>TCP</strong> (Transmission Control Protocol, RFC 9293) is a connection-oriented transport protocol. It presents the application with an ordered, reliable <strong>byte stream</strong>: bytes written in one order arrive in that order, or the connection fails. A <strong>segment</strong> is one TCP protocol data unit. A <strong>connection</strong> is a pair of endpoints identified by four values: source address, source port, destination address and destination port.
+      </p>
+      <p>
+        A <strong>sequence number</strong> labels the first payload byte in a segment. An <strong>acknowledgment number</strong> states the next byte the receiver expects; every byte below that number has been received. The <strong>initial sequence number (ISN)</strong> is a per-connection starting value chosen from a clock-derived algorithm and randomised so that old segments from an earlier connection are unlikely to be accepted. <strong>Round-trip time (RTT)</strong> is the time for a segment to travel to the peer and an acknowledgment to return.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>2. Connection establishment</h2>
+      <p>
+        TCP establishes a connection with a three-message exchange called the <strong>three-way handshake</strong>. It costs one RTT before application data can flow, which TLS over TCP raises to two RTTs on a new connection (TLS 1.3 can resume in one or zero additional RTTs).
       </p>
       <div class="diagram-box">Client (CLOSED)                                        Server (LISTEN)
    |                                                          |
-   |--- 1. SYN (seq=1000) ----------------------------------->|  Client -> SYN_SENT
-   |                                                          |  Server -> SYN_RCVD
-   |<-- 2. SYN-ACK (seq=5000, ack=1001) ----------------------|
+   |--- SYN      seq=1000, MSS=1460, options --------------> |  client: SYN_SENT
+   |                                                          |  server: SYN_RCVD
+   |<-- SYN, ACK  seq=5000, ack=1001, MSS=1460, options ----- |
    |                                                          |
-   |--- 3. ACK (seq=1001, ack=5001) ------------------------->|  Client -> ESTABLISHED
-   |    (Now application data / TLS ClientHello can flow)     |  Server -> ESTABLISHED</div>
-      <ul>
-        <li><strong>Sequence Number (<code>seq</code>):</strong> The byte offset of the first payload byte in this segment. If you send 500 bytes starting at <code>seq=1001</code>, your next segment starts at <code>seq=1501</code>.</li>
-        <li><strong>Acknowledgment Number (<code>ack</code>):</strong> "I have received every byte up to <code>ack - 1</code>; send me byte <code>ack</code> next." Note that <code>SYN</code> and <code>FIN</code> flags each consume 1 virtual sequence number.</li>
-      </ul>
-    </section>
+   |--- ACK      seq=1001, ack=5001 ------------------------> |  both: ESTABLISHED</div>
+      <p>
+        Three messages are required because each side must both announce its own ISN and learn that the peer received it. With two messages the server could not distinguish a fresh SYN from a delayed duplicate of an earlier one. The <code>SYN</code> and <code>FIN</code> flags each occupy one sequence number, which is why the acknowledgment of a SYN carrying <code>seq=1000</code> is <code>1001</code>, and why the first data byte after the handshake is also numbered <code>1001</code>.
+      </p>
 
-    <section class="section-card">
-      <h2>2. Flow Control vs. Congestion Control (Slow Start, CUBIC, BBR)</h2>
-      <p>
-        Engineers constantly confuse these two throttling mechanisms. They protect <strong>different</strong> bottlenecks:
-      </p>
-      <div class="two-col">
-        <div class="mini-card">
-          <h4>Flow Control (<code>rwnd</code> — Receiver Window)</h4>
-          <p><strong>Protects the receiver.</strong> The receiver advertises free space in its kernel socket receive buffer (<code>rwnd</code>) on every ACK so a fast sender does not overflow a slow reader's RAM.</p>
-        </div>
-        <div class="mini-card">
-          <h4>Congestion Control (<code>cwnd</code> — Congestion Window)</h4>
-          <p><strong>Protects the network pipes between you.</strong> The sender tracks its own <code>cwnd</code> estimate of how many bytes can safely be "in flight" without congesting intermediate routers.</p>
-        </div>
-      </div>
-      <p>
-        The effective bytes allowed in flight without waiting for an ACK is always <code>min(rwnd, cwnd)</code>.
-      </p>
-      <ul>
-        <li><strong>Slow Start:</strong> New TCP connections begin conservatively (typically <code>IW10</code> = 10 MSS &approx; 14.6 KB) and <em>double</em> <code>cwnd</code> every RTT until hitting a threshold (<code>ssthresh</code>) or packet loss. That is why brand-new TCP connections start slower than reused HTTP keep-alive connections!</li>
-        <li><strong>CUBIC (Loss-based, Linux default):</strong> Grows <code>cwnd</code> along a cubic curve and slashes it when packet loss occurs. Works great on clean links, but suffers when routers have huge buffers (<em>bufferbloat</em>) or random wireless loss.</li>
-        <li><strong>BBR (Bottleneck Bandwidth &amp; Round-trip time):</strong> Built by Google; instead of waiting for packet loss, BBR measures actual delivery rate and minimum RTT to pace packets smoothly right at the pipe's capacity — drastically improving tail latency on lossy mobile/WAN links.</li>
-      </ul>
-    </section>
-
-    <section class="section-card">
-      <h2>3. 4-Way Teardown, <code>TIME_WAIT</code> &amp; Ephemeral Port Exhaustion</h2>
-      <p>
-        Because TCP is full-duplex, each side closes independently (<code>FIN</code> &rarr; <code>ACK</code>, then <code>FIN</code> &rarr; <code>ACK</code>). Crucially, <strong>whoever sends the first <code>FIN</code> (the active closer) enters <code>TIME_WAIT</code></strong> for <code>2 &times; MSL</code> (typically <strong>60 seconds</strong> on Linux).
-      </p>
-      <div class="callout warn">
-        <strong class="callout-title">Why Does <code>TIME_WAIT</code> Exist — And How Does It Cause Outages?</strong>
-        <code>TIME_WAIT</code> ensures two things: (1) if the final <code>ACK</code> was lost, the closer can re-send it when the peer retries <code>FIN</code>, and (2) delayed duplicate packets from the old connection die in the network instead of corrupting a brand-new connection on the same port pair.<br><br>
-        <strong>The Trap:</strong> If an API server opens a brand-new short-lived TCP connection to Redis or Postgres on every HTTP request (instead of using a persistent connection pool), it can burn through all ~28,000 ephemeral ports in seconds, piling up <code>TIME_WAIT</code> sockets until new outbound connections fail with <code>EADDRNOTAVAIL</code>!
-      </div>
-      <p>
-        <strong>TCP Keepalive:</strong> Long-lived idle connections can silently die when a firewall or NAT drops idle state. Enabling TCP keepalive (or application-level heartbeats) sends small probe packets to detect dead peers and keep NAT entries fresh.
-      </p>
-    </section>
-
-    <section class="section-card">
-      <h2>4. TCP vs. UDP vs. QUIC (HTTP/3)</h2>
+      <h3>2.1 Negotiated options</h3>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr>
-              <th>Feature</th>
-              <th>TCP</th>
-              <th>UDP</th>
-              <th>QUIC (Built on UDP)</th>
-            </tr>
+            <tr><th>Option</th><th>Purpose</th><th>Consequence if absent</th></tr>
           </thead>
           <tbody>
-            <tr>
-              <td><strong>Connection Setup</strong></td>
-              <td>1 RTT TCP + 1 RTT TLS 1.3 = 2 RTT</td>
-              <td>0 RTT (connectionless)</td>
-              <td>1 RTT combined transport + TLS 1.3 (0-RTT resume)</td>
-            </tr>
-            <tr>
-              <td><strong>Reliability &amp; Order</strong></td>
-              <td>Guaranteed ordered byte stream</td>
-              <td>Best-effort discrete datagrams</td>
-              <td>Reliable per-stream (independent streams)</td>
-            </tr>
-            <tr>
-              <td><strong>Head-of-Line (HoL) Blocking</strong></td>
-              <td>Yes — 1 lost packet stalls entire connection</td>
-              <td>No</td>
-              <td>Solved across streams — loss in Stream A never stalls Stream B</td>
-            </tr>
-            <tr>
-              <td><strong>Best For</strong></td>
-              <td>Databases, SSH, HTTP/1.1 &amp; HTTP/2, file transfer</td>
-              <td>DNS queries, VoIP/WebRTC, online gaming, metrics</td>
-              <td>HTTP/3, mobile apps roaming Wi-Fi &harr; 5G (Connection IDs)</td>
-            </tr>
+            <tr><td><strong>MSS</strong></td><td>Largest TCP payload the sender can receive</td><td>Defaults to 536 bytes, which wastes capacity</td></tr>
+            <tr><td><strong>SACK permitted</strong></td><td>Selective acknowledgment of out-of-order ranges (RFC 2018)</td><td>Each loss requires a full retransmission of unacknowledged data</td></tr>
+            <tr><td><strong>Window scale</strong></td><td>Multiplies the 16-bit receive window by up to 2<sup>14</sup> (RFC 7323)</td><td>Receive window is capped at 65,535 bytes, limiting throughput on high-latency paths</td></tr>
+            <tr><td><strong>Timestamps</strong></td><td>More accurate RTT sampling and protection against wrapped sequence numbers (RFC 7323)</td><td>RTT estimates are coarser; throughput on very fast paths suffers</td></tr>
           </tbody>
         </table>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>3. Reliability</h2>
+      <p>
+        TCP acknowledges bytes cumulatively: an acknowledgment of <code>1513</code> means everything below byte 1513 has arrived. If an acknowledgment does not arrive within the retransmission timeout, the sender retransmits. The timeout is computed from sampled RTTs with a safety margin, as specified in RFC 6298.
+      </p>
+      <ul>
+        <li><strong>Fast retransmit.</strong> When a receiver sees a gap, it repeats the acknowledgment for the missing byte. Three duplicate acknowledgments are treated as evidence of loss, and the sender retransmits immediately instead of waiting for the timer (RFC 5681).</li>
+        <li><strong>Selective acknowledgment.</strong> With SACK, the receiver reports the exact ranges it holds, so one loss does not force the sender to resend everything after the gap.</li>
+        <li><strong>Head-of-line blocking.</strong> TCP delivers bytes in order to the application. If one segment is lost, later bytes that arrived intact wait in the receive buffer until the gap is filled, even if they belong to an independent logical message. HTTP/2 over TCP suffers from this effect at the connection level.</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>4. Flow control and congestion control</h2>
+      <p>
+        Two independent limits decide how much unacknowledged data can be in flight. The sender may transmit <code>min(rwnd, cwnd)</code> bytes, where <strong>rwnd</strong> is the receiver's advertised window and <strong>cwnd</strong> is the sender's congestion window.
+      </p>
+      <div class="two-col">
+        <div class="mini-card">
+          <h4>Flow control (rwnd)</h4>
+          <p>Protects the receiver. The receiver advertises the free space in its socket receive buffer in every acknowledgment. When the buffer fills, rwnd reaches zero and the sender stops until a window update arrives.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Congestion control (cwnd)</h4>
+          <p>Protects the network. The sender maintains an estimate of how much data the path can carry without building queues in routers, and reduces that estimate when it detects loss or delay.</p>
+        </div>
+      </div>
+
+      <h3>4.1 Slow start and congestion avoidance</h3>
+      <p>
+        A new connection begins with a small congestion window, ten MSS by RFC 6928, and grows by roughly one segment per acknowledgment, so cwnd doubles once per RTT. This phase is <strong>slow start</strong>, and it ends when cwnd reaches the <strong>slow-start threshold (ssthresh)</strong> or when loss is detected. After that, <strong>congestion avoidance</strong> grows cwnd by about one MSS per RTT, which is the additive-increase part of additive-increase/multiplicative-decrease (AIMD).
+      </p>
+      <p>
+        Detected loss sets ssthresh to half of the flight size and reduces cwnd. A new connection therefore starts slower than a reused connection whose cwnd is already large, which is one reason connection reuse reduces latency.
+      </p>
+
+      <h3>4.2 CUBIC and BBR</h3>
+      <ul>
+        <li><strong>CUBIC</strong> (RFC 8312) is a loss-based algorithm and the default congestion control on most Linux distributions. It grows cwnd as a cubic function of the time since the last congestion event, and on loss multiplies cwnd by 0.7 (a 30 percent reduction). It performs well on clean paths and poorly on paths where loss is caused by wireless errors rather than congestion, or where large router buffers inflate RTT (bufferbloat).</li>
+        <li><strong>BBR</strong> is a model-based algorithm proposed by Google. Instead of treating loss as the congestion signal, it estimates the bottleneck bandwidth and the minimum RTT, then paces packets at the estimated delivery rate. It therefore keeps throughput high on paths with random loss, at the cost of competing less fairly with loss-based flows on some paths. BBR is available in Linux as the <code>bbr</code> congestion control module, not as the default.</li>
+        <li><strong>ECN</strong> (explicit congestion notification, RFC 3168) lets routers mark packets instead of dropping them, so the sender can react before loss occurs. It requires support at both endpoints and on the path.</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>5. Connection teardown and TIME_WAIT</h2>
+      <p>
+        Each direction closes independently with a <code>FIN</code> segment that is acknowledged, so a full close takes four messages: <code>FIN</code>, <code>ACK</code>, <code>FIN</code>, <code>ACK</code>. The side that sends the first <code>FIN</code> is the <strong>active closer</strong>; that side enters <code>TIME_WAIT</code> after sending the final acknowledgment, and the peer goes directly to <code>CLOSED</code>.
+      </p>
+      <p>
+        <code>TIME_WAIT</code> lasts twice the maximum segment lifetime (2 &times; MSL) in the specification. Linux implements it as a fixed 60 seconds (<code>TCP_TIMEWAIT_LEN</code>), regardless of the MSL value in other conventions. The state exists for two reasons: if the final acknowledgment is lost, the peer retransmits its <code>FIN</code> and the active closer must still be able to answer; and delayed duplicate segments from the closed connection must expire before the same four-value endpoint pair can be reused.
+      </p>
+      <div class="callout warn">
+        <strong class="callout-title">Port exhaustion from short-lived outbound connections</strong>
+        Every outbound connection consumes an ephemeral local port. Linux allocates these from <code>net.ipv4.ip_local_port_range</code>, which defaults to 32768&ndash;60999, so about 28,000 ports are available per destination address and port. A client that opens a new connection per request and closes it as the active closer leaves each port in <code>TIME_WAIT</code> for 60 seconds. At a few hundred connections per second toward one destination, the range is exhausted and new connections fail with <code>EADDRNOTAVAIL</code>. Connection pools and keep-alive avoid the problem by reusing connections instead of closing them.
+      </div>
+      <p>
+        The mirror-image failure is <code>CLOSE_WAIT</code> accumulation on a server: the state means the peer closed and the local application has not called <code>close()</code> on the socket. A server with thousands of <code>CLOSE_WAIT</code> sockets has a file-descriptor leak, not a network problem.
+      </p>
+
+      <h3>5.1 Keeping idle connections alive</h3>
+      <p>
+        Stateful devices such as NAT gateways and firewalls forget idle flows after a timeout that varies by vendor and is often between one minute and fifteen minutes. A pooled connection that the server believes is open may have been silently discarded. TCP keepalive sends probes on an idle connection; Linux defaults are <code>net.ipv4.tcp_keepalive_time=7200</code> seconds before the first probe, with 75-second intervals and 9 probes, which is far too slow for most proxies. Application-level heartbeats or shorter keepalive settings are the usual remedy, combined with validation of a pooled connection before use.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>6. UDP and QUIC</h2>
+      <p>
+        <strong>UDP</strong> (User Datagram Protocol, RFC 768) is a connectionless transport with an 8-byte header containing source port, destination port, length and checksum. It provides no connection state, no ordering, no retransmission and no flow control. Each datagram is independent, and a datagram larger than the path MTU is fragmented by IP, which is why protocols over UDP generally keep messages small or implement their own segmentation.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Property</th><th>TCP</th><th>UDP</th><th>QUIC (over UDP)</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Connection setup</td><td>1 RTT, plus TLS</td><td>None</td><td>1 RTT with TLS 1.3; resumed connections can send 0-RTT data</td></tr>
+            <tr><td>Delivery and order</td><td>Reliable, ordered byte stream</td><td>Best effort, unordered datagrams</td><td>Reliable and ordered per stream, independent across streams</td></tr>
+            <tr><td>Head-of-line blocking</td><td>Whole connection stalls behind a lost segment</td><td>Not applicable</td><td>Confined to the affected stream</td></tr>
+            <tr><td>Congestion control</td><td>In the kernel, per connection</td><td>None</td><td>In user space, per connection</td></tr>
+            <tr><td>Typical uses</td><td>HTTP/1.1, HTTP/2, databases, SSH, file transfer</td><td>DNS, NTP, VoIP, WebRTC, WireGuard</td><td>HTTP/3, latency-sensitive web traffic</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        <strong>QUIC</strong> (RFC 9000) runs over UDP and reimplements connection management, loss recovery and congestion control in user space, with TLS 1.3 integrated into the handshake. Because streams are independent, a lost packet blocks only the stream it belongs to. Connection identifiers allow a connection to survive a change of IP address, which is why QUIC handles a mobile handover from Wi-Fi to cellular better than TCP. The 0-RTT resumption path is replayable by design and must not be used for non-idempotent operations.
+      </p>
+      <div class="callout tip">
+        <strong class="callout-title">Choosing a transport</strong>
+        TCP is the correct default for request-response traffic that must not lose data. UDP is correct when a late message is worthless and the application can tolerate loss, or when the application implements its own reliability. A UDP health check and a TCP health check answer different questions.
       </div>
     </section>
 
@@ -141,7 +176,7 @@
         <h2>Interactive Lab: TCP State Machine &amp; Handshake Simulator</h2>
         <span class="lab-tag">Step-by-Step Simulator</span>
       </div>
-      <p>Walk through the complete lifecycle of a TCP connection — from <code>CLOSED</code> through the 3-way handshake, data transfer with sequence/ACK math, optional packet loss, and 4-way teardown into <code>TIME_WAIT</code>.</p>
+      <p>Walk through a connection from <code>CLOSED</code> and <code>LISTEN</code> through the handshake, the first data exchange, a loss event, and the four-message teardown into <code>TIME_WAIT</code>. The sequence numbers shown are illustrative and do not come from a live capture.</p>
 
       <div class="stepper-track" id="tcpSteps"></div>
       <div class="btn-group">
@@ -153,6 +188,53 @@
       <div class="metric-grid" id="tcpStates"></div>
       <div class="lab-result-card" id="tcpExplain"></div>
       <pre class="lab-output" id="tcpWire" style="margin-top:0.85rem;"></pre>
+    </section>
+
+    <section class="section-card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Retransmitting non-idempotent data.</strong> A lost response does not mean the request was not processed. Retrying a POST can charge a card twice; a retry needs an idempotency key or a read-back check (see Lesson 6).</li>
+        <li><strong>Reading <code>TIME_WAIT</code> as a bug.</strong> It is the correct state for the active closer. A large count on a client indicates too many short-lived outbound connections; the fix is connection reuse, not a kernel flag.</li>
+        <li><strong>Enabling <code>tcp_tw_reuse</code> or <code>tcp_tw_recycle</code> without understanding them.</strong> Reuse can help outbound connections under some conditions; <code>tcp_tw_recycle</code> was removed from Linux because it broke connections behind NAT.</li>
+        <li><strong>Ignoring window scaling.</strong> A connection limited to a 65,535-byte window cannot fill a 100 ms path at high bandwidth. Check the negotiated scale factor before concluding that the network is slow.</li>
+        <li><strong>Mistaking loss for congestion.</strong> Loss-based algorithms reduce throughput on wireless and long-haul paths where loss is not caused by queue overflow. The choice of congestion control is a deployment decision.</li>
+        <li><strong>Zero-window deadlock.</strong> If a receiver advertises a zero window and the window-update segment is lost, the sender polls with persist timers. A receiver that never frees buffer space leaves the connection stalled indefinitely.</li>
+        <li><strong>Assuming UDP is faster in all cases.</strong> Without congestion control, a UDP protocol that sends at a fixed rate can cause loss for itself and for other traffic on the same path.</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9293" target="_blank" rel="noopener noreferrer">RFC 9293 — Transmission Control Protocol (TCP)</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc5681" target="_blank" rel="noopener noreferrer">RFC 5681 — TCP Congestion Control</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc6298" target="_blank" rel="noopener noreferrer">RFC 6298 — Computing TCP's Retransmission Timer</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc2018" target="_blank" rel="noopener noreferrer">RFC 2018 — TCP Selective Acknowledgment Options</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc7323" target="_blank" rel="noopener noreferrer">RFC 7323 — TCP Extensions for High Performance</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc6928" target="_blank" rel="noopener noreferrer">RFC 6928 — Increasing TCP's Initial Window</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc8312" target="_blank" rel="noopener noreferrer">RFC 8312 — CUBIC for Fast Long-Distance Networks</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc3168" target="_blank" rel="noopener noreferrer">RFC 3168 — The Addition of Explicit Congestion Notification (ECN) to IP</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc768" target="_blank" rel="noopener noreferrer">RFC 768 — User Datagram Protocol</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc8085" target="_blank" rel="noopener noreferrer">RFC 8085 — UDP Usage Guidelines</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9000" target="_blank" rel="noopener noreferrer">RFC 9000 — QUIC: A UDP-Based Multiplexed and Secure Transport</a></li>
+        <li><a href="https://man7.org/linux/man-pages/man7/tcp.7.html" target="_blank" rel="noopener noreferrer">tcp(7) — Linux manual page</a></li>
+        <li><a href="https://datatracker.ietf.org/doc/draft-cardwell-iccrg-bbr-congestion-control/" target="_blank" rel="noopener noreferrer">BBR congestion control — IETF draft</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Glossary/TCP" target="_blank" rel="noopener noreferrer">TCP — MDN glossary</a></li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Why does the three-way handshake require three messages rather than two?</li>
+        <li>After a handshake with client <code>seq=1000</code> and server <code>seq=5000</code>, what are the first data sequence numbers used by each side?</li>
+        <li>Distinguish rwnd from cwnd and state the quantity the sender may transmit.</li>
+        <li>What is the initial congestion window defined by RFC 6928, and how fast does cwnd grow during slow start?</li>
+        <li>Which side enters <code>TIME_WAIT</code>, for how long on Linux, and what are the two reasons the state exists?</li>
+        <li>Explain how a client that opens and closes hundreds of connections per second toward one destination can exhaust ephemeral ports.</li>
+        <li>What does a large number of <code>CLOSE_WAIT</code> sockets on a server indicate?</li>
+        <li>State two properties QUIC takes over from TCP and one it changes by design.</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">
@@ -208,7 +290,7 @@
           short: '5. DATA',
           clientState: 'ESTABLISHED',
           serverState: 'ESTABLISHED',
-          cwnd: '20 MSS (Doubled!)',
+          cwnd: '20 MSS (doubled after one RTT)',
           packet: 'Client -> Server: PSH, ACK (seq=1001, len=512) | Server -> Client: ACK (ack=1513)',
           title: 'Ordered Byte Stream & Slow Start Growth',
           desc: 'Client sends a 512-byte HTTP request starting at seq=1001. Server receives bytes 1001..1512 and replies ack=1513. Because ACKs arrived without loss, Slow Start doubles cwnd on the next RTT.',
@@ -218,11 +300,11 @@
           short: '6. LOSS/RETX',
           clientState: 'ESTABLISHED',
           serverState: 'ESTABLISHED',
-          cwnd: 'Cut by ~30% (CUBIC)',
+          cwnd: 'Reduced by 30% (CUBIC)',
           packet: 'Server -> Client: 3x Dup ACK (ack=1513) -> Fast Retransmit',
           title: 'Packet Loss Triggers Congestion Control',
-          desc: 'If segment seq=1513 is dropped by a congested router, later segments cause the server to send duplicate ACKs for 1513. Client performs Fast Retransmit and shrinks cwnd (CUBIC reduces by 30%) to relieve router congestion.',
-          wire: 'Client --- DATA seq=1513 [DROPPED IN ROUTER!] X\nClient <-- 3x DUP-ACK ack=1513 -------------------------- Server\nClient --- FAST RETRANSMIT seq=1513 --------------------> Server'
+          desc: 'If segment seq=1513 is dropped by a congested router, later segments cause the server to send duplicate ACKs for 1513. Client performs Fast Retransmit and shrinks cwnd (CUBIC multiplies it by 0.7) to relieve router congestion.',
+          wire: 'Client --- DATA seq=1513 [DROPPED IN ROUTER] X\nClient <-- 3x DUP-ACK ack=1513 -------------------------- Server\nClient --- FAST RETRANSMIT seq=1513 --------------------> Server'
         },
         {
           short: '7. FIN/CLOSE',
@@ -241,7 +323,7 @@
           cwnd: 'Closed',
           packet: 'Client -> Server: Final ACK (ack=8001)',
           title: 'Active Closer Enters TIME_WAIT (2 * MSL)',
-          desc: 'Client sends the final ACK. Server immediately becomes CLOSED. Client stays in TIME_WAIT for 60s on Linux to protect against lost final ACKs or stray delayed packets. Avoid making high-QPS clients close connections on every request!',
+          desc: 'Client sends the final ACK. Server immediately becomes CLOSED. Client stays in TIME_WAIT for 60s on Linux to protect against lost final ACKs or stray delayed packets. Avoid making high-QPS clients close connections on every request.',
           wire: 'Client (TIME_WAIT 60s) --- ACK ack=8001 --------------->  Server (CLOSED)\n[Active closer holds 5-tuple for 60s to absorb stray packets]'
         }
       ];

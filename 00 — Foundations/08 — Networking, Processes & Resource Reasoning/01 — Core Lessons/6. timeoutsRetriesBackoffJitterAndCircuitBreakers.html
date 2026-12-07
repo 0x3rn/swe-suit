@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 6 — Timeouts, Retries, Backoff, Jitter &amp; Circuit Breakers</title>
+  <title>Lesson 6 — Timeouts, retries, backoff, jitter and circuit breakers</title>
   <link rel="stylesheet" href="net-styles.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="topbar-brand"><span class="topbar-badge">Lesson 6 / 10</span>
-        <span>Timeouts, Retries, Backoff, Jitter &amp; Circuit Breakers</span>
+        <span>Timeouts, retries, backoff, jitter and circuit breakers</span>
       </div>
       <nav class="topbar-nav" aria-label="Lesson navigation">
         <a href="5.%20reverseProxiesLoadBalancersL4VsL7AndHealthChecks.html">&larr; Lesson 5</a>
@@ -23,91 +23,183 @@
   <main class="page-shell">
     <section class="hero">
       <span class="hero-kicker">Module 08 • Lesson 06</span>
-      <h1>Timeouts, Retries, Backoff, Jitter &amp; Circuit Breakers</h1>
+      <h1>Timeouts, retries, backoff, jitter and circuit breakers</h1>
       <p>
-        In distributed systems, slow dependencies kill far more production services than dead ones. A single missing timeout or naive retry loop can turn a 2-second hiccup into a full-blown cascading outage that takes down your entire company.
+        Scope: how a request to another service can fail, which failures are worth retrying, how to retry without amplifying load, how to make retries safe for writes, and how a circuit breaker stops calling a dependency that is already failing. The lesson assumes HTTP and TCP from earlier lessons and some experience calling an API from code.
       </p>
       <div class="hero-meta">
-        <span class="hero-pill">Connect / Read / Total Timeouts</span>
-        <span class="hero-pill">Retry Storms &amp; Full Jitter</span>
-        <span class="hero-pill">Idempotency Keys</span>
-        <span class="hero-pill">Circuit Breakers &amp; Bulkheads</span>
+        <span class="hero-pill">Connect, read and total timeouts</span>
+        <span class="hero-pill">Retry storms and full jitter</span>
+        <span class="hero-pill">Idempotency keys</span>
+        <span class="hero-pill">Circuit breakers and bulkheads</span>
       </div>
     </section>
 
     <section class="section-card">
-      <h2>1. The Three Timeouts Every Network Client Must Set</h2>
+      <h2>1. Definitions</h2>
       <p>
-        Never leave an HTTP or database client at its default "infinite" timeout. Every outbound call should explicitly bound three separate clocks:
+        A <strong>timeout</strong> is a bound on how long an operation may take before it is abandoned. <strong>Latency</strong> is the time one exchange takes; a timeout is a limit placed on latency, not a prediction of it. A <strong>retry</strong> is a second attempt of the same operation. <strong>Backoff</strong> is waiting longer between attempts. <strong>Jitter</strong> is randomness added to a wait so that independent clients do not retry simultaneously.
+      </p>
+      <p>
+        A <strong>circuit breaker</strong> is a wrapper that stops issuing calls to a dependency while that dependency is failing, and lets calls resume when it recovers. A <strong>bulkhead</strong> is a separate resource pool, such as a connection pool or thread pool, for one dependency, so that exhaustion stays local. An operation is <strong>idempotent</strong> when repeating it has the same effect as performing it once; HTTP defines GET, HEAD, PUT, DELETE, OPTIONS and TRACE as idempotent, while POST is not (RFC 9110, section 9.2.2).
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>2. Timeouts</h2>
+      <p>
+        A client can block at several distinct stages, and each stage needs its own bound. A single "timeout" setting usually covers only one of them.
       </p>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr>
-              <th>Timeout Type</th>
-              <th>What It Bounds</th>
-              <th>Typical Production Value</th>
-              <th>What Happens If Missing</th>
-            </tr>
+            <tr><th>Stage</th><th>What it bounds</th><th>What happens when it is missing</th></tr>
           </thead>
           <tbody>
-            <tr>
-              <td><strong>Connect Timeout</strong></td>
-              <td>TCP 3-way handshake (+ TLS handshake)</td>
-              <td>200 ms – 2 seconds</td>
-              <td>When a host silently drops packets, Linux waits ~127 seconds retransmitting SYN!</td>
-            </tr>
-            <tr>
-              <td><strong>Read / Idle Timeout</strong></td>
-              <td>Max gap between consecutive bytes received</td>
-              <td>1 – 10 seconds</td>
-              <td>Half-open / frozen socket holds a thread or pool slot indefinitely.</td>
-            </tr>
-            <tr>
-              <td><strong>Total / Deadline Timeout</strong></td>
-              <td>End-to-end wall clock across DNS + connect + read + retries</td>
-              <td>Tighter than caller's SLA (e.g., 3s)</td>
-              <td>A server trickling 1 byte per second defeats read timeouts and hangs forever!</td>
-            </tr>
+            <tr><td><strong>Name resolution</strong></td><td>DNS lookup for the host name</td><td>A broken resolver blocks until the system resolver's own timeout, often several seconds per attempt</td></tr>
+            <tr><td><strong>Connect</strong></td><td>TCP handshake, and usually the TLS handshake</td><td>A host that silently drops packets is retried by the kernel. With the Linux default <code>tcp_syn_retries=6</code>, a failed connect can take about 127 seconds</td></tr>
+            <tr><td><strong>Read or idle</strong></td><td>The longest gap between received bytes</td><td>A half-open connection holds a thread or a pool slot until the kernel gives up</td></tr>
+            <tr><td><strong>Total deadline</strong></td><td>The whole operation, including retries</td><td>A server that sends one byte per read interval never trips the idle timeout, and the request never finishes</td></tr>
           </tbody>
         </table>
       </div>
+      <p>
+        The total deadline is the one that matters most, because the per-stage timeouts do not compose. Three retries with a 10-second read timeout can hold a request for more than 30 seconds even though every individual stage is bounded. A deadline passed from the caller, such as a gRPC deadline or a deadline header, lets each layer spend only the time that remains.
+      </p>
+      <div class="callout warn">
+        <strong class="callout-title">Defaults are not safe defaults</strong>
+        Many HTTP clients and database drivers have no overall request timeout unless one is configured. Some libraries default to a connect timeout but no total deadline; others apply a very large default. Read the documentation for the specific client version and set the deadline explicitly, then verify it by pointing the client at a host that drops packets.
+      </div>
+      <h3>2.1 Choosing values</h3>
+      <p>
+        A deadline should be derived from the caller's own budget. If an HTTP handler promises a response within 2 seconds and it calls three services in sequence, the three deadlines must sum to less than 2 seconds with margin for the handler's own work. A retry consumes part of the same budget. Values copied from another service, or chosen to be "generous", are a common source of cascading latency.
+      </p>
     </section>
 
     <section class="section-card">
-      <h2>2. Retry Storms (Thundering Herd), Exponential Backoff &amp; Full Jitter</h2>
+      <h2>3. Retries</h2>
       <p>
-        Suppose 10,000 clients hit your Payments API at <code>12:00:00</code> and a brief overload causes a 503 error. If every client immediately retries — or even if every client uses fixed exponential backoff (<code>1s, 2s, 4s</code>) — all 10,000 clients slam the recovering server in lockstep waves at <code>12:00:01</code>, <code>12:00:03</code>, and <code>12:00:07</code>! Worse, if a call chain is 3 services deep and each layer retries 3 times, 1 failed user request amplifies into <strong><code>3 &times; 3 &times; 3 = 27</code></strong> requests (<strong>retry amplification</strong>).
+        A retry is only correct when the operation is safe to repeat and the failure is plausibly transient. Retrying a permanent error wastes the request budget and delays the error the caller needs to see.
       </p>
-      <div class="callout analogy">
-        <strong class="callout-title">The Cure: Capped Exponential Backoff + Full Jitter</strong>
-        Instead of sleeping exactly <code>sleep = min(cap, base * 2^attempt)</code>, multiply by a random number between 0 and 1:
-        <br><code>delay = random(0, min(cap, base * 2^attempt))</code> (AWS Architecture Blog "Full Jitter").
-        <br>Randomizing the wake-up time spreads the herd smoothly across the timeline so the recovering database actually has breathing room to catch up. Also enforce a <strong>retry budget</strong> (e.g., never let retries exceed 10% of total requests).
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Outcome</th><th>Retry</th><th>Reason</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Connection refused</td><td>Usually not immediately</td><td>The process is not listening; a retry a moment later may succeed during a restart, but a tight loop will not help</td></tr>
+            <tr><td>Connection reset or timeout</td><td>Yes, if idempotent</td><td>The request may or may not have been processed</td></tr>
+            <tr><td>HTTP 502, 503, 504</td><td>Yes, if idempotent</td><td>Proxy or upstream failure, often transient</td></tr>
+            <tr><td>HTTP 429</td><td>Yes, after the <code>Retry-After</code> delay</td><td>Rate limited; retrying immediately extends the limit</td></tr>
+            <tr><td>HTTP 500</td><td>Depends</td><td>May be a deterministic bug; retrying hides it and doubles load</td></tr>
+            <tr><td>HTTP 400, 401, 403, 404, 422</td><td>No</td><td>The request is invalid or unauthorised; repetition cannot change that</td></tr>
+            <tr><td>Non-idempotent POST</td><td>Only with an idempotency key</td><td>Without one, a retry can duplicate the side effect</td></tr>
+          </tbody>
+        </table>
       </div>
 
-      <h3>Idempotency Keys: Making Retries Safe</h3>
+      <h3>3.1 Retry amplification</h3>
       <p>
-        What if your client timed out waiting for the response to <code>POST /charges ($50)</code>, <em>after</em> the server already charged the credit card? Blindly retrying charges the user twice! Solve this by attaching a client-generated UUID in an <code>Idempotency-Key</code> header. The server stores the key + response atomically so retries return the original receipt without double-charging. Only retry transient errors (<code>429</code>, <code>502</code>, <code>503</code>, <code>504</code>, network resets) — never retry <code>400 Bad Request</code> or <code>401/403</code>!
+        Retries multiply across layers. If three services in a call chain each retry three times, one user request can produce 3 &times; 3 &times; 3 = 27 downstream requests, and the innermost service sees 27 times its normal load exactly when it is already failing. Clients that retry on timeout compound the problem because the original request may still be running when the retry arrives.
+      </p>
+      <p>
+        Two controls limit amplification. A <strong>retry budget</strong> caps retries as a fraction of normal traffic, for example ten percent, maintained with a token bucket that is refilled by successful requests. A <strong>retry policy per call path</strong> ensures that only one layer retries; the outermost layer is usually the right place.
       </p>
     </section>
 
     <section class="section-card">
-      <h2>3. Circuit Breakers &amp; Bulkheads</h2>
+      <h2>4. Backoff and jitter</h2>
       <p>
-        When a downstream service is completely down, waiting 5 seconds for every request to time out exhausts all your worker threads. A <strong>Circuit Breaker</strong> fails fast in &lt;1 millisecond until the dependency recovers:
+        Immediate retries synchronise clients. A dependency that fails for one second can then receive the load of every client at the same instant, fail again, and never recover. Exponential backoff spreads attempts out: the delay for attempt <em>n</em>, counting from zero, is <code>base &times; 2<sup>n</sup></code>, capped at a maximum.
       </p>
-      <div class="diagram-box">         [failure rate &gt; threshold]
-  CLOSED --------------------------> OPEN (fail fast immediately, 0 calls to broken service)
-     ^                                 |
-     |                                 | [cooldown timer expires, e.g., 30s]
-     |                                 v
-     +--[probe requests succeed]--- HALF-OPEN (let a tiny trickle of probes through)
-                                       |
-                                       +---[probe fails]---> back to OPEN</div>
+      <div class="diagram-box">Capped exponential backoff, base 100 ms, cap 5 s:
+  attempt 0 -> 100 ms
+  attempt 1 -> 200 ms
+  attempt 2 -> 400 ms
+  attempt 3 -> 800 ms
+  attempt 4 -> 1.6 s
+  attempt 5 -> 3.2 s
+  attempt 6 -> 5 s (cap reached)
+
+Full jitter:      delay = random(0, min(cap, base * 2^n))
+Equal jitter:     delay = half + random(0, half), where half = min(cap, base * 2^n) / 2
+Decorrelated:     delay = random(base, previous_delay * 3), capped</div>
+      <p>
+        <strong>Full jitter</strong> draws the delay uniformly from zero to the exponential ceiling. It spreads retries across the whole interval and is the strategy recommended by the AWS Architecture Blog article "Exponential Backoff And Jitter". <strong>Equal jitter</strong> keeps half the delay fixed and randomises the other half, which preserves a minimum spacing. The difference matters when many clients fail at once; full jitter has the lower peak arrival rate.
+      </p>
+      <div class="callout tip">
+        <strong class="callout-title">Details that are easy to miss</strong>
+        Combine backoff with the total deadline, so a long backoff does not exceed the caller's remaining budget. Honour the <code>Retry-After</code> header on 429 and 503 responses. Randomise the initial delay as well, or all clients that start together stay together.
+      </div>
+    </section>
+
+    <section class="section-card">
+      <h2>5. Idempotency keys</h2>
+      <p>
+        The hard case is a write whose response was lost. The client times out after sending <code>POST /charges</code>; the server completed the charge; a blind retry charges again. An <strong>idempotency key</strong> fixes this: the client generates a unique value, sends it in a header such as <code>Idempotency-Key</code>, and the server records the key together with the response it produced.
+      </p>
+      <pre><code>POST /charges HTTP/1.1
+Host: api.example.com
+Content-Type: application/json
+Idempotency-Key: 5f1c2f2e-9a4d-4b1e-8f0c-3c2a1d7e6b90
+
+{"amount": 5000, "currency": "usd", "customer": "cus_123"}</code></pre>
+      <p>
+        On a repeated request with the same key, the server returns the stored response instead of performing the operation again. A correct implementation:
+      </p>
       <ul>
-        <li><strong>Bulkheads (Ship Compartments):</strong> Isolate resource pools by dependency. Give the Recommendation Service its own 10-connection pool and the Checkout Service its own 40-connection pool. If Recommendations stalls, only its compartment floods — Checkout stays 100% online.</li>
+        <li>Generates the key on the client, once per logical operation, not once per attempt.</li>
+        <li>Stores the key and the response in the same transaction as the effect, or reserves the key before performing the effect, so a crash cannot leave a key without a result.</li>
+        <li>Scopes keys to the authenticated account so one customer cannot replay another's request.</li>
+        <li>Expires keys after a documented retention period, and returns a conflict if the same key arrives with a different request body.</li>
+        <li>Handles concurrent requests with the same key, usually by rejecting the second with a conflict or by making it wait for the first result.</li>
       </ul>
+      <p>
+        Idempotency keys are a protocol between client and server. A proxy or a retry library cannot make a POST safe on its own. The <code>Idempotency-Key</code> header is an IETF draft rather than a published standard, so the exact error semantics are defined by each API.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>6. Circuit breakers</h2>
+      <p>
+        When a dependency is down, every request waits for its timeout before failing. Those waits occupy the caller's threads, connections and queue slots, so a failing dependency also consumes the resources needed to serve healthy traffic. A circuit breaker turns that wait into an immediate failure.
+      </p>
+      <div class="diagram-box">              failure threshold reached
+  CLOSED  ----------------------------------->  OPEN
+  (calls pass)                                (calls fail immediately)
+     ^                                            |
+     |                                            | cooldown elapses
+     |  probe succeeds                            v
+     +--------------------------------------  HALF-OPEN
+                                              (one or a few probes pass)
+                                                  |
+                                                  | probe fails
+                                                  +----> OPEN</div>
+      <ul>
+        <li><strong>CLOSED.</strong> Calls pass through. The breaker counts outcomes; a failure rate above a threshold, over a minimum number of calls, trips it.</li>
+        <li><strong>OPEN.</strong> Calls fail immediately with a local error, without contacting the dependency. A cooldown timer runs.</li>
+        <li><strong>HALF-OPEN.</strong> When the cooldown expires, a limited number of probe calls are allowed. A success closes the breaker; a failure reopens it and restarts the cooldown.</li>
+      </ul>
+      <p>
+        Thresholds should be based on a rate over a window with a minimum request count, not on a single failure, so that one unlucky request does not remove a healthy dependency. Breakers belong per dependency and per operation class; a breaker shared across unrelated calls can hide a healthy path behind a failing one.
+      </p>
+      <p>
+        A breaker that fails fast must return a defined error to the caller, and the caller must handle it. Returning a generic 500 for a deliberate, temporary failure makes it indistinguishable from a bug. A 503 with <code>Retry-After</code>, or a documented degraded response, is usually more accurate.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>7. Bulkheads and load shedding</h2>
+      <p>
+        A bulkhead allocates separate pools per dependency, so that a stall in one does not consume capacity reserved for another. Without isolation, one slow dependency can occupy every worker thread in a process and stop all endpoints, including health checks, which then causes the orchestrator to restart the process.
+      </p>
+      <p>
+        <strong>Load shedding</strong> is the deliberate rejection of work that cannot be served within the deadline. A bounded queue with a short maximum wait, followed by an immediate 503 or 429, keeps latency predictable under overload. An unbounded queue converts an overload into ever-growing latency and memory use, and eventually into failure of the whole process.
+      </p>
+      <div class="callout warn">
+        <strong class="callout-title">Retries and shedding interact</strong>
+        If a service sheds load with 503 and its clients retry, the load increases. Shedding should therefore return a status the client will not retry immediately, or include <code>Retry-After</code>, and clients should respect the retry budget. Otherwise a shedding mechanism becomes a retry amplifier.
+      </div>
     </section>
 
     <section class="lab-panel" aria-label="Interactive Backoff, Jitter and Circuit Breaker Simulator">
@@ -115,7 +207,7 @@
         <h2>Interactive Lab: Backoff, Jitter &amp; Circuit Breaker Simulator</h2>
         <span class="lab-tag">Resilience Lab</span>
       </div>
-      <p>Part A compares retry arrival waves across 50 failing clients (Fixed vs Exponential vs Full Jitter). Part B lets you manually fire successes and failures into a live Circuit Breaker state machine.</p>
+      <p>Part A compares the arrival time of retries from 50 simulated failing clients under fixed, equal-jitter and full-jitter strategies. Part B drives a circuit breaker state machine with successes and failures and shows the fast-fail count.</p>
 
       <div class="lab-controls">
         <div class="field-group">
@@ -133,9 +225,9 @@
         <div class="field-group">
           <label for="jitterStrategy">Strategy</label>
           <select id="jitterStrategy">
-            <option value="full">Exponential + Full Jitter (Best)</option>
+            <option value="full">Exponential + Full Jitter</option>
             <option value="equal">Exponential + Equal Jitter</option>
-            <option value="none">No Jitter (Thundering Herd!)</option>
+            <option value="none">No Jitter (synchronised retries)</option>
           </select>
         </div>
       </div>
@@ -156,6 +248,50 @@
         </div>
         <div id="cbLog" style="font-family:var(--font-mono);font-size:0.84rem;color:#334155;margin-top:0.5rem;"></div>
       </div>
+    </section>
+
+    <section class="section-card">
+      <h2>8. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>No total deadline.</strong> Per-stage timeouts can still add up to minutes across retries. Set one deadline and let every layer consume from it.</li>
+        <li><strong>Retrying a POST.</strong> Without an idempotency key, a lost response followed by a retry duplicates the write. This is the most expensive mistake in the lesson.</li>
+        <li><strong>Retries at every layer.</strong> Each layer retries the failure of the layer below, multiplying load. Choose one layer to retry.</li>
+        <li><strong>Retrying 4xx responses.</strong> A 400 or 403 will not succeed on repetition. Retrying delays the correct error and increases load.</li>
+        <li><strong>Jitter without a cap.</strong> An uncapped exponential delay can exceed the deadline; the retry is then pointless.</li>
+        <li><strong>A breaker with a one-failure threshold.</strong> One transient error removes a healthy dependency and causes an outage that would not have happened.</li>
+        <li><strong>A breaker that never probes again.</strong> If the half-open probe path is broken, the breaker stays open forever and the dependency is never used again even after it recovers.</li>
+        <li><strong>Unbounded queues in front of a retry.</strong> Queueing plus retries can hold memory until the process is killed; bound the queue and shed load.</li>
+        <li><strong>Leaking the key.</strong> Idempotency keys that are logged with request bodies can expose payment or personal data. Store and log them with the same care as the operation they protect.</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>9. References</h2>
+      <ul>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110" target="_blank" rel="noopener noreferrer">RFC 9110 — HTTP Semantics (idempotent methods, Retry-After)</a></li>
+        <li><a href="https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/" target="_blank" rel="noopener noreferrer">Timeouts, retries, and backoff with jitter — Amazon Builders' Library</a></li>
+        <li><a href="https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/" target="_blank" rel="noopener noreferrer">Exponential Backoff And Jitter — AWS Architecture Blog</a></li>
+        <li><a href="https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/" target="_blank" rel="noopener noreferrer">The Idempotency-Key HTTP Header Field — IETF draft</a></li>
+        <li><a href="https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/circuit_breaking" target="_blank" rel="noopener noreferrer">Circuit breaking — Envoy documentation</a></li>
+        <li><a href="https://resilience4j.readme.io/docs/circuitbreaker" target="_blank" rel="noopener noreferrer">CircuitBreaker — Resilience4j documentation</a></li>
+        <li><a href="https://grpc.io/docs/guides/deadlines/" target="_blank" rel="noopener noreferrer">Deadlines — gRPC documentation</a></li>
+        <li><a href="https://man7.org/linux/man-pages/man7/tcp.7.html" target="_blank" rel="noopener noreferrer">tcp(7) — Linux manual page (tcp_syn_retries)</a></li>
+        <li><a href="https://nodejs.org/api/http.html" target="_blank" rel="noopener noreferrer">Node.js HTTP API — timeout behaviour</a></li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>10. Review questions</h2>
+      <ol>
+        <li>Name the four stages a client should bound with a timeout and state what each one controls.</li>
+        <li>With the Linux default <code>tcp_syn_retries=6</code>, roughly how long does a connect attempt to a silent host take, and why does the number grow exponentially?</li>
+        <li>A call chain is three services deep and every layer retries three times. How many downstream requests can one user request produce?</li>
+        <li>Write the formula for full jitter and explain why it reduces peak arrival rate compared with no jitter.</li>
+        <li>Which HTTP status codes justify a retry of an idempotent GET, and which never do?</li>
+        <li>Describe the four properties of a correct idempotency key implementation.</li>
+        <li>Describe the three circuit breaker states and the transition condition between each pair.</li>
+        <li>Why can a load-shedding response of 503 increase load, and how is that avoided?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">
@@ -200,7 +336,7 @@
           }
           let peak = 0;
           Object.keys(buckets).forEach(function (k) { if (buckets[k] > peak) peak = buckets[k]; });
-          const warn = peak >= 25 ? '  <-- THUNDERING HERD!' : (peak <= 8 ? '  (smoothly spread)' : '');
+          const warn = peak >= 25 ? '  <-- high peak' : (peak <= 8 ? '  (evenly spread)' : '');
           lines.push(
             '   #' + (a + 1) + '   | ' +
             String(ceiling + 'ms').padEnd(9) + ' | ' +
@@ -236,11 +372,11 @@
       document.getElementById('cbOkBtn').addEventListener('click', function () {
         if (cbState === 'OPEN') {
           blockedCount++;
-          lastMsg = 'OPEN: Request rejected locally in 0.2ms (downstream protected!). Advance cooldown timer to probe.';
+          lastMsg = 'OPEN: Request rejected locally in 0.2ms while the downstream dependency is protected. Advance the cooldown timer to probe.';
         } else if (cbState === 'HALF-OPEN') {
           cbState = 'CLOSED';
           consecutiveFails = 0;
-          lastMsg = 'HALF-OPEN probe SUCCEEDED! Breaker closes -> normal traffic resumed.';
+          lastMsg = 'HALF-OPEN probe succeeded. Breaker closes and normal traffic resumes.';
         } else {
           consecutiveFails = 0;
           lastMsg = 'CLOSED: Request succeeded (200 OK). Failure counter reset to 0.';
@@ -251,15 +387,15 @@
       document.getElementById('cbFailBtn').addEventListener('click', function () {
         if (cbState === 'OPEN') {
           blockedCount++;
-          lastMsg = 'OPEN: Request rejected locally in 0.2ms (saved a 5s timeout!).';
+          lastMsg = 'OPEN: Request rejected locally in 0.2ms, avoiding a 5s timeout.';
         } else if (cbState === 'HALF-OPEN') {
           cbState = 'OPEN';
-          lastMsg = 'HALF-OPEN probe FAILED (503)! Breaker immediately trips back to OPEN.';
+          lastMsg = 'HALF-OPEN probe failed (503). Breaker returns to OPEN.';
         } else {
           consecutiveFails++;
           if (consecutiveFails >= 3) {
             cbState = 'OPEN';
-            lastMsg = 'CLOSED: Hit 3 consecutive failures -> BREAKER TRIPPED TO OPEN! Failing fast for 30s.';
+            lastMsg = 'CLOSED: reached 3 consecutive failures, so the breaker trips to OPEN for 30s.';
           } else {
             lastMsg = 'CLOSED: Request failed (503). Failure count = ' + consecutiveFails + '/3.';
           }
@@ -270,9 +406,9 @@
       document.getElementById('cbTickBtn').addEventListener('click', function () {
         if (cbState === 'OPEN') {
           cbState = 'HALF-OPEN';
-          lastMsg = 'Cooldown elapsed! Breaker enters HALF-OPEN: send 1 probe request to test downstream health.';
+          lastMsg = 'Cooldown elapsed. Breaker enters HALF-OPEN: send one probe request to test downstream health.';
         } else {
-          lastMsg = 'Timer ticked (breaker is currently ' + cbState + ', cooldown only applies in OPEN state).';
+          lastMsg = 'Timer ticked (breaker is currently ' + cbState + '; the cooldown only applies in OPEN state).';
         }
         renderCb();
       });

@@ -51,7 +51,9 @@ html.in-suite-reader .container {
 
 /* Calm editorial article header */
 html.in-suite-reader .hero,
-html.in-suite-reader header.lesson-header {
+html.in-suite-reader header.lesson-header,
+html.in-suite-reader .hub-header,
+html.in-suite-reader header.hub-header {
   background: transparent !important;
   background-image: none !important;
   color: #171614 !important;
@@ -69,6 +71,8 @@ html.in-suite-reader .hero-pill,
 html.in-suite-reader .hero-tag,
 html.in-suite-reader .section-tag,
 html.in-suite-reader .lesson-badge,
+html.in-suite-reader .lesson-eyebrow,
+html.in-suite-reader .eyebrow,
 html.in-suite-reader .topbar-badge {
   background: transparent !important;
   color: #1e3a5f !important;
@@ -96,7 +100,9 @@ html.in-suite-reader h1 {
 }
 
 html.in-suite-reader .hero p,
-html.in-suite-reader header.lesson-header p {
+html.in-suite-reader header.lesson-header p,
+html.in-suite-reader .hub-header p,
+html.in-suite-reader header.hub-header p {
   color: #575249 !important;
   font-size: 1.05rem !important;
   line-height: 1.6 !important;
@@ -164,8 +170,13 @@ html.in-suite-reader li {
   color: #26231f !important;
 }
 
-html.in-suite-reader a:not(.btn):not(.lab-btn):not(.tab-btn):not(.footer-btn):not(.nav-pill) {
+html.in-suite-reader a:not(.btn):not(.lab-btn):not(.tab-btn):not(.footer-btn):not(.nav-pill):not(.cta-link) {
   color: #1e3a5f !important;
+}
+
+html.in-suite-reader a.cta-link {
+  background: #1e3a5f !important;
+  color: #ffffff !important;
 }
 
 /* Uniform 1px bordered callout boxes in Collate palette */

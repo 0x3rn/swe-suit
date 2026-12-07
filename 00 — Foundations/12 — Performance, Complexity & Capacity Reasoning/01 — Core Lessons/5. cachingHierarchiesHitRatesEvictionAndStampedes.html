@@ -3,19 +3,19 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 5 — Caching Hierarchies, Hit Rates, Eviction &amp; Stampedes</title>
+  <title>Lesson 5 — Caching hierarchies, hit rates, eviction, and stampedes</title>
   <link rel="stylesheet" href="perf-styles.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="topbar-brand"><span class="topbar-badge">Module 12</span>
-        <span>Lesson 5 of 10 &mdash; Caching, Eviction &amp; Stampedes</span>
+        <span>Lesson 5 of 10 &mdash; Caching &amp; stampedes</span>
       </div>
       <nav class="topbar-nav" aria-label="Lesson Navigation">
-        <a href="4.%20queueingTheoryLittlesLawUtilizationAndSaturationKnees.html">&larr; Prev</a>
+        <a href="4.%20queueingTheoryLittlesLawUtilizationAndSaturationKnees.html">&larr; Previous</a>
         <a href="../index.html">Dashboard</a>
-        <a href="6.%20databasePerformanceIndexesQueryPlansPaginationAndPools.html">Next: Database Performance &rarr;</a>
+        <a href="6.%20databasePerformanceIndexesQueryPlansPaginationAndPools.html">Next: Database performance &rarr;</a>
         <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-perf-challenges.html">Arcade</a>
       </nav>
     </div>
@@ -23,189 +23,251 @@
 
   <main class="page-shell">
     <section class="hero">
-      <span class="hero-kicker">Lesson 05 &bull; Trading Memory &amp; Freshness for Speed</span>
-      <h1>Caching Hierarchies, Hit Rates, Eviction &amp; Stampedes</h1>
+      <span class="hero-kicker">Lesson 05 &bull; Caching layers and miss behavior</span>
+      <h1>Caching hierarchies, hit rates, eviction, and stampedes</h1>
       <p>
-        Caching is the most effective speedup in web architecture&mdash;and also one of the easiest ways to serve stale data or accidentally DDoS your own database. In this lesson you will map every caching layer from the browser to the database buffer pool, compute effective latency and miss-rate traffic amplification, compare eviction and write strategies, and defend against cache stampedes (thundering herds).
+        Scope: the cache layers in a web system, the relationship between hit rate and origin load, eviction and write policies, and the failure modes that appear when a popular key expires. The lesson assumes familiarity with HTTP requests and basic percentages.
       </p>
       <div class="hero-meta">
-        <span class="hero-pill">Browser / CDN / App / DB Layers</span>
-        <span class="hero-pill">Hit Ratio &amp; Miss Amplification</span>
-        <span class="hero-pill">LRU / LFU / FIFO / TTL</span>
-        <span class="hero-pill">Cache-Aside vs Write-Through</span>
-        <span class="hero-pill">Thundering Herd / Stampedes</span>
+        <span class="hero-pill">Browser, CDN, application, database</span>
+        <span class="hero-pill">Hit rate and miss rate</span>
+        <span class="hero-pill">LRU, LFU, FIFO, TTL</span>
+        <span class="hero-pill">Cache-aside and write policies</span>
+        <span class="hero-pill">Stampede and penetration</span>
       </div>
     </section>
 
     <section class="section-card">
-      <h2>1. The Web Caching Hierarchy (Closest to User = Fastest &amp; Cheapest)</h2>
+      <h2>1. Caching hierarchy</h2>
       <p>
-        Every request you satisfy higher up the stack saves CPU, network hops, and database IOPS below it:
-      </p>
-      <div class="diagram-box">[1. Browser Cache]      0 ms network! Controlled by Cache-Control / ETag / immutable assets
-        | (miss)
-        v
-[2. Edge CDN Cache]     10-30 ms (PoP near user). Static files, public HTML, cached API GETs
-        | (miss)
-        v
-[3. In-Process RAM]     ~0.001 ms (local Map/LRU in app server). Tiny, hot, non-shared config
-        | (miss)
-        v
-[4. Shared Redis/Memcached] ~0.5-2 ms (same-AZ). Shared sessions, hot objects, rate limits
-        | (miss)
-        v
-[5. DB Buffer Pool / Disk]  ~5-100+ ms. Postgres shared_buffers / InnoDB buffer pool -&gt; NVMe</div>
-    </section>
-
-    <section class="section-card">
-      <h2>2. Hit Ratio Math &amp; The Hidden &ldquo;Miss Rate&rdquo; Cliff</h2>
-      <p>
-        Let <code>h</code> be your cache hit ratio (e.g., <code>0.95</code> for 95% hits), <code>T_hit</code> be cache latency, and <code>T_miss</code> be origin/database latency on a miss:
+        A <strong>cache</strong> is a store that holds a copy of data closer to its consumer than the original source. A <strong>cache hit</strong> is a request served from the cache; a <strong>cache miss</strong> is a request that the cache cannot serve and that must go to the next layer. Caching works because access is usually skewed: a small subset of keys receives most of the requests, and recently used data is likely to be used again. A <strong>content delivery network (CDN)</strong> is a set of edge servers that cache responses close to users, and a database <strong>buffer pool</strong> is the database server&rsquo;s in-memory cache of data pages.
       </p>
 
-      <div class="formula-box">
-        Effective Latency = (h &times; T_hit) + ((1 &minus; h) &times; T_miss)
-        <br>
-        Origin Load (QPS) = Total QPS &times; (1 &minus; h)
-      </div>
-
-      <div class="callout danger">
-        <strong class="callout-title">Why Dropping from 99% to 95% Hit Rate Is a 5&times; Database Crisis!</strong>
-        People glance at 99% vs. 95% and think &ldquo;only a 4% dip.&rdquo; Look at the <strong>miss rate <code>(1 &minus; h)</code></strong> instead!
-        At 99% hits, <strong>1%</strong> of traffic hits your database. At 95% hits, <strong>5%</strong> of traffic hits your database. Your database load just jumped by <strong>500% (5&times;)</strong>! Always watch <em>miss rate</em>, not just hit rate.
-      </div>
-    </section>
-
-    <section class="section-card">
-      <h2>3. Eviction Policies &amp; Caching Patterns</h2>
-      <div class="two-col">
-        <div class="mini-card">
-          <h4>Eviction Policies (When RAM Is Full)</h4>
-          <p>
-            <strong>LRU (Least Recently Used):</strong> Drops the item untouched for the longest time. Great default for recency workloads.<br>
-            <strong>LFU (Least Frequently Used):</strong> Drops items with the lowest access count. Better when a one-time scan shouldn&rsquo;t wipe out hot keys.<br>
-            <strong>FIFO:</strong> Drops the oldest inserted item (simple, ignores popularity).<br>
-            <strong>TTL (Time-To-Live):</strong> Hard expiration clock bounding maximum staleness.
-          </p>
-        </div>
-        <div class="mini-card">
-          <h4>Read &amp; Write Patterns</h4>
-          <p>
-            <strong>Cache-Aside (Lazy Loading):</strong> App checks cache &rarr; on miss, reads DB &rarr; writes cache. Resilient if cache dies, only caches requested keys.<br>
-            <strong>Write-Through:</strong> App writes to cache AND DB synchronously. Always fresh, slightly slower writes.<br>
-            <strong>Write-Behind (Write-Back):</strong> App writes to cache fast and flushes to DB asynchronously in batches. Ultra-fast writes, risk of data loss if cache crashes before flush!
-          </p>
-        </div>
-      </div>
-
+      <h3>1.1 Layers and approximate costs</h3>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Strategy</th>
-              <th>Read Path</th>
-              <th>Write Path</th>
-              <th>Consistency &amp; Risk</th>
+              <th>Layer</th>
+              <th>Approximate added latency</th>
+              <th>Typical contents</th>
+              <th>Controlled by</th>
             </tr>
           </thead>
           <tbody>
-            <tr>
-              <td><strong>Cache-Aside</strong></td>
-              <td>Check cache &rarr; miss &rarr; query DB &rarr; populate cache</td>
-              <td>Write DB, then <strong>delete</strong> (invalidate) cache key</td>
-              <td>Eventual; cold-start misses; watch race between concurrent read + write.</td>
-            </tr>
-            <tr>
-              <td><strong>Read-Through</strong></td>
-              <td>App asks cache; cache itself loads from DB on miss</td>
-              <td>Usually paired with Write-Through</td>
-              <td>Cleaner app code; cache library/proxy must know DB schema.</td>
-            </tr>
-            <tr>
-              <td><strong>Write-Through</strong></td>
-              <td>Reads hit cache immediately after write</td>
-              <td>Write to cache + DB synchronously before ACK</td>
-              <td>Strong freshness; wastes cache RAM on write-only data never read.</td>
-            </tr>
-            <tr>
-              <td><strong>Write-Behind</strong></td>
-              <td>Reads hit cache</td>
-              <td>Write to cache immediately; async batch flush to DB</td>
-              <td>Best for counters/analytics; crash before flush loses uncommitted writes.</td>
-            </tr>
+            <tr><td><strong>Browser cache</strong></td><td>No network round trip</td><td>Static assets, previously fetched resources</td><td><code>Cache-Control</code>, <code>ETag</code>, <code>Last-Modified</code></td></tr>
+            <tr><td><strong>Edge CDN cache</strong></td><td>Tens of milliseconds to a nearby point of presence</td><td>Static files, public pages, cacheable API responses</td><td>CDN configuration and response headers</td></tr>
+            <tr><td><strong>In-process cache</strong></td><td>Sub-microsecond to a few microseconds</td><td>Configuration, small hot objects</td><td>Application code; local to one process</td></tr>
+            <tr><td><strong>Shared cache (Redis or Memcached)</strong></td><td>About 0.5&ndash;2 ms in the same availability zone</td><td>Sessions, hot objects, rate-limit counters</td><td>Cache client and eviction policy</td></tr>
+            <tr><td><strong>Database buffer pool</strong></td><td>Microseconds if resident, otherwise storage latency</td><td>Recently read data pages</td><td>Database configuration and memory size</td></tr>
           </tbody>
         </table>
+      </div>
+      <p>
+        The values are planning estimates. A CDN point of presence can be much closer or farther than tens of milliseconds, and the shared-cache figure varies with the network and the client library. Each layer should be measured in its deployed environment.
+      </p>
+
+      <h3>1.2 Keys, scope, and invalidation</h3>
+      <p>
+        A cache entry is identified by a <strong>key</strong>. The key must include every input that changes the value, such as the tenant, user, locale, and resource version. A key that omits an input can return another user&rsquo;s data. The cache also needs a policy for <strong>invalidation</strong>: deciding when a stored value is no longer valid. Time-based expiry and explicit deletion after a write are the two common approaches.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>2. Hit rate and origin load</h2>
+      <p>
+        The <strong>hit rate</strong> <code>h</code> is the fraction of requests served from the cache. The <strong>miss rate</strong> is <code>1 &minus; h</code>. If <code>T<sub>hit</sub></code> is the cache latency and <code>T<sub>miss</sub></code> is the latency of the full miss path, the average latency and the origin request rate are:
+      </p>
+      <div class="formula-box">
+        Effective latency = h &times; T<sub>hit</sub> + (1 &minus; h) &times; T<sub>miss</sub>
+        <br>
+        Origin request rate = total request rate &times; (1 &minus; h)
+      </div>
+      <p>
+        The formula assumes that every request either hits or takes the full miss path and that the hit and miss latencies are stable. In practice a miss may also trigger a rebuild, a lock, or a request-coalescing wait, which changes <code>T<sub>miss</sub></code>.
+      </p>
+
+      <h3>2.1 The miss-rate cliff</h3>
+      <p>
+        A change in hit rate from 99% to 95% looks small in percentage points, but it multiplies origin load by five: the miss rate rises from 1% to 5%. At an 80% hit rate, one fifth of requests reach the origin, which is twenty times the load of a 99% cache. The miss rate, not the hit rate, determines the load on the layer below.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Hit rate</th><th>Miss rate</th><th>Origin load relative to 99% hit rate</th><th>Example: 10,000 requests/sec</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>99%</td><td>1%</td><td>1&times;</td><td>100 requests/sec</td></tr>
+            <tr><td>95%</td><td>5%</td><td>5&times;</td><td>500 requests/sec</td></tr>
+            <tr><td>90%</td><td>10%</td><td>10&times;</td><td>1,000 requests/sec</td></tr>
+            <tr><td>80%</td><td>20%</td><td>20&times;</td><td>2,000 requests/sec</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>2.2 Measuring hit rate</h3>
+      <p>
+        A single global hit rate can hide important differences. The rate should be broken down by key class, tenant, endpoint, and time window. A cache that is 99% effective for static assets and 40% effective for personalized data has a high global rate but still sends most personalized requests to the origin.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>3. Eviction and write policies</h2>
+
+      <h3>3.1 Eviction</h3>
+      <p>
+        <strong>Eviction</strong> is the removal of an entry to make room for another. Common policies are:
+      </p>
+      <ul>
+        <li><strong>Least Recently Used (LRU):</strong> removes the entry that has not been accessed for the longest time. It suits workloads where recency predicts reuse. Many production caches implement an approximate LRU by sampling a few keys rather than maintaining an exact order.</li>
+        <li><strong>Least Frequently Used (LFU):</strong> removes the entry with the fewest accesses. It protects frequently used keys from a one-off scan, but needs a counter per key and a policy for aging old counts.</li>
+        <li><strong>First In, First Out (FIFO):</strong> removes the oldest inserted entry. It is simple and ignores access frequency.</li>
+        <li><strong>Time to live (TTL):</strong> expires an entry after a fixed interval. TTL bounds staleness and memory use but does not consider popularity.</li>
+      </ul>
+      <p>
+        A cache that is smaller than the working set will evict entries that are about to be reused, which lowers the hit rate regardless of the policy. Capacity and key distribution matter as much as the algorithm.
+      </p>
+
+      <h3>3.2 Read policies</h3>
+      <ul>
+        <li><strong>Cache-aside (lazy loading):</strong> the application checks the cache, reads from the origin on a miss, and writes the result into the cache. The cache is not on the write path, and a cache outage degrades to origin reads.</li>
+        <li><strong>Read-through:</strong> the application asks the cache, and the cache loads from the origin on a miss. The application code is simpler, but the cache layer must know how to fetch each key.</li>
+      </ul>
+
+      <h3>3.3 Write policies</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Policy</th><th>Write path</th><th>Consistency</th><th>Risk</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Cache-aside with delete</strong></td><td>Write the database, then delete the cache key</td><td>Eventually consistent</td><td>A concurrent read that fetched the old value can repopulate the cache after the delete</td></tr>
+            <tr><td><strong>Write-through</strong></td><td>Write the cache and the database before acknowledging</td><td>Fresh in the cache after the write</td><td>Every write pays both latencies; unused data occupies cache memory</td></tr>
+            <tr><td><strong>Write-behind (write-back)</strong></td><td>Write the cache, then flush to the database asynchronously</td><td>Eventually consistent</td><td>Unflushed writes are lost if the cache fails; ordering must be preserved</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout warn">
+        <strong class="callout-title">Deleting is not the same as updating</strong>
+        Writing the new value into the cache after a database write can race with a concurrent read that fetched the old value. Deleting the key forces the next read to rebuild from the database, which is usually easier to reason about. Neither approach is race-free without a version or a lock.
       </div>
     </section>
 
     <section class="section-card">
-      <h2>4. Cache Invalidation, Cache Penetration &amp; Thundering Herds (Stampedes)</h2>
-      <p>
-        Phil Karlton famously joked there are only two hard things in Computer Science: cache invalidation and naming things. Three failure modes dominate production caching:
-      </p>
-      <ul>
-        <li><strong>Cache Stampede (Thundering Herd):</strong> A super-hot key (like the homepage hero or trending product) expires at 12:00:00. In the next 50 ms, <strong>2,000 concurrent requests</strong> all see a cache miss and slam the database with the exact same heavy query simultaneously, crashing the DB!</li>
-        <li><strong>Cache Avalanche:</strong> 50,000 keys were loaded at boot with the exact same <code>TTL = 3600s</code>, so they all expire in the exact same second.</li>
-        <li><strong>Cache Penetration:</strong> Bots request non-existent IDs (<code>/user/-999</code>) that are never cached, so 100% of bot requests bypass the cache and hammer the database.</li>
-      </ul>
+      <h2>4. Invalidation and failure modes</h2>
 
-      <div class="callout tip">
-        <strong class="callout-title">4 Battle-Tested Stampede &amp; Penetration Defenses</strong>
-        1) <strong>Request Coalescing (Singleflight / Mutex Lock):</strong> Only 1 worker queries the DB for a missing key while the other 1,999 wait on the same in-flight promise.<br>
-        2) <strong>TTL Jitter:</strong> Add random jitter (e.g., <code>3600s &plusmn; 10%</code>) so keys never expire in lockstep.<br>
-        3) <strong>Stale-While-Revalidate / Probabilistic Early Refresh:</strong> Serve the slightly stale value immediately while refreshing in the background before expiration.<br>
-        4) <strong>Negative Caching / Bloom Filters:</strong> Cache &ldquo;not found&rdquo; tombstones with a short TTL (e.g., 30s) or front with a Bloom filter to stop penetration attacks.
-      </div>
+      <h3>4.1 Stampede (thundering herd)</h3>
+      <p>
+        A <strong>cache stampede</strong> occurs when a popular key expires and many concurrent requests miss at the same moment, so all of them attempt to rebuild the same value. If 2,000 requests per second depend on a key that takes 200 ms to rebuild, about 400 requests can arrive during the rebuild window. Without coordination, each may issue the same expensive query.
+      </p>
+
+      <h3>4.2 Avalanche</h3>
+      <p>
+        A <strong>cache avalanche</strong> occurs when a large number of keys expire or are evicted at once, for example because they were loaded together with the same TTL. The origin receives a burst that is much larger than its steady miss load.
+      </p>
+
+      <h3>4.3 Penetration</h3>
+      <p>
+        <strong>Cache penetration</strong> occurs when requests target keys that do not exist, so every request misses and reaches the origin. Repeated requests for nonexistent identifiers can bypass the cache entirely. Storing a short-lived negative result, or filtering requests with a <strong>Bloom filter</strong>, reduces this load. A Bloom filter can report a key as possibly present when it is absent, so it reduces but does not eliminate origin queries; it never reports a present key as absent.
+      </p>
+
+      <h3>4.4 Defences</h3>
+      <ul>
+        <li><strong>Request coalescing (singleflight):</strong> one worker rebuilds the key while other callers wait for the same result. This reduces duplicate origin work but adds coordination and a wait for callers.</li>
+        <li><strong>TTL jitter:</strong> adding a random offset to each TTL prevents keys loaded together from expiring together.</li>
+        <li><strong>Stale-while-revalidate:</strong> serve the existing value while a background refresh runs. This bounds the freshness window but requires a deliberate staleness policy.</li>
+        <li><strong>Negative caching:</strong> store a short-lived tombstone for missing keys. The TTL must be short enough that a newly created key becomes visible.</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Optimizing the hit rate rather than the miss cost.</strong> A 90% hit rate with an expensive miss can cost more than a 70% hit rate with a cheap one.</li>
+        <li><strong>Global hit rate only.</strong> Segment by key class, tenant, and endpoint before concluding that the cache is effective.</li>
+        <li><strong>Unbounded TTL.</strong> Long TTLs reduce origin load but increase the maximum staleness and the cost of invalidation.</li>
+        <li><strong>Thundering herd.</strong> A popular key with no coalescing and no jitter can overload the origin every time it expires.</li>
+        <li><strong>Cache-aside races.</strong> A read that fetches the old value can repopulate the cache after a writer deletes it.</li>
+        <li><strong>Write-behind data loss.</strong> A crash before the flush loses writes that were acknowledged to the caller.</li>
+        <li><strong>Key collisions and omissions.</strong> A key that leaves out the tenant or version can return the wrong value, which is a correctness failure, not a performance one.</li>
+        <li><strong>Bloom filter false positives.</strong> A Bloom filter can let a request for an absent key through; it cannot filter a key that is present.</li>
+      </ul>
     </section>
 
     <section class="lab-panel" aria-labelledby="lab5-title">
       <div class="lab-header">
-        <h2 id="lab5-title">Interactive Lab: Cache Hit-Ratio &amp; Stampede Calculator</h2>
-        <span class="lab-tag">Interactive Exercise</span>
+        <h2 id="lab5-title">Interactive lab: cache hit rate and stampede estimate</h2>
+        <span class="lab-tag">Interactive exercise</span>
       </div>
       <p>
-        See how hit rate affects both average latency AND origin database QPS, then simulate a hot-key expiration stampede with and without Singleflight coalescing.
+        The calculator reports effective latency and steady origin load from the hit rate. The stampede section assumes that one hot key receives 15% of total traffic and takes the stated miss latency to rebuild. The number of requests arriving during that window is an upper bound on the uncoalesced rebuild count; with request coalescing, only one rebuild query is issued.
       </p>
 
       <div class="lab-controls">
         <div class="field-group">
-          <label for="hit-slider">Cache Hit Rate (h): <span id="hit-val">95</span>%</label>
+          <label for="hit-slider">Cache hit rate (h): <span id="hit-val">95</span>%</label>
           <input type="range" id="hit-slider" min="0" max="99.9" step="0.5" value="95">
         </div>
         <div class="field-group">
-          <label for="t-hit">Cache Hit Latency (ms):</label>
+          <label for="t-hit">Cache hit latency (ms):</label>
           <input type="number" id="t-hit" min="0.1" max="50" step="0.5" value="2">
         </div>
         <div class="field-group">
-          <label for="t-miss">Origin DB Latency (ms):</label>
+          <label for="t-miss">Origin miss latency (ms):</label>
           <input type="number" id="t-miss" min="5" max="2000" value="80">
         </div>
         <div class="field-group">
-          <label for="total-qps">Total Incoming QPS:</label>
+          <label for="total-qps">Total incoming requests/sec:</label>
           <input type="number" id="total-qps" min="10" max="500000" value="10000">
         </div>
         <div class="field-group">
-          <label for="stampede-mode">Hot-Key Stampede Defense:</label>
+          <label for="stampede-mode">Hot-key rebuild coordination:</label>
           <select id="stampede-mode">
-            <option value="none">None (Raw Cache-Aside)</option>
-            <option value="singleflight">Singleflight / Request Coalescing</option>
+            <option value="none">None (independent rebuilds)</option>
+            <option value="singleflight">Request coalescing (singleflight)</option>
           </select>
         </div>
       </div>
 
       <div class="btn-group">
-        <button type="button" class="btn btn-secondary" id="btn-h-99">99% Hit Rate</button>
-        <button type="button" class="btn btn-secondary" id="btn-h-95">95% Hit Rate (5x DB Load!)</button>
-        <button type="button" class="btn btn-secondary" id="btn-h-80">80% Hit Rate (20x DB Load!)</button>
+        <button type="button" class="btn btn-secondary" id="btn-h-99">99% hit rate</button>
+        <button type="button" class="btn btn-secondary" id="btn-h-95">95% hit rate (5x origin load)</button>
+        <button type="button" class="btn btn-secondary" id="btn-h-80">80% hit rate (20x origin load)</button>
       </div>
 
       <div class="metric-grid" id="lab5-metrics"></div>
       <div class="lab-output" id="lab5-output"></div>
     </section>
 
+    <section class="section-card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching" target="_blank" rel="noopener noreferrer">HTTP caching &mdash; MDN</a></li>
+        <li><a href="https://redis.io/docs/latest/develop/reference/eviction/" target="_blank" rel="noopener noreferrer">Key eviction &mdash; Redis documentation</a></li>
+        <li><a href="https://redis.io/docs/latest/develop/reference/client-side-caching/" target="_blank" rel="noopener noreferrer">Client-side caching &mdash; Redis documentation</a></li>
+        <li><a href="https://sre.google/sre-book/handling-overload/" target="_blank" rel="noopener noreferrer">Handling overload &mdash; Google SRE Book</a></li>
+        <li><a href="https://github.com/golang/groupcache/blob/master/singleflight/singleflight.go" target="_blank" rel="noopener noreferrer">singleflight &mdash; Go groupcache reference implementation</a></li>
+        <li><a href="https://en.wikipedia.org/wiki/Bloom_filter" target="_blank" rel="noopener noreferrer">Bloom filter &mdash; background and false-positive behavior</a></li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>Define cache hit, cache miss, hit rate, and miss rate.</li>
+        <li>Write the formula for effective latency with a hit rate <code>h</code>, and state its assumptions.</li>
+        <li>Why does a change from 99% to 95% hit rate multiply origin load by five rather than by 4%?</li>
+        <li>Compare LRU, LFU, FIFO, and TTL eviction, and give one workload for which each is a reasonable choice.</li>
+        <li>Explain the difference between cache-aside and write-through, including one consistency risk for each.</li>
+        <li>What is a cache stampede, and how does request coalescing reduce it?</li>
+        <li>Why does TTL jitter reduce the risk of a cache avalanche?</li>
+        <li>What is cache penetration, and why can a Bloom filter only reduce it rather than eliminate it?</li>
+      </ol>
+    </section>
+
     <footer class="lesson-footer">
-      <a class="footer-link" href="4.%20queueingTheoryLittlesLawUtilizationAndSaturationKnees.html">&larr; Prev: Lesson 4</a>
-      <a class="footer-link primary" href="6.%20databasePerformanceIndexesQueryPlansPaginationAndPools.html">Next: Lesson 6 &mdash; Database Performance &rarr;</a>
+      <a class="footer-link" href="4.%20queueingTheoryLittlesLawUtilizationAndSaturationKnees.html">&larr; Previous: Lesson 4</a>
+      <a class="footer-link primary" href="6.%20databasePerformanceIndexesQueryPlansPaginationAndPools.html">Next: Lesson 6 &mdash; Database performance &rarr;</a>
     </footer>
   </main>
 
@@ -232,31 +294,30 @@
 
         const effLat = h * tHit + missRate * tMiss;
         const originQps = totalQps * missRate;
-        // Suppose 1 hot key gets 15% of total traffic and takes tMiss ms to rebuild
         const hotKeyQps = totalQps * 0.15;
-        const concurrentOnExpiry = Math.max(1, Math.round(hotKeyQps * (tMiss / 1000)));
-        const dbQueriesDuringExpiry = mode === "singleflight" ? 1 : concurrentOnExpiry;
+        const arrivalsDuringRebuild = Math.max(1, Math.round(hotKeyQps * (tMiss / 1000)));
+        const rebuildQueries = mode === "singleflight" ? 1 : arrivalsDuringRebuild;
 
         metricsEl.innerHTML =
-          '<div class="metric-tile"><span class="metric-tile-val">' + effLat.toFixed(2) + ' ms</span><span class="metric-tile-label">Effective Avg Latency</span></div>' +
-          '<div class="metric-tile"><span class="metric-tile-val">' + (missRate * 100).toFixed(1) + '%</span><span class="metric-tile-label">Cache Miss Rate (1 &minus; h)</span></div>' +
-          '<div class="metric-tile"><span class="metric-tile-val">' + Math.round(originQps).toLocaleString() + ' QPS</span><span class="metric-tile-label">Steady Origin DB Load</span></div>' +
-          '<div class="metric-tile"><span class="metric-tile-val">' + dbQueriesDuringExpiry.toLocaleString() + '</span><span class="metric-tile-label">Simultaneous DB Queries on Hot-Key Expiry</span></div>';
+          '<div class="metric-tile"><span class="metric-tile-val">' + effLat.toFixed(2) + ' ms</span><span class="metric-tile-label">Effective average latency</span></div>' +
+          '<div class="metric-tile"><span class="metric-tile-val">' + (missRate * 100).toFixed(1) + '%</span><span class="metric-tile-label">Miss rate (1 &minus; h)</span></div>' +
+          '<div class="metric-tile"><span class="metric-tile-val">' + Math.round(originQps).toLocaleString() + ' req/s</span><span class="metric-tile-label">Steady origin load</span></div>' +
+          '<div class="metric-tile"><span class="metric-tile-val">' + rebuildQueries.toLocaleString() + '</span><span class="metric-tile-label">Rebuild queries for the hot key</span></div>';
 
         const baseline99 = totalQps * 0.01;
         const multVs99 = baseline99 > 0 ? originQps / baseline99 : 0;
 
         outEl.textContent =
-          "=== Effective Latency & Origin Load ===\n" +
-          "Formula: (" + h.toFixed(3) + " * " + tHit + " ms) + (" + missRate.toFixed(3) + " * " + tMiss + " ms) = " + effLat.toFixed(2) + " ms\n" +
-          "Origin DB QPS = " + totalQps.toLocaleString() + " * " + (missRate * 100).toFixed(1) + "% = " + Math.round(originQps).toLocaleString() + " QPS\n" +
-          "Comparison vs 99% Hit Rate: your database is handling " + multVs99.toFixed(1) + "x the queries of a 99%-cached system.\n\n" +
-          "=== Hot-Key Expiration Stampede Check ===\n" +
-          "Assuming 1 hot key serves 15% of traffic (" + Math.round(hotKeyQps).toLocaleString() + " QPS) and takes " + tMiss + " ms to rebuild:\n" +
-          "Requests arriving during that " + tMiss + " ms rebuild window = " + concurrentOnExpiry.toLocaleString() + " concurrent requests.\n" +
+          "=== Effective latency and origin load ===\n" +
+          "Formula: (" + h.toFixed(3) + " x " + tHit + " ms) + (" + missRate.toFixed(3) + " x " + tMiss + " ms) = " + effLat.toFixed(2) + " ms\n" +
+          "Origin load = " + totalQps.toLocaleString() + " x " + (missRate * 100).toFixed(1) + "% = " + Math.round(originQps).toLocaleString() + " req/s\n" +
+          "Relative to a 99% hit rate, the origin handles " + multVs99.toFixed(1) + "x the requests.\n\n" +
+          "=== Hot-key expiry estimate ===\n" +
+          "Assumption: one hot key serves 15% of traffic (" + Math.round(hotKeyQps).toLocaleString() + " req/s) and takes " + tMiss + " ms to rebuild.\n" +
+          "Requests arriving during the rebuild window = " + arrivalsDuringRebuild.toLocaleString() + ".\n" +
           (mode === "singleflight"
-            ? "WITH SINGLEFLIGHT: Only 1 query hits the database; the other " + Math.max(0, concurrentOnExpiry - 1).toLocaleString() + " requests share the single in-flight result. DB stays safe!"
-            : "NO PROTECTION (THUNDERING HERD): All " + concurrentOnExpiry.toLocaleString() + " requests miss simultaneously and stampede the database with identical queries!");
+            ? "With request coalescing, one rebuild query is issued and the other callers wait for or share its result."
+            : "Without coordination, the arrival count is an upper bound on the number of duplicate rebuild queries.");
       }
 
       [hitSlider, tHitIn, tMissIn, qpsIn, modeSel].forEach(function (el) { el.addEventListener("input", render); el.addEventListener("change", render); });

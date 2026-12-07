@@ -1,48 +1,108 @@
 # Syllabus Coverage Audit — Module 08: Networking, Processes & Resource Reasoning
 
-This audit verifies 100% alignment across all 10 interactive lessons, 10 embedded simulators, the 3-mode Practice Arcade, and the 200-question Interview Prep bank.
+This audit records what the module contains, which lesson section covers each topic, and which checks were actually performed. It does not claim complete coverage of any technology. Coverage is scoped to the module title, and the gaps are listed at the end.
 
-## Deliverable Inventory
+Audit date: 2026-12-07. Scope: the ten lessons in `01 — Core Lessons/`, `index.html`, `README.md`, `PROJECT.md`, and the existing practice arcade and interview banks, which were checked but not rewritten.
 
-| Artifact | Path | Status |
+## Deliverable inventory
+
+| Artifact | Path | State |
 |---|---|---|
-| Hub Dashboard | `index.html` | Complete |
-| Module Stylesheet | `01 — Core Lessons/net-styles.css` | Complete |
-| Core Lessons (10) | `01 — Core Lessons/1. ...html` through `10. ...html` | Complete |
-| Practice Arcade (3 Tabs) | `02 — Practice & Challenges/interactive-net-challenges.html` | Complete |
-| Interview Prep Basic (Q1–100) | `03 — Interview Prep/1. NetworkingProcessesBasic.js` | Complete |
-| Interview Prep Advanced (Q101–200) | `03 — Interview Prep/2. NetworkingProcessesAdvanced.js` | Complete |
-| Documentation | `README.md`, `AUDIT.md` | Complete |
+| Hub dashboard | `index.html` | Rewritten |
+| Module stylesheet | `01 — Core Lessons/net-styles.css` | Unchanged |
+| Core lessons (10) | `01 — Core Lessons/1. …html` to `10. …html` | Rewritten |
+| Practice arcade (3 tabs) | `02 — Practice & Challenges/interactive-net-challenges.html` | Unchanged, links verified |
+| Interview bank, basic (Q1–Q100) | `03 — Interview Prep/1. NetworkingProcessesBasic.js` | Unchanged; 100 question objects counted |
+| Interview bank, advanced (Q101–Q200) | `03 — Interview Prep/2. NetworkingProcessesAdvanced.js` | Unchanged; 100 question objects counted |
+| Study guide | `README.md` | Rewritten |
+| Project brief | `PROJECT.md` | Added |
+| Coverage audit | `AUDIT.md` | Rewritten |
 
-## Domain Coverage Matrix
+## Coverage matrix
 
-| Domain Topic | Core Lesson | Interactive Lab | Arcade Coverage | Interview Prep Q&As |
-|---|---|---|---|---|
-| TCP/IP 4-layer vs OSI 7-layer, Ethernet frames, IP packets, TCP/UDP segments | Lesson 1 | Packet Encapsulation & MTU Visualizer | Quiz Q1–Q2, Outage #1 | Basic Q1–Q10, Adv Q101–Q110 |
-| MTU (1500 B), MSS (1460 B), fragmentation, Path MTU Discovery, loopback (`127.0.0.1` / `::1`) | Lesson 1 | Packet Encapsulation & MTU Visualizer | Quiz Q2, Outage #1 | Basic Q5–Q10, Adv Q105–Q110 |
-| IPv4 CIDR (`/24`, `/16`, `/32`), subnet masks, RFC 1918 private ranges | Lesson 2 | CIDR Subnet & Host Range Calculator | Quiz Q3–Q4, Live CIDR Tool | Basic Q11–Q20, Adv Q111–Q115 |
-| NAT/PAT, CGNAT, IPv6 (`128-bit`, `::1`, `/64`), routing tables & longest-prefix match | Lesson 2 | CIDR Subnet & Host Range Calculator | Quiz Q4, Outage #2 | Basic Q16–Q20, Adv Q116–Q120 |
-| TCP 3-way handshake, sequence/ACK numbers, flow control vs congestion control (Slow Start, CUBIC, BBR) | Lesson 3 | TCP State Machine & Handshake Simulator | Quiz Q5–Q6 | Basic Q21–Q30, Adv Q121–Q130 |
-| TCP 4-way teardown, `TIME_WAIT`, ephemeral port exhaustion, TCP keepalive, UDP & QUIC | Lesson 3 | TCP State Machine & Handshake Simulator | Quiz Q6, Outage #3 | Basic Q26–Q30, Adv Q125–Q130 |
-| 5-tuple, `0.0.0.0` vs `127.0.0.1` (Docker binding trap), well-known vs ephemeral ports | Lesson 4 | Socket Binding & 5-Tuple Inspector | Quiz Q7–Q8, Outage #4 | Basic Q31–Q40, Adv Q131–Q135 |
-| `listen()` backlog (`SYN` & `accept` queues), `EADDRINUSE`, `SO_REUSEADDR`, `SO_REUSEPORT` | Lesson 4 | Socket Binding & 5-Tuple Inspector | Quiz Q8, Outage #4 | Basic Q36–Q40, Adv Q136–Q140 |
-| Forward vs reverse proxies (Nginx, HAProxy, Envoy, Cloudflare), L4 vs L7 load balancing | Lesson 5 | L4 vs L7 Load Balancer Simulator | Quiz Q9–Q10 | Basic Q41–Q50, Adv Q141–Q150 |
-| Round Robin, Least Connections, Consistent Hashing, sticky sessions, TLS termination, active/passive health checks | Lesson 5 | L4 vs L7 Load Balancer Simulator | Quiz Q10, Outage #5 | Basic Q45–Q50, Adv Q145–Q150 |
-| Connect vs read vs total timeouts, Retry Storms (Thundering Herd), exponential backoff + full jitter | Lesson 6 | Backoff, Jitter & Circuit Breaker Simulator | Quiz Q11–Q12, Outage #6, Live Backoff Tool | Basic Q51–Q60, Adv Q151–Q160 |
-| Idempotency keys, circuit breakers (Closed/Open/Half-Open), bulkheads | Lesson 6 | Backoff, Jitter & Circuit Breaker Simulator | Quiz Q12, Outage #6 | Basic Q56–Q60, Adv Q155–Q160 |
-| Process-per-request, threadpool, event loop, M:N goroutines/virtual threads | Lesson 7 | Connection Pool & Little's Law Calculator | Quiz Q13–Q14 | Basic Q61–Q70, Adv Q161–Q170 |
-| DB & HTTP connection pooling math, unbounded concurrency collapse, Little's Law (`L = λ × W`) | Lesson 7 | Connection Pool & Little's Law Calculator | Quiz Q14, Outage #7, Live Pool Tool | Basic Q65–Q70, Adv Q165–Q170 |
-| CPU (user/sys/iowait/steal), RAM (heap/page cache/RSS/OOM), disk IOPS vs sequential throughput | Lesson 8 | Resource Bottleneck Identifier | Quiz Q15–Q16, Outage #8 | Basic Q71–Q80, Adv Q171–Q180 |
-| Network bandwidth vs RTT latency, `ulimit -n` / `EMFILE`, `TIME_WAIT` & connection draining | Lesson 8 | Resource Bottleneck Identifier | Quiz Q16, Outage #8 | Basic Q76–Q80, Adv Q175–Q180 |
-| Stateful vs stateless firewalls, Cloud VPCs (public/private subnets, IGW, NAT Gateway, SGs vs NACLs) | Lesson 9 | VPC Traffic Flow & Firewall Rule Evaluator | Quiz Q17–Q18, Outage #9 | Basic Q81–Q90, Adv Q181–Q190 |
-| mTLS, VPNs (WireGuard) vs Zero Trust Network Access (ZTNA) | Lesson 9 | VPC Traffic Flow & Firewall Rule Evaluator | Quiz Q18 | Basic Q86–Q90, Adv Q185–Q190 |
-| Layer-by-layer debugging (DNS -> Route -> Firewall/TCP -> TLS -> HTTP), `ping`, `traceroute`/`mtr`, `dig`, `ss -tulpn`, `curl -w` | Lesson 10 | Network Error Diagnosis Simulator | Quiz Q19–Q20, Outage #10 | Basic Q91–Q100, Adv Q191–Q200 |
-| `tcpdump` & Wireshark basics, diagnosing `ECONNREFUSED`, `ETIMEDOUT`, `ECONNRESET` | Lesson 10 | Network Error Diagnosis Simulator | Quiz Q20, Outage #10 | Basic Q96–Q100, Adv Q196–Q200 |
+| Topic | Lesson and section | Lab | Arcade |
+|---|---|---|---|
+| TCP/IP four layers, OSI seven layers, layer vocabulary | 1 §2, §2.1 | Encapsulation and MTU visualizer | Quiz Q1–Q2 |
+| Data-unit names: message, segment, datagram, packet, frame | 1 §1 | Encapsulation and MTU visualizer | Quiz Q1 |
+| Encapsulation, header arithmetic, minimum Ethernet frame | 1 §3, §3.1, §3.2 | Encapsulation and MTU visualizer | Quiz Q2 |
+| MTU, MSS, TCP segmentation against IP fragmentation | 1 §4, §4.1 | Encapsulation and MTU visualizer | Quiz Q2 |
+| Path MTU discovery, DF flag, ICMP dependencies, black holes | 1 §4.2, §4.3 | Encapsulation and MTU visualizer | Outage case |
+| Loopback and jumbo frames | 1 §5 | Encapsulation and MTU visualizer (loopback profile) | Quiz |
+| IPv4 structure, classful history, CIDR | 2 §2, §2.1 | CIDR subnet calculator | Quiz Q3 |
+| Subnet masks, network and broadcast addresses, usable hosts | 2 §2.2 | CIDR subnet calculator | Quiz Q3–Q4 |
+| Reserved ranges (RFC 1918, loopback, link-local, CGNAT, documentation) | 2 §3 | CIDR subnet calculator (classification) | Quiz Q4 |
+| Forwarding and longest-prefix match, default route | 2 §4 | — | Quiz Q4 |
+| NAT, PAT, translation table, inbound consequence, CGNAT | 2 §5, §5.1, §5.2 | — | Quiz |
+| IPv6 notation, compression rules, address types, NDP, SLAAC, dual stack | 2 §6 | — | Quiz |
+| Definitions: socket, port, bind, listen, accept, file descriptor | 4 §1 | Socket binding inspector | Quiz Q7 |
+| Five-tuple and why one port serves many clients | 4 §2 | Socket binding inspector | Quiz Q7 |
+| Port ranges, privileged ports, ephemeral allocation | 4 §3 | Socket binding inspector | Quiz Q8 |
+| Bind addresses, `0.0.0.0` against `127.0.0.1`, container trap | 4 §4, §4.1 | Socket binding inspector | Outage case |
+| SYN queue and accept queue, backlog, SYN cookies | 4 §5 | Socket binding inspector | Quiz Q8 |
+| `EADDRINUSE`, `SO_REUSEADDR`, `SO_REUSEPORT`, namespaces | 4 §6 | Socket binding inspector | Quiz Q8 |
+| Handshake, initial sequence numbers, negotiated options | 3 §2, §2.1 | TCP state machine simulator | Quiz Q5 |
+| Reliability, cumulative acknowledgment, fast retransmit, SACK | 3 §3 | TCP state machine simulator | Quiz Q5 |
+| Flow control, congestion control, slow start, CUBIC, BBR, ECN | 3 §4, §4.1, §4.2 | TCP state machine simulator | Quiz Q6 |
+| Teardown, `TIME_WAIT`, port exhaustion, `CLOSE_WAIT`, keepalive | 3 §5, §5.1 | TCP state machine simulator | Quiz Q6 |
+| UDP properties, QUIC, transport choice | 3 §6 | TCP state machine simulator | Quiz Q6 |
+| Forward against reverse proxy | 5 §1, §1.1 | L4 versus L7 simulator | Quiz Q9 |
+| L4 against L7 inspection and routing | 5 §2 | L4 versus L7 simulator | Quiz Q9 |
+| HTTP/2 and gRPC connection pinning | 5 §2.1 | L4 versus L7 simulator | Quiz Q10 |
+| Selection algorithms and sticky sessions | 5 §3 | L4 versus L7 simulator | Quiz Q10 |
+| Health checks, readiness against liveness, draining | 5 §4 | L4 versus L7 simulator | Outage case |
+| Forwarded headers, trust boundary, PROXY protocol | 5 §5 | — | Quiz |
+| TLS termination, passthrough, re-encryption | 5 §6 | L4 versus L7 simulator | Quiz |
+| Timeout stages, defaults, deadlines | 6 §2, §2.1 | Backoff and breaker lab | Quiz Q11 |
+| Retry eligibility, amplification, retry budgets | 6 §3, §3.1 | Backoff and breaker lab | Quiz Q11–Q12 |
+| Backoff, jitter, capped exponential delay | 6 §4 | Backoff and breaker lab | Live calculator |
+| Idempotency and idempotency keys | 6 §5 | — | Quiz Q12 |
+| Circuit breaker states and thresholds | 6 §6 | Backoff and breaker lab | Quiz Q12 |
+| Bulkheads, load shedding, bounded queues | 6 §7 | Backoff and breaker lab | Outage case |
+| Concurrency models: process, thread, event loop, M:N | 7 §2 | Pool and Little's law calculator | Quiz Q13 |
+| Pool purpose, settings, lifetime, validation | 7 §3 | Pool and Little's law calculator | Quiz Q14 |
+| Little's law, pool sizing, fleet-wide connection count, poolers | 7 §4 | Pool and Little's law calculator | Live calculator |
+| Saturation, queueing delay, congestion collapse | 7 §5 | Pool and Little's law calculator | Outage case |
+| CPU categories and their causes | 8 §2 | Bottleneck identifier | Quiz Q15 |
+| Load average semantics, saturation, queueing curve | 8 §3 | Bottleneck identifier | Quiz Q15 |
+| Memory accounting, page cache, OOM killer, exit 137 | 8 §4 | Bottleneck identifier | Quiz Q16 |
+| IOPS against throughput, queue depth | 8 §5 | Bottleneck identifier | Quiz Q16 |
+| Bandwidth, throughput, latency, bandwidth-delay product | 8 §6 | Bottleneck identifier | Quiz Q16 |
+| File descriptors, soft and hard limits, `EMFILE` and `ENFILE` | 8 §7 | Bottleneck identifier | Quiz Q16 |
+| Graceful shutdown and connection draining | 8 §8 | Bottleneck identifier | Outage case |
+| Stateful and stateless filtering | 9 §2 | VPC rule evaluator | Quiz Q17 |
+| VPC subnets, route tables, internet and NAT gateways, endpoints, peering | 9 §3, §3.1 | VPC rule evaluator | Quiz Q17–Q18 |
+| Access design, group referencing, administrative access, egress | 9 §4 | VPC rule evaluator | Quiz Q18 |
+| VPNs, IPsec, WireGuard properties and MTU | 9 §5 | VPC rule evaluator | Quiz Q18 |
+| mTLS, zero trust, workload identity | 9 §6 | VPC rule evaluator | Quiz Q18 |
+| Layer ladder for diagnosis | 10 §2 | Diagnosis simulator | Quiz Q19 |
+| Tools: `dig`, `getent`, `ip route get`, `mtr`, `ss`, `nc`, `openssl s_client`, `curl` | 10 §2.1–§2.4 | Diagnosis simulator | Quiz Q19 |
+| Per-phase `curl -w` timing arithmetic | 10 §3 | Diagnosis simulator | Quiz Q19 |
+| System error taxonomy and what each error proves | 10 §4 | Diagnosis simulator (5 cases) | Quiz Q20 |
+| Packet capture reading and capture hygiene | 10 §5 | Diagnosis simulator | Quiz Q20 |
+| Middlebox idle timeouts and `ECONNRESET` | 10 §6 | Diagnosis simulator | Outage case |
 
-## Automated Quality Checks
+## Checks performed
 
-- All 12 HTML files (`index.html`, 10 lessons, Arcade) validated for HTML5 doctype, `<html lang="en">`, UTF-8 charset, `<title>`, and balanced `<style>` blocks.
-- `net-styles.css` validated for balanced `{}` braces.
-- All 11 inline `<script>` blocks (10 lessons + Arcade) parsed cleanly with `new Function(...)`.
-- Zero broken relative `<a href>` / `<link href>` references across the entire module.
-- All 200 Interview Q&As verified for sequential IDs (`1..100` and `101..200`), non-empty `topic`, `question`, and `answer` fields, and clean CommonJS `require(...)` loading.
+| Check | Method | Result |
+|---|---|---|
+| HTML5 doctype and closing `</html>` on all 11 pages | String comparison on the first and last non-whitespace content | Pass |
+| Tag balance for structural elements | Open and close tag counts per element name, all 11 pages | Pass |
+| Element identifiers referenced by inline scripts exist | Extract `getElementById` arguments, match against `id="…"` | Pass |
+| Inline script syntax | Extract each `<script>` body, run `node --check` | Pass, 11 of 11 |
+| Voice rules over rendered text | Scan excluding scripts, styles, `<pre>` blocks and comments, for exclamation marks, first-person plural imperatives and banned adjectives | Pass |
+| Encoding damage | Scan for common mojibake sequences and stray `??` | Pass |
+| Arithmetic claims | Recompute MSS values, two subnet examples, Little's law, queueing delay | Pass |
+| Question counts in the interview banks | Count of `question:` fields per file | 100 and 100 |
+| Lesson links from `index.html` | Manual comparison against the directory listing | Pass |
+
+## What is not verified
+
+- **Browser rendering and interaction.** No lesson page was opened in a browser during this rewrite. Layout, responsive behaviour and lab interaction are unverified.
+- **Lab numerics under interaction.** Static reasoning and script syntax were checked; the labs were not executed. The arithmetic claims quoted in prose were recomputed separately.
+- **External reference URLs.** Links point at permanent publisher URLs but were not fetched; no HTTP status check was performed.
+- **The practice arcade and interview banks.** Contents were left unchanged. The arcade links to lesson-adjacent material and the banks reference topics; neither was re-reviewed line by line against the new lesson wording.
+- **The capstone.** No runnable starter code or test suite exists in the module. `PROJECT.md` specifies what must be built and how it is graded.
+
+## Coverage statement
+
+The module covers its stated scope: network layering and transport behaviour, operating-system concurrency, resilience patterns, capacity arithmetic, resource limits, cloud network policy, and diagnosis. It does not cover routing protocol policy, Kubernetes networking, HTTP/3 as a protocol course, or provider-specific billing. No claim of complete coverage of networking or of any operating system is made.

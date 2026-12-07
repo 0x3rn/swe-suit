@@ -1,38 +1,73 @@
 # Module 03 — Command Line & Shell
 
-A 100% plain-English, zero-setup, offline-ready learning hub for mastering the command line across Linux, macOS, and Windows (PowerShell & WSL2).
+This module teaches the terminal and the shell as a system rather than as a list of commands. It covers a POSIX-style environment (Linux and macOS) and the parts of Windows that behave differently, with PowerShell and WSL2 treated as a comparison rather than a second full curriculum.
 
-## What You Will Master
+## Scope
 
-1. **Terminals, Shells & Navigation** — Terminal emulators vs shells (`bash`, `zsh`, `fish`, `pwsh`), POSIX vs Windows path conventions, login vs interactive startup files (`.bashrc`, `.zshrc`, `.bash_profile`), and core navigation (`pwd`, `cd`, `ls -la`, `tree`).
-2. **Files, Directories, Globs & Permissions** — Safe file manipulation (`mkdir -p`, `cp -r`, `mv`, `rm`), glob expansion (`*`, `?`, `[...]`, `**`), symbolic vs hard links (`ln -s`), `chmod`, `chown`, `umask`, and `stat`.
-3. **Streams, Redirection, Pipes & Exit Codes** — File descriptors `0` (stdin), `1` (stdout), `2` (stderr), redirection (`>`, `>>`, `2>`, `2>&1`, `&>`, `/dev/null`), pipelines (`|`), `tee`, exit status (`$?`), and short-circuit chaining (`&&`, `||`, `;`).
-4. **Text Processing & JSON Wrangling** — Searching with `grep -rnE` and `rg` (ripgrep), file discovery with `find` and `fd`, slicing/aggregating with `head`, `tail -f`, `cut`, `sort`, `uniq -c`, `wc`, transforming with `sed` & `awk`, and querying JSON with `jq`.
-5. **Environment Variables, `PATH`, Quoting & Config** — Local shell variables vs exported environment variables, `PATH` command resolution (`which`, `command -v`, `type`), `'single'` vs `"double"` vs unquoted word-splitting traps, aliases vs functions, and `.env` hygiene.
-6. **Processes, Jobs, Signals & System Monitoring** — Foreground/background jobs (`&`, `Ctrl+Z`, `bg`, `fg`, `jobs`), `ps aux`, `pgrep`/`pkill`, `SIGTERM` vs `SIGKILL`, `nohup`, `tmux`, `lsof -i :PORT`, `ss`/`netstat`, `df -h`, and `du -sh`.
-7. **Defensive Shell Scripting** — Portable shebangs (`#!/usr/bin/env bash`), strict mode (`set -euo pipefail`, `IFS`), `[[ ... ]]` vs `[ ... ]`, quoting `"$var"`, loops, `local` function variables, `trap ... EXIT` cleanup, and `shellcheck`.
-8. **Networking CLI Tools** — `curl -fsSL`, methods/headers/JSON payloads, HTTPie, DNS debugging (`dig`, `nslookup`), reachability (`ping`, `traceroute`, `nc`), Ed25519 SSH keys, `~/.ssh/config`, `scp`/`rsync`, and SSH local port forwarding (`-L`).
-9. **Archives, Compression, Checksums & File Transfer** — `tar` with `gzip`/`zstd`, `zip`/`unzip`, SHA-256 verification (`sha256sum` / `shasum -a 256`), and safe incremental syncs with `rsync -avz --delete --dry-run`.
-10. **Modern Cross-Platform Workflows & Automation** — PowerShell object pipelines (`Get-ChildItem`, `Where-Object`, `Select-Object`) vs Unix text streams, WSL2, `Makefile` & `justfile` task runners, NUL-delimited `xargs -0`, and idempotent `--dry-run` safety patterns.
+The module starts with the two programs behind a command line, a terminal emulator and a shell, and ends with repeatable automation. Between those points it covers:
 
-## Folder Structure
+1. terminal emulators, shells, POSIX, login and interactive start-up files, paths, and navigation;
+2. file types, inodes, safe file operations, globs, hard and symbolic links, permissions, `chmod`, `chown`, and `umask`;
+3. standard streams, file descriptors, redirection order, pipelines, `tee`, exit status, and command chaining;
+4. content search and filename search, line and field selection, `sort` and `uniq`, `sed`, `awk`, and `jq`;
+5. shell and environment variables, `PATH` resolution, expansion and quoting, aliases, functions, and `.env` handling;
+6. processes, job control, signals, graceful shutdown, `nohup`, `tmux`, ports, and disk diagnostics;
+7. scripts, shebangs, strict mode and its exceptions, tests, loops, functions, traps, and `shellcheck`;
+8. HTTP with `curl`, DNS and reachability tools, SSH keys, client configuration, and local port forwarding;
+9. archives and compression, inspection before extraction, SHA-256 checksums, signatures, and `rsync`;
+10. text and object pipelines, PowerShell equivalents, WSL2, Make and just, `xargs`, idempotency, dry runs, and locking.
 
-- `index.html` — Visual learning hub dashboard (open directly in any modern browser via `file://`).
-- `01 — Core Lessons/` — Shared stylesheet (`cli-styles.css`) + 10 deep plain-English lessons, each with a built-in interactive simulator or builder.
-- `02 — Practice & Challenges/interactive-cli-challenges.html` — 3-tab offline arcade:
-  - **20-Question Mastery Quiz** with instant scoring and plain-English explanations
-  - **10-Level Dangerous Shell Bug Hunt** (real production traps like `rm -rf $DIR/`, `2>&1 > file`, unquoted `$var`, and `curl | sh`)
-  - **Live Shell Pipeline / `curl` / `tar` Command Builder**
-- `03 — Interview Prep/1. CliShellBasic.js` — 100 foundational interview Q&As (`id: 1..100`).
-- `03 — Interview Prep/2. CliShellAdvanced.js` — 100 senior/production interview Q&As (`id: 101..200`).
-- `AUDIT.md` — Syllabus coverage verification matrix.
+The lessons do not attempt full coverage of any of those tools. Each lesson states the subset it teaches. `AUDIT.md` records the documentation sections that were checked and the topics that are deliberately excluded.
 
-## Offline Study Workflow
+## Prerequisites
 
-1. Double-click `index.html` to open the dashboard in your browser — no build step, server, or internet connection required.
-2. Read Lessons 1–10 in order and experiment with every interactive lab before moving on.
-3. Complete all 3 tabs of the Practice Arcade to test your reflexes on dangerous shell bugs.
-4. Load the interview decks in Node or read them directly to quiz yourself:
-   ```bash
-   node -e "const q = require('./03 — Interview Prep/1. CliShellBasic.js'); console.log(q.length, q[0]);"
-   ```
+A terminal, a text editor, and permission to create files in a working directory. No prior shell experience is assumed. Lessons 1 through 4 establish the vocabulary that later lessons use; lesson 5 is required before lesson 7; lesson 8 is required before the SSH material in lesson 9.
+
+## Structure
+
+```text
+index.html                  Module overview, outcomes, lesson table, coverage notes
+01 — Core Lessons/          cli-styles.css and lessons 1–10
+02 — Practice & Challenges/ interactive-cli-challenges.html
+03 — Interview Prep/        two JavaScript question banks
+AUDIT.md                    Coverage matrix, checks performed, known gaps
+PROJECT.md                  Project brief, acceptance criteria, rubric
+README.md                   This document
+```
+
+Each lesson has the same shape: a scope statement, numbered sections with definitions and worked commands, an interactive lab, a failure-mode section, references to the authoritative manual, and eight review questions without answers.
+
+## Study order
+
+1. Read lessons 1–10 in order and run each lab in the browser.
+2. Complete the quiz, the bug hunt, and the command builder in the practice page.
+3. Inspect the interview question banks and answer the questions that correspond to weak areas.
+4. Complete the project described in `PROJECT.md` on a real POSIX shell.
+
+The labs are simulations. They illustrate expansion, redirection, permission modes, process signals, and command construction, but they do not execute real commands. Every command shown in a lesson should be reproduced in a disposable directory or container before it is used on a system that matters.
+
+## Local inspection
+
+The lessons and labs are static files and open directly through `file://`. The interview banks are CommonJS modules that export an array:
+
+```bash
+node -e "const q = require('./03 — Interview Prep/1. CliShellBasic.js'); console.log(q.length, q[0]);"
+node -e "const q = require('./03 — Interview Prep/2. CliShellAdvanced.js'); console.log(q.length, q[199]);"
+```
+
+Both files export 100 question objects with `id`, `topic`, `question`, and `answer` fields. The identifiers run from 1 to 100 and from 101 to 200.
+
+## State of this revision
+
+- Lessons 1–10 and `index.html` were rewritten for this revision against the structure in `_PLATFORM/CONTENT_STANDARD.md`.
+- The shared stylesheet `01 — Core Lessons/cli-styles.css` was not modified.
+- The interactive labs, their element identifiers, and their scripts were preserved. One PowerShell recipe in lesson 10 was corrected because it used an undocumented recursive wildcard; the change is recorded in `AUDIT.md`.
+- The practice page and the interview banks were not rewritten in this revision and were not re-audited for voice or accuracy. They are retained because the lessons link to them.
+- The changes were checked locally with a structure script and with `node --check` on every extracted inline script. The platform build, content index, and platform tests were deliberately not run, per the task constraints.
+- Commands in the lessons target GNU userland on Linux unless a lesson states otherwise. macOS and BSD differences are called out where they affect the command being taught. No command was executed against the macOS or Windows systems described in the lessons during this revision; the claim is documentation accuracy, not runtime verification on every platform.
+
+## Known limitations
+
+- The duration and size claims for compression and for `rg` speed are deliberately not quantified; benchmarks depend on the machine and the data.
+- PowerShell examples target PowerShell 7 unless a note says otherwise. Windows PowerShell 5.1 differences are stated in lesson 10.
+- The module does not include a runnable capstone directory. `PROJECT.md` gives the brief and the acceptance checks; the learner creates the project files.

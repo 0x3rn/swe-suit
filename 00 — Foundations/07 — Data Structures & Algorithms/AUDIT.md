@@ -1,49 +1,151 @@
-# AUDIT.md — 07 Data Structures & Algorithms Syllabus Coverage Matrix
+# AUDIT — 07 Data Structures & Algorithms
 
-This audit confirms **100% syllabus coverage** across all 10 interactive lessons, all 10 live browser simulators, the 3-tab Interactive DSA Arcade, and all 200 structured interview Q&As (`1. DsaBasic.js` Q1–100 and `2. DsaAdvanced.js` Q101–200).
+## Scope of this pass
 
----
+This audit covers the rewrite of the ten lesson pages, the module `index.html`, `README.md`, and `PROJECT.md` in this module. It does not cover `_PLATFORM`, the practice arcade, or the two interview-question data files, which were left unchanged.
 
-## 1. Core Lessons & Interactive Labs Coverage
+The rewrite used three references:
 
-| # | Lesson File | Required Syllabus Topics | Interactive Browser Lab | Status |
-|---|---|---|---|---|
-| 1 | `1. bigONotationAmortizedAnalysisAndSpaceTimeTradeoffs.html` | Big-O, Big-Omega, Big-Theta; `O(1)`, `O(log n)`, `O(n)`, `O(n log n)`, `O(n^2)`, `O(2^n)`; dropping constants vs CPU cache locality; amortized `O(1)` dynamic array doubling; auxiliary vs total space | Big-O Operation Growth Calculator | Covered 100% |
-| 2 | `2. arraysStringsTwoPointersAndSlidingWindow.html` | Contiguous memory layout, dynamic array resizing, immutable strings & `O(n^2)` concat trap, Two Pointers (opposite ends & slow/fast), Sliding Window (fixed & variable), Prefix Sums & Difference Arrays | Sliding Window & Two Pointers Stepper | Covered 100% |
-| 3 | `3. linkedListsStacksQueuesDequesAndLruCache.html` | Singly/doubly linked lists, sentinel nodes, Floyd's Tortoise & Hare cycle detection, LIFO Stacks, Monotonic Stacks, FIFO Queues & Deques (sliding window max), `O(1)` LRU Cache (HashMap + Doubly Linked List) | LRU Cache & Monotonic Stack Visualizer | Covered 100% |
-| 4 | `4. hashTablesCollisionsLoadFactorAndBloomFilters.html` | Hash functions, bucket indexing, Separate Chaining vs Open Addressing (linear probing, Robin Hood hashing), load factor & rehashing, HashDoS attacks & SipHash, Sets, probabilistic Bloom Filters | Hash Table Collision & Load-Factor Simulator | Covered 100% |
-| 5 | `5. recursionBacktrackingDivideAndConquer.html` | Base cases & call stack depth, recurrence relations & Master Theorem intuition, Backtracking decision trees (subsets, permutations, N-Queens), branch pruning, Divide & Conquer | Backtracking Tree & Subset Generator | Covered 100% |
-| 6 | `6. sortingBinarySearchAndSearchOnAnswer.html` | Merge Sort (stable `O(n log n)`), Quick Sort (in-place, pivot selection, worst-case `O(n^2)`), TimSort (Python/Java/V8), Counting & Radix Sort, Binary Search invariants (`lo < hi` vs `lo <= hi`, midpoint overflow), Binary Search on the Answer | Sorting & Binary Search Stepper | Covered 100% |
-| 7 | `7. treesBstBalancedTreesBtreesAndTries.html` | Binary trees, DFS (preorder/inorder/postorder) & BFS level-order, BSTs & skewing to `O(n)`, AVL & Red-Black balanced trees, B-Trees / B+ Trees (disk page fan-out for databases), Tries (prefix autocomplete) | BST / Traversal / Trie Simulator | Covered 100% |
-| 8 | `8. heapsPriorityQueuesTopKAndMergeKSorted.html` | Binary Min-Heap & Max-Heap array layout (`2i+1`, `2i+2`), `siftUp`/`siftDown` (`O(log n)`), Floyd's `O(n)` bottom-up heapify, Top-K (`O(n log k)`), Two-Heap Streaming Median, Merge K Sorted Lists | Min-Heap Insert/Pop Visualizer | Covered 100% |
-| 9 | `9. graphsBfsDfsTopologicalSortDijkstraAndUnionFind.html` | Adjacency list vs adjacency matrix, BFS unweighted shortest path, DFS cycle detection & connected components, Topological Sort (Kahn's BFS for build DAGs), Dijkstra's Algorithm (non-negative weights), Bellman-Ford, Union-Find (DSU) with path compression & union by rank | Graph BFS/Dijkstra & Topological Sort Lab | Covered 100% |
-| 10 | `10. dynamicProgrammingMemoizationTabulationAndPatternRecognition.html` | Overlapping subproblems & optimal substructure, Top-Down Memoization vs Bottom-Up Tabulation, space optimization (`O(n)` → `O(1)`), 1D DP, 0/1 Knapsack, Coin Change, LCS, Intervals, Greedy vs DP | DP Table & Coin-Change Stepper | Covered 100% |
+- `CONTENT_STANDARD.md` for structure, voice, references, and review-question requirements;
+- the Frontend Performance lesson `1. coreWebVitalsAndPerformanceMindset.html` as a structural exemplar;
+- the module's own `index.html` for existing links, demonstration identifiers, and styles.
 
----
+No platform build, content-index generation, platform test suite, browser automation, or link sweep was run. Those checks were explicitly excluded from this pass.
 
-## 2. Practice Arcade Coverage (`02 — Practice & Challenges/interactive-dsa-challenges.html`)
+## 1. Lesson structure
 
-| Tab | Feature | Details | Status |
-|---|---|---|---|
-| Tab 1 | 20-Question Mastery Quiz | 2 questions per lesson across all 10 lessons with instant correctness feedback, live score counter, and plain-English explanations | Covered 100% |
-| Tab 2 | 10-Level Algorithm & Complexity Bug Hunt | Covers off-by-one binary search, `O(n^2)` string concat in loop, missing visited set in BFS, negative edge weight in Dijkstra, unpruned exponential recursion, mutable hash key corruption, wrong LRU eviction order, missing cycle check in Kahn's topo sort, naive array `shift()` queue in hot loop, and greedy failure on non-canonical coin change | Covered 100% |
-| Tab 3 | Live Problem-Pattern → DS & Algorithm Selector | Interactive engineering selector taking problem constraints, ordering needs, graph/weight properties, and latency profile to recommend optimal DS/Algo, Big-O, edge cases, and real-world systems | Covered 100% |
+Every lesson was rewritten in the required order: title, scope, numbered sections and subsections, a preserved interactive demonstration, failure modes, references, and review questions. The existing stylesheet, topbar, footer navigation, demonstration markup, and element identifiers were preserved. The lesson scripts were retained and their user-facing messages were edited only where they contained exclamations or promotional wording.
 
----
+The table records the structural check that was actually run. `<h2>` counts include the demonstration section and the References and Review questions headings; they are not a count of content topics alone.
 
-## 3. Interview Prep Coverage (`03 — Interview Prep/`)
+| Lesson | `<h2>` headings | Lab panel | References | Review questions | Inline script parsed |
+|---|---:|---|---|---:|---|
+| 1. Big-O, amortized analysis, space–time tradeoffs | 11 | Present | Present | 8 | Pass |
+| 2. Arrays, strings, two pointers, sliding windows | 11 | Present | Present | 8 | Pass |
+| 3. Linked lists, stacks, queues, deques, LRU | 10 | Present | Present | 8 | Pass |
+| 4. Hash tables, collisions, load factor, Bloom filters | 11 | Present | Present | 8 | Pass |
+| 5. Recursion, backtracking, divide and conquer | 9 | Present | Present | 8 | Pass |
+| 6. Sorting, binary search, search on the answer | 11 | Present | Present | 8 | Pass |
+| 7. Trees, BSTs, balanced trees, B-trees, tries | 10 | Present | Present | 8 | Pass |
+| 8. Heaps, priority queues, top-k, merge-k | 11 | Present | Present | 8 | Pass |
+| 9. Graphs, BFS, DFS, topological sort, Dijkstra, union-find | 11 | Present | Present | 8 | Pass |
+| 10. Dynamic programming | 10 | Present | Present | 8 | Pass |
 
-| File | Question Range | Count | Topic Breakdown | Status |
-|---|---|---|---|---|
-| `1. DsaBasic.js` | Q1–Q100 | 100 | Big-O & Amortized (1–20), Arrays/Strings/Two Pointers/Sliding Window (21–40), Linked Lists/Stacks/Queues/LRU (41–60), Hash Tables/Sets/Bloom Filters (61–80), Recursion/Backtracking/Sorting/Binary Search (81–100) | Covered 100% |
-| `2. DsaAdvanced.js` | Q101–Q200 | 100 | Trees/BST/Balanced/B-Trees/Tries (101–125), Heaps/Priority Queues/Top-K/Merge-K (126–145), Graphs/BFS/DFS/TopoSort/Dijkstra/Bellman-Ford/Union-Find (146–175), Dynamic Programming/Greedy/System Tradeoffs (176–200) | Covered 100% |
+Structural checks that passed for all ten lessons:
 
----
+- exactly one `<!DOCTYPE html>` and one closing `</html>`;
+- balanced `<section>`, `<div>`, `<p>`, and `<li>` open and close counts;
+- one References section and eight review questions;
+- one inline script per page, parsed with `node --check` (no execution of DOM code);
+- no prose exclamation marks. The only `!` characters outside the doctype are logical-not operators and factorial notation such as `n!`.
 
-## 4. Verification Gates
+## 2. Voice and terminology
 
-- HTML structural validation (`12` files: `index.html`, 10 lessons, Arcade)
-- Balanced CSS braces (`dsa-styles.css` + any inline `<style>`)
-- Inline `<script>` syntax validation via Node `new Function(...)` (`11` pages)
-- Relative `<a href>` and `<link href>` integrity (`0` broken links)
-- Node `require(...)` validation of `200` structured Q&As (`id: 1..100`, `101..200`)
+The lessons use a neutral instructional voice. The previous version used second-person marketing copy, exclamations, and superlatives; those were removed. Each of the following terms is defined on first use in the lesson where it appears:
+
+Big-O, time complexity, space complexity, amortized, array, index, dynamic array, linked list, node, stack, LIFO, queue, FIFO, deque, hash table, hash function, bucket, collision, load factor, set, Bloom filter, tree, root, leaf, depth, height, binary tree, binary search tree (BST), heap, min-heap, max-heap, priority queue, graph, vertex, edge, directed, undirected, weighted, BFS, DFS, DAG, topological sort, Dijkstra's algorithm, Bellman-Ford, union-find, recursion, base case, call stack, recurrence, backtracking, pruning, divide and conquer, sorting, comparator, stable sort, binary search, monotonic predicate, dynamic programming, memoization, tabulation, overlapping subproblems, optimal substructure, greedy algorithm.
+
+"Master Theorem" is retained as the proper name of the theorem. It is not marketing language. The banned-word check therefore exempts that technical term.
+
+## 3. Claim corrections
+
+The rewrite corrected or qualified the following claims, which were either wrong or too broad in the previous version.
+
+| Area | Correction |
+|---|---|
+| Big-O and cases | Big-O is an upper bound, not a synonym for worst case. Best, average, and worst case can each be bounded above, below, or tightly. |
+| Complexity constants | Asymptotic notation hides constants; cache locality and implementation constants can reverse the ordering for small inputs. No universal "insertion sort beats merge sort below 64" claim is made. |
+| Amortized analysis | Amortized cost is a bound over a worst-case sequence of operations, not the average over random inputs. A single dynamic-array push can still be `O(n)`. |
+| Dynamic-array growth | The doubling argument applies to a geometric growth policy. A fixed-increment policy gives quadratic total copying and linear amortized cost. JavaScript `Array` is not a typed contiguous array. |
+| String concatenation | Repeated `+=` is conceptually quadratic in copied data, but engines use ropes or in-place resize optimizations. The lesson states the optimization and recommends a builder or join for predictable behavior. |
+| Array versus linked list | The comparison gives separate costs for known-node insertion, indexed access, and traversal. It states that a linked list can win when a node reference is already held, and that arrays usually win on locality. |
+| Stack and queue use cases | Stacks model nested and recursive processes; queues model FIFO scheduling and BFS. The lesson warns that `Array.prototype.shift` and Python `list.pop(0)` are typically `O(n)` and that engine optimizations are not a guarantee. |
+| Hash tables | `O(1)` is average case under a good hash function and a bounded load factor. The lesson covers chaining, linear probing, clustering, tombstones, rehashing, and hash flooding. |
+| Bloom filters | The lesson states the no-false-negative guarantee, the false-positive formula, and the fact that a standard Bloom filter cannot delete. Counting and Cuckoo filters are named as alternatives. |
+| Trees and BSTs | BST operations are `O(h)`, not automatically `O(log n)`. A plain BST can degenerate to a linked list. The lesson distinguishes AVL and red-black height bounds. |
+| B-trees and B+ trees | The lesson explains the page-read motivation and high fan-out. It states that PostgreSQL, InnoDB, and SQLite use related B-tree-family designs rather than claiming byte-identical structures. |
+| Tries | Exact lookup is `O(L)`, but prefix enumeration is `O(L + output size)`. The memory cost of a naive trie is stated. |
+| Heaps | Floyd's build-heap is `O(n)`, not `O(n log n)`. Top-k largest uses a min-heap of size `k`; top-k smallest uses a max-heap. |
+| Graph traversal | BFS finds shortest paths only in unweighted graphs. Dijkstra requires non-negative weights. Union-find answers undirected connectivity, not directed reachability, and its bound is inverse Ackermann, not `O(1)`. |
+| Sorting | Quicksort is not stable in the usual in-place form, has an `O(n²)` worst case, and uses `O(log n)` stack space on balanced partitions but `O(n)` in the worst case. TimSort is stable and has an `O(n)` best case. Counting and radix sort require restricted key representations and do not violate the comparison lower bound. |
+| Binary search | The lesson separates the closed-interval exact-match template from the half-open lower-bound template. It covers midpoint overflow and duplicate behavior. |
+| Recursion | Stack depth is finite; most JavaScript engines do not implement proper tail calls. Naive Fibonacci is `Θ(φⁿ)`, not tightly `Θ(2ⁿ)`. The Master Theorem's simplified form has conditions and does not cover subtractive recurrences. |
+| Dynamic programming | DP requires overlapping subproblems and optimal substructure. The lesson distinguishes 0/1 from unbounded knapsack, explains the loop order for combinations versus permutations, calls `O(n·W)` pseudo-polynomial, and distinguishes weighted interval scheduling (DP) from unweighted interval scheduling (greedy). |
+| Greedy algorithms | Greedy coin change fails for `[1, 3, 4]` and amount 6. The lesson requires an exchange argument rather than a few passing tests. |
+
+## 4. Example-output verification
+
+A single Node.js check evaluated the documented outputs of the code examples that make specific numeric claims. The results matched the text:
+
+| Example | Expected | Observed |
+|---|---|---|
+| `twoSumSorted([1,3,4,6,8,11,15], 14)` | `[1, 5]` | `[1, 5]` |
+| `countSubarraysWithSum([1,2,3,-3,3], 3)` | `5` | `5` |
+| `nextGreaterElements([73,74,75,71,69,72,76,73])` | `[74,75,76,72,72,76,-1,-1]` | same |
+| `maxSlidingWindow([1,3,-1,-3,5,3,6,7], 3)` | `[3,3,5,5,6,7]` | same |
+| `binarySearch([3,8,12,19,25,31,44,58,72], 31)` | `5` | `5` |
+| `lowerBound([1,3,3,3,8], 3/4/9)` | `1`, `4`, `5` | `1`, `4`, `5` |
+| `minShipCapacity([3,2,2,4,1,4], 3)` | `6` | `6` |
+| `minCoins([1,3,4],6)`, `minCoins([2],3)`, `minCoins([1,2,5],11)` | `2`, `-1`, `3` | `2`, `-1`, `3` |
+| `fibMemo(50)` | `12586269025` | `12586269025` |
+
+This check was a temporary script outside the module. It did not exercise the browser demonstrations.
+
+## 5. Coverage notes
+
+The module maps to the following in-scope topics in CLRS and MIT OpenCourseWare 6.006:
+
+| Topic | Lesson |
+|---|---|
+| Asymptotic notation, recurrences, amortized analysis | 1, 5 |
+| Arrays, linked lists, stacks, queues, hash tables | 2, 3, 4 |
+| Sorting and order statistics | 6 |
+| Binary search trees, balanced trees, B-trees | 7 |
+| Heaps and priority queues | 8 |
+| Elementary graph algorithms, shortest paths, disjoint sets | 9 |
+| Dynamic programming and greedy algorithms | 5, 10 |
+
+The following topics are deliberately out of scope and are named in the module overview:
+
+- maximum flow, bipartite matching, and linear programming;
+- computational geometry;
+- randomized and approximation algorithms;
+- distributed algorithms and consensus;
+- compiler and language-runtime internals;
+- full coverage of every CLRS chapter or every MIT 6.006 lecture.
+
+The module does not claim complete coverage of CLRS or MIT 6.006. Coverage is scoped to the module title and the lesson outcomes in `index.html`.
+
+## 6. Verification commands and results
+
+The checks that were run:
+
+```text
+PowerShell structural check over the ten lesson files
+  -> doctype/closing tag, section/div/p/li balance, h2 count,
+     references presence, 8 review questions, banned-word scan
+  -> PASS
+
+node --check on each extracted inline script (10 files)
+  -> PASS
+
+temporary Node.js claim check for the documented example outputs
+  -> PASS; values listed in section 4
+```
+
+The checks that were not run:
+
+- `npm run verify`, content-index generation, or the platform test suite;
+- browser automation, screenshots, or manual click-through of the demonstrations;
+- a link checker for external references;
+- an accessibility audit of the rendered pages;
+- execution of the capstone acceptance tests, because the capstone starter and test file are not included in this module.
+
+## 7. Known limitations
+
+- The demonstration scripts are preserved from the previous version and were parsed, not executed in a browser. Visual layout, responsive behavior, and keyboard interaction are unverified in this pass.
+- External reference URLs were selected from stable documentation sources but were not fetched or checked for redirects during the rewrite.
+- The practice arcade and interview-question files were not rewritten. Their content may still contain the voice and claims that this pass corrected in the lessons.
+- The capstone is specified in `PROJECT.md` but has no starter implementation. The acceptance tests are therefore a contract, not a currently runnable test suite in this repository.
+- Some examples use JavaScript and inherit its number and string semantics. The lessons state those limitations where they affect a claim, but they are not a substitute for language-specific documentation.
+- The audit is a point-in-time review. A later edit to a lesson can invalidate a claim or a check result, so the checks should be rerun after any content change.

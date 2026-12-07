@@ -1,32 +1,40 @@
 # 09 — Programming Models, Data Representation & Problem Solving
 
-Welcome to **Milestone 09** of `00 — Foundations`!  
-This self-contained, 100% offline learning hub teaches the mental models, data contracts, and engineering design habits that separate fragile scripts from production-grade software.
+This module is part of `00 — Foundations`. It covers four connected subjects: how a program is organised, how values are represented in a type system and on the wire, how representations produce specific defect classes, and how to specify work before implementing it.
 
-## What You Will Master
+The material is written as reference documentation rather than as a tutorial. Every term is defined on first use, every claim about a language or a format names the specification or the vendor documentation that supports it, and every lesson states where a rule is a convention or a heuristic rather than a law.
 
-1. **Programming Paradigms** — Imperative vs Declarative (SQL/HTML/React), Procedural, Object-Oriented (encapsulation, polymorphism, composition over inheritance), and Functional programming (pure functions, immutability, higher-order functions, closures).
-2. **Type Systems & Algebraic Data Types** — Static vs dynamic, strong vs weak, nominal vs structural (duck) typing, generics, product & sum types (discriminated unions), and making illegal states unrepresentable.
-3. **Values, References & Mutability** — Stack values vs heap object references, shallow vs deep copy, pass-by-value vs pass-by-sharing in JavaScript/Python/Java, referential transparency, and avoiding hidden side effects.
-4. **Serialization & Wire Formats** — JSON, JSON5/JSONL, YAML traps (the Norway `NO -> false` bug!), TOML, XML, CSV quoting & formula injection, plus binary schemas (Protocol Buffers, MessagePack, Parquet, Avro) and forward/backward schema evolution.
-5. **Time, Dates, Timezones & Clocks** — Unix epoch & Y2038, ISO 8601 / RFC 3339, storing UTC + IANA timezone IDs (`America/New_York`, never fixed offsets like `-05:00`), DST gaps & duplicates, and monotonic clocks vs wall clocks.
-6. **Money, Identifiers, Base64 & Endianness** — Integer minor units (`cents`) + ISO 4217 or `Decimal` with half-even banker's rounding, Auto-increment vs UUIDv4 vs **UUIDv7** / ULID (B-tree locality), Base64 / Base64URL / Hex (encoding ≠ encryption!), and Big-Endian vs Little-Endian.
-7. **Error Handling Models** — Checked/unchecked exceptions vs `Result<T, E>` & Go `(val, err)`, `Option`/`Maybe` vs `null` (the Billion-Dollar Mistake), fail-fast boundaries, and **Parse, Don't Validate**.
-8. **State Machines & Concurrency Abstractions** — Explicit Finite State Machines (eliminating boolean flag explosion), Event-Driven / Pub-Sub, Actor model, CSP channels, and async/await futures.
-9. **Structured Problem Solving & Specification** — Polya's engineering loop, decomposing ambiguous requirements into inputs, outputs, invariants & edge cases, vertical slices, tracer bullets, and explicit assumptions.
-10. **Clean Code & Maintainable Design** — High cohesion & low coupling, SOLID in plain English, DRY vs WET vs Rule of Three (avoiding wrong abstractions), YAGNI, KISS, Separation of Concerns, and refactoring safely under tests.
+## Prerequisites
 
----
+- The ability to read and write JavaScript, including functions, objects, arrays, and promises.
+- Familiarity with HTTP requests and responses at the level of method, status code, and JSON body.
+- No prior study of type theory, finance, or distributed systems is assumed.
 
-## Folder Structure
+## What the module covers
+
+| # | Lesson | Subject |
+|---|---|---|
+| 1 | Programming paradigms | Imperative, declarative, object-oriented, and functional styles; state, control flow, abstraction; encapsulation, polymorphism, inheritance and composition; pure functions, immutability, closures, memoization. |
+| 2 | Type systems | Static and dynamic checking; the informality of "strong" and "weak" typing; nominal and structural compatibility; duck typing as a distinct runtime behaviour; generics; product and sum types, cardinality, and exhaustiveness. |
+| 3 | Values, references, and side effects | Primitive values and object references; call by value, by reference, and by sharing; alias, shallow copy, deep copy, structural sharing; what `const` and `Object.freeze` enforce; referential transparency and hidden effects. |
+| 4 | Data representation and serialization | Serialization, deserialization, and parsing; JSON, JSON Lines, JSON5, YAML 1.1 and 1.2, TOML, XML, CSV; MessagePack, CBOR, Protocol Buffers, Avro, Parquet; schema evolution and the two compatibility directions. |
+| 5 | Time, dates, and clocks | Instants, civil date-times, calendar dates, and durations; the Unix epoch and leap seconds; the year 2038 limit; ISO 8601 and RFC 3339; IANA zones versus fixed offsets; DST gaps and overlaps; wall clock versus monotonic clock. |
+| 6 | Money, identifiers, and encodings | Binary floating point and money; ISO 4217 minor units and decimal types; rounding modes; allocation remainders; auto-increment, UUIDv4, UUIDv7, and ULID; Base16, Base64, Base64URL; endianness and integer width. |
+| 7 | Error models | Failure, error, and defect; a classification callers can act on; unchecked and checked exceptions; Go error values and result types; null and optional values; invariants, assertions, and parsing at the boundary. |
+| 8 | State machines and concurrency | Finite state machines and transition tables; statecharts; commands, events, and requests; delivery guarantees, idempotency, and the transactional outbox; threads, the event loop, CSP, and actors. |
+| 9 | Problem solving and specification | Decomposition; Pólya's four phases adapted to engineering; the four specification sections; edge-case enumeration; vertical slices and tracer bullets; assumptions, spikes, and non-goals. |
+| 10 | Design principles | Cohesion and coupling scales; SOLID with its limits; DRY as a rule about knowledge; the Rule of Three and the wrong abstraction; separation of concerns; characterization tests and refactoring procedure. |
+
+## File layout
 
 ```text
 09 — Programming Models, Data Representation & Problem Solving/
-├── index.html                        # Visual Learning Hub Dashboard
-├── README.md                         # This study guide
-├── AUDIT.md                          # 100% syllabus coverage matrix
+├── index.html                       Module overview and lesson table
+├── README.md                        This study guide
+├── AUDIT.md                         Coverage matrix, verification record, known gaps
+├── PROJECT.md                       Module project brief and acceptance criteria
 ├── 01 — Core Lessons/
-│   ├── prog-styles.css               # Rich Plum / Magenta Indigo offline stylesheet
+│   ├── prog-styles.css              Local stylesheet; no external dependencies
 │   ├── 1. programmingParadigmsImperativeDeclarativeOopAndFunctional.html
 │   ├── 2. typeSystemsStaticDynamicNominalStructuralAndAlgebraicTypes.html
 │   ├── 3. valuesReferencesMutabilityPassByValueAndSideEffects.html
@@ -38,24 +46,34 @@ This self-contained, 100% offline learning hub teaches the mental models, data c
 │   ├── 9. structuredProblemSolvingDecompositionAndSpecification.html
 │   └── 10. cleanCodeDesignPrinciplesCohesionCouplingAndMaintainability.html
 ├── 02 — Practice & Challenges/
-│   └── interactive-prog-challenges.html  # 20-Q Quiz + 10-Level Bug Hunt + Live Advisor
+│   └── interactive-prog-challenges.html   Quiz, bug hunt, and advisor
 └── 03 — Interview Prep/
-    ├── 1. ProgrammingModelsBasic.js      # 100 foundational Q&As (IDs 1–100)
-    └── 2. ProgrammingModelsAdvanced.js   # 100 senior/production Q&As (IDs 101–200)
+    ├── 1. ProgrammingModelsBasic.js       Question bank, identifiers 1–100
+    └── 2. ProgrammingModelsAdvanced.js    Question bank, identifiers 101–200
 ```
 
----
+## How to use the module
 
-## Recommended Study Path (Zero Setup, 100% Offline)
-
-1. Double-click **`index.html`** in any modern browser (Chrome, Edge, Firefox, Safari) — no server, npm install, or internet connection required.
-2. Read **Lessons 1–10** in sequence and test every interactive browser lab (try breaking things on purpose—trigger a DST gap, float money drift, shallow-copy mutation, or illegal state transition!).
-3. Open the **Practice Arcade** (`02 — Practice & Challenges/interactive-prog-challenges.html`):
-   - Complete the **20-Question Mastery Quiz**
-   - Diagnose all **10 Data & Design Bug Hunt** incidents before revealing the fix
-   - Use the **Live Data Contract / State Machine / Format Advisor** to design real backend contracts
-4. Study the **200 Interview Q&As** in `03 — Interview Prep/` directly or load them in Node.js:
+1. Open `index.html` in any current browser. The lessons and their demonstrations are local HTML and JavaScript, so no server, package installation, or network connection is required to read them or to run a demonstration.
+2. Read the lessons in order. Each lesson has numbered sections, a demonstration, a failure-mode list, references, and eight review questions.
+3. Run each demonstration and change its inputs. The demonstrations are small models of the behaviour described in the lesson; they do not measure the reader's machine and they do not make network requests.
+4. Use `02 — Practice & Challenges/interactive-prog-challenges.html` for ungraded practice. Its three activities are independent and none of them submits a result anywhere.
+5. Read `PROJECT.md` before starting the project. The brief names the acceptance criteria and the lesson that teaches each one.
+6. Load a question bank in Node.js when needed:
 
 ```powershell
-node -e "const b = require('./03 — Interview Prep/1. ProgrammingModelsBasic.js'); console.log(b.length, b[0]);"
+node -e "const bank = require('./03 — Interview Prep/1. ProgrammingModelsBasic.js'); console.log(bank.length, bank[0]);"
 ```
+
+The banks are plain data modules. Reading the files directly is sufficient if Node.js is not installed.
+
+## Content standard
+
+The lessons follow `_PLATFORM/CONTENT_STANDARD.md`: a scope statement, numbered sections, a failure-mode section, a references section, and 5–8 review questions without answers. The voice is neutral and the third person; the reader is addressed only in exercises and review questions. Marketing adjectives, rhetorical questions, exclamation marks, and "let's" are excluded from the lesson prose.
+
+## Verification and limitations
+
+The record of what was checked, with the commands and the results, is in [AUDIT.md](./AUDIT.md). Two limits apply to every claim in this module:
+
+- The reference lists point to the authoritative sources for each subject, but the URLs were not fetched during this rewrite. A URL that has moved since the documentation was written is a documentation defect, not a change in the underlying rule.
+- The module covers the concepts named in its title. It does not claim complete coverage of JavaScript, Python, Java, Go, Rust, or any serialization library, and it deliberately leaves out language style guides and compiler internals.

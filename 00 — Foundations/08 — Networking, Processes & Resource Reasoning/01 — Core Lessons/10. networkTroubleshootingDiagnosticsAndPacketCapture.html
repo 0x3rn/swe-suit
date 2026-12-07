@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 10 — Network Troubleshooting, Diagnostics &amp; Packet Capture</title>
+  <title>Lesson 10 — Network troubleshooting, diagnostics and packet capture</title>
   <link rel="stylesheet" href="net-styles.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="topbar-brand"><span class="topbar-badge">Lesson 10 / 10</span>
-        <span>Network Troubleshooting, Diagnostics &amp; Packet Capture</span>
+        <span>Network troubleshooting, diagnostics and packet capture</span>
       </div>
       <nav class="topbar-nav" aria-label="Lesson navigation">
         <a href="9.%20firewallsVpcsSecurityGroupsVpnAndZeroTrustNetworking.html">&larr; Lesson 9</a>
@@ -23,97 +23,160 @@
   <main class="page-shell">
     <section class="hero">
       <span class="hero-kicker">Module 08 • Lesson 10</span>
-      <h1>Network Troubleshooting, Diagnostics &amp; Packet Capture</h1>
+      <h1>Network troubleshooting, diagnostics and packet capture</h1>
       <p>
-        Stop guessing and randomly restarting containers when a network call fails. Senior engineers debug bottom-up — isolating DNS, routing, firewall/TCP, TLS, and HTTP one layer at a time with six sharp CLI tools and exact OS error signals.
+        Scope: how to isolate a connectivity failure layer by layer instead of restarting services, which command answers which question, how to read operating-system connection errors, how to interpret <code>curl -w</code> timings, and how to use a packet capture as ground truth. The lesson assumes the transport and cloud material from earlier lessons.
       </p>
       <div class="hero-meta">
-        <span class="hero-pill">Layer-by-Layer Triage</span>
-        <span class="hero-pill">dig, mtr, ss &amp; curl -w</span>
-        <span class="hero-pill">tcpdump &amp; Wireshark</span>
-        <span class="hero-pill">ECONNREFUSED / ETIMEDOUT / ECONNRESET</span>
+        <span class="hero-pill">DNS, route, TCP, TLS, HTTP</span>
+        <span class="hero-pill">dig, ss, curl -w, mtr</span>
+        <span class="hero-pill">tcpdump and Wireshark</span>
+        <span class="hero-pill">ECONNREFUSED, ETIMEDOUT, ECONNRESET</span>
       </div>
     </section>
 
     <section class="section-card">
-      <h2>1. The Systematic 5-Layer Debugging Ladder</h2>
+      <h2>1. Definitions and method</h2>
       <p>
-        Whenever "the API is unreachable," walk this exact checklist in order. Each step takes 3 seconds and immediately eliminates entire categories of guesses:
+        A <strong>symptom</strong> is what the caller observes, such as "the request failed after 30 seconds". A <strong>root cause</strong> is the mechanism that produced it. <strong>Triage</strong> is the process of eliminating layers until one remains. A <strong>resolver</strong> is the local component that translates names to addresses. <strong>Time to first byte (TTFB)</strong> is the interval from sending a request to receiving the first byte of the response. A <strong>packet capture</strong> is a recorded copy of packets in a file such as a <code>.pcap</code>, used as ground truth when the software's own account is ambiguous.
       </p>
-      <div class="diagram-box">Layer 1: DNS       --> dig +short api.example.com          (Did the hostname resolve to the right IP?)
-Layer 2: IP/Route  --> ip route get &lt;ip&gt; ; mtr -rw &lt;ip&gt;    (Does a route exist? Where do hops drop?)
-Layer 3: TCP/Port  --> ss -tulpn (server) / nc -zv ip port (Is a process listening? Is a firewall dropping SYN?)
-Layer 4: TLS       --> openssl s_client -connect host:443  (Expired cert? SNI mismatch? Untrusted CA?)
-Layer 5: HTTP/App  --> curl -v -w "@fmt.txt" https://...   (Exact DNS/Connect/TLS/TTFB timings &amp; status code)</div>
+      <p>
+        The method is to test each layer in a fixed order and record what each test proves. A test that succeeds eliminates everything below it; a test that fails localises the fault. Guessing, restarting, or changing configuration without a test turns one fault into several.
+      </p>
+    </section>
 
+    <section class="section-card">
+      <h2>2. The layer ladder</h2>
+      <div class="diagram-box">1. Name      dig +short api.example.com        correct address? NXDOMAIN? SERVFAIL?
+2. Route     ip route get 10.0.3.40              which interface and gateway?
+             mtr -rwc 20 10.0.3.40                where does loss begin?
+3. Transport ss -tulpn (server side)             is a process listening, on which address?
+             nc -zv -w 5 10.0.3.40 5432           SYN answered, refused, or silent?
+4. TLS       openssl s_client -connect host:443  certificate chain, SNI, protocol, ALPN
+5. HTTP      curl -sv -o /dev/null -w '...' URL  status code and per-phase timings</div>
+
+      <h3>2.1 Name resolution</h3>
+      <p>
+        <code>dig</code> sends a DNS query directly and reports the response code, so it answers "what does the DNS system say". It does not consult <code>/etc/hosts</code> or the NSS configuration, so a name that resolves for an application may fail in <code>dig</code>, and the reverse. <code>getent hosts</code> uses the same path as the application and shows what the application will actually get. A query that returns <code>NXDOMAIN</code> means the name does not exist; <code>SERVFAIL</code> means a server failed to answer; a timeout means no answer arrived.
+      </p>
+      <p>
+        Two resolver behaviours cause slow lookups. A search domain list combined with a high <code>ndots</code> setting makes the resolver try several fully qualified variants before the absolute name, which multiplies latency by the number of attempts. A dead nameserver in <code>/etc/resolv.conf</code> adds its timeout to every query before the next server is tried. Both appear in <code>curl -w</code> as a large <code>time_namelookup</code>.
+      </p>
+
+      <h3>2.2 Route and reachability</h3>
+      <p>
+        <code>ip route get &lt;address&gt;</code> reports the route the kernel would use, including the source address and interface, which is faster and more precise than reading the whole table. <code>mtr</code> combines traceroute and ping and shows per-hop loss and latency over time. Loss that starts at an intermediate hop and does not continue to the destination is usually rate limiting of ICMP replies, not a fault on the path. Loss that persists to the final hop is real.
+      </p>
+      <p>
+        <code>ping</code> tests ICMP echo, not TCP. A host that blocks ICMP appears unreachable while its HTTPS service is healthy, and a host that answers ICMP can still drop TCP. Ping is a fast check, not a verdict.
+      </p>
+
+      <h3>2.3 Transport</h3>
+      <p>
+        On the server, <code>ss -tulpn</code> lists listening sockets with the local address, the process and the backlog limits. The bind address is the first thing to verify: <code>127.0.0.1:5432</code> is not reachable from another host, while <code>0.0.0.0:5432</code> is. On the client, <code>nc -zv</code> reports a connection result directly, and <code>ss -tan</code> shows the states of local sockets, including <code>SYN-SENT</code>, <code>ESTABLISHED</code>, <code>CLOSE-WAIT</code> and <code>TIME-WAIT</code>.
+      </p>
+
+      <h3>2.4 TLS and HTTP</h3>
+      <p>
+        <code>openssl s_client -connect host:443 -servername host</code> performs the handshake and prints the certificate chain, the negotiated protocol version and the ALPN result. It distinguishes a name mismatch, an expired certificate, an untrusted issuer and a protocol mismatch, which all present to the application as a generic TLS failure. <code>curl -v</code> then shows the HTTP status, headers and redirects.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>3. Reading curl timings</h2>
+      <p>
+        <code>curl -w</code> prints variables that are measured in seconds and, importantly, are <strong>cumulative from the start of the transfer</strong>. The duration of one phase is the difference between two adjacent timestamps.
+      </p>
+      <pre><code>curl -o /dev/null -s -w 'namelookup:%{time_namelookup} connect:%{time_connect} appconnect:%{time_appconnect} starttransfer:%{time_starttransfer} total:%{time_total}\n' https://api.example.com/health</code></pre>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr>
-              <th>Essential Tool</th>
-              <th>Go-To Command</th>
-              <th>What It Tells You Instantly</th>
-            </tr>
+            <tr><th>Variable</th><th>Meaning</th><th>Phase duration</th></tr>
           </thead>
           <tbody>
-            <tr>
-              <td><code>dig</code></td>
-              <td><code>dig +short api.example.com</code></td>
-              <td>DNS A/AAAA/CNAME records, TTL, and whether <code>NXDOMAIN</code> / <code>SERVFAIL</code> occurred.</td>
-            </tr>
-            <tr>
-              <td><code>ping</code> &amp; <code>mtr</code></td>
-              <td><code>mtr -rwzbc 20 api.example.com</code></td>
-              <td>Continuous hop-by-hop latency &amp; packet loss (far better than one-shot <code>traceroute</code>). Note: intermediate router loss alone may just be ICMP rate-limiting — check whether loss persists to the final hop!</td>
-            </tr>
-            <tr>
-              <td><code>ss</code></td>
-              <td><code>ss -tulpn</code> / <code>ss -tan state time-wait | wc -l</code></td>
-              <td>Modern replacement for <code>netstat</code>: shows listening sockets, bind IPs (<code>127.0.0.1</code> vs <code>0.0.0.0</code>), PIDs, accept queue depths, and <code>TIME_WAIT</code> counts.</td>
-            </tr>
-            <tr>
-              <td><code>curl -w</code></td>
-              <td><code>curl -o /dev/null -s -w "dns:%{time_namelookup} conn:%{time_connect} tls:%{time_appconnect} ttfb:%{time_starttransfer}\n" URL</code></td>
-              <td>Splits total request time into exact DNS, TCP connect, TLS handshake, and Server Processing (TTFB) milliseconds.</td>
-            </tr>
-            <tr>
-              <td><code>tcpdump</code></td>
-              <td><code>sudo tcpdump -i any -nn "host 10.0.1.5 and port 5432" -w cap.pcap</code></td>
-              <td>Ground truth on the wire: proves whether SYN left the box, whether a peer replied RST, or whether packets vanished silently. Open <code>.pcap</code> in <strong>Wireshark</strong> for visual TCP stream analysis.</td>
-            </tr>
+            <tr><td><code>time_namelookup</code></td><td>Time until name resolution completed</td><td>DNS phase</td></tr>
+            <tr><td><code>time_connect</code></td><td>Time until the TCP connection was established</td><td><code>time_connect &minus; time_namelookup</code></td></tr>
+            <tr><td><code>time_appconnect</code></td><td>Time until the TLS handshake completed</td><td><code>time_appconnect &minus; time_connect</code></td></tr>
+            <tr><td><code>time_starttransfer</code></td><td>Time until the first response byte arrived</td><td><code>starttransfer &minus; appconnect</code>, approximately TTFB plus request upload time</td></tr>
+            <tr><td><code>time_total</code></td><td>Time until the transfer finished</td><td>Response body transfer</td></tr>
           </tbody>
         </table>
       </div>
+      <p>
+        For example, <code>namelookup:2.104 connect:2.116 appconnect:2.131 starttransfer:2.152</code> means DNS took 2.104 seconds, TCP connect 12 milliseconds, TLS 15 milliseconds and the server 21 milliseconds. The network and the application are both working; the resolver is the fault. Reading the numbers as absolute values rather than differences inverts that conclusion.
+      </p>
     </section>
 
     <section class="section-card">
-      <h2>2. Decoding the Big Three Socket Errors Instantly</h2>
+      <h2>4. Connection errors and what each one means</h2>
       <p>
-        Every operating system error string is a giant neon clue telling you <em>which</em> device rejected you:
+        The operating system reports a specific error because a specific event occurred. The name of the error is the strongest available clue, provided the mapping from event to name is known.
       </p>
-      <div class="three-col">
-        <div class="mini-card">
-          <h4><code>ECONNREFUSED</code></h4>
-          <p><strong>Fast failure (&lt;1 ms) with TCP RST.</strong> Your packet <em>reached</em> the destination host (so routing &amp; firewalls passed!), and the destination OS actively replied "nobody is listening on that IP:port." Check: app crashed, wrong port, or bound to <code>127.0.0.1</code>.</p>
-        </div>
-        <div class="mini-card">
-          <h4><code>ETIMEDOUT</code></h4>
-          <p><strong>Slow failure (hangs until timeout).</strong> Your <code>SYN</code> got <em>zero reply</em> — it was silently swallowed. Check: AWS Security Group drop, NACL return drop, missing NAT Gateway route, host powered off, or full SYN/accept queue.</p>
-        </div>
-        <div class="mini-card">
-          <h4><code>ECONNRESET</code></h4>
-          <p><strong>Connection succeeded, then died mid-flight (TCP RST).</strong> The peer or a middlebox abruptly killed an already-open socket. Check: backend OOMKilled mid-request, LB/NAT idle timeout expired on a pooled socket, or TLS/MTU mismatch.</p>
-        </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Error</th><th>What happened</th><th>Typical causes</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>ECONNREFUSED</code></td><td>A TCP RST arrived, so the packet reached a host that refused it</td><td>No process listening, wrong port, service bound to <code>127.0.0.1</code>, a local reject rule with <code>tcp-reset</code></td></tr>
+            <tr><td><code>ETIMEDOUT</code></td><td>No reply arrived before the timeout expired</td><td>Security group or stateless ACL drop, missing route, host down, overloaded accept queue</td></tr>
+            <tr><td><code>ECONNRESET</code></td><td>A RST arrived during an established connection</td><td>Peer crash or restart, middlebox idle eviction then a write, application abort, TLS failure</td></tr>
+            <tr><td><code>EHOSTUNREACH</code>, <code>ENETUNREACH</code></td><td>No route to the host or network</td><td>Missing default gateway, no route to a peering, wrong subnet mask</td></tr>
+            <tr><td><code>EAI_AGAIN</code></td><td>Name resolution failed temporarily</td><td>Resolver unreachable or overloaded, transient network failure</td></tr>
+            <tr><td><code>ENOTFOUND</code></td><td>The name does not exist, or the resolver returned no data</td><td>Typo, wrong search domain, record absent, private zone not associated</td></tr>
+            <tr><td><code>EPIPE</code></td><td>Writing to a connection the peer already closed</td><td>Peer timed out the request and closed, application ignoring <code>ECONNRESET</code></td></tr>
+            <tr><td><code>EMFILE</code>, <code>ENFILE</code></td><td>No file descriptor available</td><td>Descriptor leak or a limit that is too low; see Lesson 8</td></tr>
+            <tr><td><code>EADDRINUSE</code></td><td>The local address is already bound</td><td>Another listener, or <code>TIME_WAIT</code> without <code>SO_REUSEADDR</code>; see Lesson 4</td></tr>
+            <tr><td><code>EADDRNOTAVAIL</code></td><td>No local port or address available</td><td>Ephemeral port exhaustion; see Lesson 3</td></tr>
+          </tbody>
+        </table>
       </div>
-
       <div class="callout tip">
-        <strong class="callout-title">Pro Tip: Reading <code>curl -w</code> Timing Spikes</strong>
-        <ul>
-          <li>High <code>time_namelookup</code> &rarr; DNS resolver timeout (often Kubernetes <code>ndots:5</code> search-path bloat or dead nameserver).</li>
-          <li>High <code>time_connect</code> &rarr; Cross-region RTT, packet loss causing 1-second SYN retransmit, or full accept queue.</li>
-          <li>High <code>time_starttransfer - time_appconnect</code> (TTFB) &rarr; Network is fast! Your backend code or database query is slow.</li>
-        </ul>
+        <strong class="callout-title">Three timings that separate the errors</strong>
+        A failure in under a millisecond that names a port is a refusal, because a RST is immediate. A failure after many seconds is usually a silent drop, because nothing replied. A failure in the middle of a working connection is a reset, and it means the connection existed and was then destroyed.
       </div>
+      <p>
+        A refusal proves reachability of the destination host, which is why it is useful: it eliminates routing and firewall drops in the forward direction. A timeout proves nothing except silence, because a drop and a black hole look identical from the client. Distinguishing them requires a capture or a test from the server.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>5. Packet captures</h2>
+      <p>
+        A capture records the packets the interface sees. It is the only way to see retransmissions, resets and missing replies directly. <code>tcpdump</code> writes a capture file; Wireshark opens it and reconstructs conversations.
+      </p>
+      <pre><code># Capture traffic to one database, without resolving names, into a file
+sudo tcpdump -i any -nn -w /tmp/db.pcap 'host 10.0.3.40 and port 5432'
+
+# Read it back and show only TCP flags, timestamps and sequence numbers
+sudo tcpdump -nn -r /tmp/db.pcap 'tcp[tcpflags] &amp; tcp-syn != 0'</code></pre>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>What the capture shows</th><th>Interpretation</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>SYN sent, no reply, repeated at increasing intervals</td><td>The SYN is being dropped, or there is no route back. Check filters, routes and the destination host.</td></tr>
+            <tr><td>SYN sent, immediate RST</td><td>Nothing is listening, or the host rejects the port. The network path is working.</td></tr>
+            <tr><td>SYN, SYN-ACK, then data, then RST</td><td>The connection was established and then destroyed, often by the application or a middlebox.</td></tr>
+            <tr><td>Data sent, no acknowledgment, retransmissions increasing</td><td>Packet loss or a black hole on the return path. Compare with a capture at the peer.</td></tr>
+            <tr><td>TLS alert after the handshake starts</td><td>A certificate, protocol or SNI problem; read the alert and the certificate with <code>openssl s_client</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        Capturing requires privileges: root, or the <code>CAP_NET_RAW</code> capability, on Linux. Captures are also sensitive. They contain addresses, ports, and any protocol payload that is not encrypted, which can include HTTP headers, credentials, and personal data. Capture with the narrowest filter that answers the question, store the file with restricted permissions, and delete it when the investigation ends.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>6. Middlebox idle timeouts</h2>
+      <p>
+        Load balancers, NAT gateways and firewalls keep a table of established connections and remove entries that have been idle for a configured period. After the entry is gone, a packet from the still-open connection looks like a new, unrelated packet. The device either drops it or replies with a reset, so the client sees a connection that was working fail on its next write.
+      </p>
+      <p>
+        Common values are 350 seconds for some cloud load balancers and NAT gateways, and 60 seconds for application load balancers. The client cannot see these timers, so the client must be configured to refresh or replace idle connections before they expire: a pool maximum idle time below the shortest timeout on the path, kept alive by TCP keepalive or an application-level heartbeat.
+      </p>
     </section>
 
     <section class="lab-panel" aria-label="Interactive Network Error Diagnosis Simulator">
@@ -121,7 +184,7 @@ Layer 5: HTTP/App  --> curl -v -w "@fmt.txt" https://...   (Exact DNS/Connect/TL
         <h2>Interactive Lab: Network Error Diagnosis Simulator</h2>
         <span class="lab-tag">Incident Triage Lab</span>
       </div>
-      <p>Pick a real production symptom (or inspect the simulated <code>curl -w</code>, <code>ss</code>, and <code>tcpdump</code> evidence), then choose the single best diagnostic command and root cause.</p>
+      <p>Each case presents the evidence an investigator would collect: command output, logs and timings. Choose the root cause that the evidence supports. Several options are plausible failures that the evidence rules out.</p>
 
       <div class="lab-controls">
         <div class="field-group">
@@ -139,10 +202,56 @@ Layer 5: HTTP/App  --> curl -v -w "@fmt.txt" https://...   (Exact DNS/Connect/TL
       <pre class="lab-output" id="caseEvidence"></pre>
 
       <div class="lab-result-card">
-        <h4 style="margin:0 0 0.6rem;color:#134e4a;">Select the Root Cause &amp; First Fix:</h4>
+        <h4 style="margin:0 0 0.6rem;color:#134e4a;">Select the root cause and the first fix:</h4>
         <div class="quiz-options" id="caseOptions"></div>
         <div class="quiz-feedback" id="caseFeedback"></div>
       </div>
+    </section>
+
+    <section class="section-card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Trusting ping as a connectivity test.</strong> ICMP may be blocked while TCP works, and ICMP echo does not test the service. Test the protocol the application uses.</li>
+        <li><strong>Reading <code>curl -w</code> timings as independent values.</strong> The variables are cumulative; the phase duration is a difference between two of them.</li>
+        <li><strong>Capturing without a filter.</strong> An unfiltered capture on a busy host can fill a disk in minutes and exposes more data than the investigation needs.</li>
+        <li><strong>Capturing on one side only.</strong> A missing reply at the client may be a missing send at the server. Capture at both ends, or use a count, before concluding where the packet was lost.</li>
+        <li><strong>Confusing <code>dig</code> with the application's resolver.</strong> <code>dig</code> bypasses NSS and the host file, so it can succeed while the application fails. Use <code>getent hosts</code> for the application's view.</li>
+        <li><strong>Assuming an error name is universal.</strong> <code>ECONNREFUSED</code> can come from a local reject rule as well as from the remote host, and a proxy can translate one error into another. Read the whole chain, not only the outer error.</li>
+        <li><strong>Discarding the capture too early.</strong> Retransmissions and resets often occur seconds after the client reported the failure. Keep the capture until the timeline is reconstructed.</li>
+        <li><strong>Restarting before capturing.</strong> A restart destroys the evidence of the state that caused the failure, including the accept queue, the pool and the connection states.</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc1035" target="_blank" rel="noopener noreferrer">RFC 1035 — Domain Names: Implementation and Specification</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9293" target="_blank" rel="noopener noreferrer">RFC 9293 — Transmission Control Protocol (TCP)</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc8446" target="_blank" rel="noopener noreferrer">RFC 8446 — TLS 1.3</a></li>
+        <li><a href="https://man7.org/linux/man-pages/man1/dig.1.html" target="_blank" rel="noopener noreferrer">dig(1) — Linux manual page</a></li>
+        <li><a href="https://man7.org/linux/man-pages/man8/ss.8.html" target="_blank" rel="noopener noreferrer">ss(8) — Linux manual page</a></li>
+        <li><a href="https://man7.org/linux/man-pages/man8/ip-route.8.html" target="_blank" rel="noopener noreferrer">ip-route(8) — Linux manual page</a></li>
+        <li><a href="https://man7.org/linux/man-pages/man8/tcpdump.8.html" target="_blank" rel="noopener noreferrer">tcpdump(8) — Linux manual page</a></li>
+        <li><a href="https://curl.se/docs/manpage.html" target="_blank" rel="noopener noreferrer">curl manual — write-out variables</a></li>
+        <li><a href="https://docs.openssl.org/master/man1/openssl-s_client/" target="_blank" rel="noopener noreferrer">openssl-s_client — OpenSSL documentation</a></li>
+        <li><a href="https://nodejs.org/api/errors.html" target="_blank" rel="noopener noreferrer">Node.js error codes — system errors</a></li>
+        <li><a href="https://man7.org/linux/man-pages/man3/errno.3.html" target="_blank" rel="noopener noreferrer">errno(3) — Linux manual page</a></li>
+        <li><a href="https://www.wireshark.org/docs/" target="_blank" rel="noopener noreferrer">Wireshark documentation</a></li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Why can <code>dig</code> succeed while the application fails to resolve the same name, and which command shows the application's view?</li>
+        <li>What does <code>ip route get</code> report, and how does it differ from printing the whole routing table?</li>
+        <li>Explain why packet loss that starts at an intermediate hop but does not continue to the destination is usually not a fault.</li>
+        <li>A client fails in 0.4 milliseconds with <code>ECONNREFUSED</code>. What does that prove about the path, and what does it not prove?</li>
+        <li>Why is <code>ETIMEDOUT</code> less informative than <code>ECONNREFUSED</code>, and what additional evidence resolves the ambiguity?</li>
+        <li>Given <code>namelookup:2.104 connect:2.116 appconnect:2.131 starttransfer:2.152</code>, compute the TCP, TLS and server-processing durations.</li>
+        <li>What does a capture show when a SYN is dropped, and how does that differ from a refused connection?</li>
+        <li>Why does an idle connection fail with <code>ECONNRESET</code> after several minutes, and how is it prevented?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">
@@ -166,7 +275,7 @@ Layer 5: HTTP/App  --> curl -v -w "@fmt.txt" https://...   (Exact DNS/Connect/TL
             'The container ran out of ephemeral ports due to TIME_WAIT.'
           ],
           correct: 0,
-          explain: 'Spot on! ss -tulpn immediately reveals Local Address 127.0.0.1:3000. Re-binding to 0.0.0.0:3000 allows Docker\'s port forward onto eth0 to reach the app.'
+          explain: 'Correct: ss -tulpn shows the local address 127.0.0.1:3000. Re-binding to 0.0.0.0:3000 allows Docker\'s port forward onto eth0 to reach the application.'
         },
         {
           evidence:
@@ -182,7 +291,7 @@ Layer 5: HTTP/App  --> curl -v -w "@fmt.txt" https://...   (Exact DNS/Connect/TL
             'The TLS certificate on Postgres expired.'
           ],
           correct: 1,
-          explain: 'Correct! Repeated SYN retransmissions with zero response (no SYN-ACK and no RST) is the unmistakable signature of a silent firewall/Security Group drop or missing route.'
+          explain: 'Correct: repeated SYN retransmissions with no response at all, neither SYN-ACK nor RST, are the signature of a silent filter drop or a missing route.'
         },
         {
           evidence:
@@ -195,7 +304,7 @@ Layer 5: HTTP/App  --> curl -v -w "@fmt.txt" https://...   (Exact DNS/Connect/TL
             'The server MTU is larger than 1500 bytes.'
           ],
           correct: 0,
-          explain: 'Exactly! Middleboxes (AWS NLB, NAT Gateways, firewalls) silently evict idle TCP state (e.g., after 350s). Configure client pool max-idle time and TCP keepalives shorter than the middlebox timeout.'
+          explain: 'Correct: middleboxes such as load balancers and NAT gateways evict idle TCP state. Configure the client pool maximum idle time and keepalive interval below the shortest middlebox timeout on the path.'
         },
         {
           evidence:
@@ -203,24 +312,24 @@ Layer 5: HTTP/App  --> curl -v -w "@fmt.txt" https://...   (Exact DNS/Connect/TL
             'dns:2.104s  conn:2.116s  tls:2.131s  ttfb:2.152s',
           options: [
             'The Payments database query took 2.1 seconds.',
-            'DNS resolution took 2.104 seconds (notice curl -w metrics are cumulative! Actual TCP connect was only 12ms and app processing 21ms).',
+            'DNS resolution took 2.104 seconds (notice curl -w metrics are cumulative: actual TCP connect was only 12ms and application processing 21ms).',
             'TLS handshake took over 2 seconds.'
           ],
           correct: 1,
-          explain: 'Great catch! curl -w timers are cumulative from t=0: DNS = 2.104s, TCP connect = 2.116 - 2.104 = 12ms, TLS = 15ms, server TTFB = 21ms. Fix DNS (check /etc/resolv.conf, dead nameserver, or Kubernetes ndots:5)!'
+          explain: 'Correct: curl -w timers are cumulative from t=0. DNS took 2.104s, TCP connect 12ms, TLS 15ms and the server 21ms. Investigate the resolver: /etc/resolv.conf, a dead nameserver, or ndots and search domains.'
         },
         {
           evidence:
             '$ curl https://internal.corp/health       -> 200 OK in 18ms (120-byte response)\n' +
-            '$ curl -d @50kb.json https://internal.corp/upload -> Hangs until 60s timeout!\n' +
+            '$ curl -d @50kb.json https://internal.corp/upload -> Hangs until 60s timeout\n' +
             'VPN link MTU: 1420 bytes | Corporate firewall: DROP ALL ICMP',
           options: [
-            'PMTUD Black Hole! Large 1500-byte packets with DF=1 exceed the 1420-byte VPN MTU, and the firewall blocks ICMP Fragmentation Needed messages.',
+            'PMTUD Black Hole: full-size packets with DF=1 exceed the 1420-byte VPN MTU, and the firewall blocks the ICMP fragmentation-needed messages.',
             'HTTP POST is disabled on port 443.',
             'TCP Slow Start cannot send more than 10 KB.'
           ],
           correct: 0,
-          explain: 'Classic PMTUD black hole! Allow ICMP Type 3 Code 4 (Fragmentation Needed) / ICMPv6 Packet Too Big or enable TCP MSS clamping on the VPN gateway.'
+          explain: 'Correct: this is a path MTU discovery black hole. Allow ICMP fragmentation-needed and ICMPv6 packet-too-big messages, or enable TCP MSS clamping on the VPN gateway.'
         }
       ];
 
@@ -251,7 +360,7 @@ Layer 5: HTTP/App  --> curl -v -w "@fmt.txt" https://...   (Exact DNS/Connect/TL
             fbEl.style.background = ok ? '#ecfdf5' : '#fff1f2';
             fbEl.style.border = ok ? '1px solid #047857' : '1px solid #be123c';
             fbEl.style.color = ok ? '#047857' : '#be123c';
-            fbEl.innerHTML = '<strong>' + (ok ? 'Correct Diagnosis! ' : 'Not Quite — ') + '</strong>' + c.explain;
+            fbEl.innerHTML = '<strong>' + (ok ? 'Correct diagnosis. ' : 'Not supported by the evidence: ') + '</strong>' + c.explain;
           });
         });
       }

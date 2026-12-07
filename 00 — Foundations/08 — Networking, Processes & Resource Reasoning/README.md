@@ -1,32 +1,79 @@
 # Module 08 — Networking, Processes & Resource Reasoning
 
-A self-contained, zero-setup, plain-English learning hub that teaches how modern applications communicate over networks, how operating system processes and connection pools handle concurrent load, how distributed systems stay resilient under failure, and how to reason quantitatively about CPU, RAM, disk IOPS, file descriptors, VPC security, and live packet captures.
+Ten intermediate lessons on how application data crosses a network, how an operating system serves many clients at once, how failures propagate through retries and pools, and how to reason about CPU, memory, disk, sockets and cloud network policy with numbers rather than intuition.
 
-## How to Study Offline (Zero Setup)
+The module is self-contained and runs from the filesystem. Opening `index.html` in a browser requires no server, build step or network connection.
 
-1. Open `index.html` directly in any modern browser (Chrome, Firefox, Edge, Safari) — no server, build step, or internet connection required.
-2. Read **Lessons 1 through 10** in `01 — Core Lessons/` in order, experimenting with the interactive simulator inside each lesson.
-3. Reinforce your reflexes in `02 — Practice & Challenges/interactive-net-challenges.html` (20-Question Mastery Quiz, 10-Level Production Outage Hunt, and Live CIDR + Connection Pool + Backoff Calculator).
-4. Review all **200 structured Interview Q&As** in `03 — Interview Prep/`:
-   - `1. NetworkingProcessesBasic.js` (IDs 1–100)
-   - `2. NetworkingProcessesAdvanced.js` (IDs 101–200)
-   - Both files export standard CommonJS arrays (`module.exports`), so you can inspect them directly or load them in Node.js (`node -e "console.log(require('./03 — Interview Prep/1. NetworkingProcessesBasic.js').length)"`).
+## Prerequisites
 
-## Learning Path
+- Comfort with a terminal and with reading the output of a single command.
+- Familiarity with an HTTP request and a response.
+- Willingness to read a number from a monitoring chart.
 
-| # | Lesson | Core Focus | Interactive Simulator |
-|---|--------|------------|-----------------------|
-| 1 | `1. osiAndTcpIpModelsPacketsFramesAndEncapsulation.html` | TCP/IP 4-layer vs OSI 7-layer, frames/packets/segments, MTU 1500 & MSS, loopback | Packet Encapsulation & MTU Visualizer |
-| 2 | `2. ipAddressingSubnetsCidrNatAndIpv6.html` | IPv4 CIDR, RFC 1918 private ranges, subnet masks, NAT/PAT/CGNAT, IPv6, routing tables | CIDR Subnet & Host Range Calculator |
-| 3 | `3. tcpHandshakeCongestionControlTimeWaitAndUdp.html` | 3-way handshake, seq/ACK, flow vs congestion control (Slow Start, CUBIC, BBR), TIME_WAIT, UDP/QUIC | TCP State Machine & Handshake Simulator |
-| 4 | `4. socketsPortsBindingLoopbackAndEphemeralPorts.html` | 5-tuple, `0.0.0.0` vs `127.0.0.1` (Docker trap), ephemeral ports, SYN/accept backlogs, `EADDRINUSE` & `SO_REUSEADDR` | Socket Binding & 5-Tuple Inspector |
-| 5 | `5. reverseProxiesLoadBalancersL4VsL7AndHealthChecks.html` | Forward vs reverse proxies, L4 vs L7 load balancing, Round Robin/Least Conn/Consistent Hashing, TLS termination, health checks | L4 vs L7 Load Balancer Simulator |
-| 6 | `6. timeoutsRetriesBackoffJitterAndCircuitBreakers.html` | Connect/read/total timeouts, retry storms, exponential backoff + full jitter, idempotency keys, circuit breakers, bulkheads | Backoff, Jitter & Circuit Breaker Simulator |
-| 7 | `7. processModelsConnectionPoolsAndConcurrencyLimits.html` | Process-per-request, thread pools, event loops, M:N goroutines/virtual threads, DB/HTTP pools, Little's Law (`L = λ × W`) | Connection Pool & Little's Law Calculator |
-| 8 | `8. resourceBudgetsCpuMemoryDiskIopsAndFileDescriptors.html` | CPU user/sys/iowait/steal, RAM heap/page cache/RSS/OOM, disk IOPS vs throughput, bandwidth vs RTT, `ulimit -n`/`EMFILE`, draining | Resource Bottleneck Identifier |
-| 9 | `9. firewallsVpcsSecurityGroupsVpnAndZeroTrustNetworking.html` | Stateful vs stateless firewalls, public/private VPC subnets, IGW, NAT Gateway, Security Groups vs NACLs, mTLS, WireGuard vs ZTNA | VPC Traffic Flow & Firewall Rule Evaluator |
-| 10 | `10. networkTroubleshootingDiagnosticsAndPacketCapture.html` | Layer-by-layer debugging, `ping`, `traceroute`/`mtr`, `dig`, `ss -tulpn`, `curl -w`, `tcpdump`/Wireshark, `ECONNREFUSED`/`ETIMEDOUT`/`ECONNRESET` | Network Error Diagnosis Simulator |
+No prior networking knowledge is assumed. Every acronym is expanded on first use, and each lesson begins with the definitions it relies on.
 
-## Verification
+## How to study
 
-Every HTML page, CSS stylesheet, inline simulator script, relative link, and 200-question JavaScript module is automatically verified with Node.js for zero syntax errors, zero broken links, and balanced braces. See `AUDIT.md` for the full syllabus matrix.
+1. Open `index.html` in a browser.
+2. Read Lessons 1 to 10 in order. Each lesson states its scope, defines its terms, explains one mechanism in numbered sections, includes one interactive lab, lists failure modes, cites primary sources, and ends with review questions.
+3. Use `02 — Practice & Challenges/interactive-net-challenges.html` for retrieval practice: a 20-question quiz with explanations, a 10-level outage hunt, and a workbench for CIDR, pool and backoff arithmetic.
+4. Work through the two interview banks in `03 — Interview Prep/` only after the lessons. They are plain CommonJS modules that export arrays, so their content can be inspected in an editor or counted in Node.js.
+5. Attempt the project brief in `PROJECT.md` if the goal is to prove the material rather than read it.
+
+## Lessons
+
+| # | Lesson | Core content | Lab |
+|---|--------|--------------|-----|
+| 1 | `1. osiAndTcpIpModelsPacketsFramesAndEncapsulation.html` | TCP/IP and OSI layers, data-unit names, encapsulation, header arithmetic, MTU, MSS, path MTU discovery, loopback | Encapsulation and MTU visualizer |
+| 2 | `2. ipAddressingSubnetsCidrNatAndIpv6.html` | Prefix arithmetic, reserved ranges, longest-prefix routing, NAT and PAT, CGNAT, IPv6 notation and types | CIDR subnet calculator |
+| 3 | `3. tcpHandshakeCongestionControlTimeWaitAndUdp.html` | Handshake and options, reliability, flow and congestion control, CUBIC and BBR, teardown, `TIME_WAIT`, UDP, QUIC | TCP state machine simulator |
+| 4 | `4. socketsPortsBindingLoopbackAndEphemeralPorts.html` | Five-tuple, bind addresses, container binding, port ranges, SYN and accept queues, `SO_REUSEADDR`, `SO_REUSEPORT` | Socket binding inspector |
+| 5 | `5. reverseProxiesLoadBalancersL4VsL7AndHealthChecks.html` | Forward and reverse proxies, L4 against L7, HTTP/2 pinning, selection algorithms, health checks, forwarded headers, TLS termination | L4 versus L7 simulator |
+| 6 | `6. timeoutsRetriesBackoffJitterAndCircuitBreakers.html` | Timeout stages, retry eligibility, amplification, budgets, jitter, idempotency keys, breaker states, bulkheads | Backoff and breaker lab |
+| 7 | `7. processModelsConnectionPoolsAndConcurrencyLimits.html` | Process, thread, event loop and M:N models, pool sizing, Little's law, saturation, bounded queues | Pool and Little's law calculator |
+| 8 | `8. resourceBudgetsCpuMemoryDiskIopsAndFileDescriptors.html` | CPU categories, load average, memory accounting, IOPS against throughput, bandwidth against latency, descriptor limits, draining | Bottleneck identifier |
+| 9 | `9. firewallsVpcsSecurityGroupsVpnAndZeroTrustNetworking.html` | Stateful and stateless filtering, VPC structure, gateways, peering, VPNs, mTLS, zero trust | VPC rule evaluator |
+| 10 | `10. networkTroubleshootingDiagnosticsAndPacketCapture.html` | The DNS, route, transport, TLS and HTTP ladder, `curl -w` phase arithmetic, error taxonomy, captures | Diagnosis simulator |
+
+## Coverage against primary documentation
+
+The rewrite follows these documents. Each lesson links to the specific sections it relies on.
+
+| Document | Version used | Lessons |
+|---|---|---|
+| RFC 1122, RFC 791, RFC 8200, RFC 8899, RFC 894 | RFCs as published at `rfc-editor.org` | 1 |
+| RFC 1918, RFC 4632, RFC 3021, RFC 6598, RFC 5737, RFC 4291, RFC 5952, RFC 1812 | RFCs as published at `rfc-editor.org` | 2 |
+| RFC 9293, RFC 5681, RFC 6298, RFC 2018, RFC 7323, RFC 6928, RFC 8312, RFC 3168, RFC 768, RFC 8085, RFC 9000 | RFCs as published at `rfc-editor.org` | 3 |
+| `socket(7)`, `bind(2)`, `listen(2)`, `accept(2)`, `tcp(7)`, `ss(8)`, RFC 6335, RFC 6056, Docker networking documentation | man-pages as published at `man7.org` | 4 |
+| RFC 9110, RFC 9113, RFC 7239, RFC 8446, PROXY protocol, nginx, Envoy and AWS load balancer documentation | vendor documentation as published | 5 |
+| RFC 9110, AWS Builders' Library, AWS Architecture Blog, `Idempotency-Key` IETF draft, Envoy circuit breaking, Resilience4j, gRPC deadlines, `tcp(7)` | vendor and IETF documentation | 6 |
+| Node.js event loop documentation, JEP 444, Effective Go, PostgreSQL connection settings and wiki, HikariCP pool sizing, PgBouncer, `epoll_wait(2)` | vendor and project documentation | 7 |
+| `proc(5)`, `uptime(1)`, `free(1)`, `getrlimit(2)`, `systemd.exec(5)`, EBS gp3 documentation, NIST and kernel memory documentation, Brendan Gregg's USE method | man-pages and vendor documentation | 8 |
+| RFC 4301, WireGuard protocol documentation, AWS VPC subnets, route tables, security groups, network ACLs and NAT gateways, NIST SP 800-207, SPIFFE, RFC 5280, `nft(8)` | RFCs, standards and vendor documentation | 9 |
+| RFC 1035, RFC 9293, RFC 8446, `dig(1)`, `ss(8)`, `ip-route(8)`, `tcpdump(8)`, curl write-out variables, `openssl-s_client`, Node.js error codes, `errno(3)`, Wireshark documentation | man-pages and vendor documentation | 10 |
+
+The citations were written against the permanent URLs in the References section of each lesson. They were not re-fetched programmatically during this rewrite; the numeric claims that could be checked locally were verified by calculation (MSS arithmetic, subnet ranges, Little's law, queueing delay), and the rest are statements that the cited sections define.
+
+## Known gaps and decisions
+
+| Gap | Decision |
+|---|---|
+| Routing protocol policy (BGP, OSPF) is not taught | Out of scope. Lesson 2 covers forwarding decisions and longest-prefix match only. |
+| HTTP/3 is described through QUIC rather than as a full protocol course | Deferred. Lesson 3 covers the transport properties that change behaviour. |
+| Kubernetes networking (CNI, service virtual IPs, ingress controllers) | Out of scope. Lesson 4 covers namespaces, Lesson 5 covers proxies. |
+| Provider billing and quota models | Out of scope. Referenced only where a limit changes a design decision. |
+| The lessons do not include a live multi-host lab | Out of scope for a filesystem-only module. The labs are deterministic models; the project brief requires real measurements on the reader's own machine. |
+| The module ships no starter code for the capstone | Deferred. `PROJECT.md` specifies the files, the interfaces and the acceptance tests; the tests are designed to be written before the implementation. |
+
+## Verification performed
+
+Checks run against the ten lessons, `index.html` and the practice arcade:
+
+- HTML5 doctype present, `</html>` present, and open and close counts equal for `html`, `head`, `body`, `main`, `section`, `div`, `table`, `script`, `style`, `ul`, `ol`, `p`, `a`, `pre`, `h1`–`h4`.
+- Every element identifier read by an inline script with `getElementById` exists in the same document.
+- Inline scripts pass `node --check` for syntax. This is a syntax check; it does not execute browser behaviour.
+- Voice scan over rendered text, excluding scripts, styles, code blocks and comments: no exclamation marks, no first-person plural imperatives, no banned marketing adjectives.
+- Manuscript encoding scan for mojibake and stray double question marks.
+- Arithmetic spot checks for MSS (1,500 &minus; 40 = 1,460; 1,500 &minus; 60 = 1,440; with timestamps 1,448), subnet ranges (172.16.4.35/28 and 192.168.10.37/26), Little's law, and the single-server queueing delay formula.
+
+Not performed: browser rendering, cross-browser checks, interactive lab execution, and HTTP validation of external reference URLs. The labs are therefore verified as syntactically valid and internally consistent, not as visually correct.

@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 7 — Process Models, Connection Pools &amp; Concurrency Limits</title>
+  <title>Lesson 7 — Process models, connection pools and concurrency limits</title>
   <link rel="stylesheet" href="net-styles.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="topbar-brand"><span class="topbar-badge">Lesson 7 / 10</span>
-        <span>Process Models, Connection Pools &amp; Concurrency Limits</span>
+        <span>Process models, connection pools, concurrency limits</span>
       </div>
       <nav class="topbar-nav" aria-label="Lesson navigation">
         <a href="6.%20timeoutsRetriesBackoffJitterAndCircuitBreakers.html">&larr; Lesson 6</a>
@@ -23,93 +23,139 @@
   <main class="page-shell">
     <section class="hero">
       <span class="hero-kicker">Module 08 • Lesson 07</span>
-      <h1>Process Models, Connection Pools &amp; Concurrency Limits</h1>
+      <h1>Process models, connection pools and concurrency limits</h1>
       <p>
-        Why can a single Node.js or Go server hold 50,000 open sockets while a naive 500-connection PostgreSQL pool grinds to a halt? Master the four server concurrency models, connection pool sizing math, and Little's Law (<code>L = &lambda; &times; W</code>) so you can reason about capacity before you deploy.
+        Scope: how a server process handles many clients at once, why the number of database connections is a capacity decision rather than a configuration detail, how to size a pool from a target request rate and latency, and why unbounded concurrency turns overload into collapse. The lesson assumes the socket and TCP material from Lessons 3 and 4.
       </p>
       <div class="hero-meta">
-        <span class="hero-pill">4 Concurrency Models</span>
-        <span class="hero-pill">DB &amp; HTTP Connection Pools</span>
-        <span class="hero-pill">Unbounded Concurrency Collapse</span>
-        <span class="hero-pill">Little's Law (L = &lambda; &times; W)</span>
+        <span class="hero-pill">Process, thread and event loop models</span>
+        <span class="hero-pill">Database and HTTP pools</span>
+        <span class="hero-pill">Pool exhaustion</span>
+        <span class="hero-pill">Little's Law</span>
       </div>
     </section>
 
     <section class="section-card">
-      <h2>1. The Four Server Concurrency Models</h2>
+      <h2>1. Definitions</h2>
+      <p>
+        A <strong>process</strong> is a running program with its own memory address space. A <strong>thread</strong> is a schedulable execution path inside a process; threads share the process's memory and therefore need synchronisation. A <strong>context switch</strong> is the operating system saving one thread's state and resuming another. <strong>Blocking I/O</strong> means a call does not return until the operation completes, so the thread cannot do other work meanwhile. <strong>Non-blocking I/O</strong> returns immediately and reports readiness later.
+      </p>
+      <p>
+        <strong>Concurrency</strong> is making progress on several tasks in overlapping time periods; <strong>parallelism</strong> is executing several tasks at the same instant on different cores. A single-threaded event loop is concurrent but not parallel. A <strong>connection pool</strong> is a set of already-established reusable connections, leased by requests for the duration of an operation. <strong>Queueing</strong> is work waiting for a resource that is currently busy.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>2. Server concurrency models</h2>
+      <p>
+        Every model makes a different trade between memory per client, isolation, and the cost of a stalled dependency. The decisive question is what happens to the other clients while one request waits on the network or on the disk.
+      </p>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr>
-              <th>Model</th>
-              <th>Examples</th>
-              <th>How It Handles 10,000 Clients</th>
-              <th>Strengths &amp; Achilles' Heel</th>
-            </tr>
+            <tr><th>Model</th><th>Examples</th><th>How it handles many clients</th><th>Main limitation</th></tr>
           </thead>
           <tbody>
             <tr>
-              <td><strong>Process-per-Request / Pre-fork</strong></td>
-              <td>Gunicorn (sync), PHP-FPM, Apache prefork, PostgreSQL backends</td>
-              <td>Each active request occupies an entire OS process (~10–50 MB RAM each).</td>
-              <td>Rock-solid crash isolation; terrible at 10k idle/slow sockets (must sit behind Nginx!).</td>
+              <td><strong>Process per request / pre-fork</strong></td>
+              <td>Gunicorn sync workers, PHP-FPM, Apache prefork</td>
+              <td>Each concurrent request occupies a whole process, commonly tens of megabytes of memory</td>
+              <td>Memory per idle or slow connection is high; a slow client occupies a process</td>
             </tr>
             <tr>
-              <td><strong>OS Thread Pool</strong></td>
-              <td>Tomcat / Spring (classic), Puma (Ruby), C++ threadpools</td>
-              <td>Fixed pool of OS threads (e.g., 200 threads, ~1–2 MB stack each).</td>
-              <td>Great multi-core CPU utilization; thousands of blocking I/O threads waste RAM &amp; cause OS context-switch thrashing.</td>
+              <td><strong>Thread pool</strong></td>
+              <td>Tomcat, Puma, many Java and C++ servers</td>
+              <td>A bounded set of threads serves requests; each blocking call holds a thread</td>
+              <td>Each blocked thread costs memory and increases context switching; thousands of threads do not scale</td>
             </tr>
             <tr>
-              <td><strong>Single-Threaded Event Loop (Non-Blocking I/O)</strong></td>
-              <td>Node.js, Nginx, Redis, Python <code>asyncio</code></td>
-              <td>1 OS thread uses Linux <code>epoll</code> / macOS <code>kqueue</code> to watch 100k sockets cheaply.</td>
-              <td>Tiny memory per socket, zero lock races; <strong>one CPU-heavy loop freezes all 10,000 users!</strong></td>
+              <td><strong>Single-threaded event loop</strong></td>
+              <td>Node.js, nginx, Redis</td>
+              <td>One thread waits on many sockets with <code>epoll</code> on Linux or <code>kqueue</code> on macOS</td>
+              <td>Any long CPU-bound task delays every connection; blocking calls stop the loop</td>
             </tr>
             <tr>
-              <td><strong>M:N User-Space Tasks (Goroutines / Virtual Threads)</strong></td>
-              <td>Go goroutines, Java 21+ Virtual Threads, Erlang/Elixir BEAM, Rust Tokio</td>
-              <td>Runtime multiplexes 100,000 tiny stacks (~2–8 KB) onto N OS threads (= CPU cores).</td>
-              <td>Readable blocking-style code + huge I/O scalability + true multi-core CPU parallelism.</td>
+              <td><strong>M:N user-space tasks</strong></td>
+              <td>Go goroutines, Java virtual threads, Erlang processes</td>
+              <td>A runtime multiplexes many small stacks onto a small number of OS threads</td>
+              <td>Capacity is now bounded by whatever the task blocks on, such as a pool or a CPU</td>
             </tr>
           </tbody>
         </table>
       </div>
+      <p>
+        The event-loop model does not remove concurrency limits, it moves them. Node.js runs file system, DNS and cryptographic work on a small internal thread pool, and a blocking database driver blocks the loop. Runs of CPU-bound work are divided into chunks or moved to a worker thread. The M:N models make a blocking dependency cheap in memory but do not make the dependency faster, so a database with ten backend processes still serves ten concurrent queries.
+      </p>
     </section>
 
     <section class="section-card">
-      <h2>2. Database &amp; HTTP Connection Pooling Math</h2>
+      <h2>3. Why connection pools exist</h2>
       <p>
-        Opening a brand-new TCP + TLS + PostgreSQL auth connection takes 20–80 ms and allocates ~5–10 MB of server RAM per backend process. A <strong>connection pool</strong> keeps a small set of warm, authenticated connections open and lends them to requests for the exact milliseconds a query runs.
+        Establishing a database connection costs several round trips: TCP handshake, TLS handshake, authentication and session setup. For PostgreSQL a new connection also starts a backend operating-system process. Repeating that per request adds tens of milliseconds and consumes server memory. A pool performs the setup once and leases the established connection.
       </p>
-      <div class="callout danger">
-        <strong class="callout-title">Counter-Intuitive Truth: Bigger Database Pools Are Often SLOWER!</strong>
-        An 8-core PostgreSQL server can only execute ~8 queries simultaneously on CPU. If you run 50 microservice pods and each pod opens a pool of 20 DB connections, that is <strong>1,000 simultaneous DB connections</strong> fighting over 8 CPU cores — causing massive context switching, lock contention, and OOM crashes!
-        <br><br>
-        <strong>Practical Rule of Thumb (HikariCP formula):</strong> Total active DB connections across your <em>entire fleet</em> should typically stay near <code>(CPU cores &times; 2) + effective_spindle_count</code> (often 20–50 total connections), or place a transaction-mode pooler like <strong>PgBouncer</strong> in front of Postgres so 2,000 app sockets share 30 real DB connections.
+      <p>
+        A pool is also a concurrency limit. The database can only execute as many queries as it has server processes or worker threads, so admitting more connections than it can serve converts a capacity limit into a queue inside the database, where it is harder to observe and harder to shed.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Pool setting</th><th>Meaning</th><th>Common mistake</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Maximum size</td><td>Upper bound on leased connections</td><td>Set high "for safety", which shifts the queue into the database</td></tr>
+            <tr><td>Acquire timeout</td><td>How long a request waits for a free connection</td><td>Left infinite, so latency grows without bound instead of returning an error</td></tr>
+            <tr><td>Idle and minimum idle</td><td>How many connections stay warm when traffic is low</td><td>Zero warm connections, so every burst pays the handshake cost</td></tr>
+            <tr><td>Maximum lifetime</td><td>Age after which a connection is replaced</td><td>Unbounded, so connections through a load balancer are silently killed after its idle timeout</td></tr>
+            <tr><td>Validation</td><td>Check performed before a connection is lent</td><td>Missing, so the first request after a database restart fails</td></tr>
+          </tbody>
+        </table>
       </div>
       <p>
-        <strong>Never hold a DB connection open while calling an external HTTP API!</strong> Fetch your rows, release the connection back to the pool, call Stripe/OpenAI, then borrow a connection again to save the result.
+        A pool must never be held across an unrelated slow call. Taking a connection, running one query, releasing it, calling an external HTTP API, and then taking a connection again keeps the pool available to other requests; holding it during the external call reduces pool capacity to the speed of that external service.
       </p>
     </section>
 
     <section class="section-card">
-      <h2>3. Little's Law (<code>L = &lambda; &times; W</code>) &amp; Why Unbounded Concurrency Collapses Systems</h2>
+      <h2>4. Little's Law and pool sizing</h2>
       <p>
-        <strong>Little's Law</strong> is the most useful back-of-the-envelope equation in systems engineering. For any stable system:
+        <strong>Little's law</strong> states that for a stable system, the average number of items in the system equals the arrival rate multiplied by the average time each item spends in the system: <code>L = &lambda; &times; W</code>. In capacity terms, <code>L</code> is the number of requests in flight, <code>&lambda;</code> is requests per second, and <code>W</code> is the average time one request occupies the resource, in seconds.
       </p>
-      <div class="diagram-box">   L  =  &lambda;  &times;  W
+      <div class="diagram-box">L  =  lambda  x  W
 
-   L      = Average number of concurrent in-flight requests (concurrency / pool slots needed)
-   &lambda; (lambda) = Arrival rate (requests per second, RPS)
-   W      = Average time each request stays in the system (latency, in seconds)
+L      concurrency, that is, how many requests must be in flight on average
+lambda arrival rate in requests per second
+W      average residence time per request, in seconds
 
-   Example: 1,000 RPS &times; 0.050s (50ms) = 50 concurrent in-flight requests.
-   If DB slows from 50ms to 500ms (10&times; slower): 1,000 RPS &times; 0.500s = 500 concurrent requests!</div>
+Example: 400 req/s x 0.025 s = 10 in-flight requests
+Stable pool of 10 slots serves 10 / 0.025 = 400 req/s at full utilisation,
+which leaves no headroom for a burst; a pool of 20 serves up to 800 req/s.
+If W rises to 0.250 s (10x slower): 400 x 0.250 = 100 in-flight requests,
+so a 20-slot pool queues and the acquire timeout becomes the user-visible latency.</div>
+      <p>
+        Rearranged, a pool of size <code>C</code> can sustain <code>C / W</code> requests per second. The equation explains the two directions of trouble: a slower dependency raises <code>W</code>, which raises <code>L</code> at constant traffic; and more traffic raises <code>&lambda;</code>, which raises <code>L</code> as well. Either way, a fixed pool is eventually insufficient, and waiting on that pool appears as latency.
+      </p>
+      <p>
+        The recommended starting point for a PostgreSQL-backed service is small. The HikariCP project summarises the common formula as <code>connections = (core_count &times; 2) + effective_spindle_count</code>, and the PostgreSQL wiki recommends keeping the total number of connections small and using a pooler for large fleets. For an eight-core database with solid-state storage, a total in the region of twenty to forty active connections is typical. Fifty application instances with a pool of twenty would open one thousand connections to that database, which is far more than it can execute concurrently.
+      </p>
+      <p>
+        A transaction-mode pooler such as PgBouncer sits between the application and the database and multiplexes many client connections onto a small number of server connections. It does not remove the need for a per-instance limit, and in transaction mode it does not support session state across transactions, so features that rely on session settings or session-level prepared statements need attention.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>5. Saturation and overload</h2>
+      <p>
+        Utilisation is the fraction of a resource that is busy: <code>U = L / C</code>, where <code>L</code> is the offered concurrency and <code>C</code> is the capacity. Queueing delay grows non-linearly as utilisation approaches one, because at that point arrivals and departures are equally matched and any burst must wait. A pool at 80 percent utilisation already has visible wait time; a pool at 95 percent has large and highly variable wait time.
+      </p>
+      <p>
+        Under overload, unbounded admission makes the system worse, not better. Requests queue, each request holds memory and possibly a connection, the queueing time enters the latency of the next request, and the system spends capacity on work whose callers have already timed out. The observed throughput can fall while CPU is fully used. This is <strong>congestion collapse</strong>.
+      </p>
+      <p>
+        The remedies are structural: a bounded in-flight limit, a bounded queue with a maximum wait, a fast rejection with 503 or 429 and <code>Retry-After</code> when the queue is full, and per-dependency bulkheads. A circuit breaker in front of a failing dependency stops the caller from spending its own capacity on waits; see Lesson 6.
+      </p>
       <div class="callout warn">
-        <strong class="callout-title">Why Unbounded Queues &amp; Concurrency Cause Total Collapse</strong>
-        When traffic exceeds capacity and you accept unlimited concurrent requests without a cap, every extra request steals CPU cache, RAM, and DB locks, making <code>W</code> (latency) shoot up. Higher <code>W</code> makes <code>L</code> explode even faster (Little's Law!), filling queues with requests whose users already timed out and gave up — so the server burns 100% CPU serving "zombie" requests while goodput drops to zero.
-        <br><strong>Fix:</strong> Enforce explicit <strong>concurrency limits</strong>, <strong>bounded queues</strong>, and <strong>load shedding</strong> (return fast <code>503</code> or <code>429</code> with <code>Retry-After</code> when saturated so the 90% of admitted users stay fast!).
+        <strong class="callout-title">Queueing is not free capacity</strong>
+        A large queue converts a capacity problem into a latency problem and a memory problem. A request that waits 4 seconds for a connection and then runs for 25 milliseconds provides no value to a user who abandoned the page after 2 seconds.
       </div>
     </section>
 
@@ -118,7 +164,7 @@
         <h2>Interactive Lab: Connection Pool &amp; Little's Law Calculator</h2>
         <span class="lab-tag">Capacity Calculator</span>
       </div>
-      <p>Plug in your expected traffic (RPS), average query/request latency, app pod count, and pool size per pod to compute exact concurrency (<code>L</code>), total DB connections, and whether your system is healthy, queueing, or collapsing.</p>
+      <p>Enter an arrival rate, an average service time, the number of application instances and the pool size per instance. The calculator reports required concurrency, total fleet connections, utilisation, sustainable throughput and whether the configuration is likely to queue or to over-subscribe the database.</p>
 
       <div class="lab-controls">
         <div class="field-group">
@@ -152,6 +198,48 @@
 
       <div class="metric-grid" id="poolMetrics"></div>
       <div class="lab-result-card" id="poolVerdict"></div>
+    </section>
+
+    <section class="section-card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Pool exhaustion is reported as latency, not as an error.</strong> Requests wait for the acquire timeout rather than failing, so dashboards show a latency increase and the pool wait is invisible unless it is instrumented.</li>
+        <li><strong>Leaked connections.</strong> A code path that borrows a connection and never returns it on an exception slowly removes capacity until the pool is empty. Release belongs in a <code>finally</code> block or a scoped helper.</li>
+        <li><strong>Per-instance pools multiplied by the fleet.</strong> A pool size that is safe on one instance becomes an overload after autoscaling. Size the total, not the instance.</li>
+        <li><strong>Maximum lifetime longer than the proxy idle timeout.</strong> A load balancer that closes idle connections after five minutes invalidates pooled connections that are only recycled after thirty minutes. Set lifetime below the shortest idle timeout in the path.</li>
+        <li><strong>Little's law applied to an unstable system.</strong> During a growing queue, arrivals exceed departures, and <code>L = &lambda;W</code> still holds for the average but no steady state exists. Treat a rising queue as an alarm, not as a steady state.</li>
+        <li><strong>Assuming async code has no limit.</strong> An event loop that starts a database query per request without a pool still opens a connection per request; the limit moved, it did not disappear.</li>
+        <li><strong>Holding a transaction open across network calls.</strong> The connection, the locks and the snapshot remain held while an external service responds, which can block other transactions.</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://nodejs.org/en/docs/guides/event-loop-timers-and-nexttick" target="_blank" rel="noopener noreferrer">The Node.js event loop — Node.js documentation</a></li>
+        <li><a href="https://openjdk.org/jeps/444" target="_blank" rel="noopener noreferrer">JEP 444 — Virtual Threads</a></li>
+        <li><a href="https://go.dev/doc/effective_go" target="_blank" rel="noopener noreferrer">Effective Go — goroutines and channels</a></li>
+        <li><a href="https://www.postgresql.org/docs/current/runtime-config-connection.html" target="_blank" rel="noopener noreferrer">PostgreSQL: Connection Settings (max_connections)</a></li>
+        <li><a href="https://wiki.postgresql.org/wiki/Number_Of_Database_Connections" target="_blank" rel="noopener noreferrer">Number of database connections — PostgreSQL wiki</a></li>
+        <li><a href="https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing" target="_blank" rel="noopener noreferrer">About pool sizing — HikariCP wiki</a></li>
+        <li><a href="https://www.pgbouncer.org/features.html" target="_blank" rel="noopener noreferrer">PgBouncer features and pooling modes</a></li>
+        <li><a href="https://en.wikipedia.org/wiki/Little%27s_law" target="_blank" rel="noopener noreferrer">Little's law — background and derivation</a></li>
+        <li><a href="https://man7.org/linux/man-pages/man2/epoll_wait.2.html" target="_blank" rel="noopener noreferrer">epoll_wait(2) — Linux manual page</a></li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Distinguish concurrency from parallelism, and place the single-threaded event loop on that distinction.</li>
+        <li>Which concurrency model does a blocking database driver damage most, and why?</li>
+        <li>Name three costs that a connection pool avoids on each request.</li>
+        <li>State Little's law and compute the concurrency for 400 requests per second with an average service time of 25 milliseconds.</li>
+        <li>A pool has 20 connections and the average query takes 50 milliseconds. What is the maximum sustainable request rate?</li>
+        <li>Why can raising the per-instance pool size make the whole system slower?</li>
+        <li>Why must a database connection be released before calling an external HTTP service?</li>
+        <li>What happens to latency as utilisation approaches one, and what two mechanisms keep it bounded?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">
@@ -192,26 +280,26 @@
 
         const warnings = [];
         let badge = '<span class="badge badge-green">HEALTHY</span>';
-        let summary = 'Pool capacity comfortably absorbs current concurrency with headroom for bursts.';
+        let summary = 'Pool capacity absorbs the current concurrency with headroom for bursts.';
 
         if (L > totalPool) {
-          badge = '<span class="badge badge-red">POOL EXHAUSTED (QUEUEING COLLAPSE)</span>';
-          summary = 'Required concurrency (' + L.toFixed(1) + ') exceeds total fleet pool slots (' + totalPool + '). Requests will wait for free connections, latency will spike, and callers will time out!';
-          warnings.push('Either reduce query latency W (add missing index/cache), shed load, or scale DB + pool capacity.');
+          badge = '<span class="badge badge-red">POOL EXHAUSTED (QUEUEING)</span>';
+          summary = 'Required concurrency (' + L.toFixed(1) + ') exceeds total fleet pool slots (' + totalPool + '). Requests wait for a free connection, latency rises, and callers time out.';
+          warnings.push('Reduce service time W (index or cache), shed load, or add database and pool capacity.');
         } else if (utilPct > 75) {
           badge = '<span class="badge badge-amber">HIGH SATURATION (&gt;75%)</span>';
-          summary = 'Little headroom left: a small 2&times; traffic burst or brief GC pause will trigger pool queueing.';
+          summary = 'Little headroom remains: a small 2&times; traffic burst or a pause in garbage collection will start pool queueing.';
         }
 
         if (totalPool > recommendedDbMax * 2) {
-          warnings.push('DB Over-Connection Warning: ' + totalPool + ' total connections on a ' + dbCores + '-core DB (~' + dbRamEstMb + ' MB just for Postgres backend processes!) risks heavy context switching. Place PgBouncer in transaction mode or lower per-pod pool size to ~' + Math.max(2, Math.floor(recommendedDbMax / pods)) + '.');
+          warnings.push('DB over-connection warning: ' + totalPool + ' total connections on a ' + dbCores + '-core database (about ' + dbRamEstMb + ' MB of backend processes) risks context switching. Use PgBouncer in transaction mode, or lower the per-pod pool to about ' + Math.max(2, Math.floor(recommendedDbMax / pods)) + '.');
           if (badge.indexOf('HEALTHY') !== -1) {
             badge = '<span class="badge badge-amber">OVER-POOLED DATABASE</span>';
           }
         }
 
         verdictEl.innerHTML =
-          '<div>' + badge + ' <strong style="margin-left:0.4rem;color:#134e4a;">Engineering Assessment</strong></div>' +
+          '<div>' + badge + ' <strong style="margin-left:0.4rem;color:#134e4a;">Assessment</strong></div>' +
           '<p style="margin:0.55rem 0;font-size:0.92rem;color:#334155;">' + summary + '</p>' +
           '<p style="margin:0;font-size:0.86rem;color:#475569;font-family:var(--font-mono);">Little\'s Law: L = ' + rps + ' req/s &times; ' + (latMs / 1000).toFixed(3) + ' s = ' + L.toFixed(2) + ' concurrent DB slots needed | Est. Postgres Conn RAM: ~' + dbRamEstMb + ' MB</p>' +
           (warnings.length ? '<ul style="margin:0.6rem 0 0;color:#b45309;font-size:0.88rem;"><li>' + warnings.join('</li><li>') + '</li></ul>' : '');

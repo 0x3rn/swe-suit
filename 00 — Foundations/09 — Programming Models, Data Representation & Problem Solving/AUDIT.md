@@ -1,54 +1,169 @@
-# AUDIT.md — Milestone 09 Syllabus Coverage & Verification Matrix
+# AUDIT.md — Module 09 coverage, corrections, and verification record
 
-**Module:** `09 — Programming Models, Data Representation & Problem Solving`  
-**Slug:** `prog` (`prog-styles.css`, `interactive-prog-challenges.html`)  
-**Palette:** Rich Plum / Magenta Indigo (`#581c87`, `#9333ea`, `#7e22ce`)  
-**Zero External Dependencies:** 100% Offline HTML/CSS/Vanilla JS + Node-compatible CommonJS Q&A modules
+**Module:** `09 — Programming Models, Data Representation & Problem Solving`
+**Slug:** `prog` (`prog-styles.css`, `interactive-prog-challenges.html`)
+**Audit date:** 2026-12-07
+**Scope of this rewrite:** the 10 lesson pages, `index.html`, `README.md`, `AUDIT.md`, and the new `PROJECT.md`.
 
----
+## 1. What changed
 
-## 1. Core Lessons Coverage Matrix (10 / 10 Complete)
+| File | Change |
+|---|---|
+| `01 — Core Lessons/1…10*.html` | Rewritten. Numbered sections, every term defined on first use, neutral third-person voice, failure-mode section, references, 8 review questions. Styles, lab element identifiers, and lab behaviour preserved. |
+| `index.html` | Rewritten: scope, prerequisites, learning outcomes, lesson table, practice description, document links. All lesson and practice links preserved; `PROJECT.md` added. |
+| `README.md` | Rewritten: prerequisites, coverage table, file layout, study path, content standard, verification limits. |
+| `AUDIT.md` | This file, rewritten from the previous "100% syllabus coverage" claim to a coverage matrix plus an explicit record of what was and was not verified. |
+| `PROJECT.md` | New: project brief, requirements, constraints, 20 executable acceptance criteria, deliverables, rubric. |
+| `02 — Practice & Challenges/…`, `03 — Interview Prep/…`, `prog-styles.css` | Not modified. See section 7. |
 
-| # | File | Core Concepts Covered | Interactive Lab | Status |
-|---|---|---|---|---|
-| 01 | `1. programmingParadigmsImperativeDeclarativeOopAndFunctional.html` | Imperative vs Declarative (SQL/HTML/React), Procedural, OOP (encapsulation, polymorphism, composition over inheritance), Functional (pure functions, immutability, HOFs, closures) | Interactive Paradigm Comparator & Refactorer | Verified |
-| 02 | `2. typeSystemsStaticDynamicNominalStructuralAndAlgebraicTypes.html` | Static vs dynamic, strong vs weak, nominal vs structural (duck) typing, generics, Algebraic Data Types (sum/discriminated unions & product types), making illegal states unrepresentable | Interactive ADT & Type-Safety Lab | Verified |
-| 03 | `3. valuesReferencesMutabilityPassByValueAndSideEffects.html` | Stack values vs heap object references, shallow vs deep copying, pass-by-sharing in JS/Python/Java, immutability benefits, referential transparency & hidden side effects | Interactive Value vs Reference Mutation Simulator | Verified |
-| 04 | `4. serializationFormatsJsonYamlTomlXmlCsvProtobufAndMsgpack.html` | JSON, JSON5/JSONL, YAML 1.1 traps (`NO -> false`, sexagesimal numbers), TOML, XML, CSV quoting/formula injection, Protobuf, MessagePack, Parquet, Avro, forward/backward schema evolution | Interactive Serialization Format Picker & Byte-Size Estimator | Verified |
-| 05 | `5. timeDatesTimezonesDstUtcIso8601AndMonotonicClocks.html` | Unix epoch & Y2038 (32-bit signed int overflow), ISO 8601 / RFC 3339, UTC storage + IANA timezone IDs (`America/New_York` vs fixed offsets), DST spring-forward gaps & fall-back duplicates, wall clock vs monotonic clock | Interactive Timezone, DST & Clock Trap Simulator | Verified |
-| 06 | `6. moneyIdentifiersUuidsUlidsBase64AndEndianness.html` | Integer minor units (`cents`) + ISO 4217 currency code, `Decimal` & half-even banker's rounding, Auto-increment vs UUIDv4 vs RFC 9562 UUIDv7 / ULID B-tree locality, Base64 / Base64URL / Hex (encoding ≠ encryption), Big-Endian vs Little-Endian | Interactive Money, UUIDv7 & Base64 Inspector | Verified |
-| 07 | `7. errorHandlingModelsExceptionsResultTypesNullabilityAndInvariants.html` | Checked/unchecked exceptions vs explicit `Result<T, E>` & Go `(val, err)` tuples, `Option`/`Maybe` vs `null` (Billion-Dollar Mistake), fail-fast boundary validation, Parse Don't Validate, invariants | Interactive Error-Model Comparator | Verified |
-| 08 | `8. stateMachinesEventDrivenModelsAndConcurrencyAbstractions.html` | Explicit Finite State Machines (eliminating boolean flag explosion), Event-Driven / Pub-Sub, Actor model, CSP channels, async/await futures & cooperative concurrency | Interactive Order State Machine Simulator | Verified |
-| 09 | `9. structuredProblemSolvingDecompositionAndSpecification.html` | Polya's 4-step engineering loop, inputs/outputs/invariants/edge cases, vertical slices, tracer bullets, simplifying assumptions & contract-first specs before coding | Interactive Problem Decomposition Workbench | Verified |
-| 10 | `10. cleanCodeDesignPrinciplesCohesionCouplingAndMaintainability.html` | High cohesion & low coupling, SOLID in plain English without over-engineering, DRY vs WET vs Rule of Three (wrong abstractions), YAGNI, KISS, Separation of Concerns, safe test-backed refactoring | Interactive Code Smell & Refactoring Evaluator | Verified |
+Filenames, the numeric prefix ordering, the stylesheet, and every lab element identifier are unchanged, so existing links and the platform's slug-based routing keep working.
 
----
+## 2. Verification record
 
-## 2. Practice & Challenges Arcade (`interactive-prog-challenges.html`)
+### 2.1 Command
 
-| Tab | Feature | Details |
-|---|---|---|
-| Tab 1 | **20-Question Mastery Quiz** | Covers all 10 lessons with instant scoring, live score banner, and plain-English explanations on every question. |
-| Tab 2 | **10-Level Data & Design Bug Hunt** | Real production traps: YAML Norway bug, IEEE 754 float money bug, wall-clock duration bug, boolean-flag state explosion, shallow-copy mutation, UUIDv4 B-tree fragmentation, fixed-offset DST bug, CSV formula injection, wrong DRY abstraction, and silent `null` exception swallowing. |
-| Tab 3 | **Live Data Contract / State Machine / Format Advisor** | Interactive engineering recommendation engine outputting wire format, ID strategy, money/time contract, error model, and state-machine blueprint based on system constraints. |
+A single temporary check script was written outside the module, run once against the module directory, and deleted afterwards:
 
----
+```powershell
+node "$env:TEMP\mod09-check.mjs" "…\00 — Foundations\09 — Programming Models, Data Representation & Problem Solving"
+```
 
-## 3. Interview Prep Banks (200 / 200 Complete)
+The script checked, for every `.html` file in the module:
 
-| File | Question Range | Count | Topics Covered |
+- `<!DOCTYPE html>` at the start of the file, `</html>` at the end, `<html lang="en">`, `<meta charset="UTF-8">`, and a non-empty `<title>`;
+- balanced `<section>` and `<div>` counts;
+- absence of mojibake markers (`â€`, `Ã¢`, `&amp;amp;`, and similar) and of the banned marketing vocabulary in `CONTENT_STANDARD.md`;
+- absence of exclamation marks in prose, excluding `<code>`, `<pre>`, and `<script>` content;
+- every inline `<script>` body parses (`new Function(body)`);
+- every relative `href` resolves to an existing file;
+- for each lesson: the strings `References`, `Review questions`, and `Failure modes` are present, and the review section contains 8 list items.
+
+### 2.2 Result
+
+```text
+ok   1. programmingParadigms…                          | h2=10 h3=18 scripts=1 reviewQ=8
+ok   2. typeSystems…                                   | h2=9  h3=12 scripts=1 reviewQ=8
+ok   3. valuesReferences…                              | h2=9  h3=9  scripts=1 reviewQ=8
+ok   4. serializationFormats…                          | h2=8  h3=15 scripts=1 reviewQ=8
+ok   5. timeDates…                                     | h2=10 h3=14 scripts=1 reviewQ=8
+ok   6. moneyIdentifiers…                              | h2=8  h3=17 scripts=1 reviewQ=8
+ok   7. errorHandlingModels…                           | h2=9  h3=12 scripts=1 reviewQ=8
+ok   8. stateMachines…                                 | h2=7  h3=15 scripts=1 reviewQ=8
+ok   9. structuredProblemSolving…                      | h2=9  h3=13 scripts=1 reviewQ=8
+ok   10. cleanCodeDesignPrinciples…                    | h2=9  h3=16 scripts=1 reviewQ=8
+ok   interactive-prog-challenges.html                  | h2=3  h3=0  scripts=1 reviewQ=0
+ok   index.html                                        | h2=5  h3=10 scripts=0 reviewQ=0
+
+files=12 issues=0
+```
+
+Two earlier findings were resolved before this final run:
+
+- `index.html` linked to `PROJECT.md` before the file existed. The file now exists and the link resolves.
+- The prose-exclamation check flagged `panic!` inside `<code>` elements in Lesson 07. The check was narrowed to ignore code content, because `panic!` is the correct name of the Rust macro.
+
+### 2.3 What the check does not establish
+
+- The demonstrations were **not executed in a browser**. Their scripts were syntax-checked and reviewed, but visual layout, keyboard focus order, and the exact rendered output of each lab are unverified.
+- No external URL was fetched. The reference lists were written from the authoritative documentation, but a link that has since moved is not detected by this check.
+- No rendering, contrast, or responsive breakpoint check was performed.
+- The platform build, `content-index.json` regeneration, and `npm run verify` were **not run**, per the task constraint. `PROJECT.md` will not appear in a generated content index until that index is regenerated by the platform.
+
+## 3. Coverage matrix
+
+| # | Lesson | Concepts covered | Demonstration |
 |---|---|---|---|
-| `03 — Interview Prep/1. ProgrammingModelsBasic.js` | IDs `1`–`100` | 100 | Paradigms, OOP/FP, Type Systems, ADTs, Values/References, Serialization (JSON/YAML/TOML/XML/CSV/Protobuf/MsgPack), Time/UTC/IANA/DST/Monotonic Clocks |
-| `03 — Interview Prep/2. ProgrammingModelsAdvanced.js` | IDs `101`–`200` | 100 | Money/Banker's Rounding, UUIDv7/ULID/B-Tree Locality, Base64/Endianness, Result vs Exceptions, Parse Don't Validate, State Machines, Actor/CSP/Async, Polya/Specs/Vertical Slices, SOLID/Cohesion/Coupling/Rule of Three |
+| 01 | Programming paradigms | Paradigm, state, control flow, abstraction; imperative and structured programming; declarative surfaces and query planning; OOP mechanisms, encapsulation, invariants, polymorphism, inheritance and composition; pure functions, side effects, immutability, referential transparency, memoization, first-class and higher-order functions, closures; functional core and imperative shell | Paradigm comparator across an imperative loop, a composed class, and a pure pipeline |
+| 02 | Type systems | Type system, static and dynamic checking, erased annotations, implicit coercion and the informality of "strong typing"; nominal and structural compatibility, duck typing as runtime behaviour, branded types; generics and parametric polymorphism; product and sum types, cardinality, discriminants, exhaustiveness, illegal states | Five-boolean product model compared with a four-variant sum type |
+| 03 | Values and references | Primitives and object references, aliasing; call by value, call by reference, call by sharing; alias, shallow, deep, and structural copies; `structuredClone` and JSON round-trip losses; what `const` and `Object.freeze` enforce; side effects, referential transparency, hidden effects in the standard library | Copy-depth and mutation simulator |
+| 04 | Data representation | Serialization, deserialization, parsing; JSON (RFC 8259), I-JSON, JSON Lines, JSON5; YAML 1.1 and 1.2 typing; TOML; XML and XXE; CSV (RFC 4180) and formula injection; MessagePack, CBOR, Protobuf, Avro, Parquet; backward and forward compatibility, `reserved`, expand and contract | Per-record cost model with a recommendation by use case (labelled as an estimate) |
+| 05 | Time and clocks | Instant, civil date-time, calendar date, duration, time zone, offset; Unix epoch, leap seconds, unit ambiguity, Y2038; ISO 8601 and RFC 3339, lexicographic sorting; IANA zones and tzdata versions; DST gap and overlap with 2026 dates; wall clock and monotonic clock, arbitrary origin, cross-host comparison; `Date` quirks, `Temporal`, Python and Java types | Five documented failures with deterministic timelines |
+| 06 | Money and identifiers | IEEE 754 error, integer minor units, ISO 4217 minor units, decimal types, half-up and half-even rounding, allocation remainders; auto-increment, UUIDv4, UUIDv7 bit layout, ULID, index locality; Base16, Base64, Base64URL, encoding versus encryption versus hashing; endianness, network order, `DataView`, 32-bit bitwise truncation | Money precision, UUIDv7 generation, three text encodings, and byte order of `0x12345678` |
+| 07 | Error models | Failure, error, defect; an actionable classification; unchecked and checked exceptions and their costs; Go error values, `%w`, `errors.Is`; result types; null and optional values; missing versus null versus empty; invariants, assertions, parse instead of validate | Four error models applied to one payload, including the swallowed-error anti-pattern |
+| 08 | State machines and concurrency | FSM definition, transition tables as data, guards and effects, statecharts; commands, events, requests; publish-subscribe, delivery guarantees, idempotency, transactional outbox, retries and dead-letter queues; concurrency versus parallelism, threads and races, event loop and futures, CSP, actors and supervision | Order state machine with rejected transitions and an audit log |
+| 09 | Problem solving | Problem decomposition; Pólya's four phases adapted; specification sections; ambiguity questions; acceptance criteria as tests; edge-case categories; fail-open and fail-closed; vertical slices, tracer bullets, walking skeleton; assumptions, spikes, non-goals | Four pre-written specification sections per request, including a first slice |
+| 10 | Design principles | Cohesion and coupling scales; SOLID with origins and limits; DRY as knowledge, Rule of Three, WET, wrong abstraction; YAGNI, KISS; separation of concerns; refactoring definition, characterization tests, code smells | Four before-and-after pairs with the principle that explains each |
 
----
+## 4. Definitions covered
 
-## 4. Automated Verification Gate
+Every term below is defined on first use. The list is the minimum vocabulary the task specification names, plus the terms the lessons could not avoid.
 
-Verified via automated Node.js audit script confirming:
-- `htmlChecked: 12` (valid `<!DOCTYPE html>`, `<html lang="en">`, `<meta charset="UTF-8"`, `<title>`, balanced `<style>` braces)
-- `cssChecked: 1` (`prog-styles.css` balanced `{}`)
-- `scriptChecked: 11` (all 10 lessons + Arcade inline scripts parse cleanly via `new Function(...)`)
-- `brokenLinks: 0` (all relative `<a href>` and `<link href>` targets resolve to existing files)
-- `qaTotal: 200` (`1..100` and `101..200`, valid `topic`, `question`, `answer`)
-- `errorCount: 0`
+| Term | Lesson |
+|---|---|
+| paradigm, state, control flow, abstraction | 01 |
+| imperative, structured programming | 01 |
+| declarative, query planner | 01 |
+| object-oriented, encapsulation, invariant, polymorphism, inheritance, composition, fragile base class | 01 |
+| functional programming, pure function, side effect, immutability, referential transparency, memoization, first-class function, higher-order function, closure, structural sharing | 01, 03 |
+| type system, static typing, dynamic typing, implicit coercion, nominal typing, structural typing, duck typing, brand, generic, parametric polymorphism, algebraic data type, product type, sum type, cardinality, discriminant, exhaustiveness | 02 |
+| call by value, call by reference, call by sharing, alias, shallow copy, deep copy | 03 |
+| data representation, serialization, deserialization, parsing, schema evolution, backward compatibility, forward compatibility, varint, columnar storage, XSD, XXE, CSV formula injection | 04 |
+| instant, civil date-time, calendar date, duration, time zone, UTC, offset, Unix epoch, leap second, IANA time zone database, daylight saving time, spring-forward gap, fall-back overlap, wall clock, monotonic clock | 05 |
+| minor unit, ISO 4217, decimal type, half-up rounding, half-even rounding, allocation, UUID, UUIDv4, UUIDv7, ULID, Base16, Base64, Base64URL, encoding, encryption, hashing, UTF-8, endianness, network byte order, integer width | 06 |
+| failure, error, defect, exception, checked exception, unchecked exception, result type, panic, null, invariant, assertion, parse instead of validate, characterization of a boundary | 07 |
+| finite state machine, transition function, guard, effect, terminal state, statechart, command, event, request, publish-subscribe, delivery guarantee, idempotency, transactional outbox, dead-letter queue, backpressure, concurrency, parallelism, data race, deadlock, future, promise, CSP, actor, supervision | 08 |
+| problem decomposition, specification, acceptance criterion, edge case, non-goal, vertical slice, tracer bullet, walking skeleton, assumption, spike, fail open, fail closed | 09 |
+| cohesion, coupling, functional and coincidental cohesion, data and content coupling, SOLID, single responsibility, open/closed, Liskov substitution, interface segregation, dependency inversion, DRY, WET, Rule of Three, wrong abstraction, YAGNI, KISS, separation of concerns, refactoring, characterization test, code smell | 10 |
+
+## 5. Claims corrected during the rewrite
+
+The previous version contained several simplifications that are commonly repeated and technically wrong. Each was replaced with a precise statement.
+
+1. **"Strong versus weak typing."** Reframed as an informal distinction about implicit coercion, with the counterexamples (`"5" + 3` in JavaScript, `TypeError` in Python, `"53"` in Java, narrowing casts in C). The lesson no longer presents a strong/weak axis as a formal property.
+2. **Duck typing equated with structural typing.** Separated: structural typing is a compile-time compatibility rule; duck typing is a runtime lookup that can fail on a live request.
+3. **YAML's "Norway problem" stated without a version.** The behaviour is YAML 1.1 implicit typing; YAML 1.2 restricts booleans to `true` and `false`. The lesson names the version, the resolver behaviour, the sexagesimal integer rule, and PyYAML as a YAML 1.1 implementation.
+4. **JSON number limits.** "No native 64-bit integers" replaced with the precise statement that JSON numbers are decimal strings, that JavaScript numbers are binary64, that integers above `2^53 - 1` are not all representable, and that I-JSON is the interoperability profile.
+5. **"Binary formats cut payloads by 40–85%."** Removed. The lesson now states that the reduction is data-dependent and must be measured, and the lab's per-record figures are labelled as fixed estimates rather than measurements.
+6. **Protobuf compatibility.** Added field-number reuse, `reserved`, unknown-field retention, and the proto3 presence rule, all of which decide whether a change is safe.
+7. **XML security.** Added XXE and entity-expansion defects with the mitigation (disable external entities and DTD processing).
+8. **CSV.** Added RFC 4180 quoting (a field can contain a newline), the absence of types, and the formula-injection trigger characters and mitigation.
+9. **Unix time and UTC.** Added that Unix time ignores leap seconds, so it is an approximation of UTC, not identical to it.
+10. **The year 2038 values.** The overflow instant and the wrap-around date are stated exactly, and the lesson separates 32-bit storage from the 64-bit requirement.
+11. **DST dates.** The 2026 transitions are stated as 8 March and 1 November for `America/New_York`, with the exact UTC instants of the gap and the overlap, and the lesson requires a stated gap and overlap policy.
+12. **Time zone versus offset.** Added tzdata versioning, the ambiguity of abbreviations such as `CST`, and the difference between `timestamptz` and `timestamp` in PostgreSQL.
+13. **Monotonic clocks.** Added that the origin is arbitrary, so a monotonic reading is not a timestamp and cannot be compared across hosts or processes.
+14. **Money precision.** Replaced "never use floats" as the whole rule with the two correct representations (integer minor units and decimal types), ISO 4217 minor units for JPY, KWD, BHD, and CLF, the `Number.MAX_SAFE_INTEGER` limit, and the fact that `Math.round` is not half-even.
+15. **Banker's rounding.** Stated as a rounding mode with a reason (bias removal) and a caveat (some jurisdictions mandate a specific mode), rather than as the universally correct choice.
+16. **UUIDv7 layout.** Corrected to 48 timestamp bits, 12 random bits in `rand_a`, 62 random bits in `rand_b`, and the version and variant fields, with the consequence that ordering is only approximate within a millisecond.
+17. **ULID storage.** Corrected: a PostgreSQL `uuid` column cannot store the 26-character Base32 text form.
+18. **Base64 overhead.** Stated as one third for large inputs plus padding, and Base64URL is described by its two substitutions and its omitted padding, with the reason for each.
+19. **Checked exceptions.** Added the actual costs (functional interfaces, empty catch blocks) and noted that C# and Kotlin omitted the mechanism.
+20. **Error classification.** Added the table of classes (validation, authentication, authorization, not found, conflict, dependency, transient, internal) with retryability, which the previous version reduced to "expected versus unexpected".
+21. **Boolean flags and states.** The combinatorics are stated correctly (n booleans give 2ⁿ combinations), and the transition table is presented as data that can be tested exhaustively.
+22. **State machine policy.** The order table is labelled as a policy choice, not a universal rule, and the statechart extension is credited to Harel and SCXML.
+23. **Event delivery.** Added the three guarantees, the distinction between delivery and effect, and the transactional outbox.
+24. **CSP and actors.** Attributed to Hoare (1978) and Hewitt (1973), with Go's implementation described as influenced by CSP rather than identical to the original calculus.
+25. **Pólya.** The four phases are credited to mathematical problem solving (1945), and the engineering adaptation is stated as an adaptation.
+26. **Tracer bullets and walking skeletons.** The two terms are distinguished and their separate sources are named.
+27. **DRY.** Restated as a rule about a single authoritative representation of knowledge (Hunt and Thomas), with the consequence that textually similar code is not automatically a violation.
+28. **SOLID.** Added the origins (Meyer for Open/Closed, Liskov and Wing for substitution), the later acronym, and the limits of applying all five principles to a small module.
+29. **Refactoring.** Defined as a behaviour-preserving change, with the characterization-test procedure and the rule that a refactor and a feature are separate changes.
+30. **Paradigm performance claims.** Removed the implication that declarative code is automatically faster or that functional code is automatically safer; both are replaced with the requirement to measure.
+
+## 6. Structure and voice compliance
+
+- Every lesson has a scope statement, numbered sections with `1.1`-style subsections, a failure-mode section, a references section, and exactly 8 review questions without answers.
+- The voice is third person and neutral. Exclamation marks, "let's", rhetorical questions, and the banned marketing adjectives from `CONTENT_STANDARD.md` are absent from the lesson prose (the check in section 2 enforces the list).
+- Each lesson names the specification, standard, or vendor documentation behind its rules: ECMA-262, RFC 8259, RFC 7493, RFC 4180, YAML 1.1 and 1.2.2, TOML 1.0.0, RFC 8949, the Protobuf language guide, RFC 3339, ISO 8601, the IANA tzdata, ISO 4217, RFC 9562, RFC 4648, RFC 7515, the Java Language Specification, the TypeScript handbook, the Go specification and blog, and the Rust book.
+- The previous audit claimed "100% syllabus coverage" and "errorCount: 0" for an automated gate. Both claims are removed: coverage is scoped to this module's title, and the verification record above states exactly which checks ran and which did not.
+
+## 7. Known gaps and decisions
+
+| Gap | Decision | Reason |
+|---|---|---|
+| `02 — Practice & Challenges/interactive-prog-challenges.html` was not rewritten. | Defer. | Not in the rewrite scope. Its prose still contains exclamation marks and some older framing, and its quiz questions may not match the corrected claims. It should be reconciled with the lessons in a follow-up pass. |
+| `03 — Interview Prep/*.js` was not regenerated. | Defer. | The banks are data modules, not lessons. Some answers may repeat the oversimplifications corrected in section 5; a reconciliation pass is required before they are used for assessment. |
+| The question banks were not loaded or validated. | Defer. | The task scope excluded the banks, and running Node against them would not establish that their content matches the lessons. |
+| External reference URLs were not fetched. | Accepted limitation. | Link checking was excluded from the brief. Each URL is the canonical location used in the ecosystem, but a moved page is possible. |
+| One reference is an overview rather than a specification: `Evaluation strategy` (Wikipedia) in Lesson 03. | Accepted, labelled. | Call-by-sharing has no widely mirrored primary URL; the lesson text attributes the term to CLU (Liskov et al., 1974) and labels the link as an overview. |
+| The browser demonstrations were not executed. | Accepted limitation. | No browser automation was permitted. Syntax was checked, and the logic was reviewed against the lessons, but rendered output, layout, and keyboard behaviour are unverified. |
+| `content-index.json` and the platform verification were not regenerated. | Not run, per instruction. | The brief forbids running platform build, content-index, or tests. `PROJECT.md` is therefore not yet indexed. |
+| The module has no `04 — Runnable Capstone` directory. | Out of scope. | `PROJECT.md` defines the project brief and acceptance criteria; starter files, a test harness, and a reference implementation are not included, so no claim is made that they pass. |
+
+## 8. Unverified claims that a follow-up should confirm
+
+1. Every reference URL still resolves to the cited document.
+2. The lesson quiz questions agree with the corrected claims in `02 — Practice & Challenges`.
+3. The interview bank answers agree with the corrected claims in `03 — Interview Prep`.
+4. Each demonstration renders and behaves as described in a current browser, including keyboard operation.
+5. The `PROJECT.md` acceptance criteria are achievable with the Node.js standard library alone (they were written to be, but no reference implementation was built).

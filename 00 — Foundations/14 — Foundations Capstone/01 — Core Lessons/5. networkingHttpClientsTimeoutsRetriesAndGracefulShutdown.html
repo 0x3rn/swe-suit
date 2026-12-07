@@ -3,18 +3,18 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 5 — HTTP Probing, Timeouts, Retries, Circuit Breakers &amp; Graceful Shutdown | EdgePulse</title>
+  <meta name="description" content="HTTP probe phases, connect, read, and total deadlines, bounded retries with full jitter, circuit breakers, and graceful shutdown.">
+  <title>Lesson 5 — Networking: HTTP clients, timeouts, retries, and graceful shutdown | Foundations Capstone</title>
   <link rel="stylesheet" href="capstone-styles.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="topbar-brand"><span class="topbar-badge">Milestone 14</span>
-        <span>EdgePulse Capstone — Lesson 5 of 10</span>
+      <div class="topbar-brand"><span class="topbar-badge">Foundations Capstone</span>
+        <span>Lesson 5 of 10</span>
       </div>
       <nav class="topbar-nav" aria-label="Lesson navigation">
-        <a href="4.%20coreAlgorithmsLruCacheRateLimiterAndSchedulerHeap.html">&larr; Prev: Lesson 4</a>
-        <a href="../index.html">Capstone Hub</a>
+        <a href="../index.html">Capstone hub</a>
         <a href="6.%20threatModelStrideSsrfDefenseAndSignedWebhooks.html">Next: Lesson 6 &rarr;</a>
       </nav>
     </div>
@@ -22,143 +22,217 @@
 
   <section class="hero">
     <div class="hero-inner">
-      <div class="lesson-eyebrow">Capstone Blueprint 05 &bull; Modules 01, 05 &amp; 08</div>
-      <h1>HTTP Prober Design: Timeouts, Instrumentation, Backoff + Jitter &amp; Graceful Shutdown</h1>
-      <p>
-        The public internet is hostile: DNS resolvers stall, TCP packets vanish into black holes, TLS handshakes
-        hang, and slow servers drip 1 byte every 5 seconds. Here is how EdgePulse bounds every network call,
-        prevents retry storms, and drains cleanly on <code>SIGTERM</code>.
-      </p>
+      <div class="lesson-eyebrow">Capstone lesson 5 &bull; Network behavior</div>
+      <h1>Networking: HTTP clients, timeouts, retries, and graceful shutdown</h1>
+      <p>Scope: the phases of one HTTP probe, the three deadlines that bound it, the retry policy that avoids synchronized retry storms, and the shutdown sequence that ends a process without dropping in-flight work. The lesson assumes module 05 (how the web works) and module 08 (networking, processes, and resource reasoning).</p>
       <div class="hero-meta">
-        <span class="meta-pill">Connect / Read / Total Timeouts</span>
-        <span class="meta-pill">DNS/TCP/TLS Timing</span>
-        <span class="meta-pill">Exp. Backoff + Full Jitter</span>
-        <span class="meta-pill">SIGTERM Graceful Drain</span>
+        <span class="meta-pill">Prerequisite: modules 05, 08</span>
+        <span class="meta-pill">Connect 3 s, read 5 s, total 10 s</span>
+        <span class="meta-pill">Full-jitter backoff</span>
+        <span class="meta-pill">SIGTERM drain</span>
       </div>
     </div>
   </section>
 
-  <main class="container">
+  <main id="main" class="container">
     <article class="section-card">
-      <h2>1. Never Make a Network Call Without All Three Timeouts</h2>
-      <p>
-        Many HTTP clients default to <strong>no timeout at all</strong> (waiting forever!). Even setting only a
-        connection timeout is dangerous if a broken server accepts TCP and then sends one byte every 10 seconds
-        ("slowloris" / stalled stream). EdgePulse enforces three nested budgets:
-      </p>
+      <h2>1. The phases of an HTTP probe</h2>
+      <p>A probe is a client request whose purpose is to determine whether an endpoint answers as expected. The lesson prerequisite is module <a href="../../05%20%E2%80%94%20How%20the%20Web%20Works/index.html">05 — How the Web Works</a>, which covers DNS, the TCP handshake, TLS, and HTTP message exchange. The resource consequences of many concurrent connections are covered in module <a href="../../08%20%E2%80%94%20Networking%2C%20Processes%20%26%20Resource%20Reasoning/index.html">08 — Networking, Processes &amp; Resource Reasoning</a>.</p>
+
+      <h3>1.1 The five measurable phases</h3>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr>
-              <th>Timeout Layer</th>
-              <th>EdgePulse Default</th>
-              <th>What It Protects Against</th>
-            </tr>
+            <tr><th>Phase</th><th>Starts</th><th>Ends</th><th>What a long duration indicates</th></tr>
           </thead>
           <tbody>
-            <tr>
-              <td><strong>Connect Timeout</strong> (DNS + TCP + TLS)</td>
-              <td><code>3,000 ms</code></td>
-              <td>Black-holed IPs, dropped SYN packets, dead firewalls.</td>
-            </tr>
-            <tr>
-              <td><strong>Header / Read Idle Timeout</strong></td>
-              <td><code>5,000 ms</code></td>
-              <td>Overloaded backend that accepts TCP but stalls mid-response.</td>
-            </tr>
-            <tr>
-              <td><strong>Total Request Deadline</strong> (<code>AbortSignal.timeout</code>)</td>
-              <td><code>10,000 ms</code></td>
-              <td>Hard upper ceiling so one probe can never monopolize a worker socket.</td>
-            </tr>
-            <tr>
-              <td><strong>Max Response Body Cap</strong></td>
-              <td><code>64 KiB</code></td>
-              <td>Customer URL accidentally pointing at a 4 GB video file (OOM defense).</td>
-            </tr>
+            <tr><td>DNS</td><td>Domain Name System resolver call</td><td>Address records returned</td><td>Slow, overloaded, or unreachable resolver; missing negative caching.</td></tr>
+            <tr><td>TCP connect</td><td>First SYN (connection request)</td><td>Handshake complete</td><td>Packet loss, a black-holed route, or a firewall that drops rather than rejects.</td></tr>
+            <tr><td>TLS handshake</td><td>ClientHello</td><td><code>secureConnect</code></td><td>Certificate chain, CPU saturation, or a slow server; TLS (Transport Layer Security) 1.3 normally takes one round trip.</td></tr>
+            <tr><td>Time to first byte (TTFB)</td><td>Request sent</td><td>First response byte</td><td>Application processing, database contention, or queueing before the handler.</td></tr>
+            <tr><td>Body transfer</td><td>First byte</td><td>Body complete or cap reached</td><td>Large response, slow link, or a server that streams indefinitely.</td></tr>
           </tbody>
         </table>
       </div>
+      <p>The total probe duration is the sum of the phases plus the time spent in client code. A single number cannot be diagnosed; the phase breakdown identifies whether the problem is DNS, the network, TLS, or the application. The capstone stores each phase in the <code>CheckResult</code> from Lesson 3.</p>
 
-      <h3>Instrumenting Every Network Phase</h3>
-<pre><code>  t0            t1             t2              t3               t4               t5
-  |---- DNS ----|---- TCP -----|---- TLS ------|---- TTFB ------|--- Body Read ---|
-       18 ms          24 ms          42 ms           85 ms            11 ms
-                                                             Total = 180 ms (Monotonic!)</code></pre>
-      <p>
-        Breaking a single <code>180 ms</code> probe into <code>dnsMs</code>, <code>tcpMs</code>, <code>tlsMs</code>,
-        <code>ttfbMs</code>, and <code>bodyMs</code> tells operators immediately <em>where</em> a customer outage lives:
-        high <code>dnsMs</code> points to DNS resolver trouble, high <code>tlsMs</code> points to certificate or cipher
-        issues, and high <code>ttfbMs</code> points to a slow application database!
-      </p>
-    </article>
+      <h3>1.2 Measuring phase boundaries</h3>
+      <pre><code>import http from "node:http";
+import dns from "node:dns/promises";
 
-    <article class="section-card">
-      <h2>2. Retries, Full Jitter &amp; Circuit Breakers (Stopping Retry Storms)</h2>
-      <p>
-        Suppose a customer's webhook endpoint goes down for 20 seconds and 1,000 alerts fail at the exact same second.
-        If all 1,000 workers retry after exactly <code>1s</code>, <code>2s</code>, <code>4s</code>, they hit the
-        recovering server like synchronized waves (a <strong>thundering herd</strong>) and knock it right back down.
-      </p>
-      <div class="callout analogy">
-        <strong>Concept Overview</strong>
-        Exponential backoff tells everyone to wait longer each time they bump into a closed door. <strong>Full
-        Jitter</strong> picks a random delay in <code>[0, min(cap, base &times; 2^(attempt-1))]</code> so traffic
-        spreads smoothly across time instead of slamming the door in synchronized spikes.
-      </div>
+const started = process.hrtime.bigint();
+const elapsedMs = () =&gt; Number(process.hrtime.bigint() - started) / 1e6;
+
+async function measurePhases(url) {
+  const host = new URL(url).hostname;
+  await dns.lookup(host, { all: true });
+  const dnsMs = elapsedMs();
+
+  let tcpMs = null;
+  let tlsMs = null;
+  const request = http.request(url, { method: "GET" });
+
+  request.on("socket", (socket) =&gt; {
+    socket.once("connect", () =&gt; { tcpMs = elapsedMs(); });
+    socket.once("secureConnect", () =&gt; { tlsMs = elapsedMs(); });
+  });
+
+  request.on("response", () =&gt; {
+    const ttfbMs = elapsedMs();
+    console.log({ dnsMs, tcpMs, tlsMs, ttfbMs });
+  });
+
+  request.end();
+}
+
+measurePhases("https://example.com/");</code></pre>
+      <p>The durations use <code>process.hrtime.bigint()</code>, a monotonic source from Lesson 3. Measuring with <code>Date.now()</code> can produce a negative duration when the wall clock is corrected during a probe. A measurement that is not attached to a defined boundary (for example, recording TTFB when the response event fires rather than when the first byte arrives) is still a number but it answers a different question.</p>
+
+      <h3>1.3 Status and redirect policy</h3>
+      <p>A monitor declares an expected status. The default rule is that the observed status must equal it; a common configuration is a range such as any 2xx. Redirects require an explicit policy:</p>
       <ul>
-        <li><strong>Retry ONLY retryable errors:</strong> Network resets, timeouts, HTTP <code>408</code>, <code>429</code> (respecting <code>Retry-After</code>), and <code>5xx</code>.</li>
-        <li><strong>NEVER retry permanent 4xx errors:</strong> HTTP <code>400</code>, <code>401</code>, <code>403</code>, <code>404</code>, <code>422</code> go straight to <code>DEAD_LETTER</code>.</li>
-        <li><strong>Circuit Breaker per Webhook Destination:</strong> If a webhook host fails 10 times in a row, open the circuit for 60 seconds (fast-fail without wasting sockets), then allow 1 <em>half-open</em> probe to test recovery.</li>
+        <li>A maximum of three redirects; a fourth is recorded as <code>TOO_MANY_REDIRECTS</code>.</li>
+        <li>Every redirect target is re-validated by the SSRF guard from Lesson 6 before the next request, because the first URL can redirect to an internal address.</li>
+        <li>An HTTPS-to-HTTP downgrade is rejected, because the redirect weakens transport security.</li>
+        <li>Authorization and cookie headers are removed when the redirect changes origin.</li>
+        <li>The method changes to GET on 303, and 307/308 preserve the method and body. The capstone uses GET and HEAD only.</li>
       </ul>
     </article>
 
     <article class="section-card">
-      <h2>3. Connection Pool Budgets &amp; <code>SIGTERM</code> Graceful Draining</h2>
-      <p>
-        Every open TCP socket consumes a Linux <strong>file descriptor (FD)</strong>. If the OS limit
-        (<code>ulimit -n</code>) is <code>1024</code> and your prober opens 1,500 sockets during an outage, the kernel
-        throws <code>EMFILE: too many open files</code> — breaking DNS, logging, and health checks simultaneously!
-        Always cap <code>maxSockets</code> explicitly (e.g., <code>800</code> per worker with OS <code>nofile = 65536</code>)
-        and reuse keep-alive sockets carefully.
-      </p>
+      <h2>2. Timeouts</h2>
+      <p>A <strong>timeout</strong> is a deadline after which an operation is abandoned. A single overall timeout is not sufficient: a connection attempt that never completes and a server that accepts the connection but never responds fail in different phases and require different limits. The capstone enforces three deadlines.</p>
 
-      <h3>Zero-Downtime Shutdown Sequence (<code>SIGTERM</code>)</h3>
-<pre><code>  1. Orchestrator sends SIGTERM (NOT SIGKILL!)
-  2. EdgePulse flips /health/ready -&gt; HTTP 503 (load balancer stops sending new API traffic)
-  3. Scheduler stops popping new monitor jobs from the Min-Heap
-  4. Wait up to 15s grace period for in-flight HTTP probes &amp; webhooks to finish cleanly
-  5. Close connection pools, flush structured JSON logs, exit(0)</code></pre>
-
-      <div class="callout warn">
-        <strong>Common Trap: Redirect Loops &amp; Unbounded Keep-Alive</strong>
-        Cap HTTP redirects at <strong>5 hops max</strong> and re-run SSRF IP checks on every single redirect target.
-        A malicious endpoint returning <code>302 Location: http://169.254.169.254/latest/meta-data/</code> bypasses
-        initial URL validation if your HTTP client auto-follows redirects blindly!
+      <h3>2.1 Three budgets</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Deadline</th><th>Value</th><th>Covers</th><th>Failure reason</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Connect</td><td>3000 ms</td><td>DNS resolution, TCP handshake, TLS handshake</td><td><code>CONNECT_TIMEOUT</code> or <code>DNS_TIMEOUT</code></td></tr>
+            <tr><td>Read idle</td><td>5000 ms</td><td>The gap between bytes after the request is sent</td><td><code>READ_TIMEOUT</code></td></tr>
+            <tr><td>Total</td><td>10000 ms</td><td>The whole probe, including redirects and body transfer</td><td><code>TOTAL_DEADLINE</code></td></tr>
+          </tbody>
+        </table>
       </div>
+      <p>Without a read-idle deadline, a server can send one byte every few seconds and hold the connection open indefinitely; each individual socket read succeeds, so a connect-only timeout never fires. Without a total deadline, a chain of three slow redirects can multiply the read deadline. The budgets are nested: connect 3 s, read 5 s, total 10 s.</p>
+
+      <h3>2.2 Implementing deadlines in Node.js</h3>
+      <p>Node's <code>http.request</code> accepts a <code>timeout</code> option that sets the socket inactivity timeout; it fires when the socket is idle for the given period, not when the total request exceeds a limit. The <code>signal</code> option aborts the request when an <code>AbortController</code> or <code>AbortSignal.timeout()</code> is triggered. The two mechanisms cover different failure modes.</p>
+      <pre><code>import http from "node:http";
+
+const controller = new AbortController();
+const totalDeadline = setTimeout(() =&gt; controller.abort(new Error("TOTAL_DEADLINE")), 10_000);
+
+const request = http.request(url, {
+  method: "GET",
+  signal: controller.signal,
+  timeout: 5_000, // socket inactivity, not the total duration
+  headers: { "user-agent": "EdgePulse/1.0" }
+});
+
+request.on("timeout", () =&gt; {
+  request.destroy(Object.assign(new Error("READ_TIMEOUT"), { code: "READ_TIMEOUT" }));
+});
+
+request.on("error", (error) =&gt; {
+  clearTimeout(totalDeadline);
+  settle({ outcome: "DOWN", reason: error.code ?? "NETWORK_ERROR" });
+});</code></pre>
+      <p>Resource cleanup belongs next to the deadline. The timer must be cleared on every exit path, the request must be destroyed, and the socket must be released. A deadline implemented with <code>Promise.race</code> that does not abort the underlying request leaves the connection running after the promise settles, which leaks a socket until the server or the OS closes it.</p>
+
+      <h3>2.3 Response body limits</h3>
+      <p>A health check does not need the full body. The capstone reads at most 65,536 bytes and destroys the response when the limit is exceeded. The limit protects against a large or endless response, and it bounds memory per concurrent probe. Compressed responses add a related risk: a small compressed body can expand to a large buffer. The capstone requests identity encoding (no compression) for probes and caps the bytes read from the socket.</p>
+    </article>
+
+    <article class="section-card">
+      <h2>3. Retries and backoff</h2>
+      <p>A <strong>retry</strong> repeats an operation after a failure. Retries improve success rates for transient failures, but an uncontrolled retry policy increases load on a system that is already struggling. The policy must decide what to retry, how long to wait, and when to stop.</p>
+
+      <h3>3.1 What is retryable</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Outcome</th><th>Retry</th><th>Reason</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Connect timeout, DNS timeout, connection reset</td><td>Yes</td><td>The failure may be transient, and the request was not processed.</td></tr>
+            <tr><td>HTTP 5xx</td><td>Yes, with a limit</td><td>The server reported a failure; it may recover. 501 is normally permanent.</td></tr>
+            <tr><td>HTTP 429 or 503 with <code>Retry-After</code></td><td>Yes, honoring the header</td><td>The server stated when to try again. Retrying earlier ignores the instruction.</td></tr>
+            <tr><td>HTTP 4xx other than 408 and 429</td><td>No</td><td>The request is invalid; repeating it produces the same result.</td></tr>
+            <tr><td>Signature mismatch or SSRF rejection</td><td>No</td><td>A security decision, not a transient failure.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Only idempotent operations are retried. A GET or HEAD request can be repeated safely; creating a resource with POST requires an idempotency key so that the server can recognize a duplicate. EdgePulse retries GET and HEAD probes and the delivery of a webhook with a stable <code>eventId</code>.</p>
+
+      <h3>3.2 Exponential backoff with full jitter</h3>
+      <p><strong>Exponential backoff</strong> increases the delay after each failure. <strong>Full jitter</strong> chooses a random delay between zero and the current ceiling, so that clients that failed together do not retry together. The formula used in the capstone is:</p>
+      <pre><code>delayMs = randomInteger(0, min(capMs, baseMs * 2 ** attempt))</code></pre>
+      <p>With <code>baseMs = 500</code>, <code>capMs = 15000</code>, and <code>attempt</code> counting from 0, the ceilings are 500, 1000, 2000, 4000, 8000, and 15000 milliseconds. The cap prevents unbounded growth. The random sample is drawn from an injected random function in tests so that the schedule is reproducible; the browser lab uses <code>Math.random</code> and therefore shows a different sample on each run.</p>
+      <div class="callout ok">
+        <strong>Why full jitter rather than a fixed delay.</strong> If 10,000 clients fail at the same instant and all wait exactly one second, they retry at the same instant. The random delay spreads the retry load across the interval and reduces the peak.
+      </div>
+
+      <h3>3.3 Retry budgets and circuit breakers</h3>
+      <p>A <strong>retry budget</strong> limits retries as a proportion of successful requests, for example 10%. When the budget is exhausted, new retries are rejected even if the individual request failed. This prevents a retry storm from consuming the capacity needed to serve healthy traffic.</p>
+      <p>A <strong>circuit breaker</strong> stops sending requests to a dependency that is failing. It has three states: <em>closed</em> (requests flow), <em>open</em> (requests fail fast for a cooldown period), and <em>half-open</em> (a small number of requests are allowed to test recovery). The breaker protects the caller and gives the failing dependency time to recover. Tripping on a single failure is too sensitive; the threshold is a documented count or rate over a window.</p>
+      <p>Retries amplify load: one probe that fails five times produces five requests to a server that is already slow. The total retry work must be included in the capacity model in Lesson 7.</p>
+    </article>
+
+    <article class="section-card">
+      <h2>4. Connection pools and graceful shutdown</h2>
+      <p>Every open connection consumes a file descriptor, memory in the client and the server, and often an entry in a kernel table. A <strong>connection pool</strong> reuses a bounded set of connections instead of opening one per request. The pool size is the concurrency limit: requests wait in a queue when all connections are busy.</p>
+
+      <h3>4.1 Pool sizing and socket limits</h3>
+      <ul>
+        <li>Set <code>maxSockets</code> per host and per pool so that one slow target cannot consume the entire budget.</li>
+        <li>Keep the process file-descriptor limit above the sum of sockets, files, and pipes. The limit is raised with <code>ulimit -n</code> or the container runtime configuration.</li>
+        <li>Keep-alive reduces handshake cost but holds idle sockets; an idle timeout releases them.</li>
+        <li>When the process closes a connection first, it enters <code>TIME_WAIT</code> for a period, which consumes ephemeral ports. Sustained high connection churn can exhaust the port range.</li>
+      </ul>
+
+      <h3>4.2 The shutdown sequence</h3>
+      <p><strong>Graceful shutdown</strong> is the sequence that stops accepting new work, finishes or abandons work in progress within a deadline, releases resources, and exits with a success status. The prerequisite is module 01 (processes and signals) and module 08 (resource reasoning).</p>
+      <pre><code>process.on("SIGTERM", async () =&gt; {
+  shuttingDown = true;                 // /health/ready now returns 503
+  scheduler.stopAcceptingNewWork();
+  await drain({ deadlineMs: 15_000 }); // in-flight probes and deliveries
+  await logger.flush();
+  server.close(() =&gt; process.exit(0));
+});</code></pre>
+      <ol>
+        <li>Flip readiness to 503 so that the load balancer removes the instance.</li>
+        <li>Stop popping new jobs from the scheduler.</li>
+        <li>Wait for in-flight probes and deliveries up to the grace deadline.</li>
+        <li>Flush buffered logs and close idle connections.</li>
+        <li>Exit with code 0; if the deadline expires, cancel the remaining work, record what was abandoned, and exit with a non-zero code.</li>
+      </ol>
+      <p>The orchestrator's termination grace period must be longer than the application's drain deadline; otherwise the runtime sends SIGKILL before the application finishes. In Kubernetes, <code>terminationGracePeriodSeconds</code> defaults to 30 seconds. A preStop delay is often added so that the load balancer observes the readiness change before the drain starts.</p>
+
+      <h3>4.3 Deployments without false alerts</h3>
+      <p>If the process exits immediately, in-flight checks are recorded as failures that never happened, and webhook deliveries are dropped. Customers then see DOWN alerts during every deployment. The drain keeps the monitored state correct and the delivery history complete. A test starts probes against a slow local server, sends SIGTERM, and asserts that readiness changes, no new probes start, the in-flight probes finish, and the exit code is 0.</p>
     </article>
 
     <section class="lab-box" aria-labelledby="lab5-title">
       <div class="lab-header">
-        <h2 id="lab5-title">Interactive Lab: Probe Timing Breakdown &amp; Backoff + Full Jitter Simulator</h2>
-        <span class="lab-tag">Network Simulator</span>
+        <h2 id="lab5-title">5. Interactive lab: probe timing and backoff simulator</h2>
+        <span class="lab-tag">Network simulator</span>
       </div>
-      <p>
-        Adjust probe phase durations and retry backoff parameters below to inspect whether a probe breaches its
-        timeout budget and compare synchronized exponential backoff against full-jittered retry schedules.
-      </p>
+      <p>Adjust the phase durations and the backoff parameters to see whether a probe stays inside its budgets and how full jitter spreads the retry schedule. The jitter samples use <code>Math.random</code>, so the schedule changes on each run; the deterministic version injects a seeded random function, as Lesson 8 explains.</p>
 
       <div class="lab-controls">
         <div class="field">
-          <label for="dnsMs">DNS Lookup (ms)</label>
+          <label for="dnsMs">DNS lookup (ms)</label>
           <input id="dnsMs" type="number" value="25" min="0" max="5000">
         </div>
         <div class="field">
-          <label for="tcpMs">TCP Handshake (ms)</label>
+          <label for="tcpMs">TCP handshake (ms)</label>
           <input id="tcpMs" type="number" value="40" min="0" max="5000">
         </div>
         <div class="field">
-          <label for="tlsMs">TLS 1.3 Handshake (ms)</label>
+          <label for="tlsMs">TLS 1.3 handshake (ms)</label>
           <input id="tlsMs" type="number" value="55" min="0" max="5000">
         </div>
         <div class="field">
@@ -166,28 +240,73 @@
           <input id="ttfbMs" type="number" value="140" min="0" max="15000">
         </div>
         <div class="field">
-          <label for="baseMs">Backoff Base (ms)</label>
+          <label for="baseMs">Backoff base (ms)</label>
           <input id="baseMs" type="number" value="500" min="100" max="5000">
         </div>
         <div class="field">
-          <label for="capMs">Backoff Cap (ms)</label>
+          <label for="capMs">Backoff cap (ms)</label>
           <input id="capMs" type="number" value="15000" min="1000" max="60000">
         </div>
       </div>
 
       <div class="btn-row">
-        <button class="btn gold" id="runProbeBtn" type="button">Run Probe &amp; Simulate 6 Retry Attempts</button>
-        <button class="btn secondary" id="slowTtfbBtn" type="button">Simulate Stalled Server (TTFB = 6500ms)</button>
-        <button class="btn secondary" id="deadSynBtn" type="button">Simulate Black-Holed TCP (TCP = 3500ms)</button>
+        <button class="btn gold" id="runProbeBtn" type="button">Run probe and simulate six retry attempts</button>
+        <button class="btn secondary" id="slowTtfbBtn" type="button">Simulate stalled server (TTFB 6500 ms)</button>
+        <button class="btn secondary" id="deadSynBtn" type="button">Simulate black-holed TCP (3500 ms)</button>
       </div>
 
       <div class="metric-grid" id="probeMetrics"></div>
       <div class="lab-output" id="probeOutput"></div>
     </section>
 
+    <article class="section-card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>A single total timeout.</strong> A connection that never completes and a server that never responds are different failures; without phase budgets the result cannot be classified.</li>
+        <li><strong>Trusting the socket timeout as a total deadline.</strong> A server that trickles bytes resets the inactivity timer indefinitely. Use a total deadline as well.</li>
+        <li><strong>Aborting the promise but not the request.</strong> The connection continues and leaks a socket. Destroy the request on the abort path.</li>
+        <li><strong>Not clearing timers.</strong> A deadline timer that fires after the request settles aborts an unrelated operation or keeps the process alive.</li>
+        <li><strong>Retrying permanent errors.</strong> Retrying a 404 or a signature mismatch wastes capacity and hides the real problem.</li>
+        <li><strong>Fixed retry delays.</strong> Synchronized retries create a new traffic spike. Use jitter.</li>
+        <li><strong>Ignoring <code>Retry-After</code>.</strong> Retrying before the server's stated time is likely to fail again.</li>
+        <li><strong>Unbounded response bodies.</strong> A large or endless body consumes memory; cap the bytes and disable compression for probes.</li>
+        <li><strong>Redirects that bypass validation.</strong> A redirect to a private address is a new request; validate every hop.</li>
+        <li><strong>Immediate exit on SIGTERM.</strong> In-flight work is dropped, producing false alerts and lost deliveries. Drain within a deadline.</li>
+        <li><strong>Grace period shorter than the drain.</strong> The orchestrator kills the process before the drain completes. Align the two values.</li>
+      </ul>
+    </article>
+
+    <article class="section-card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://nodejs.org/api/http.html" target="_blank" rel="noopener noreferrer">HTTP — Node.js documentation</a></li>
+        <li><a href="https://nodejs.org/api/dns.html" target="_blank" rel="noopener noreferrer">DNS — Node.js documentation</a></li>
+        <li><a href="https://nodejs.org/api/globals.html#class-abortsignal" target="_blank" rel="noopener noreferrer">AbortSignal — Node.js documentation</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110" target="_blank" rel="noopener noreferrer">RFC 9110 — HTTP semantics</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9111" target="_blank" rel="noopener noreferrer">RFC 9111 — HTTP caching</a></li>
+        <li><a href="https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/" target="_blank" rel="noopener noreferrer">Timeouts, retries, and backoff with jitter — Amazon Builders' Library</a></li>
+        <li><a href="https://sre.google/sre-book/addressing-cascading-failures/" target="_blank" rel="noopener noreferrer">Addressing cascading failures — Google SRE Book</a></li>
+        <li><a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination" target="_blank" rel="noopener noreferrer">Pod termination — Kubernetes documentation</a></li>
+      </ul>
+    </article>
+
+    <article class="section-card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Name the five measurable phases of a probe and one failure that produces a long duration in each of DNS, TCP, and TTFB.</li>
+        <li>Why does a socket inactivity timeout not bound the total probe duration?</li>
+        <li>State the three deadlines used by the capstone and the failure reason associated with each.</li>
+        <li>Which HTTP outcomes are retryable, and why are 408 and 429 exceptions among 4xx responses?</li>
+        <li>Write the full-jitter delay formula and explain the problem it solves.</li>
+        <li>Describe the three states of a circuit breaker and the transition that follows a failed half-open probe.</li>
+        <li>List the steps of the graceful shutdown sequence and the exit code expected when the drain completes.</li>
+        <li>Why can a redirect change the result of the SSRF check, and what must happen before the next request?</li>
+      </ol>
+    </article>
+
     <footer class="lesson-footer">
-      <a class="secondary-link" href="4.%20coreAlgorithmsLruCacheRateLimiterAndSchedulerHeap.html">&larr; Lesson 4: Core Algorithms</a>
-      <a href="6.%20threatModelStrideSsrfDefenseAndSignedWebhooks.html">Lesson 6: Threat Model, SSRF &amp; HMAC &rarr;</a>
+      <a class="secondary-link" href="4.%20coreAlgorithmsLruCacheRateLimiterAndSchedulerHeap.html">&larr; Lesson 4: Core algorithms</a>
+      <a href="6.%20threatModelStrideSsrfDefenseAndSignedWebhooks.html">Lesson 6: Threat model and SSRF &rarr;</a>
     </footer>
   </main>
 
@@ -212,27 +331,27 @@
 
         if (connectMs > CONNECT_LIMIT) {
           verdict = 'DOWN (CONNECT_TIMEOUT)';
-          reason = 'Connect phase (' + connectMs + 'ms) exceeded ' + CONNECT_LIMIT + 'ms connect budget -> aborted early!';
+          reason = 'Connect phase (' + connectMs + 'ms) exceeded the ' + CONNECT_LIMIT + 'ms connect budget and was aborted.';
         } else if (ttfb > READ_LIMIT) {
           verdict = 'DOWN (READ_TIMEOUT)';
-          reason = 'Server TTFB (' + ttfb + 'ms) exceeded ' + READ_LIMIT + 'ms read-idle budget -> aborted!';
+          reason = 'Server TTFB (' + ttfb + 'ms) exceeded the ' + READ_LIMIT + 'ms read-idle budget and was aborted.';
         } else if (totalMs > TOTAL_LIMIT) {
           verdict = 'DOWN (TOTAL_DEADLINE)';
-          reason = 'Total duration (' + totalMs + 'ms) exceeded ' + TOTAL_LIMIT + 'ms hard deadline -> AbortSignal fired!';
+          reason = 'Total duration (' + totalMs + 'ms) exceeded the ' + TOTAL_LIMIT + 'ms total deadline; AbortSignal fired.';
         }
 
         document.getElementById('probeMetrics').innerHTML =
-          '<div class="metric-box"><div class="metric-val">' + connectMs + ' ms</div><div class="metric-lbl">Connect (Limit ' + CONNECT_LIMIT + 'ms)</div></div>' +
-          '<div class="metric-box"><div class="metric-val">' + ttfb + ' ms</div><div class="metric-lbl">Read TTFB (Limit ' + READ_LIMIT + 'ms)</div></div>' +
-          '<div class="metric-box"><div class="metric-val">' + totalMs + ' ms</div><div class="metric-lbl">Total Probe (Limit ' + TOTAL_LIMIT + 'ms)</div></div>' +
-          '<div class="metric-box"><div class="metric-val" style="font-size:0.95rem">' + verdict + '</div><div class="metric-lbl">Probe Result</div></div>';
+          '<div class="metric-box"><div class="metric-val">' + connectMs + ' ms</div><div class="metric-lbl">Connect (limit ' + CONNECT_LIMIT + 'ms)</div></div>' +
+          '<div class="metric-box"><div class="metric-val">' + ttfb + ' ms</div><div class="metric-lbl">Read TTFB (limit ' + READ_LIMIT + 'ms)</div></div>' +
+          '<div class="metric-box"><div class="metric-val">' + totalMs + ' ms</div><div class="metric-lbl">Total probe (limit ' + TOTAL_LIMIT + 'ms)</div></div>' +
+          '<div class="metric-box"><div class="metric-val" style="font-size:0.95rem">' + verdict + '</div><div class="metric-lbl">Probe result</div></div>';
 
         var lines = [
           '=== PROBE PHASE BREAKDOWN (MONOTONIC CLOCK) ===',
           '  DNS: ' + dns + 'ms | TCP: ' + tcp + 'ms | TLS: ' + tls + 'ms | TTFB: ' + ttfb + 'ms | TOTAL: ' + totalMs + 'ms',
-          '  Verdict: ' + verdict + ' — ' + reason,
+          '  Verdict: ' + verdict + ' - ' + reason,
           '',
-          '=== WEBHOOK RETRY SCHEDULE (NO JITTER vs FULL JITTER) ==='
+          '=== WEBHOOK RETRY SCHEDULE (NO JITTER VS FULL JITTER) ==='
         ];
 
         var cumulativeJitter = 0;
@@ -247,7 +366,7 @@
             ' | cumulative wait = ' + cumulativeJitter + 'ms'
           );
         }
-        lines.push('  After attempt #6 fails -> transition FSM to DEAD_LETTER & alert operator.');
+        lines.push('  After attempt #6 fails, the FSM moves the delivery to DEAD_LETTER and alerts the operator.');
 
         document.getElementById('probeOutput').textContent = lines.join('\n');
       }

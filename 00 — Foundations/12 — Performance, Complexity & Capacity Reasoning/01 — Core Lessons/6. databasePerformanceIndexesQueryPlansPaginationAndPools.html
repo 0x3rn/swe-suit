@@ -3,19 +3,19 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 6 — Database Performance: Indexes, Query Plans, Pagination &amp; Pools</title>
+  <title>Lesson 6 — Database performance: indexes, query plans, pagination, and pools</title>
   <link rel="stylesheet" href="perf-styles.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="topbar-brand"><span class="topbar-badge">Module 12</span>
-        <span>Lesson 6 of 10 &mdash; Database Indexes, Plans &amp; Pools</span>
+        <span>Lesson 6 of 10 &mdash; Database indexes &amp; pools</span>
       </div>
       <nav class="topbar-nav" aria-label="Lesson Navigation">
-        <a href="5.%20cachingHierarchiesHitRatesEvictionAndStampedes.html">&larr; Prev</a>
+        <a href="5.%20cachingHierarchiesHitRatesEvictionAndStampedes.html">&larr; Previous</a>
         <a href="../index.html">Dashboard</a>
-        <a href="7.%20scalingLawsAmdahlsLawUniversalScalabilityAndHorizontalScale.html">Next: Scaling Laws &rarr;</a>
+        <a href="7.%20scalingLawsAmdahlsLawUniversalScalabilityAndHorizontalScale.html">Next: Scaling laws &rarr;</a>
         <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-perf-challenges.html">Arcade</a>
       </nav>
     </div>
@@ -23,122 +23,208 @@
 
   <main class="page-shell">
     <section class="hero">
-      <span class="hero-kicker">Lesson 06 &bull; Where Most Latency Lives</span>
-      <h1>Database Performance: Indexes, Query Plans, Pagination &amp; Pools</h1>
+      <span class="hero-kicker">Lesson 06 &bull; Indexes, plans, and pagination</span>
+      <h1>Database performance: indexes, query plans, pagination, and pools</h1>
       <p>
-        In 80% of slow web applications, the database is the true bottleneck. Adding one right index can turn a 6-second outage into a 2-millisecond query&mdash;while adding the wrong index or sizing connection pools blindly can silently choke throughput. In this lesson you will master B-tree indexes, the composite leftmost-prefix rule, covering indexes, <code>EXPLAIN ANALYZE</code>, cursor pagination, and connection pool math.
+        Scope: how a database finds rows with and without an index, how composite and covering indexes behave, how to read a query plan, why offset pagination slows down, and how to size a connection pool. The lesson uses PostgreSQL terminology where a concrete example is needed and notes where MySQL differs.
       </p>
       <div class="hero-meta">
-        <span class="hero-pill">Full Scan vs B-Tree</span>
-        <span class="hero-pill">Composite Leftmost-Prefix</span>
-        <span class="hero-pill">Covering Indexes</span>
+        <span class="hero-pill">Full scan vs B-tree</span>
+        <span class="hero-pill">Composite indexes</span>
+        <span class="hero-pill">Covering indexes</span>
         <span class="hero-pill">EXPLAIN ANALYZE</span>
-        <span class="hero-pill">Offset vs Cursor Pagination</span>
-        <span class="hero-pill">Connection Pool Sizing</span>
+        <span class="hero-pill">Keyset pagination</span>
+        <span class="hero-pill">Connection pools</span>
       </div>
     </section>
 
     <section class="section-card">
-      <h2>1. Full Table Scan <code>O(N)</code> vs. B-Tree Index <code>O(log N)</code></h2>
+      <h2>1. Access paths</h2>
       <p>
-        Without an index on <code>email</code>, running <code>SELECT * FROM users WHERE email = 'ada@example.com'</code> forces the database to perform a <strong>Sequential (Full Table) Scan</strong>: reading every single 8 KB data page of the table from disk/RAM and checking every row one by one.
-      </p>
-      <p>
-        A <strong>B-Tree (or B+Tree) Index</strong> stores sorted keys in a shallow, high-fan-out tree (each 8 KB node holds ~200&ndash;500 keys!). Even for <strong>100,000,000 rows</strong>, a B-tree is only <strong>3 to 4 levels deep</strong>&mdash;meaning the database finds the exact row in <strong>4 page reads instead of 1,000,000 page reads</strong>!
+        A relational table stores rows in data pages, commonly 8 KB each in PostgreSQL and InnoDB. Relational databases are queried with Structured Query Language (SQL). A query planner chooses an <strong>access path</strong>: the method used to find the rows that satisfy a query. The two broad choices are a full table scan and an index scan. An index scan uses an index to locate matching rows and then fetches those rows from the table.
       </p>
 
-      <div class="diagram-box">B+Tree Index (Branching Factor ~ 300 keys per 8 KB page)
-Level 1 (Root, always in RAM):    [ ... | "ada@..." | ... | "sam@..." | ... ]
-                                             |
-Level 2 (Internal, usually RAM):  [ "aaa" | "ada@example.com" | "amy" ]
-                                             |
-Level 3 (Leaf Page):              [ "ada@example.com" -&gt; Heap Row Pointer (Page 412, Slot 7) ]
+      <h3>1.1 Full table scan</h3>
+      <p>
+        A <strong>full table scan</strong>, also called a sequential scan, reads every data page in the table and evaluates the predicate on each row. Its cost grows linearly with the number of pages, so it is <code>O(N)</code> in table size. A scan is not always wrong: it is efficient when the query needs most of the table, when the table is small, or when the pages are already in memory.
+      </p>
 
-100 Million Rows -&gt; log_300(100,000,000) ~= 3.2 -&gt; Only 4 page lookups!</div>
+      <h3>1.2 B-tree index</h3>
+      <p>
+        A <strong>B-tree</strong> is a balanced tree of sorted keys with pointers to rows. Each node is a page, and a node can hold many keys, so the tree has a high <strong>fan-out</strong> (the number of child pointers per node) and a shallow depth. A lookup starts at the root, follows one child pointer per level, and reaches a leaf that points to the row. The cost is proportional to the number of levels, which is <code>O(log N)</code>. Most relational indexes use a <strong>B+tree</strong>, a variant in which internal pages hold only keys and all indexed values are stored in leaf pages.
+      </p>
+      <p>
+        The fan-out depends on the key size and the page size. For an 8 KB page and short keys, a node can hold hundreds of entries. Under that assumption, a table with 100 million rows has a tree about three to four levels deep, so a point lookup reads a handful of pages rather than the whole table. The exact depth should be read from the query plan or the index metadata, not assumed.
+      </p>
+      <div class="diagram-box">B+tree index, illustrative fan-out near 300 keys per page
 
-      <div class="callout warn">
-        <strong class="callout-title">Indexes Are Not Free!</strong>
-        Every index speeds up matching <code>SELECT</code> queries, but slows down <code>INSERT</code>, <code>UPDATE</code>, and <code>DELETE</code> (because every index must be updated and write-ahead logged) and consumes disk + buffer pool RAM. Index selectively based on actual query patterns.
-      </div>
+Level 1 (root, usually cached):   [ ... | "ada@example.com" | ... | "sam@example.com" | ... ]
+                                            |
+Level 2 (internal, usually cached): [ "ada@example.com" -&gt; child page ]
+                                            |
+Level 3 (leaf):                     [ "ada@example.com" -&gt; row pointer ]
+
+A point lookup follows one path from root to leaf. The number of
+levels grows logarithmically with the number of rows.</div>
+
+      <h3>1.3 Selectivity and planner cost</h3>
+      <p>
+        <strong>Selectivity</strong> is the fraction of rows a predicate matches. An index is most useful when the predicate is selective, because a small number of matching rows means few row lookups. If a predicate matches most of the table, a sequential scan can be cheaper than following many index entries and fetching many rows. The planner estimates both costs and chooses the lower one; it can be wrong when statistics are stale.
+      </p>
+
+      <h3>1.4 The cost of an index</h3>
+      <p>
+        Every index speeds up some reads and slows every insert, update, and delete, because each write must update the index and write the corresponding log records. An index also consumes disk space and buffer-pool memory. Indexes should be added for specific query patterns that are measured to be slow, not prefixed to every column.
+      </p>
     </section>
 
     <section class="section-card">
-      <h2>2. Composite Indexes (Leftmost-Prefix Rule) &amp; Covering Indexes</h2>
+      <h2>2. Composite and covering indexes</h2>
       <p>
-        Suppose you create a composite index on <code>(tenant_id, status, created_at)</code>. Think of it like a phone book sorted first by <code>LastName</code>, then by <code>FirstName</code>, then by <code>City</code>:
+        A <strong>composite index</strong> contains more than one column. The order of columns in the index definition determines which queries can use it efficiently. This is the <strong>leftmost-prefix rule</strong>: the index can be searched efficiently when the query constrains a leading prefix of the indexed columns.
+      </p>
+
+      <h3>2.1 Leftmost-prefix behavior</h3>
+      <p>
+        For an index on <code>(tenant_id, status, created_at)</code>:
       </p>
       <ul>
-        <li><strong>Can use the index:</strong> <code>WHERE tenant_id = 42</code>, or <code>WHERE tenant_id = 42 AND status = 'paid'</code>, or <code>WHERE tenant_id = 42 AND status = 'paid' ORDER BY created_at DESC</code>.</li>
-        <li><strong>Cannot use the index efficiently:</strong> <code>WHERE status = 'paid'</code> alone or <code>WHERE created_at &gt; '2026-01-01'</code> alone&mdash;because skipping the leftmost column (<code>tenant_id</code>) is like searching a phone book by first name without knowing the last name!</li>
-        <li><strong>Equality before Range rule:</strong> Put equality columns (<code>tenant_id = ?</code>, <code>status = ?</code>) <em>before</em> range/sort columns (<code>created_at &gt; ?</code>).</li>
-        <li><strong>Covering Index (Index-Only Scan):</strong> If the index itself contains every column requested by the query (e.g., via <code>INCLUDE (total_cents)</code> in PostgreSQL), the database answers straight from the index without ever touching the main table heap!</li>
+        <li><code>WHERE tenant_id = 42</code> can use the index.</li>
+        <li><code>WHERE tenant_id = 42 AND status = 'paid'</code> can use the index.</li>
+        <li><code>WHERE tenant_id = 42 AND status = 'paid' ORDER BY created_at DESC</code> can use the index for filtering and for ordering.</li>
+        <li><code>WHERE status = 'paid'</code> alone cannot use the index efficiently, because the leading column <code>tenant_id</code> is not constrained.</li>
+        <li><code>WHERE created_at &gt; '2026-01-01'</code> alone cannot use the index efficiently for the same reason.</li>
       </ul>
+      <p>
+        Some engines can skip a leading column under limited conditions. MySQL 8.0.13 and later supports index skip scan, and Oracle has a skip-scan optimization. PostgreSQL has not traditionally had a general skip scan; a separate index on the leading column is usually required, and the planner documentation for the target version should be checked. The rule above describes the default behavior, and the query plan confirms what the engine actually did.
+      </p>
+
+      <h3>2.2 Equality before range</h3>
+      <p>
+        As a general rule, equality predicates should precede range predicates in a composite index. An index on <code>(tenant_id, created_at)</code> supports <code>tenant_id = 42 AND created_at &gt; ...</code> well. An index on <code>(created_at, tenant_id)</code> does not narrow the range by tenant first, so it examines all rows in the date range. The rule is a default, not a proof; a covering index or a different query shape can change the best choice.
+      </p>
+
+      <h3>2.3 Covering indexes</h3>
+      <p>
+        A <strong>covering index</strong> contains every column the query needs, so the database can answer from the index without visiting the table. The table&rsquo;s row storage is called the <strong>heap</strong>. PostgreSQL supports covering indexes with <code>INCLUDE</code> columns; a plain multi-column index can also cover a query. The plan shows an index-only scan. In PostgreSQL, an index-only scan still needs the visibility map (a structure that records which pages contain only visible rows) to confirm that the row version is visible, so a table with recent writes may require heap access even when the index covers the columns. The example below assumes an <code>orders</code> table with the listed columns.
+      </p>
+      <pre><code>-- PostgreSQL: index covering the filter and the projected column.
+CREATE INDEX orders_tenant_status_created
+  ON orders (tenant_id, status, created_at DESC)
+  INCLUDE (total_cents);
+
+SELECT created_at, total_cents
+FROM orders
+WHERE tenant_id = 42 AND status = 'paid'
+ORDER BY created_at DESC
+LIMIT 20;</code></pre>
     </section>
 
     <section class="section-card">
-      <h2>3. Reading <code>EXPLAIN ANALYZE</code> Like a Pro</h2>
+      <h2>3. Reading query plans</h2>
       <p>
-        Never guess why a query is slow&mdash;run <code>EXPLAIN (ANALYZE, BUFFERS)</code> (Postgres) or <code>EXPLAIN ANALYZE</code> (MySQL 8+). Look for four red flags:
+        A <strong>query plan</strong> is the tree of operations the planner chose. <code>EXPLAIN</code> shows the plan and its estimated costs; <code>EXPLAIN ANALYZE</code> executes the query and adds actual times and row counts. PostgreSQL also accepts <code>EXPLAIN (ANALYZE, BUFFERS)</code>, which reports pages read from cache and from storage.
       </p>
-      <pre><code>-- Example PostgreSQL output
+
+      <h3>3.1 An example plan</h3>
+      <pre><code>-- Illustrative PostgreSQL output; timings and counts are examples.
 Seq Scan on orders  (cost=0.00..48210.00 rows=120 width=96)
                     (actual time=412.8..891.4 rows=85 loops=1)
-  Filter: (user_id = 90210 AND status = 'open')
-  Rows Removed by Filter: 1999915     &lt;-- RED FLAG! Scanned 2M rows to return 85!
-  Buffers: shared hit=1200 read=21400 &lt;-- RED FLAG! 21,400 disk page reads (~171 MB)!</code></pre>
+  Filter: ((user_id = 90210) AND (status = 'open'::text))
+  Rows Removed by Filter: 1999915
+  Buffers: shared hit=1200 read=21400</code></pre>
       <ul>
-        <li><strong><code>Seq Scan</code> on large tables</strong> with high <code>Rows Removed by Filter</code> &rarr; missing index or non-sargable predicate (like <code>WHERE LOWER(email) = ...</code> without a functional index).</li>
-        <li><strong>Estimated vs. Actual row mismatch</strong> (e.g., planner estimated 10 rows, actual was 500,000) &rarr; stale statistics (run <code>ANALYZE</code>) causing bad join strategy choices (Nested Loop instead of Hash Join).</li>
-        <li><strong><code>External Merge Disk</code> sort</strong> &rarr; sorting spilled to disk because result wasn&rsquo;t pre-sorted by an index or exceeded <code>work_mem</code>.</li>
+        <li><strong>Seq Scan on a large table</strong> with a large <code>Rows Removed by Filter</code> suggests that the predicate is not selective, that a suitable index is missing, or that the predicate is not sargable. A <strong>sargable</strong> predicate can use an index; wrapping the column in a function, such as <code>LOWER(email) = ...</code>, usually prevents an index on the bare column from being used unless a matching expression index exists.</li>
+        <li><strong>A large gap between estimated and actual rows</strong> suggests stale statistics or a correlation the planner did not capture. Running <code>ANALYZE</code> refreshes statistics; a poor estimate can cause a bad join strategy.</li>
+        <li><strong>Sorting that spills to disk</strong>, shown as an external merge, suggests that the sort exceeded the per-operation memory limit (<code>work_mem</code> in PostgreSQL) or that an index could have supplied the required order.</li>
+        <li><strong>High <code>read</code> and low <code>hit</code> in <code>Buffers</code></strong> means the query is reading from storage rather than from cache. That is a capacity and indexing question, not only a query-text question.</li>
       </ul>
+
+      <h3>3.2 What a plan does not show</h3>
+      <p>
+        A plan shows the database&rsquo;s work for one statement. It does not show how many times the application executes that statement, whether the statement is executed in a loop, or how long the application waits for a connection before the statement starts. The N+1 pattern from Lesson 3 is invisible in a single plan and obvious in a query count per request.
+      </p>
     </section>
 
     <section class="section-card">
-      <h2>4. Offset vs. Cursor (Keyset) Pagination &amp; Connection Pool Sizing</h2>
-      <div class="two-col">
-        <div class="mini-card">
-          <h4>Why <code>OFFSET 100000 LIMIT 20</code> Dies at Scale</h4>
-          <p>To serve page 5,000, the database must still fetch and throw away the first <strong>100,000 rows</strong> (<code>O(offset)</code> cost)! Worse, if a new row is inserted while a user paginates, rows duplicate or disappear across pages.<br><br>
-          <strong>Fix &mdash; Cursor (Keyset) Pagination:</strong> Pass the last seen key: <code>WHERE (created_at, id) &lt; ($last_ts, $last_id) ORDER BY created_at DESC, id DESC LIMIT 20</code>. Always <strong><code>O(log N)</code></strong> whether on page 1 or page 50,000!</p>
-        </div>
-        <div class="mini-card">
-          <h4>Connection Pool Sizing Myth</h4>
-          <p>Opening a fresh DB connection costs TCP + TLS + auth + ~5&ndash;10 MB of server RAM per backend process. A common mistake is setting pool size to <strong>500 connections</strong> on an 8-core DB.<br><br>
-          <strong>Reality (HikariCP / PostgreSQL rule):</strong> Too many active connections cause brutal OS context switching and lock thrashing! Optimal active pool size is often surprisingly small: roughly <strong><code>(2 &times; CPU cores) + effective_spindle_count</code></strong> (~16&ndash;32 active connections on an 8-core SSD box), using a connection pooler like <strong>PgBouncer</strong> in transaction mode to multiplex thousands of app clients onto a small, fast set of DB backends.</p>
-        </div>
-      </div>
+      <h2>4. Pagination</h2>
+      <p>
+        <strong>Offset pagination</strong> requests a page with <code>LIMIT n OFFSET m</code>. To return rows after the first <code>m</code>, the database must locate and discard those rows, so the cost grows with the offset. The results can also shift when rows are inserted or deleted between page requests, producing duplicates or omissions.
+      </p>
+
+      <h3>4.1 Keyset (cursor) pagination</h3>
+      <p>
+        <strong>Keyset pagination</strong>, also called cursor pagination, uses the last row of the previous page as the starting point: <code>WHERE (created_at, id) &lt; ($last_created_at, $last_id) ORDER BY created_at DESC, id DESC LIMIT 20</code>. With an index that matches the ordering, the database seeks to the cursor position and reads the next rows, so the cost is roughly constant per page rather than growing with the page number.
+      </p>
+      <p>
+        The cursor must include a tiebreaker that is unique, such as the primary key. Without it, rows that share the same <code>created_at</code> value can be skipped or repeated at a page boundary. Keyset pagination also cannot jump directly to an arbitrary page number; the application must keep the cursor.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>5. Connection pools</h2>
+      <p>
+        A <strong>connection pool</strong> is a set of reusable database connections shared by application requests. Opening a connection requires a network handshake, authentication, and server-side process or session setup; a pool amortizes that cost. A <strong>connection</strong> consumes server memory and a backend process or thread, so the pool is not free.
+      </p>
+
+      <h3>5.1 Sizing</h3>
+      <p>
+        The PostgreSQL wiki suggests a starting point of <code>(2 &times; CPU cores) + effective_spindle_count</code> connections, where the spindle count is about 1 for solid-state drive (SSD) storage. The formula is a heuristic derived from throughput and input/output (I/O) concurrency, not a law. An 8-core database therefore starts near 17 connections. Many deployments use fewer, and the correct number is found by measuring throughput and wait time as the pool size changes.
+      </p>
+      <p>
+        A pool that is too large increases context switching, lock contention, and memory use without increasing throughput. A pool that is too small leaves requests waiting for a connection. A pooler such as PgBouncer in transaction mode multiplexes many client connections onto a small number of server connections, which is useful when the application has many processes.
+      </p>
+
+      <h3>5.2 Pool exhaustion</h3>
+      <p>
+        When every connection is checked out, new requests wait. By Little&rsquo;s law, the wait grows with the number of waiting requests and the average hold time. A slow query holds its connection for longer, which raises the in-flight count and can exhaust the pool even when the request rate is unchanged. Pool wait time is therefore an early indicator of a downstream slowdown.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Indexing every column.</strong> Unused indexes slow writes and consume memory; index for measured queries.</li>
+        <li><strong>Wrong column order.</strong> A composite index whose leading column is not constrained cannot be used efficiently in the default case.</li>
+        <li><strong>Non-sargable predicates.</strong> Functions on indexed columns, implicit casts, and leading wildcards can prevent index use.</li>
+        <li><strong>Reading estimates as facts.</strong> <code>EXPLAIN</code> shows estimates; <code>EXPLAIN ANALYZE</code> shows actuals and executes the statement.</li>
+        <li><strong>Deep offsets.</strong> Page 5,000 pays for the rows before it; use keyset pagination for large result sets.</li>
+        <li><strong>Non-unique cursors.</strong> A cursor without a unique tiebreaker can skip or duplicate rows.</li>
+        <li><strong>Oversized pools.</strong> More connections can reduce throughput through contention and memory pressure.</li>
+        <li><strong>Assuming the plan is stable.</strong> Statistics, data distribution, and server configuration change; plans change with them.</li>
+      </ul>
     </section>
 
     <section class="lab-panel" aria-labelledby="lab6-title">
       <div class="lab-header">
-        <h2 id="lab6-title">Interactive Lab: Index Scan vs. Full Table Scan Cost Calculator</h2>
-        <span class="lab-tag">Interactive Exercise</span>
+        <h2 id="lab6-title">Interactive lab: scan, index, and pagination cost model</h2>
+        <span class="lab-tag">Interactive exercise</span>
       </div>
       <p>
-        Compare how many 8 KB pages and how much time a database needs for a Full Table Scan, a B-Tree Index Lookup, and deep <code>OFFSET</code> pagination as table size grows from 10,000 to 100,000,000 rows.
+        The lab is an illustrative cost model, not a database benchmark. It estimates page counts from the row size, then applies assumed per-page costs for a sequential scan and for a B-tree lookup. The offset and keyset figures use the same assumptions. Change the row size and page number to see which terms dominate; confirm any conclusion with <code>EXPLAIN ANALYZE</code> on the real schema.
       </p>
 
       <div class="lab-controls">
         <div class="field-group">
-          <label for="db-rows">Table Row Count (N):</label>
+          <label for="db-rows">Table row count (N):</label>
           <select id="db-rows">
-            <option value="10000">10,000 rows (Tiny dev DB)</option>
+            <option value="10000">10,000 rows (small development table)</option>
             <option value="100000">100,000 rows</option>
-            <option value="1000000" selected>1,000,000 rows (1M)</option>
-            <option value="10000000">10,000,000 rows (10M)</option>
-            <option value="100000000">100,000,000 rows (100M)</option>
+            <option value="1000000" selected>1,000,000 rows</option>
+            <option value="10000000">10,000,000 rows</option>
+            <option value="100000000">100,000,000 rows</option>
           </select>
         </div>
         <div class="field-group">
-          <label for="row-bytes">Avg Row Size (bytes):</label>
+          <label for="row-bytes">Average row size (bytes):</label>
           <input type="number" id="row-bytes" min="64" max="4096" value="256">
         </div>
         <div class="field-group">
-          <label for="page-num">Requested Page # (20 rows/page):</label>
+          <label for="page-num">Requested page (20 rows per page):</label>
           <input type="number" id="page-num" min="1" max="50000" value="5000">
         </div>
         <div class="field-group">
-          <label for="db-cores">DB CPU Cores (for Pool Sizing):</label>
+          <label for="db-cores">Database CPU cores (for pool sizing):</label>
           <input type="number" id="db-cores" min="2" max="128" value="8">
         </div>
       </div>
@@ -147,9 +233,36 @@ Seq Scan on orders  (cost=0.00..48210.00 rows=120 width=96)
       <div class="lab-output" id="lab6-output"></div>
     </section>
 
+    <section class="section-card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://www.postgresql.org/docs/current/indexes.html" target="_blank" rel="noopener noreferrer">Indexes &mdash; PostgreSQL documentation</a></li>
+        <li><a href="https://www.postgresql.org/docs/current/using-explain.html" target="_blank" rel="noopener noreferrer">Using EXPLAIN &mdash; PostgreSQL documentation</a></li>
+        <li><a href="https://www.postgresql.org/docs/current/indexes-multicolumn.html" target="_blank" rel="noopener noreferrer">Multicolumn indexes &mdash; PostgreSQL documentation</a></li>
+        <li><a href="https://www.postgresql.org/docs/current/indexes-index-only-scans.html" target="_blank" rel="noopener noreferrer">Index-only scans &mdash; PostgreSQL documentation</a></li>
+        <li><a href="https://wiki.postgresql.org/wiki/Number_Of_Database_Connections" target="_blank" rel="noopener noreferrer">Number of database connections &mdash; PostgreSQL wiki</a></li>
+        <li><a href="https://use-the-index-luke.com/" target="_blank" rel="noopener noreferrer">Use The Index, Luke &mdash; SQL indexing and pagination</a></li>
+        <li><a href="https://dev.mysql.com/doc/refman/8.0/en/range-optimization.html" target="_blank" rel="noopener noreferrer">Range optimization &mdash; MySQL 8.0 reference manual</a></li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Describe a full table scan and a B-tree index lookup, and state the complexity of each in table size.</li>
+        <li>What determines the fan-out and depth of a B-tree index, and why is the depth only a few levels for a large table?</li>
+        <li>What is selectivity, and when can a sequential scan be cheaper than an index scan?</li>
+        <li>State the leftmost-prefix rule and give one query that cannot use an index on <code>(tenant_id, status, created_at)</code> efficiently.</li>
+        <li>What is a covering index, and what additional requirement does PostgreSQL have for an index-only scan?</li>
+        <li>Name three signals in <code>EXPLAIN ANALYZE</code> output that suggest a problem, and one possible cause for each.</li>
+        <li>Why does keyset pagination avoid the growing cost of <code>OFFSET</code>, and why does the cursor need a unique tiebreaker?</li>
+        <li>State the PostgreSQL pool-sizing heuristic, and explain why it is a starting point rather than a guarantee.</li>
+      </ol>
+    </section>
+
     <footer class="lesson-footer">
-      <a class="footer-link" href="5.%20cachingHierarchiesHitRatesEvictionAndStampedes.html">&larr; Prev: Lesson 5</a>
-      <a class="footer-link primary" href="7.%20scalingLawsAmdahlsLawUniversalScalabilityAndHorizontalScale.html">Next: Lesson 7 &mdash; Scaling Laws &rarr;</a>
+      <a class="footer-link" href="5.%20cachingHierarchiesHitRatesEvictionAndStampedes.html">&larr; Previous: Lesson 5</a>
+      <a class="footer-link primary" href="7.%20scalingLawsAmdahlsLawUniversalScalabilityAndHorizontalScale.html">Next: Lesson 7 &mdash; Scaling laws &rarr;</a>
     </footer>
   </main>
 
@@ -173,37 +286,36 @@ Seq Scan on orders  (cost=0.00..48210.00 rows=120 width=96)
         const totalPages = Math.ceil(n / rowsPerPage);
         const tableMB = (totalPages * pageSize) / (1024 * 1024);
 
-        // Full scan reads all pages sequentially (~1500 MB/s NVMe or RAM cached)
+        // Illustrative model: sequential read throughput plus per-row CPU cost.
         const seqScanMs = (tableMB / 1200) * 1000 + (n / 2000000) * 80;
-        // B-tree depth with fan-out ~300 + 1 heap fetch
-        const btreeLevels = Math.max(2, Math.ceil(Math.log(n) / Math.log(300)));
+        const fanout = 300;
+        const btreeLevels = Math.max(2, Math.ceil(Math.log(n) / Math.log(fanout)));
         const btreePages = btreeLevels + 1;
-        // Assume root+internal in RAM (~0.01 ms), leaf+heap NVMe (~0.1 ms each)
         const btreeMs = btreeLevels * 0.02 + 0.2;
 
         const offsetRowsDiscarded = Math.min(n, (pageNum - 1) * 20);
         const offsetCostMs = (offsetRowsDiscarded / 250000) * 18 + 0.5;
         const cursorCostMs = btreeMs + 0.3;
 
-        const recPool = cores * 2 + 2;
+        const recPool = cores * 2 + 1;
         const speedup = seqScanMs / btreeMs;
 
         metricsEl.innerHTML =
-          '<div class="metric-tile"><span class="metric-tile-val">' + totalPages.toLocaleString() + '</span><span class="metric-tile-label">Full Scan 8 KB Pages (' + tableMB.toFixed(1) + ' MB)</span></div>' +
-          '<div class="metric-tile"><span class="metric-tile-val">' + btreePages + ' pages</span><span class="metric-tile-label">B-Tree Lookup (Depth ' + btreeLevels + ')</span></div>' +
-          '<div class="metric-tile"><span class="metric-tile-val">' + speedup.toLocaleString(undefined, { maximumFractionDigits: 0 }) + 'x</span><span class="metric-tile-label">Index Speedup Over Seq Scan</span></div>' +
-          '<div class="metric-tile"><span class="metric-tile-val">~' + recPool + ' conns</span><span class="metric-tile-label">Target Active Pool (' + cores + ' Cores)</span></div>';
+          '<div class="metric-tile"><span class="metric-tile-val">' + totalPages.toLocaleString() + '</span><span class="metric-tile-label">Full-scan pages (' + tableMB.toFixed(1) + ' MB)</span></div>' +
+          '<div class="metric-tile"><span class="metric-tile-val">' + btreePages + ' pages</span><span class="metric-tile-label">B-tree lookup (depth ' + btreeLevels + ')</span></div>' +
+          '<div class="metric-tile"><span class="metric-tile-val">' + speedup.toLocaleString(undefined, { maximumFractionDigits: 0 }) + 'x</span><span class="metric-tile-label">Model speedup over sequential scan</span></div>' +
+          '<div class="metric-tile"><span class="metric-tile-val">~' + recPool + ' connections</span><span class="metric-tile-label">Pool starting point (' + cores + ' cores)</span></div>';
 
         outEl.textContent =
-          "=== Point Lookup Cost (N = " + n.toLocaleString() + " rows, " + rowBytes + " B/row) ===\n" +
-          "Full Table Scan : reads " + totalPages.toLocaleString() + " pages (" + tableMB.toFixed(1) + " MB) -> ~" + seqScanMs.toFixed(1) + " ms\n" +
-          "B-Tree Index    : traverses " + btreeLevels + " tree levels + 1 heap page = " + btreePages + " pages -> ~" + btreeMs.toFixed(2) + " ms\n\n" +
-          "=== Pagination Comparison at Page #" + pageNum.toLocaleString() + " (20 rows/page) ===\n" +
-          "OFFSET " + offsetRowsDiscarded.toLocaleString() + " LIMIT 20 : must scan & discard " + offsetRowsDiscarded.toLocaleString() + " rows -> ~" + offsetCostMs.toFixed(1) + " ms\n" +
-          "Keyset / Cursor Pagination : seeks straight to cursor via B-tree -> ~" + cursorCostMs.toFixed(2) + " ms (constant at ANY depth!)\n\n" +
-          "=== Connection Pool Guidance ===\n" +
-          "For a " + cores + "-core SSD database, keep active server-side connections around " + recPool + " (not 500!).\n" +
-          "If you have 40 app pods needing 20 connections each (800 client sockets), place PgBouncer in front in transaction pooling mode.";
+          "=== Point lookup cost model (N = " + n.toLocaleString() + " rows, " + rowBytes + " bytes/row) ===\n" +
+          "Full table scan : " + totalPages.toLocaleString() + " pages (" + tableMB.toFixed(1) + " MB) -> about " + seqScanMs.toFixed(1) + " ms\n" +
+          "B-tree lookup   : " + btreeLevels + " levels + 1 heap page = " + btreePages + " pages -> about " + btreeMs.toFixed(2) + " ms\n\n" +
+          "=== Pagination model at page " + pageNum.toLocaleString() + " (20 rows per page) ===\n" +
+          "OFFSET " + offsetRowsDiscarded.toLocaleString() + " LIMIT 20 : discards " + offsetRowsDiscarded.toLocaleString() + " rows -> about " + offsetCostMs.toFixed(1) + " ms\n" +
+          "Keyset pagination : seeks to the cursor through the index -> about " + cursorCostMs.toFixed(2) + " ms\n\n" +
+          "=== Connection pool starting point ===\n" +
+          "PostgreSQL wiki heuristic: (2 x " + cores + ") + 1 spindle = " + recPool + " server connections.\n" +
+          "Measure throughput and pool wait time before adopting this value; use a pooler when the application has many processes.";
       }
 
       [rowsSel, rowBytesIn, pageNumIn, coresIn].forEach(function (el) { el.addEventListener("input", render); el.addEventListener("change", render); });

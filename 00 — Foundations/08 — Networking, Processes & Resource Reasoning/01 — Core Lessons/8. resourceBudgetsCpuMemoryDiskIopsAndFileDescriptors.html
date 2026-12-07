@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 8 — Resource Budgets: CPU, Memory, Disk IOPS &amp; File Descriptors</title>
+  <title>Lesson 8 — Resource budgets: CPU, memory, disk IOPS and file descriptors</title>
   <link rel="stylesheet" href="net-styles.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="topbar-brand"><span class="topbar-badge">Lesson 8 / 10</span>
-        <span>Resource Budgets: CPU, Memory, Disk IOPS &amp; File Descriptors</span>
+        <span>Resource budgets: CPU, memory, disk IOPS and file descriptors</span>
       </div>
       <nav class="topbar-nav" aria-label="Lesson navigation">
         <a href="7.%20processModelsConnectionPoolsAndConcurrencyLimits.html">&larr; Lesson 7</a>
@@ -23,87 +23,168 @@
   <main class="page-shell">
     <section class="hero">
       <span class="hero-kicker">Module 08 • Lesson 08</span>
-      <h1>Resource Budgets: CPU, Memory, Disk IOPS &amp; File Descriptors</h1>
+      <h1>Resource budgets: CPU, memory, disk IOPS and file descriptors</h1>
       <p>
-        Every server outage eventually hits a hard physical or OS kernel wall: CPU cores, RAM, disk IOPS, network latency, or file descriptors. Learn how to read the four CPU metrics, distinguish RSS from Linux page cache, understand <code>EMFILE</code> socket caps, and drain connections cleanly during deploys.
+        Scope: how to read CPU time by category, what load average measures and what it does not, how memory accounting differs between views, how IOPS and bandwidth describe different disk limits, how latency and bandwidth bound network calls, and how file-descriptor and shutdown limits cause outages. The lesson assumes the pool and queueing material from Lesson 7.
       </p>
       <div class="hero-meta">
-        <span class="hero-pill">CPU: user / sys / iowait / steal</span>
-        <span class="hero-pill">RAM: Heap, Page Cache &amp; OOM</span>
-        <span class="hero-pill">Disk IOPS vs Throughput</span>
-        <span class="hero-pill">ulimit -n, EMFILE &amp; Draining</span>
+        <span class="hero-pill">CPU user, sys, iowait, steal</span>
+        <span class="hero-pill">Load average, saturation, queueing</span>
+        <span class="hero-pill">IOPS vs throughput</span>
+        <span class="hero-pill">File descriptors, EMFILE, draining</span>
       </div>
     </section>
 
     <section class="section-card">
-      <h2>1. Reading CPU Time Like a Systems Engineer</h2>
+      <h2>1. Definitions</h2>
       <p>
-        Saying "CPU is at 90%" is not enough — <em>which bucket</em> is consuming CPU tells you completely different root causes (seen in <code>top</code>, <code>htop</code>, or <code>mpstat</code>):
+        A <strong>resource budget</strong> is the amount of a finite resource a system may consume within a time window. A <strong>core</strong> is one execution unit of a CPU. <strong>Utilisation</strong> is the fraction of time a resource is busy. A resource is <strong>saturated</strong> when demand exceeds its capacity, so work must wait. <strong>Queueing</strong> is that waiting. The <strong>load average</strong> is a smoothed count of the tasks that are runnable or blocked in uninterruptible sleep, and <strong>load</strong> in general means the demand placed on a system.
+      </p>
+      <p>
+        <strong>Throughput</strong> is work completed per unit time, such as requests per second or megabytes per second. <strong>Latency</strong> is the time one operation takes. <strong>Bandwidth</strong> is the maximum data rate a link can carry, usually in bits per second. <strong>IOPS</strong> (input/output operations per second) is the rate of individual storage operations. <strong>RSS</strong> (resident set size) is the physical memory currently mapped into a process. A <strong>file descriptor</strong> is the small integer the kernel uses to identify an open file, socket or pipe.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>2. CPU time by category</h2>
+      <p>
+        Tools such as <code>top</code>, <code>htop</code> and <code>mpstat</code> split CPU time into categories. The category that dominates identifies a different root cause, so the first diagnostic question after "CPU is high" is "which kind of CPU time".
       </p>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr>
-              <th>CPU Bucket</th>
-              <th>What It Means clearly</th>
-              <th>Typical Culprit When High</th>
-            </tr>
+            <tr><th>Category</th><th>Meaning</th><th>Common cause when high</th></tr>
           </thead>
           <tbody>
-            <tr><td><code>%us</code> (<strong>User</strong>)</td><td>CPU running your application code (JSON parsing, crypto, loops, GC).</td><td>Hot code path, regex backtracking, unindexed in-memory scan, heavy GC.</td></tr>
-            <tr><td><code>%sy</code> (<strong>System / Kernel</strong>)</td><td>CPU inside Linux kernel syscalls (context switches, socket reads, locks, iptables).</td><td>Too many threads thrashing, tiny unbuffered read/write syscalls, fork storms.</td></tr>
-            <tr><td><code>%wa</code> (<strong>I/O Wait</strong>)</td><td>CPU is idle specifically because it is waiting for slow disk or NFS I/O to finish.</td><td>Saturated EBS/SSD IOPS, missing DB index causing full table scans, heavy swap.</td></tr>
-            <tr><td><code>%st</code> (<strong>Steal</strong>)</td><td>Your cloud VM wanted CPU, but the host hypervisor gave it to a noisy neighbor VM.</td><td>Oversubscribed cloud host or exhausted burstable CPU credits (e.g., AWS <code>t3</code>).</td></tr>
+            <tr><td><code>us</code> (user)</td><td>Time executing application code in user space</td><td>Expensive parsing or serialisation, cryptographic work, tight loops, garbage collection</td></tr>
+            <tr><td><code>sy</code> (system)</td><td>Time inside kernel system calls</td><td>Many small <code>read</code> or <code>write</code> calls, excessive context switches, packet processing</td></tr>
+            <tr><td><code>wa</code> (iowait)</td><td>Idle time during which at least one block I/O request was outstanding</td><td>Slow disk, saturated provisioned IOPS, unindexed scans, swap activity</td></tr>
+            <tr><td><code>st</code> (steal)</td><td>Time the virtual machine was runnable but the hypervisor ran another guest</td><td>Overcommitted host, or exhausted burstable CPU credits</td></tr>
+            <tr><td><code>ni</code> (nice)</td><td>Time executing low-priority user processes</td><td>Batch jobs competing with latency-sensitive work</td></tr>
           </tbody>
         </table>
       </div>
+      <p>
+        Percentages are normally per core or across all cores, depending on the tool, so an 8-core host at 100 percent in <code>top</code> can mean 8 cores busy or 1 core busy depending on the display mode. Read the header of the tool before interpreting the numbers.
+      </p>
     </section>
 
     <section class="section-card">
-      <h2>2. Memory (RAM): Heap, Page Cache, RSS &amp; the OOM Killer</h2>
+      <h2>3. Load average and saturation</h2>
       <p>
-        Many engineers panic when <code>free -h</code> shows "only 200 MB free" on a 32 GB Linux server. <strong>Unused RAM is wasted RAM!</strong> Linux automatically puts free RAM into the <strong>Page Cache</strong> to keep recently read disk files and database pages blazingly fast in memory — and instantly reclaims page cache whenever an app needs RAM. Always look at <strong><code>available</code></strong> memory, not <code>free</code>!
+        The load average is reported as three values, averaged over the last one, five and fifteen minutes, each an exponentially weighted moving average. On Linux it counts tasks that are <strong>runnable</strong> (waiting for a CPU) plus tasks in <strong>uninterruptible sleep</strong>, which is usually a task waiting for disk or a network file system. A load average equal to the number of cores means the CPUs are fully busy on average. A load average above the core count means tasks were waiting.
+      </p>
+      <p>
+        Because uninterruptible tasks are included, a high load average does not prove a CPU problem. A server with four cores and a load average of twelve can have idle CPUs and a storage bottleneck, in which case the run queue contributes nothing and the uninterruptible tasks contribute everything. Compare load average with <code>iowait</code>, <code>%sys</code> and disk latency before concluding.
+      </p>
+      <p>
+        The load average is also a lagging average. A one-minute value reacts slowly to a burst that lasts seconds, and a spike shorter than the sampling interval may not appear at all. Saturation is better observed directly: the run queue length per core, scheduler run delay, pool acquire time, and request queue depth. Brendan Gregg's method describes utilisation, saturation and errors as the three things worth measuring for every resource; saturation is the one that predicts user-visible pain.
+      </p>
+      <div class="diagram-box">Utilisation and queueing delay (single server, one queue)
+
+U = lambda x S          U utilisation, S mean service time
+Wait grows without bound as U approaches 1.
+For a simple single-server queue the mean wait is  Wq = U / (1 - U) x S
+
+U = 0.50  ->  Wq = 1.0 x S
+U = 0.80  ->  Wq = 4.0 x S
+U = 0.90  ->  Wq = 9.0 x S
+U = 0.99  ->  Wq = 99  x S</div>
+      <p>
+        The table explains why a pool or a disk that is "only 80 percent busy" already shows large latency. The last ten percent of utilisation costs far more than the first fifty. A budget should reserve headroom above the expected peak rather than plan to run at the limit.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>4. Memory</h2>
+      <p>
+        Linux uses otherwise idle memory as a <strong>page cache</strong> for file contents. That memory is reclaimable, so a host with almost no <em>free</em> memory can still be healthy. <code>free -h</code> therefore reports <em>available</em>, which estimates the memory that can be given to a new workload without swapping, and that column is the one to watch.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Measure</th><th>Meaning</th><th>Interpretation</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>free</code></td><td>Completely unused memory</td><td>Low values are normal because the page cache uses the rest</td></tr>
+            <tr><td><code>available</code></td><td>Memory a new workload can claim without swapping</td><td>This is the number that matters for capacity</td></tr>
+            <tr><td><strong>RSS</strong></td><td>Physical pages mapped by a process</td><td>A monotonically rising RSS indicates a leak or unbounded caching</td></tr>
+            <tr><td><code>VSZ</code></td><td>Virtual size of the address space</td><td>Often large and not meaningful as memory use; reserved but untouched pages are not resident</td></tr>
+            <tr><td>Swap used</td><td>Pages moved to disk</td><td>Latency-sensitive services should rarely swap</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        A <strong>cgroup</strong> memory limit, used by containers, is enforced by the kernel. When a cgroup reaches its limit, the <strong>out-of-memory (OOM) killer</strong> selects a process in that cgroup and sends <code>SIGKILL</code>, which cannot be caught. The waiting process then exits with status 137, which is 128 + 9, the signal number. There is no shutdown, no flush, no log line unless the supervising runtime records it. A service that restarts periodically at a fixed memory percentage, without an application error, is usually being OOM killed.
+      </p>
+      <p>
+        Swapping is not a failure in itself, but a service whose working set exceeds available memory will page repeatedly, which adds disk latency to every memory access. For a database or a language runtime with a large heap, this shows up as pauses or timeouts rather than as an out-of-memory error, which makes it harder to diagnose.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>5. Disk: IOPS, throughput and queue depth</h2>
+      <p>
+        Storage exposes two different limits. <strong>IOPS</strong> counts operations, which is the relevant limit for random access to small blocks, such as a database reading an index page of 4 or 8 kilobytes. <strong>Throughput</strong> counts bytes per second, which is the relevant limit for sequential access, such as reading a backup or streaming a large file. A workload can hit the IOPS limit while using a small fraction of the throughput limit, and the reverse.
+      </p>
+      <p>
+        For example, Amazon EBS gp3 volumes provide a baseline of 3,000 IOPS and 125 MiB/s. A random-read workload with 4-kilobyte operations at 3,000 IOPS moves about 12 MiB/s, which is ten percent of the throughput limit; the volume is IOPS-bound. A sequential copy at 125 MiB/s uses large operations and is throughput-bound.
+      </p>
+      <p>
+        Device latency and queue depth follow Little's law: <code>queue depth = IOPS &times; latency</code>. A device that serves 3,000 IOPS with 1 millisecond of latency supports about 3 operations in flight; increasing concurrency beyond that point raises latency rather than throughput. Monitoring queue depth and per-operation latency is more informative than watching utilisation alone.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>6. Network: bandwidth, throughput and latency</h2>
+      <p>
+        Three quantities are routinely confused. <strong>Bandwidth</strong> is the capacity of a link, in bits per second. <strong>Throughput</strong> is the rate actually achieved. <strong>Latency</strong>, usually measured as round-trip time (RTT), is the delay one exchange incurs. The bandwidth-delay product, <code>bandwidth &times; RTT</code>, is the amount of data that must be in flight to fill the link; a single request that waits for a response before sending more cannot fill a long, fast path.
+      </p>
+      <div class="diagram-box">50 sequential queries, one after another, at 80 ms RTT:
+  50 x 80 ms = 4,000 ms of waiting, independent of bandwidth
+
+The same 50 queries, batched into one round trip:
+  1 x 80 ms = 80 ms of waiting, plus transfer time
+
+Transfer time for a payload of size S at sustained throughput T:
+  S / T, plus at least one RTT for the request</div>
+      <p>
+        A workload of many small sequential requests is <strong>latency-bound</strong>: bandwidth is irrelevant because the link is idle while each request waits. A workload of large transfers is <strong>bandwidth-bound</strong>. The remedies differ: latency is reduced by colocating services, removing round trips, batching, pipelining and caching, while bandwidth is increased by a faster link or by compression.
+      </p>
+    </section>
+
+    <section class="section-card">
+      <h2>7. File descriptors and limits</h2>
+      <p>
+        Every open file, socket, pipe and device is represented by a file descriptor. A server therefore consumes one descriptor per accepted connection, per outbound connection, per open log file, and per internal resource such as an event notification handle. Descriptors are cheap, but they are finite, and the limit is a per-process one by default.
       </p>
       <ul>
-        <li><strong>RSS (Resident Set Size):</strong> Physical RAM currently occupied by your process (code + stack + language heap + native C buffers).</li>
-        <li><strong>OOM Killer (Exit Code 137 = 128 + SIGKILL 9):</strong> When a container exceeds its cgroup memory limit (or host runs out of memory + swap), the Linux kernel immediately kills the highest-scoring memory hog with <code>SIGKILL</code> — no graceful shutdown, no stack trace!</li>
-        <li><strong>Swap Death Spiral:</strong> Letting a latency-sensitive database or JVM swap heap pages to disk makes garbage collection pause for tens of seconds, causing health checks to fail.</li>
+        <li><strong>Soft and hard limits.</strong> <code>ulimit -n</code> shows the soft limit, which a process may raise up to the hard limit. <code>/proc/&lt;pid&gt;/limits</code> shows both for a running process. The systemd unit setting <code>LimitNOFILE=</code> and the container setting <code>--ulimit nofile=</code> set the limit for processes started by those supervisors; changing a shell's limit does not change an already-running service.</li>
+        <li><strong>EMFILE and ENFILE.</strong> <code>EMFILE</code> means the per-process limit was reached; <code>ENFILE</code> means the system-wide limit was reached. The system-wide ceiling involves <code>fs.file-max</code>, and current usage appears in <code>/proc/sys/fs/file-nr</code>.</li>
+        <li><strong>Counting descriptors.</strong> <code>ls /proc/&lt;pid&gt;/fd | wc -l</code> counts open descriptors for a process, and <code>ss -s</code> summarises socket usage. A description that grows without returning to a baseline indicates a leak.</li>
+        <li><strong>One descriptor can serve many sockets.</strong> An event loop registers thousands of sockets with a single <code>epoll</code> descriptor, so the descriptor count reflects open files and sockets, not the number of simultaneities.</li>
       </ul>
-    </section>
-
-    <section class="section-card">
-      <h2>3. Disk IOPS vs. Sequential Throughput &amp; Bandwidth vs. RTT</h2>
-      <div class="two-col">
-        <div class="mini-card">
-          <h4>Disk: IOPS vs. Throughput (MB/s)</h4>
-          <p><strong>IOPS</strong> = random small operations/sec (e.g., 4 KB database row lookups). <strong>Throughput</strong> = big sequential streams (e.g., video files or backups). An AWS gp3 volume defaults to 3,000 IOPS — a random-read heavy database can completely saturate 3,000 IOPS while using only 12 MB/s of its 125 MB/s bandwidth!</p>
-        </div>
-        <div class="mini-card">
-          <h4>Network: Bandwidth vs. Latency (RTT)</h4>
-          <p><strong>Bandwidth</strong> is how wide the highway is (10 Gbps). <strong>Latency (RTT)</strong> is the speed limit (80 ms cross-continent). Making 50 sequential 1-KB DB queries over an 80 ms link takes <strong>4 full seconds</strong> regardless of whether you have 100 Mbps or 100 Gbps! Fix with batching, pipelining, and colocation.</p>
-        </div>
-      </div>
-    </section>
-
-    <section class="section-card">
-      <h2>4. File Descriptors (<code>ulimit -n</code> / <code>EMFILE</code>) &amp; Graceful Connection Draining</h2>
-      <p>
-        In Unix/Linux, <strong>everything is a file</strong> — every open file, pipe, database connection, and incoming TCP client socket consumes one integer <strong>File Descriptor (FD)</strong>. Many Linux distros default to a tiny soft limit of <code>1024</code> FDs per process (<code>ulimit -n</code>).
-      </p>
       <div class="callout danger">
-        <strong class="callout-title">The <code>EMFILE: Too Many Open Files</code> Outage</strong>
-        When your server reaches <code>1024</code> open sockets + log files, <code>accept()</code> fails with <code>EMFILE</code>. The process is alive, CPU is 5%, RAM is 10%, yet it rejects every new user! Production proxies and API servers raise <code>LimitNOFILE=65536</code> (or higher) in systemd/Docker and monitor open FD count via <code>/proc/&lt;pid&gt;/fd</code>.
+        <strong class="callout-title">The EMFILE failure signature</strong>
+        The process is alive, CPU and memory look normal, and every new connection is refused because <code>accept()</code> fails with <code>EMFILE</code>. Existing connections may still work, which makes the outage look partial. The fix is to raise the limit for the supervising unit and to find the code path that is not closing sockets or files.
       </div>
-      <h3>Zero-Downtime Deploys: Connection Draining</h3>
+    </section>
+
+    <section class="section-card">
+      <h2>8. Graceful shutdown and connection draining</h2>
       <p>
-        When Kubernetes or a deploy script replaces a pod, it sends <code>SIGTERM</code>. If your process exits immediately, every in-flight HTTP request breaks with <code>502 Bad Gateway</code>. Proper <strong>connection draining</strong> works in four steps:
+        A deploy removes instances while requests are in flight. An orchestrator sends <code>SIGTERM</code>, waits a grace period, then sends <code>SIGKILL</code>, which cannot be handled. The application controls only the window between the two signals.
       </p>
       <ol>
-        <li>Stop passing readiness health checks (and wait a brief propagation delay, e.g., 5s, so the load balancer stops sending new traffic).</li>
-        <li>Close the listening socket (stop calling <code>accept()</code>) and send <code>Connection: close</code> on HTTP/1.1 or HTTP/2 <code>GOAWAY</code>.</li>
-        <li>Wait for currently in-flight requests to finish cleanly (up to a grace deadline like 30s).</li>
-        <li>Close DB/Redis pools cleanly and exit with status <code>0</code>.</li>
+        <li>Mark the instance unready, and allow time for the load balancer to observe it and stop routing traffic to it. Without this delay, requests continue to arrive after the process decided to stop.</li>
+        <li>Stop accepting new connections by closing the listening socket.</li>
+        <li>Signal the end of the protocol politely: send <code>Connection: close</code> on HTTP/1.1 responses, or an HTTP/2 <code>GOAWAY</code> frame, so clients know not to reuse the connection.</li>
+        <li>Wait for in-flight requests to finish, bounded by a deadline shorter than the orchestrator's grace period.</li>
+        <li>Close pools and other network resources, flush logs, and exit with status 0.</li>
       </ol>
+      <p>
+        The grace period must exceed the slowest request the service accepts. A service with a 30-second deadline and a 15-second termination grace period will always cut some requests, and the requests that are cut are exactly the slowest ones.
+      </p>
     </section>
 
     <section class="lab-panel" aria-label="Interactive Resource Bottleneck Identifier">
@@ -111,7 +192,7 @@
         <h2>Interactive Lab: Resource Bottleneck Identifier</h2>
         <span class="lab-tag">Telemetry Triage</span>
       </div>
-      <p>Adjust live server telemetry counters (or load a real production incident preset) to immediately diagnose which hardware or kernel budget is bottlenecking your system and what action fixes it.</p>
+      <p>Adjust the telemetry values, or load an incident preset, to see which resource budget the readings point at and what the corresponding remediation is. The thresholds are illustrative and should be calibrated against a real environment.</p>
 
       <div class="lab-controls">
         <div class="field-group">
@@ -162,6 +243,51 @@
       <div class="lab-result-card" id="diagBox"></div>
     </section>
 
+    <section class="section-card">
+      <h2>9. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Reading <code>free</code> instead of <code>available</code>.</strong> A host with a large page cache appears to be out of memory while it is healthy. Capacity alarms should use <code>available</code> and the cgroup limit.</li>
+        <li><strong>Treating load average as a CPU metric.</strong> Uninterruptible tasks make the load average high during storage stalls. Correlate it with <code>iowait</code> and disk latency before adding CPUs.</li>
+        <li><strong>Running at 95 percent utilisation.</strong> The queueing curve makes latency several times the service time at that level. Headroom is part of the capacity model, not waste.</li>
+        <li><strong>Raising the file-descriptor limit without fixing the leak.</strong> A higher limit postpones the outage and can move the failure to a system-wide <code>ENFILE</code> or an OOM event.</li>
+        <li><strong>Changing <code>ulimit</code> in a shell.</strong> The limit applies to the process and its children, so a service started by systemd or a container runtime needs the limit set in its own unit or container configuration.</li>
+        <li><strong>A grace period shorter than the slowest request.</strong> Every deploy cuts the requests that are most likely to be important. Termination grace, read timeout and drain deadline must be chosen together.</li>
+        <li><strong>Assuming a 4 KiB I/O is 4 KiB on the wire.</strong> Database page size, file system block size and device block size differ, so the IOPS an application counts can differ from the IOPS a device serves.</li>
+        <li><strong>Confusing exit code 137 with an application crash.</strong> It is a <code>SIGKILL</code> from the OOM killer or the orchestrator, not a handled error, and it leaves no application-level trace.</li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>10. References</h2>
+      <ul>
+        <li><a href="https://man7.org/linux/man-pages/man5/proc.5.html" target="_blank" rel="noopener noreferrer">proc(5) — Linux manual page (/proc/loadavg, /proc/limits, /proc/PID/fd)</a></li>
+        <li><a href="https://man7.org/linux/man-pages/man1/uptime.1.html" target="_blank" rel="noopener noreferrer">uptime(1) — Linux manual page (load average)</a></li>
+        <li><a href="https://man7.org/linux/man-pages/man1/free.1.html" target="_blank" rel="noopener noreferrer">free(1) — Linux manual page (available memory)</a></li>
+        <li><a href="https://man7.org/linux/man-pages/man2/getrlimit.2.html" target="_blank" rel="noopener noreferrer">getrlimit(2) — Linux manual page (RLIMIT_NOFILE)</a></li>
+        <li><a href="https://man7.org/linux/man-pages/man5/systemd.exec.5.html" target="_blank" rel="noopener noreferrer">systemd.exec(5) — LimitNOFILE</a></li>
+        <li><a href="https://www.kernel.org/doc/Documentation/accounting/taskstats.txt" target="_blank" rel="noopener noreferrer">Linux kernel documentation — task statistics</a></li>
+        <li><a href="https://www.kernel.org/doc/html/latest/admin-guide/mm/index.html" target="_blank" rel="noopener noreferrer">Linux kernel memory management documentation</a></li>
+        <li><a href="https://docs.aws.amazon.com/ebs/latest/userguide/general-purpose.html" target="_blank" rel="noopener noreferrer">Amazon EBS general purpose volumes (gp3 baseline IOPS and throughput)</a></li>
+        <li><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/burstable-performance-instances.html" target="_blank" rel="noopener noreferrer">Burstable performance instances — AWS documentation</a></li>
+        <li><a href="https://www.brendangregg.com/usemethod.html" target="_blank" rel="noopener noreferrer">The USE Method — Brendan Gregg</a></li>
+        <li><a href="https://www.kernel.org/doc/html/latest/scheduler/index.html" target="_blank" rel="noopener noreferrer">Linux kernel scheduler documentation</a></li>
+      </ul>
+    </section>
+
+    <section class="section-card">
+      <h2>11. Review questions</h2>
+      <ol>
+        <li>Name the five CPU time categories shown by <code>mpstat</code> and give one cause for a high value in each of <code>us</code>, <code>sy</code>, <code>wa</code> and <code>st</code>.</li>
+        <li>What does the Linux load average count, and why can it be high while the CPUs are idle?</li>
+        <li>For a single-server queue, what is the mean wait at 50, 80 and 90 percent utilisation, expressed in multiples of the service time?</li>
+        <li>Why can a host with almost no free memory be healthy, and which column should a capacity alarm use?</li>
+        <li>What is the exit code of a process killed by the OOM killer, and how is it derived?</li>
+        <li>A storage volume serves 2,000 IOPS at 2 milliseconds per operation. What queue depth does Little's law predict, and what happens if concurrency exceeds it?</li>
+        <li>Fifty sequential queries run against a database 80 milliseconds away. How much time is spent waiting, and name three ways to reduce it.</li>
+        <li>Why does <code>ulimit -n</code> in a shell not raise the limit for a service managed by systemd, and what does <code>EMFILE</code> mean?</li>
+      </ol>
+    </section>
+
     <footer class="lesson-footer">
       <a class="footer-link" href="7.%20processModelsConnectionPoolsAndConcurrencyLimits.html">&larr; Lesson 7: Process Models &amp; Pools</a>
       <a class="footer-link primary" href="9.%20firewallsVpcsSecurityGroupsVpnAndZeroTrustNetworking.html">Lesson 9: Firewalls, VPCs &amp; Zero Trust &rarr;</a>
@@ -201,29 +327,29 @@
 
         const findings = [];
         if (v.fds >= 90) {
-          findings.push({ sev: 'CRITICAL', title: 'File Descriptor Exhaustion (EMFILE)', detail: 'Open FDs are at ' + v.fds + '% of ulimit -n. New sockets/files will fail with EMFILE even though CPU/RAM look fine. Raise LimitNOFILE (e.g., 65536+) and check for unclosed sockets.' });
+          findings.push({ sev: 'CRITICAL', title: 'File Descriptor Exhaustion (EMFILE)', detail: 'Open FDs are at ' + v.fds + '% of ulimit -n. New sockets and files will fail with EMFILE while CPU and memory look normal. Raise LimitNOFILE (for example 65536) and find the descriptors that are not being closed.' });
         }
         if (v.rss >= 90) {
-          findings.push({ sev: 'CRITICAL', title: 'Imminent Linux OOM Killer (Exit Code 137)', detail: 'Container RSS is at ' + v.rss + '% of cgroup limit. The kernel will SIGKILL this process without graceful cleanup. Capture a heap profile for leaks or raise memory limits.' });
+          findings.push({ sev: 'CRITICAL', title: 'Imminent Linux OOM Killer (Exit Code 137)', detail: 'Container RSS is at ' + v.rss + '% of the cgroup limit. The kernel will send SIGKILL without graceful cleanup. Capture a heap profile to find the growth, or raise the memory limit.' });
         }
         if (v.iops >= 85 || v.iowait >= 35) {
-          findings.push({ sev: 'HIGH', title: 'Disk IOPS / Storage Bottleneck', detail: 'Disk IOPS at ' + v.iops + '% and CPU %iowait at ' + v.iowait + '%. CPUs are sitting idle waiting on random disk reads/writes. Add indexes, increase DB buffer cache, or provision higher IOPS storage.' });
+          findings.push({ sev: 'HIGH', title: 'Disk IOPS / Storage Bottleneck', detail: 'Disk IOPS at ' + v.iops + '% of the cap and CPU iowait at ' + v.iowait + '%. CPUs are idle while waiting on random disk I/O. Add indexes, increase the database buffer cache, or provision higher IOPS.' });
         }
         if (v.steal >= 15) {
-          findings.push({ sev: 'HIGH', title: 'Hypervisor CPU Steal / Credit Exhaustion', detail: 'CPU %steal is ' + v.steal + '%. Your VM is throttled by the cloud hypervisor (noisy neighbor or depleted burstable t3 credits). Move to dedicated/non-burstable instances.' });
+          findings.push({ sev: 'HIGH', title: 'Hypervisor CPU Steal / Credit Exhaustion', detail: 'CPU steal is ' + v.steal + '%. The hypervisor is running other guests while this VM is runnable, which happens on overcommitted hosts or when burstable credits are exhausted. Use non-burstable or dedicated instances.' });
         }
         if (v.user >= 80) {
-          findings.push({ sev: 'HIGH', title: 'User-Space CPU Saturation', detail: 'Application code is burning ' + v.user + '% user CPU. Profile with a flamegraph to spot hot loops, JSON/TLS overhead, or heavy garbage collection.' });
+          findings.push({ sev: 'HIGH', title: 'User-Space CPU Saturation', detail: 'Application code is using ' + v.user + '% user CPU. Profile it with a flame graph to find hot loops, serialisation overhead, or heavy garbage collection.' });
         }
         if (v.sys >= 35) {
-          findings.push({ sev: 'MEDIUM', title: 'Kernel Overhead (%sys High)', detail: 'Kernel %sys is ' + v.sys + '%. Common causes: excessive thread context switching, unbuffered 1-byte syscalls, or heavy iptables/packet processing.' });
+          findings.push({ sev: 'MEDIUM', title: 'Kernel Overhead (high %sys)', detail: 'Kernel time is ' + v.sys + '%. Common causes are excessive context switching, many small unbuffered syscalls, and heavy packet processing.' });
         }
         if (v.rtt >= 40) {
-          findings.push({ sev: 'MEDIUM', title: 'Latency / RTT Bound (Chatty Network Calls)', detail: 'DB RTT is ' + v.rtt + ' ms. A page doing 25 sequential queries spends ' + (25 * v.rtt) + ' ms just waiting on light-speed travel! Colocate app & DB in the same region and eliminate N+1 queries.' });
+          findings.push({ sev: 'MEDIUM', title: 'Latency Bound (chatty network calls)', detail: 'Database RTT is ' + v.rtt + ' ms. A page issuing 25 sequential queries spends about ' + (25 * v.rtt) + ' ms waiting on round trips. Colocate the application and database in the same region, and remove N+1 query patterns.' });
         }
 
         if (findings.length === 0) {
-          diagBox.innerHTML = '<span class="badge badge-green">ALL BUDGETS HEALTHY</span> <strong style="margin-left:0.4rem;color:#047857;">No active resource bottleneck detected</strong><p style="margin:0.5rem 0 0;font-size:0.9rem;color:#334155;">CPU, memory, disk IOPS, file descriptors, and RTT all sit comfortably within safe operating budgets.</p>';
+          diagBox.innerHTML = '<span class="badge badge-green">ALL BUDGETS WITHIN RANGE</span> <strong style="margin-left:0.4rem;color:#047857;">No resource bottleneck detected at these thresholds</strong><p style="margin:0.5rem 0 0;font-size:0.9rem;color:#334155;">CPU, memory, disk IOPS, file descriptors and RTT are all below the illustrative thresholds used by this lab.</p>';
           return;
         }
 

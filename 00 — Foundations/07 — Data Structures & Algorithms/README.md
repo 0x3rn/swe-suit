@@ -1,50 +1,110 @@
 # 07 — Data Structures & Algorithms
 
-A 100% offline, plain-English engineering hub for mastering **Data Structures, Algorithms, Complexity Analysis, and Production Pattern Recognition**—built with zero external dependencies, 10 interactive browser labs, a 3-tab Practice Arcade, and 200 structured interview Q&As.
+This module is a self-contained set of ten lessons, ten in-page demonstrations, a practice page, and two interview-question data files. It is written for readers who can write functions and loops but have not studied algorithms formally. Every technical term is defined on first use, and each lesson ends with references and review questions.
 
----
+The lessons are static HTML, CSS, and JavaScript. They open directly in a browser without a build step or a server. External reference links require an internet connection; the demonstrations themselves do not send data anywhere.
 
-## How to Study This Module Locally
+## Prerequisites
 
-1. **Open the Hub Dashboard:** Double-click [`index.html`](./index.html) in any modern browser (Chrome, Edge, Firefox, Safari). No web server, npm install, or internet connection is required.
-2. **Work Through Lessons 1–10 in Order:** Each lesson builds directly on the previous mental models—moving from Big-O and contiguous arrays up to B+ Trees, Priority Queues, Graphs, and Dynamic Programming. Experiment with the embedded interactive simulator at the bottom of every lesson.
-3. **Test Yourself in the DSA Arcade:** Open [`02 — Practice & Challenges/interactive-dsa-challenges.html`](./02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-dsa-challenges.html) for:
-   - **Tab 1:** 20-Question Mastery Quiz with instant scoring and plain-English rationales.
-   - **Tab 2:** 10-Level Algorithm & Complexity Bug Hunt covering real production traps (off-by-one binary search, quadratic string concatenation, missing BFS visited set, negative weights in Dijkstra, etc.).
-   - **Tab 3:** Live Problem-Pattern → Data Structure & Algorithm Selector.
-4. **Drill the 200 Interview Q&As:** Both files in `03 — Interview Prep/` export clean JavaScript arrays (`module.exports`) that you can read directly or query with Node.js:
+- Variables, functions, loops, conditionals, and arrays in at least one language.
+- Basic JavaScript syntax, because most examples use JavaScript. The concepts also apply to Python, Java, Go, C++, and Rust.
+- No prior algorithms or discrete-mathematics course. The notation is introduced in Lesson 1 and reused with reminders.
 
-```powershell
-node -e "const basic = require('./03 — Interview Prep/1. DsaBasic.js'); console.log(basic.length, basic[0]);"
-node -e "const adv = require('./03 — Interview Prep/2. DsaAdvanced.js'); console.log(adv.length, adv[0]);"
-```
+## Module contents
 
----
+| Path | Contents |
+|---|---|
+| [`index.html`](./index.html) | Module overview, scope, prerequisites, learning outcomes, lesson table, study path, and project brief. |
+| [`01 — Core Lessons/`](./01%20%E2%80%94%20Core%20Lessons/) | Ten numbered lessons. Each has numbered sections, a demonstration, failure modes, references, and 8 review questions. |
+| [`02 — Practice & Challenges/interactive-dsa-challenges.html`](./02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-dsa-challenges.html) | 20-question quiz, 10-level bug hunt, and a problem-pattern selector. |
+| [`03 — Interview Prep/1. DsaBasic.js`](./03%20%E2%80%94%20Interview%20Prep/1.%20DsaBasic.js) | 100 structured questions, ids 1–100. |
+| [`03 — Interview Prep/2. DsaAdvanced.js`](./03%20%E2%80%94%20Interview%20Prep/2.%20DsaAdvanced.js) | 100 structured questions, ids 101–200. |
+| [`PROJECT.md`](./PROJECT.md) | Capstone brief, constraints, acceptance criteria, and rubric. |
+| [`AUDIT.md`](./AUDIT.md) | Coverage scope, claim corrections, structural checks, and known limitations. |
 
-## Recommended Learning Path
+## Lesson sequence
 
-| Step | Deliverable | Focus & Interactive Lab |
-|---|---|---|
-| 1 | `01 — Core Lessons/1. bigONotationAmortizedAnalysisAndSpaceTimeTradeoffs.html` | Big-O/Omega/Theta, growth rates, CPU cache locality, amortized O(1), space-time tradeoffs + **Big-O Operation Growth Calculator** |
-| 2 | `01 — Core Lessons/2. arraysStringsTwoPointersAndSlidingWindow.html` | Contiguous memory, dynamic resizing, Two Pointers, Sliding Window, Prefix Sums & Difference Arrays + **Sliding Window & Two Pointers Stepper** |
-| 3 | `01 — Core Lessons/3. linkedListsStacksQueuesDequesAndLruCache.html` | Linked lists, Floyd's cycle detection, Monotonic Stacks, Deques, O(1) LRU Cache + **LRU Cache & Monotonic Stack Visualizer** |
-| 4 | `01 — Core Lessons/4. hashTablesCollisionsLoadFactorAndBloomFilters.html` | Hash functions, chaining vs open addressing, load factor, rehashing, HashDoS, Sets, Bloom Filters + **Hash Table Collision & Load-Factor Simulator** |
-| 5 | `01 — Core Lessons/5. recursionBacktrackingDivideAndConquer.html` | Base cases, recurrences, Master Theorem intuition, backtracking decision trees & pruning, D&C + **Backtracking Tree & Subset Generator** |
-| 6 | `01 — Core Lessons/6. sortingBinarySearchAndSearchOnAnswer.html` | Merge Sort, Quick Sort, TimSort, Counting/Radix Sort, Binary Search invariants, Search on Answer + **Sorting & Binary Search Stepper** |
-| 7 | `01 — Core Lessons/7. treesBstBalancedTreesBtreesAndTries.html` | Binary trees, DFS/BFS, BSTs, AVL/Red-Black trees, B-Trees / B+ Trees for disk pages, Tries + **BST / Traversal / Trie Simulator** |
-| 8 | `01 — Core Lessons/8. heapsPriorityQueuesTopKAndMergeKSorted.html` | Min/Max Heaps (`2i+1`, `2i+2`), siftUp/siftDown, Floyd's O(n) heapify, Top-K, Two-Heap Median, Merge K Sorted + **Min-Heap Insert/Pop Visualizer** |
-| 9 | `01 — Core Lessons/9. graphsBfsDfsTopologicalSortDijkstraAndUnionFind.html` | Adjacency list/matrix, BFS, DFS, Kahn's Topological Sort, Dijkstra, Bellman-Ford, Union-Find + **Graph BFS/Dijkstra & Topological Sort Lab** |
-| 10 | `01 — Core Lessons/10. dynamicProgrammingMemoizationTabulationAndPatternRecognition.html` | Overlapping subproblems, optimal substructure, memoization vs tabulation, space optimization, classic DP patterns + **DP Table & Coin-Change Stepper** |
-| 11 | `02 — Practice & Challenges/interactive-dsa-challenges.html` | 20-Q Mastery Quiz, 10-Level Bug Hunt, Live Problem-Pattern → DS/Algo Selector |
-| 12 | `03 — Interview Prep/1. DsaBasic.js` & `2. DsaAdvanced.js` | 200 structured interview Q&As (`id: 1..200`) |
+1. Big-O notation, amortized analysis, and space–time tradeoffs.
+2. Arrays, strings, two pointers, and sliding windows.
+3. Linked lists, stacks, queues, deques, and LRU caches.
+4. Hash tables, collisions, load factors, and Bloom filters.
+5. Recursion, backtracking, and divide and conquer.
+6. Sorting, binary search, and search on the answer.
+7. Trees, binary search trees, balanced trees, B-trees, and tries.
+8. Heaps, priority queues, top-k, and merging sorted inputs.
+9. Graphs, BFS, DFS, topological sort, Dijkstra, and union-find.
+10. Dynamic programming: memoization, tabulation, and pattern recognition.
 
----
+The lessons are designed to be read in order because later lessons assume earlier vocabulary. Each lesson states its assumptions in the Scope paragraph.
 
-## Engineering Philosophy
+## How to study
 
-Every lesson answers **why** real production software chooses a structure—not just how to pass a whiteboard test:
-- Why `O(n)` scanning a contiguous array can beat `O(1)` pointer-chasing in a linked list due to **L1/L2 CPU cache lines**.
-- Why PostgreSQL, MySQL InnoDB, and SQLite use **B+ Trees** instead of Red-Black trees on disk.
-- Why Python, Java, and V8 use **TimSort** instead of textbook Quick Sort.
-- Why **Bloom Filters** sit in front of RocksDB / Cassandra SSTables to skip useless disk seeks.
-- Why **Kahn's Topological Sort** powers npm, Webpack, Bazel, and database migration runners.
+1. Open [`index.html`](./index.html) in a current browser.
+2. Read a lesson, then run its demonstration with small inputs, a boundary input, and an invalid input.
+3. Answer the review questions without reopening the lesson. The questions are recall, code-reading, boundary, and failure-mode questions.
+4. After Lesson 10, use the practice arcade for retrieval practice.
+5. Build the project described in [`PROJECT.md`](./PROJECT.md). The project is where the structures are combined; reading alone is not enough.
+
+The in-page demonstrations are deliberately small. They show a trace for one input; they do not prove the algorithm correct. The review questions and the project are where the reader has to reproduce the reasoning.
+
+## Scope and non-goals
+
+The module covers the structures and algorithms that appear most often in web backends, databases, caches, build tools, and routing systems. It does not cover:
+
+- maximum flow, matching, linear programming, or computational geometry;
+- randomized algorithms and approximation algorithms;
+- distributed algorithms and consensus;
+- compiler construction or language-runtime internals;
+- the full contents of CLRS or every topic in MIT 6.006.
+
+The coverage notes in [`AUDIT.md`](./AUDIT.md) map the lessons to the CLRS and MIT 6.006 topics that are in scope and name the deferred topics. The module does not claim complete coverage of either source.
+
+## Coverage reference
+
+The scope was aligned at the topic level with the following sources:
+
+- Cormen, Leiserson, Rivest, and Stein, *Introduction to Algorithms*, 4th edition (MIT Press, 2022): <https://mitpress.mit.edu/9780262046305/introduction-to-algorithms/>.
+- MIT OpenCourseWare 6.006, *Introduction to Algorithms*, Spring 2020: <https://ocw.mit.edu/courses/6-006-introduction-to-algorithms-spring-2020/>.
+- MDN Web Docs, JavaScript reference: <https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference>.
+
+| Topic | Lessons |
+|---|---|
+| Asymptotic notation, recurrences, amortized analysis | 1, 5 |
+| Arrays, linked lists, stacks, queues, hash tables | 2, 3, 4 |
+| Sorting and order statistics | 6 |
+| Binary search trees, balanced trees, B-trees | 7 |
+| Heaps and priority queues | 8 |
+| Graph traversal, shortest paths, disjoint sets | 9 |
+| Dynamic programming and greedy algorithms | 5, 10 |
+
+The alignment is at the level of topics, not page-by-page reproduction. The exact scope and the deferred topics are listed in [`AUDIT.md`](./AUDIT.md#5-coverage-notes). The sources are living documents or editions that may change; the lesson claims should be rechecked against the current edition when a lesson is revised.
+
+## Verification
+
+After the rewrite, one structural and voice check was run over the ten lesson files. It checked:
+
+- one `<!DOCTYPE html>` and one closing `</html>` per lesson;
+- balanced `<section>`, `<div>`, `<p>`, and `<li>` counts;
+- the presence of numbered `<h2>` sections, a lab panel, a References section, and 8 review questions;
+- banned marketing terms and exclamation marks in prose.
+
+No platform build, content-index regeneration, content test suite, browser automation, or link sweep was run. The demonstrations are preserved from the previous version; their scripts were reviewed and parsed, but their rendered layout and behavior were not exercised in a browser during this rewrite. This limitation is recorded in [`AUDIT.md`](./AUDIT.md).
+
+The claim checks focused on the items most likely to be oversimplified:
+
+- Big-O is a bound, not a synonym for worst case.
+- Amortized cost is a sequence average, not a per-operation worst case.
+- Hash-table `O(1)` is average case under stated assumptions.
+- Dijkstra requires non-negative edge weights.
+- Binary-search templates and midpoint overflow.
+- Quicksort's worst case and stack space.
+- String concatenation is conceptually quadratic but engine-dependent.
+- Naive Fibonacci is `Θ(φⁿ)`, not tightly `Θ(2ⁿ)`.
+- Greedy coin change fails for non-canonical denominations.
+
+## Known limitations
+
+- Examples use JavaScript, so some details are language-specific. Where behavior differs in Python, Java, C++, or Rust, the lesson says so.
+- The demonstrations use small fixed inputs and simplified hash functions. They are teaching aids, not production implementations.
+- The interview-question files were not rewritten in this pass. They are separate data files and remain part of the module.
+- The capstone is specified but no starter implementation is included in this module. The brief defines the contract and the acceptance criteria.
