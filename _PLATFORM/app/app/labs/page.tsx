@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ArrowRight, Code2, Terminal } from "lucide-react";
+import { ArrowRight } from "lucide-react";
 import { WorkspaceShell } from "@/components/layout/workspace-shell";
 import { FormattedText } from "@/components/ui/formatted-text";
 import { requireAuthenticatedUser } from "@/lib/auth/server";
@@ -18,95 +18,88 @@ export default async function LabsIndexPage() {
 
   return (
     <WorkspaceShell initialUser={user}>
-      <div className="space-y-8">
-        <div className="border-b border-[var(--neutral-200)] pb-5 space-y-1.5">
-          <p className="text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
+      <div className="space-y-10">
+        <header className="border-b border-[var(--neutral-150)] pb-6 space-y-2">
+          <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[var(--accent-600)]">
             Code practice
           </p>
-          <h1 className="text-2xl sm:text-3xl font-medium">Code Labs</h1>
-          <p className="text-sm text-[var(--neutral-600)] max-w-[68ch]">
-            Short coding exercises with automatic checks. Browser Labs run in your tab. Terminal Labs run in an
-            isolated Linux environment.
+          <h1 className="text-3xl sm:text-4xl font-medium">Code labs</h1>
+          <p className="text-[15px] text-[var(--neutral-600)] max-w-[64ch]">
+            Focused coding exercises with automated checks. Browser labs run directly in your tab. Terminal labs run inside an isolated Linux environment.
           </p>
-        </div>
+        </header>
 
-        <section className="space-y-3">
-          <div className="flex items-center gap-2">
-            <Code2 className="w-4 h-4 text-[var(--accent-600)]" />
-            <h2 className="text-xl font-medium">Browser Labs ({tierA.length})</h2>
+        <section className="space-y-4">
+          <div className="flex items-baseline justify-between gap-2">
+            <h2 className="text-xl font-medium">Browser labs</h2>
+            <span className="font-mono text-xs text-[var(--neutral-500)] tabular-nums">
+              {tierA.length} labs
+            </span>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-10 border-t border-[var(--neutral-200)]">
             {tierA.map((lab) => {
-              const cardClasses =
-                "rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-white hover:border-[var(--accent-600)] p-5 transition-colors flex flex-col justify-between gap-4";
-              const cardInner = (
+              const rowClasses =
+                "group py-5 border-b border-[var(--neutral-150)] flex flex-col justify-between gap-3";
+              const rowInner = (
                 <>
-                  <div className="space-y-2">
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="font-semibold px-2 py-0.5 rounded bg-[var(--accent-100)] text-[var(--accent-600)]">
-                        {getRuntimeLabel(lab.runtime)}
-                      </span>
-                      <span className="text-[var(--neutral-500)]">
-                        {lab.difficulty} · {lab.estimatedMinutes} min
-                      </span>
-                    </div>
-                    <h3 className="text-lg font-medium text-[var(--neutral-900)]">
+                  <div className="space-y-1.5">
+                    <p className="font-mono text-[11.5px] text-[var(--neutral-500)] tabular-nums">
+                      {getRuntimeLabel(lab.runtime)} &middot; {lab.difficulty} &middot; {lab.estimatedMinutes} min
+                    </p>
+                    <h3 className="text-[16.5px] font-semibold text-[var(--neutral-900)] group-hover:text-[var(--accent-600)] transition-colors">
                       <FormattedText text={lab.title} />
                     </h3>
-                    <p className="text-sm text-[var(--neutral-600)] leading-relaxed">
+                    <p className="text-[14px] text-[var(--neutral-600)] leading-relaxed">
                       <FormattedText text={lab.summary} />
                     </p>
                   </div>
-                  <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--accent-600)]">
+                  <span className="inline-flex items-center gap-1.5 text-[13.5px] font-medium text-[var(--accent-600)] pt-0.5">
                     <span>Open lab</span>
-                    <ArrowRight className="w-4 h-4" />
+                    <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
                   </span>
                 </>
               );
               return lab.runtime === "webcontainer" ? (
-                <a key={lab.id} href={`/labs/${lab.id}`} className={cardClasses}>
-                  {cardInner}
+                <a key={lab.id} href={`/labs/${lab.id}`} className={rowClasses}>
+                  {rowInner}
                 </a>
               ) : (
-                <Link key={lab.id} href={`/labs/${lab.id}`} className={cardClasses}>
-                  {cardInner}
+                <Link key={lab.id} href={`/labs/${lab.id}`} className={rowClasses}>
+                  {rowInner}
                 </Link>
               );
             })}
           </div>
         </section>
 
-        <section className="space-y-3">
-          <div className="flex items-center gap-2">
-            <Terminal className="w-4 h-4 text-[var(--accent-600)]" />
-            <h2 className="text-xl font-medium">Terminal Labs ({tierB.length})</h2>
+        <section className="space-y-4">
+          <div className="flex items-baseline justify-between gap-2">
+            <h2 className="text-xl font-medium">Terminal labs</h2>
+            <span className="font-mono text-xs text-[var(--neutral-500)] tabular-nums">
+              {tierB.length} labs
+            </span>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-10 border-t border-[var(--neutral-200)]">
             {tierB.map((lab) => (
               <Link
                 key={lab.id}
                 href={`/labs/${lab.id}`}
-                className="rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-white hover:border-[var(--accent-600)] p-5 transition-colors flex flex-col justify-between gap-4"
+                className="group py-5 border-b border-[var(--neutral-150)] flex flex-col justify-between gap-3"
               >
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="font-semibold px-2 py-0.5 rounded bg-[var(--neutral-100)] text-[var(--neutral-700)] border border-[var(--neutral-200)]">
-                      {getRuntimeLabel(lab.runtime)}
-                    </span>
-                    <span className="text-[var(--neutral-500)]">
-                      {lab.difficulty} · {lab.estimatedMinutes} min
-                    </span>
-                  </div>
-                  <h3 className="text-lg font-medium text-[var(--neutral-900)]">
+                <div className="space-y-1.5">
+                  <p className="font-mono text-[11.5px] text-[var(--neutral-500)] tabular-nums">
+                    {getRuntimeLabel(lab.runtime)} &middot; {lab.difficulty} &middot; {lab.estimatedMinutes} min
+                  </p>
+                  <h3 className="text-[16.5px] font-semibold text-[var(--neutral-900)] group-hover:text-[var(--accent-600)] transition-colors">
                     <FormattedText text={lab.title} />
                   </h3>
-                  <p className="text-sm text-[var(--neutral-600)] leading-relaxed">
+                  <p className="text-[14px] text-[var(--neutral-600)] leading-relaxed">
                     <FormattedText text={lab.summary} />
                   </p>
                 </div>
-                <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--accent-600)]">
+                <span className="inline-flex items-center gap-1.5 text-[13.5px] font-medium text-[var(--accent-600)] pt-0.5">
                   <span>Open lab</span>
-                  <ArrowRight className="w-4 h-4" />
+                  <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
                 </span>
               </Link>
             ))}

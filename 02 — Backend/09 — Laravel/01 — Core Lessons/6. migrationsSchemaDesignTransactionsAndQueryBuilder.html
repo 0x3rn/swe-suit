@@ -21,19 +21,18 @@
       <span class="hero-eyebrow">Lesson 06 · Schema changes and transactional integrity</span>
       <h1>Migrations, constraints, transactions and locking</h1>
       <p>
-        Scope: This lesson covers Laravel database migrations, schema constraints and indexes, database transactions,
-        pessimistic row locking, dispatching work after commit, and the Query Builder. It assumes Eloquent models from
-        Lesson 05 and a working SQL (Structured Query Language) database connection.
+        Schema changes and concurrent updates are where backend bugs corrupt real data. This lesson covers
+        migrations, database constraints, ACID transactions, row locking, after-commit jobs, and when to drop down
+        to the Query Builder.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Migrations and the schema workflow</h2>
       <p>
-        A migration is a versioned PHP file that changes the database schema. Each migration defines an <code>up()</code>
-        method that applies the change and a <code>down()</code> method that reverses it. Laravel records applied
-        migrations in the <code>migrations</code> table, so <code>php artisan migrate</code> runs only pending migration
-        files in filename order.
+        A migration is version control for your database schema. Each file defines <code>up()</code> to apply a
+        change and <code>down()</code> to undo it. Laravel tracks what already ran in the <code>migrations</code>
+        table so <code>php artisan migrate</code> executes only new files.
       </p>
       <pre><code>&lt;?php
 // database/migrations/2026_01_10_000001_create_orders_tables.php
@@ -73,11 +72,9 @@ return new class extends Migration
     }
 };</code></pre>
       <p>
-        Effect: <code>php artisan migrate</code> creates both tables. <code>foreignId('user_id')-&gt;constrained()</code>
-        creates an unsigned big integer column and a foreign key constraint referencing <code>users.id</code>.
-        <code>restrictOnDelete()</code> prevents deleting a user who still has orders; <code>cascadeOnDelete()</code>
-        deletes an order's items when the order is deleted. <code>down()</code> drops the child table first so foreign
-        key dependencies are removed in the correct order.
+        Here, <code>constrained()</code> adds foreign key links between tables. <code>restrictOnDelete()</code>
+        blocks deleting a user who still has orders, while <code>cascadeOnDelete()</code> removes child items when
+        their order is deleted. Notice <code>down()</code> drops the child table first to satisfy those foreign keys.
       </p>
       <table>
         <thead>
@@ -103,9 +100,9 @@ return new class extends Migration
     <section class="card">
       <h2>2. <code>migrate</code> versus <code>migrate:fresh</code> and rollback safety</h2>
       <p>
-        <code>migrate</code> and <code>migrate:fresh</code> serve different purposes. <code>migrate</code> advances an
-        existing database to the latest schema and keeps data. <code>migrate:fresh</code> drops all tables and rebuilds
-        the schema from scratch; it is a local development and test helper, not a deployment command.
+        Never confuse these two commands: <code>migrate</code> adds new schema changes while keeping existing rows.
+        <code>migrate:fresh</code> drops <em>every table in the database</em> and starts empty—use it only for
+        local dev and isolated tests.
       </p>
       <table>
         <thead>
@@ -119,26 +116,23 @@ return new class extends Migration
         </tbody>
       </table>
       <p>
-        Rollback safety depends entirely on each <code>down()</code> method. A migration that creates a table can drop
-        it in <code>down()</code>, but a migration that drops a column or table cannot restore the deleted data. A
-        migration with an empty <code>down()</code> method leaves a schema change permanently applied even after
-        <code>migrate:rollback</code>. Destructive schema changes therefore require a backup and a forward fix or
-        restore plan, not a rollback.
+        Rollback safety depends on <code>down()</code>. Dropping a table or column destroys data that
+        <code>migrate:rollback</code> cannot bring back—always take a backup and plan a forward fix for destructive
+        changes.
       </p>
       <p>
-        Databases differ in transaction support for schema statements. PostgreSQL supports transactional data definition
-        language, so a failed migration can roll back its schema changes; MySQL commits schema changes implicitly, so a
-        migration that fails halfway can leave a partially applied schema. Check <code>migrate:status</code> and the
-        actual schema after any failed migration rather than assuming a clean rollback.
+        Also note database differences: PostgreSQL rolls back failed schema changes cleanly inside a transaction,
+        whereas MySQL commits DDL (table/column changes) immediately and can leave a half-applied migration if it
+        errors midway.
       </p>
     </section>
 
     <section class="card">
       <h2>3. Constraints and composite indexes</h2>
       <p>
-        Constraints enforce rules inside the database even when code bypasses the application. A primary key uniquely
-        identifies a row, a foreign key enforces referential integrity between tables, and a unique index rejects
-        duplicate values. A composite index covers multiple columns in a defined order.
+        Think of constraints as guardrails enforced by the database itself—even if a bug or manual script skips
+        Laravel. Primary keys identify rows, foreign keys protect table links, unique indexes block duplicates,
+        and composite indexes speed up multi-column queries.
       </p>
       <table>
         <thead>
@@ -154,21 +148,18 @@ return new class extends Migration
         </tbody>
       </table>
       <p>
-        Column order in a composite index matters. The index <code>(user_id, created_at)</code> can serve
-        <code>WHERE user_id = ? ORDER BY created_at DESC</code> because the equality column comes first and the sort
-        column second. An index on <code>(created_at, user_id)</code> does not serve a query that filters only by
-        <code>user_id</code> efficiently. Applications that rely on external identifiers in URLs should give those
-        columns a unique index so route model binding (Lesson 03) resolves exactly one row.
+        Column order matters in a composite index. An index on <code>(user_id, created_at)</code> speeds up
+        <code>WHERE user_id = ? ORDER BY created_at DESC</code> because equality comes first and sorting second.
+        Reversing the order will not efficiently serve a query filtering only by <code>user_id</code>.
       </p>
     </section>
 
     <section class="card">
       <h2>4. Transactions, deadlocks, and row locking</h2>
       <p>
-        A database transaction groups several statements into one unit that satisfies Atomicity, Consistency,
-        Isolation, and Durability (ACID) properties: either every statement commits or every statement rolls back.
-        <code>DB::transaction()</code> runs a closure inside a transaction, commits when the closure returns, and rolls
-        back and rethrows when an exception escapes.
+        When transferring money between two accounts, you must not debit one without crediting the other.
+        A <strong>transaction</strong> guarantees all-or-nothing execution (ACID: Atomicity, Consistency, Isolation,
+        Durability). <code>DB::transaction()</code> commits if the closure finishes and rolls back if it throws.
       </p>
       <pre><code>&lt;?php
 use App\Exceptions\InsufficientFundsException;
@@ -202,12 +193,9 @@ DB::transaction(function () use ($fromId, $toId, $cents): void {
     SendTransferReceipt::dispatch($fromId, $toId, $cents)-&gt;afterCommit();
 }, attempts: 3);</code></pre>
       <p>
-        Effect: both balance updates commit together or not at all. <code>lockForUpdate()</code> issues a
-        <code>SELECT ... FOR UPDATE</code> that blocks other transactions from writing the selected rows until this
-        transaction finishes. The <code>attempts: 3</code> argument retries the closure when the database reports a
-        deadlock. A deadlock is a state in which two transactions each hold a lock the other needs; the database aborts
-        one of them, and a retry lets that transaction run again. Locking rows in a consistent order reduces how often
-        deadlocks occur.
+        <code>lockForUpdate()</code> runs <code>SELECT ... FOR UPDATE</code> so concurrent transfers wait instead of
+        reading a stale balance. Locking IDs in sorted order reduces <strong>deadlocks</strong> (two transactions
+        waiting on each other), and <code>attempts: 3</code> retries if one still happens.
       </p>
       <p>
         Locking only has an effect inside a transaction. A <code>lockForUpdate()</code> query executed outside
@@ -217,12 +205,13 @@ DB::transaction(function () use ($fromId, $toId, $cents): void {
       </p>
       <h3>4.1 Dispatching work after commit</h3>
       <p>
-        A queued job is a unit of work pushed to a queue and processed later by a worker process. If a job is dispatched
-        inside a transaction before the commit, a fast worker can start before the new row is visible and fail or send a
-        notification for an order that is later rolled back. Laravel defers the dispatch with
-        <code>-&gt;afterCommit()</code> on the dispatch call, with the queue connection option
-        <code>'after_commit' =&gt; true</code>, or with the <code>ShouldDispatchAfterCommit</code> interface on an event
-        class. Queued event listeners can implement <code>ShouldQueueAfterCommit</code> for the same behavior.
+        If you dispatch a queued email inside a transaction, a fast worker might run before the commit—or after a
+        rollback—sending a receipt for an order that does not exist.
+      </p>
+      <p>
+        Chain <code>-&gt;afterCommit()</code> on the dispatch, set <code>'after_commit' =&gt; true</code> in queue
+        config, or implement <code>ShouldDispatchAfterCommit</code> / <code>ShouldQueueAfterCommit</code> so jobs
+        wait until the database commit succeeds.
       </p>
       <table>
         <thead>
@@ -275,10 +264,9 @@ $row = DB::table('orders')
     -&gt;groupBy('status')
     -&gt;get();</code></pre>
       <p>
-        Effect: <code>$paidTotal</code> is an aggregate value and no models are created. <code>$orders</code> contains
-        <code>Order</code> objects whose <code>status</code> cast, relations, and timestamps behave as defined on the
-        model. Parameter binding protects ordinary <code>where()</code> values; <code>DB::raw()</code> inserts SQL text
-        directly, so it must only contain fixed developer-written expressions.
+        <code>$paidTotal</code> returns a single number with zero model objects allocated, while <code>$orders</code>
+        hydrates full Eloquent models. Regular <code>where()</code> calls bind parameters safely; never put user
+        input inside <code>DB::raw()</code>.
       </p>
     </section>
 

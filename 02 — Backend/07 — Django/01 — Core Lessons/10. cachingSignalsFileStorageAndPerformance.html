@@ -21,14 +21,14 @@
       <span class="hero-eyebrow">Lesson 10 · Caching, database pooling, signals and file storage</span>
       <h1>Caching, PostgreSQL pooling, signals and file storage</h1>
       <p>
-        Scope: how to enable Django's native <code>psycopg</code> connection pool, how the cache framework reduces database work and how cached data becomes stale, why Django signals are easy to misuse for business logic, and how the <code>STORAGES</code> setting separates static assets from user-uploaded media in production. The lesson assumes PostgreSQL configuration and transactions from lesson 4 and static templates from lesson 5; it does not assume Redis or cloud storage administration.
+        Production Django apps need warm database connections, shared caching, clean side effects, and safe file storage. In this lesson, you will learn how to enable native PostgreSQL pooling, avoid cache bugs, keep signals small, and separate static assets from user uploads with <code>STORAGES</code>.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Native PostgreSQL connection pooling</h2>
-      <p>A <strong>database connection</strong> is a session between the application process and PostgreSQL. Opening one requires a TCP handshake, optional TLS negotiation and server-side backend process startup, which costs time on every request if connections are opened and closed per request. A <strong>connection pool</strong> keeps a set of open connections inside the application process and lends one to each request or thread, returning it when the unit of work finishes. A <strong>connection pooler</strong> such as PgBouncer performs the same role as a separate network service.</p>
-      <p>Django 5.1 added native pooling for the <code>psycopg</code> 3 PostgreSQL driver. It requires the <code>psycopg[pool]</code> extra (which installs <code>psycopg-pool</code>) and is configured through the <code>OPTIONS["pool"]</code> key of a database entry. The pool is created lazily per database alias per process, and setting <code>CONN_MAX_AGE</code> to any non-zero value while pooling is enabled raises <code>ImproperlyConfigured</code> (<code>"Pooling doesn't support persistent connections."</code>). <code>CONN_MAX_AGE</code> controls a different feature, persistent per-thread connections, so the two cannot be combined.</p>
+      <p>Opening a fresh PostgreSQL connection on every request adds TCP/TLS handshake and process startup overhead. A <strong>connection pool</strong> keeps warm connections open and lends them to requests, returning each one afterward.</p>
+      <p>Django 5.1 added native pooling for <code>psycopg</code> 3 via <code>psycopg[pool]</code> and <code>OPTIONS["pool"]</code>. You must leave <code>CONN_MAX_AGE = 0</code>—combining pooling with persistent connections raises <code>ImproperlyConfigured</code>.</p>
 
       <pre><code># pyproject / install: "psycopg[pool]" (psycopg 3, not psycopg2)
 # config/settings.py
@@ -51,7 +51,8 @@ DATABASES = {
         },
     }
 }</code></pre>
-      <p>The effect is that each Django process keeps between <code>min_size</code> and <code>max_size</code> PostgreSQL connections open and hands them to threads as needed. If all <code>max_size</code> connections are busy for longer than <code>timeout</code> seconds, waiting requests fail with a pool timeout instead of queuing forever. <code>max_lifetime</code> recycles a connection after 300 seconds. The dictionary is passed to <code>psycopg_pool.ConnectionPool</code>; setting <code>"pool": True</code> uses the library's default sizes.</p>
+      <p>Each process holds between <code>min_size</code> and <code>max_size</code> warm connections, recycling them after <code>max_lifetime</code> seconds. If every slot stays busy past <code>timeout</code>, waiting requests fail cleanly instead of hanging forever.</p>
+      <p>Set <code>"pool": True</code> to use <code>psycopg_pool.ConnectionPool</code> defaults.</p>
 
       <table>
         <thead><tr><th>Approach</th><th>How it works</th><th>Trade-offs</th></tr></thead>
@@ -67,7 +68,8 @@ DATABASES = {
 
     <section class="card">
       <h2>2. Caching with Django's cache framework</h2>
-      <p>A <strong>cache</strong> is a fast key-value store that holds the result of expensive work, such as a database query or rendered fragment, for a limited time. Django's cache framework provides a uniform API over several <strong>backends</strong>: <code>LocMemCache</code> (per-process memory, the default), <code>DatabaseCache</code>, <code>FileBasedCache</code>, <code>MemcachedCache</code> and the built-in <code>RedisCache</code> backend. The built-in Redis backend requires the <code>redis</code> Python package (redis-py; the <code>hiredis</code> parser is optional and recommended by Django's docs). The third-party <code>django-redis</code> package is a separate, more feature-rich alternative.</p>
+      <p>A <strong>cache</strong> stores expensive results (like rendered HTML or heavy queries) in fast key-value storage so repeat requests skip the database.</p>
+      <p>Django provides one API across multiple backends: <code>LocMemCache</code> (default, per-process only), <code>DatabaseCache</code>, <code>FileBasedCache</code>, <code>MemcachedCache</code>, and built-in <code>RedisCache</code> (requires the <code>redis</code> package; <code>hiredis</code> is recommended for speed).</p>
 
       <pre><code># config/settings.py
 CACHES = {
@@ -87,7 +89,7 @@ from .models import Product
 
 FEATURED_KEY = "catalog:featured:v2"
 
-def get_featured_products() -> list[dict]:
+def get_featured_products() -&gt; list[dict]:
     cached = cache.get(FEATURED_KEY)
     if cached is not None:
         return cached
@@ -98,9 +100,9 @@ def get_featured_products() -> list[dict]:
     cache.set(FEATURED_KEY, data, timeout=300)
     return data
 
-def invalidate_featured_products() -> None:
+def invalidate_featured_products() -&gt; None:
     transaction.on_commit(lambda: cache.delete(FEATURED_KEY))</code></pre>
-      <p>The effect is that the first call queries PostgreSQL and stores a list of plain dictionaries under a versioned key for 300 seconds; subsequent calls within the timeout return the cached list without touching the database. When a product changes, <code>invalidate_featured_products()</code> schedules a cache deletion after the database transaction commits. Calling <code>cache.delete()</code> before the commit can race with another request that reads the old data and re-caches it before the new commit becomes visible.</p>
+      <p>The first call queries PostgreSQL and caches plain dictionaries for 300 seconds; later calls hit Redis directly. Invalidating inside <code>transaction.on_commit()</code> ensures another request cannot read old rows and re-cache stale data before your update commits.</p>
 
       <h3>2.1 Cache API and configurations</h3>
       <table>
@@ -118,12 +120,14 @@ def invalidate_featured_products() -> None:
       </table>
 
       <h3>2.2 Cache stampede and invalidation</h3>
-      <p>When a popular key expires, many concurrent requests can miss at the same moment and all run the same expensive query: this is a <strong>cache stampede</strong> or thundering herd. Mitigations include <code>get_or_set()</code> plus a short per-key lock using <code>cache.add()</code>, randomized or jittered expiry, and serving slightly stale data while one worker refreshes. Caching per-user or permission-filtered data requires the user or tenant identifier and the permission state in the key; sharing a cache entry across users leaks data. Do not cache querysets whose evaluation would run unexpected queries; cache evaluated primitives or plain dictionaries, and store IDs rather than model instances when the values may change.</p>
+      <p>When a popular cache key expires, hundreds of requests can miss at once and hammer the database—a <strong>cache stampede</strong>. Defend with short <code>cache.add()</code> locks, randomized (jittered) expiry times, or stale-while-revalidate refreshes.</p>
+      <p>Always include user or tenant IDs in keys for private data, and cache plain dicts or primitives—never unevaluated QuerySets.</p>
     </section>
 
     <section class="card">
       <h2>3. Signals: when they fire and why explicit services are safer</h2>
-      <p>A <strong>signal</strong> is Django's implementation of the observer pattern: a sender emits a signal, and zero or more receivers connected to it are called synchronously. Model signals include <code>pre_save</code> and <code>post_save</code> (around <code>Model.save()</code>), <code>pre_delete</code> and <code>post_delete</code>, and <code>m2m_changed</code> for many-to-many changes. Receivers are connected with <code>@receiver</code> or <code>signal.connect()</code>; <code>dispatch_uid</code> prevents duplicate connection, and <code>weak=True</code> (the default) stores a weak reference to the receiver, which can disappear if it is a local function.</p>
+      <p>A <strong>signal</strong> lets Django notify connected listener functions when events happen—like <code>pre_save</code>, <code>post_save</code>, <code>post_delete</code>, or <code>m2m_changed</code>.</p>
+      <p>Connect receivers with <code>@receiver</code>, pass a <code>dispatch_uid</code> to prevent duplicates, and keep handlers at module scope (the default <code>weak=True</code> can garbage-collect local functions).</p>
 
       <pre><code># orders/signals.py — cross-cutting audit only
 from django.db.models.signals import post_save
@@ -146,7 +150,7 @@ class OrdersConfig(AppConfig):
 
     def ready(self):
         from . import signals  # noqa: F401 — connect receivers once at startup</code></pre>
-      <p>The effect is that a single <code>OrderAudit</code> row is inserted whenever an <code>Order</code> is created through <code>save()</code>, except when <code>loaddata</code> saves fixtures with <code>raw=True</code>. The receiver runs in the same thread and transaction as the save call. If it raises an exception, the exception propagates to the code that called <code>save()</code>. <code>dispatch_uid</code> protects against connecting the same receiver twice if the module is imported more than once.</p>
+      <p>This receiver creates one <code>OrderAudit</code> row on each saved order, skipping <code>loaddata</code> fixtures (<code>raw=True</code>). It runs synchronously in the same transaction, so any exception it raises aborts the <code>save()</code> call.</p>
 
       <table>
         <thead><tr><th>Operation</th><th>Fires <code>pre_save</code>/<code>post_save</code>?</th><th>Fires <code>m2m_changed</code>?</th></tr></thead>
@@ -161,12 +165,13 @@ class OrdersConfig(AppConfig):
         </tbody>
       </table>
 
-      <p>Signals are easy to overuse. A <code>post_save</code> receiver that sends emails or enqueues tasks makes a plain <code>Order.save()</code> perform hidden work that varies by which receivers happen to be connected, is skipped by bulk operations, and is hard to follow from a view or test. Put business workflows in explicit functions in <code>services.py</code> (lesson 11), where the order of validation, save, <code>on_commit()</code> and task enqueue is visible and directly testable. Signals remain reasonable for orthogonal cross-cutting concerns such as audit rows, cache invalidation or third-party app integration; keep receivers small, guard <code>raw</code>, use <code>dispatch_uid</code>, and never perform network I/O inside a request-path receiver.</p>
+      <p>Avoid hiding core business logic inside signals. Sending emails in <code>post_save</code> makes a plain <code>order.save()</code> trigger invisible work, gets skipped by bulk updates, and complicates testing.</p>
+      <p>Put workflows in explicit functions inside <code>services.py</code> (lesson 11). Save signals for tiny cross-cutting hooks like audit logs or cache clearing—always guarding <code>raw</code> and skipping network I/O.</p>
     </section>
 
     <section class="card">
       <h2>4. Static files, media files and the <code>STORAGES</code> setting</h2>
-      <p>Django distinguishes two kinds of files. <strong>Static files</strong> are assets shipped with the code: CSS, JavaScript, fonts, icons and images referenced by templates. They are collected from installed apps and <code>STATICFILES_DIRS</code> into <code>STATIC_ROOT</code> by the <code>collectstatic</code> management command and served by a web server, WhiteNoise or a content delivery network (CDN). <strong>Media files</strong> are files uploaded by users at runtime, such as avatars or invoices; they live under <code>MEDIA_ROOT</code> or an object store reached through a storage backend and must never be treated as trusted code.</p>
+      <p>Django separates <strong>static files</strong> (developer CSS, JS, fonts collected via <code>collectstatic</code> into <code>STATIC_ROOT</code> and served by WhiteNoise or a CDN) from <strong>media files</strong> (untrusted user uploads stored in object storage or <code>MEDIA_ROOT</code>).</p>
 
       <pre><code># config/settings.py
 INSTALLED_APPS += ["whitenoise"]  # serves collected static files in production
@@ -191,7 +196,8 @@ STORAGES = {
         "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
     },
 }</code></pre>
-      <p>The effect is that <code>ImageField</code> and <code>FileField</code> uploads go to the configured media storage instead of the local disk, template <code>{% static %}</code> URLs resolve to content-hashed names produced during <code>collectstatic</code>, and WhiteNoise serves the compressed, hashed files from <code>STATIC_ROOT</code> with long cache headers. The build step <code>python manage.py collectstatic --noinput</code> must run before the server starts, and <code>DEBUG</code> must be false in production. In development, <code>runserver</code> serves static files only when <code>DEBUG=True</code> through <code>django.contrib.staticfiles</code>.</p>
+      <p>Uploads now go straight to S3-compatible storage, while <code>{% static %}</code> resolves to compressed, content-hashed URLs served by WhiteNoise with long cache headers.</p>
+      <p>Run <code>python manage.py collectstatic --noinput</code> during build/deploy and keep <code>DEBUG = False</code> in production.</p>
 
       <h3>4.1 Storage backends and deployment concerns</h3>
       <table>
@@ -206,7 +212,8 @@ STORAGES = {
           <tr><td>Backups</td><td>Reproducible from code and rebuildable by <code>collectstatic</code>.</td><td>User data; requires backup, lifecycle rules and retention policy.</td></tr>
         </tbody>
       </table>
-      <p><code>STORAGES</code> replaces the removed <code>DEFAULT_FILE_STORAGE</code> and <code>STATICFILES_STORAGE</code> settings. The <code>"default"</code> alias is used for media unless a model field specifies another alias. <code>django-storages</code> and <code>whitenoise</code> are third-party packages and must be added to dependencies; the backend path strings in <code>STORAGES</code> are only valid when those packages are installed. Serving uploaded files from the application domain without care enables stored cross-site scripting if an uploaded HTML or SVG file is rendered inline; an object store with a separate domain or forced download avoids that risk.</p>
+      <p><code>STORAGES</code> replaces the removed <code>DEFAULT_FILE_STORAGE</code> and <code>STATICFILES_STORAGE</code> settings, with <code>django-storages</code> and <code>whitenoise</code> installed separately as packages.</p>
+      <p>Never serve raw user-uploaded HTML or SVG inline from your app domain (stored XSS risk); serve them from a separate object-store domain or with <code>Content-Disposition: attachment</code>.</p>
     </section>
 
     <section class="card">

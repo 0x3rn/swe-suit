@@ -20,13 +20,13 @@
     <header class="lesson-header">
       <span class="lesson-badge">Lesson 10 &bull; Background work, real-time transports and production startup</span>
       <h1>Queues, scheduled tasks, WebSocket gateways, microservices and production startup</h1>
-      <p>Scope: how queued jobs with <code>@nestjs/bullmq</code>, scheduled tasks with <code>@nestjs/schedule</code>, WebSocket gateways with <code>@nestjs/websockets</code> and message handlers with <code>@nestjs/microservices</code> fit into a NestJS v12 application, and how a production bootstrap configures raw request bodies, security headers, cross-origin requests, versioning and shutdown hooks. The lesson assumes modules and dependency injection from lessons 1 and 3, configuration and logging from lesson 6, and lifecycle hooks from lesson 8.</p>
+      <p>Real backends do more than answer HTTP requests—they queue slow work, run nightly jobs, push live updates, and talk to sibling services. You will learn <code>@nestjs/bullmq</code>, <code>@nestjs/schedule</code>, WebSocket gateways, microservices, and the production bootstrap checklist in NestJS v12.</p>
     </header>
 
     <section class="card">
       <h2>1. Background jobs and queues with <code>@nestjs/bullmq</code></h2>
-      <p>A <strong>background job</strong> is a unit of work that runs outside the request that requested it, such as sending an invoice email or generating a report. A <strong>queue</strong> is a list of jobs stored by a broker until a consumer takes them. A <strong>producer</strong> adds jobs to the queue, a <strong>consumer</strong> or <strong>worker</strong> takes jobs from the queue and processes them, and the <strong>job data</strong> is the payload the worker receives. <strong>Redis</strong> is an in-memory data store that BullMQ uses by default to persist queues, job state and results; NestJS v12 also documents a pluggable backend factory for stores such as PostgreSQL.</p>
-      <p><code>@nestjs/bullmq</code> is the official NestJS integration package for BullMQ, an actively developed queue library written in TypeScript. The older <code>@nestjs/bull</code> package wraps Bull, which the NestJS documentation describes as being in maintenance mode; new queue implementations use <code>@nestjs/bullmq</code>. Jobs persisted in Redis survive restarts of the application process, and several producers, consumers and listeners can share one queue over the same Redis database. Job data is stored as JavaScript Object Notation (JSON), a text format for structured data, so it must be serializable. Removing the job from a queue and storing it in a separate database have different durability properties, which section 7 discusses.</p>
+      <p>A <strong>queue</strong> lets your HTTP route hand slow work (like sending invoice emails) to a background <strong>worker</strong> instead of making the caller wait. A <strong>producer</strong> adds plain JSON <strong>job data</strong> to Redis (or another v12 pluggable backend such as PostgreSQL); a worker consumes it later.</p>
+      <p>Use <code>@nestjs/bullmq</code> for new apps—the older <code>@nestjs/bull</code> package is in maintenance mode. Jobs survive process restarts and can be shared across multiple workers.</p>
       <pre><code>// app.module.ts
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
@@ -98,8 +98,8 @@ export class MailProcessor extends WorkerHost {
     this.logger.log(`Invoice ${job.data.invoiceId} processed for job ${job.id}`);
   }
 }</code></pre>
-      <p>Effect: <code>enqueueInvoice('inv_42')</code> stores one job named <code>send-invoice</code> with data <code>{"invoiceId":"inv_42"}</code>. A second call with the same <code>invoiceId</code> while that job still exists is ignored, because the custom <code>jobId</code> is already present in the queue. The <code>MailProcessor</code> worker extends <code>WorkerHost</code>, implements <code>process(job)</code>, and handles up to five jobs at a time. If <code>process()</code> throws an <code>Error</code>, BullMQ retries the job up to five attempts in total with exponential backoff starting at one second. The job result is stored on the job, and the <code>removeOnComplete</code> and <code>removeOnFail</code> options bound how many finished and failed jobs remain in the queue. BullMQ uses the switch on <code>job.name</code> because a Bull-style method-level <code>@Process('send-invoice')</code> split is not supported by BullMQ.</p>
-      <p><strong>Idempotent</strong> means that running the same operation more than once has the same final effect as running it once. BullMQ documents <strong>at-least-once delivery</strong>: under normal operation each job is processed once, but if a worker crashes or loses the job lock while processing, the job can be processed again. The injected <code>MailerService#sendInvoiceOnce(invoiceId, jobId)</code> must therefore record a unique delivery key or use a unique database constraint before sending, so a retry or a stalled-work re-delivery does not send the same invoice twice. A custom <code>jobId</code> prevents duplicate <em>enqueue</em> calls only while the job is still kept in Redis; once a job is removed, the same <code>jobId</code> can be added again, so the idempotency record must be keyed by the business operation.</p>
+      <p>Effect: <code>enqueueInvoice('inv_42')</code> adds one job; repeated calls with the same <code>jobId</code> are ignored while that job remains in Redis. <code>MailProcessor</code> extends <code>WorkerHost</code>, runs up to 5 jobs concurrently, and retries thrown <code>Error</code>s up to 5 times with exponential backoff (switching on <code>job.name</code> since BullMQ has no method-level <code>@Process()</code> decorator).</p>
+      <p>Because BullMQ guarantees <strong>at-least-once delivery</strong>, a crashed worker can re-run a job. Make handlers <strong>idempotent</strong>—track a unique delivery key per business operation, because a custom <code>jobId</code> only blocks duplicates while the old job is still in Redis.</p>
       <table>
         <thead>
           <tr><th>Queue behavior</th><th>Rule in <code>@nestjs/bullmq</code></th></tr>
@@ -117,8 +117,8 @@ export class MailProcessor extends WorkerHost {
 
     <section class="card">
       <h2>2. Scheduled tasks, replicas and distributed locks</h2>
-      <p><code>@nestjs/schedule</code> is the official integration package for running methods on a time schedule. A <strong>cron job</strong> runs at times described by a <strong>cron pattern</strong>, a string whose fields specify second (optional), minute, hour, day of month, month and day of week. An <strong>interval</strong> runs repeatedly after a fixed delay, and a <strong>timeout</strong> runs once after a delay. <code>ScheduleModule.forRoot()</code> activates the scheduler once, and scheduled methods begin in the <code>onApplicationBootstrap</code> lifecycle hook, after all modules have loaded.</p>
-      <p>A <strong>replica</strong> is a separate running copy of the application. The scheduler runs every job in every process, so three replicas execute a <code>@Cron()</code> method three times per tick. A <strong>distributed lock</strong> coordinates instances through a shared store so that only one instance runs a protected job at a time. <code>@nestjs/locks</code>, documented for v12, provides <code>@OnOneInstance()</code> and <code>@WithoutOverlapping()</code>; the lock is a <strong>lease</strong> that the holder renews while it is running and that another instance can take over after the holder stops renewing.</p>
+      <p><code>@nestjs/schedule</code> runs methods on a timer: <code>@Cron()</code> for calendar patterns, <code>@Interval()</code> for repeating delays, and <code>@Timeout()</code> for one-shots. Call <code>ScheduleModule.forRoot()</code> once in your root module.</p>
+      <p>Every running <strong>replica</strong> executes cron jobs independently—so three containers run a nightly export three times unless guarded by a <strong>distributed lock</strong>. In v12, <code>@nestjs/locks</code> provides renewable lease decorators: <code>@OnOneInstance()</code> and <code>@WithoutOverlapping()</code>.</p>
       <pre><code>// app.module.ts (imports excerpt)
 import { ScheduleModule } from '@nestjs/schedule';
 import { LocksModule } from '@nestjs/locks';
@@ -157,7 +157,7 @@ export class InvoicesJob {
     }
   }
 }</code></pre>
-      <p>Effect: in every replica the cron expression <code>0 2 * * *</code> fires at 02:00 in Coordinated Universal Time (UTC) every day. <code>@OnOneInstance({ key: 'invoices:nightly-export' })</code> lets only the instance that acquires the lease run the method for that tick; the other replicas skip the tick instead of queuing it. If the run takes longer than the interval between ticks, <code>@WithoutOverlapping()</code> skips ticks while the first run is still going. If the owning instance stops, another instance takes over at a later tick after the lease expires. The <code>try/catch</code> around the work logs a failure with context; <code>@nestjs/schedule</code> also wraps decorated methods in a <code>try/catch</code> and logs uncaught errors automatically.</p>
+      <p>Effect: at 02:00 UTC daily, only the replica that wins the lease executes <code>exportInvoices()</code>; others skip it. <code>@WithoutOverlapping()</code> skips new ticks if a previous run is still active, and <code>@nestjs/schedule</code> catches and logs uncaught errors automatically.</p>
       <table>
         <thead>
           <tr><th>Scheduling rule</th><th>Behavior in NestJS v12</th></tr>
@@ -174,7 +174,8 @@ export class InvoicesJob {
 
     <section class="card">
       <h2>3. WebSocket gateways and message authentication</h2>
-      <p>A <strong>WebSocket</strong> is a protocol that keeps a full-duplex connection open between a client and a server over a TCP (Transmission Control Protocol) connection. The <strong>Hypertext Transfer Protocol (HTTP)</strong> server port is shared by default. A <strong>gateway</strong> is a class decorated with <code>@WebSocketGateway()</code> that handles socket connections and messages. NestJS supports two WebSocket platforms through adapters: <code>@nestjs/platform-socket.io</code> for the socket.io library, which provides rooms, namespaces and acknowledgments, and <code>@nestjs/platform-ws</code> for the <code>ws</code> library, which implements native WebSocket messages with fewer features. Gateways use the same dependency injection container, guards, pipes, interceptors and exception filters as HTTP controllers, and they must be registered in a module's <code>providers</code> array before NestJS instantiates them.</p>
+      <p>A <strong>WebSocket gateway</strong> (<code>@WebSocketGateway()</code>) handles live two-way socket connections—sharing your HTTP port by default. NestJS supports <code>@nestjs/platform-socket.io</code> (rooms, namespaces, acknowledgments) and <code>@nestjs/platform-ws</code> (lightweight native WebSockets).</p>
+      <p>Gateways reuse DI, guards, pipes, and filters just like controllers—just remember to list the gateway class in your module's <code>providers</code> array.</p>
       <pre><code>// ws-jwt.guard.ts
 import { CanActivate, ExecutionContext, Injectable } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
@@ -236,7 +237,7 @@ export class OrdersGateway {
       .emit('orders:status', { orderId, status });
   }
 }</code></pre>
-      <p>Effect: <code>OrdersGateway</code> is a socket.io gateway in the <code>orders</code> namespace. A client that sends <code>orders:watch</code> with <code>{ orderId: 'ord_7' }</code> first passes <code>WsJwtGuard</code>, which reads the JSON Web Token (JWT) from the connection handshake, verifies it with <code>JwtService</code>, and stores the claims on <code>client.data.user</code>. A missing, invalid or expired token becomes a <code>WsException</code> before the handler runs. The handler joins the socket to the room <code>order:ord_7</code> and returns a <code>{ event, data }</code> acknowledgment that socket.io sends as an <code>orders:watched</code> event. Calling <code>notify('ord_7', 'shipped')</code> from another service emits <code>orders:status</code> to every socket in that room. The gateway must be listed in a module's <code>providers</code> array, and that module must be able to resolve <code>JwtService</code> for <code>WsJwtGuard</code>.</p>
+      <p>Effect: <code>WsJwtGuard</code> verifies the handshake JWT and attaches <code>client.data.user</code> before <code>watchOrder()</code> runs; invalid tokens throw <code>WsException</code>. Clients join room <code>order:&lt;id&gt;</code> and receive updates whenever a service calls <code>notify(orderId, status)</code>.</p>
       <table>
         <thead>
           <tr><th>Gateway rule</th><th>Consequence</th></tr>
@@ -253,7 +254,11 @@ export class OrdersGateway {
 
     <section class="card">
       <h2>4. Microservices, transports and clients</h2>
-      <p>A <strong>microservice</strong> in NestJS is an application that uses a transport layer other than HTTP and starts with <code>NestFactory.createMicroservice()</code>. A <strong>transporter</strong> is the transport implementation selected with <code>Transport</code>; NestJS ships transporters for TCP, Redis, NATS, RabbitMQ, Kafka and gRPC (gRPC Remote Procedure Calls), among others. A <strong>message pattern</strong> is the value that connects a request to a <code>@MessagePattern()</code> handler in a request-response exchange, while an <strong>event pattern</strong> connects an emitted event to one or more <code>@EventPattern()</code> handlers in a one-way exchange. NestJS abstracts transport details behind the same controller, guard, pipe, interceptor and filter concepts used for HTTP, although request-specific features such as HTTP headers are replaced by the transport context injected with <code>@Ctx()</code>.</p>
+      <p>A NestJS <strong>microservice</strong> speaks a non-HTTP transport—such as TCP, Redis, NATS, RabbitMQ, Kafka, or gRPC—via <code>NestFactory.createMicroservice()</code>. Handlers use the same DI, guards, pipes, and filters as HTTP, replacing request headers with <code>@Ctx()</code>:</p>
+      <ul>
+        <li><code>@MessagePattern()</code>: request-response (caller waits for a reply).</li>
+        <li><code>@EventPattern()</code>: one-way event broadcast (no reply channel).</li>
+      </ul>
       <pre><code>// orders-service/main.ts
 import { NestFactory } from '@nestjs/core';
 import { MicroserviceOptions, Transport } from '@nestjs/microservices';
@@ -337,7 +342,8 @@ export class BillingService {
     return { charged: true };
   }
 }</code></pre>
-      <p>Effect: the orders service listens on TCP port 4001 on all interfaces and exposes two request-response handlers and one event handler. A client proxy registered under the token <code>ORDERS_SERVICE</code> sends <code>{ cmd: 'order.total' }</code> with <code>{ id: 'ord_7' }</code>; because <code>send()</code> returns a <strong>cold Observable</strong>, no message leaves the process until something subscribes, which <code>firstValueFrom()</code> does. The result resolves to the number returned by <code>orderTotal()</code>. If no reply arrives within two seconds, the <code>timeout(2000)</code> operator fails the Observable with a timeout error instead of waiting indefinitely. <code>emit('order.paid', ...)</code> returns a <strong>hot Observable</strong>: the proxy starts delivering the event immediately whether or not the caller subscribes, so the <code>order.paid</code> event handler can run without a reply channel.</p>
+      <p>Effect: <code>send()</code> returns a <strong>cold Observable</strong>—nothing goes over the wire until <code>firstValueFrom()</code> subscribes. Always pipe <code>timeout()</code> so a downed peer cannot hang requests forever.</p>
+      <p><code>emit()</code> returns a <strong>hot Observable</strong>, firing the event immediately without waiting for a reply or subscription.</p>
       <table>
         <thead>
           <tr><th>Microservice concern</th><th>Rule in NestJS v12</th></tr>
@@ -354,7 +360,13 @@ export class BillingService {
 
     <section class="card">
       <h2>5. Production bootstrap: raw bodies, security headers, CORS, versioning and shutdown</h2>
-      <p>The <strong>raw request body</strong> is the request payload as unparsed bytes before JSON parsing or other body parsers modify it. A <strong>Hash-based Message Authentication Code (HMAC)</strong> is a tag computed from a message and a shared secret; a receiver recomputes it over the raw bytes and compares the result with the sender's tag in constant time. <strong>Cross-Origin Resource Sharing (CORS)</strong> is a browser mechanism in which an <strong>Application Programming Interface (API)</strong> declares which origins may read responses from another origin. <strong>Security headers</strong> are response headers such as <code>Content-Security-Policy</code> and <code>Strict-Transport-Security</code> that instruct browsers to enable protections against common web attacks. API <strong>versioning</strong> selects which controller version handles a request, usually by placing a version in the <strong>Uniform Resource Identifier (URI)</strong> path or in a request header, and <strong>graceful shutdown</strong> is the sequence of lifecycle hooks and connection closings that runs when the application stops accepting work.</p>
+      <p>A production <code>main.ts</code> wires five essentials right at startup:</p>
+      <ul>
+        <li><strong>JSON logs &amp; graceful shutdown</strong>: structured logs for collectors plus <code>enableShutdownHooks()</code> to close pools cleanly.</li>
+        <li><strong>Raw request bodies</strong>: unparsed bytes needed to verify webhook <strong>HMAC</strong> (keyed hash) signatures.</li>
+        <li><strong>Security headers &amp; CORS</strong>: safe browser headers (built into v12.1+) and an exact origin allowlist.</li>
+        <li><strong>API versioning</strong>: URL prefixes like <code>/v1/orders</code> so breaking changes do not break existing clients.</li>
+      </ul>
       <pre><code>// main.ts
 import { NestFactory } from '@nestjs/core';
 import { ConsoleLogger, VersioningType } from '@nestjs/common';
@@ -384,7 +396,7 @@ async function bootstrap() {
   await app.listen(Number(process.env.PORT) || 3000, '0.0.0.0');
 }
 await bootstrap();</code></pre>
-      <p>Effect: in production each log line is a JSON object, lifecycle hooks run when the process receives a termination signal, security headers are attached to responses, and the API accepts browser requests only from the listed origin with credentials. URI versioning prefixes routes with <code>v1</code>, so a controller with <code>@Controller('orders')</code> is served at <code>/v1/orders</code>; <code>defaultVersion: '1'</code> assigns version <code>1</code> to controllers that do not specify a version. The server listens on all network interfaces so a container or external client can reach it, which requires the port to be protected by the deployment's network policy or reverse proxy.</p>
+      <p>Effect: production emits JSON logs, shuts down gracefully on signals, attaches Helmet-style security headers, restricts CORS origins, and prefixes routes with <code>/v1</code>. Binding <code>'0.0.0.0'</code> lets containers accept traffic—protect the port behind a proxy or network policy.</p>
       <pre><code>// webhooks.controller.ts
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import {
@@ -444,7 +456,8 @@ export class WebhooksController {
     return { received: true };
   }
 }</code></pre>
-      <p>Effect: the route requires the built-in body parser to remain enabled, because <code>rawBody: true</code> captures the unparsed bytes while the parser still produces the JSON body. The controller verifies the HMAC before parsing or trusting any field, rejects a missing or malformed signature with <code>400</code> (Bad Request), and compares equal-length buffers with <code>timingSafeEqual()</code>, which throws if the buffer lengths differ. The service method <code>handleOnce()</code> must insert the event identifier into a unique table before applying side effects, so a redelivered webhook with the same identifier is acknowledged with <code>200</code> without repeating the work. HTTP status <code>200</code> is set explicitly because a <code>POST</code> handler otherwise defaults to <code>201</code>, and webhook providers generally expect a success status quickly. The <code>x-webhook-signature</code> header and hex-encoded Secure Hash Algorithm 256-bit (SHA-256) HMAC shown here are a simple provider format; providers such as Stripe define their own signed payload and header format, including a timestamp that should be checked against a tolerance window before the HMAC comparison.</p>
+      <p>Effect: <code>rawBody: true</code> preserves raw bytes while keeping JSON parsing enabled. The handler checks the SHA-256 HMAC with <code>timingSafeEqual()</code> before parsing JSON, inserts the event ID under a unique constraint to block duplicates, and replies <code>200</code> quickly (overriding POST's default <code>201</code>).</p>
+      <p>Real providers like Stripe also sign a timestamp inside the header—verify that timestamp falls inside a short replay window before accepting the event.</p>
       <table>
         <thead>
           <tr><th>Bootstrap call or option</th><th>Rule in NestJS v12</th></tr>
@@ -463,7 +476,7 @@ export class WebhooksController {
 
     <section class="card">
       <h2>6. Demonstration: package and production rule selector</h2>
-      <p>The panel is a browser model, not a running NestJS application. It lists five capabilities and maps each one to the official NestJS package or bootstrap feature and a production rule, matching sections 1 to 5. The jobs entry mentions a separate worker entrypoint for CPU-heavy work. The WebSocket entry refers to authentication around <code>handleConnection()</code>; section 3 explains that an async hook is not awaited before messages are handled, so the guard on each handler and the connection middleware are the actual enforcement points. The rate-limit entry returns to the Redis-backed storage caveat from lesson 7. The webhook entry matches the raw-body, timing-safe HMAC and event-identifier deduplication in section 5, and the shutdown entry matches the lifecycle rules in sections 1 and 5.</p>
+      <p>Pick a production task to see the recommended NestJS package or built-in option and its key guardrail.</p>
       <div class="demo-box">
         <div class="controls">
           <select id="pkgSel">

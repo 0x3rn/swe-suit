@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ArrowRight, CheckCircle2, Code2, Layers, Terminal } from "lucide-react";
+import { ArrowRight, Check, ChevronDown } from "lucide-react";
 import { SiteFooter } from "@/components/layout/site-footer";
 import { SiteHeader } from "@/components/layout/site-header";
 import { FormattedText } from "@/components/ui/formatted-text";
@@ -12,6 +12,8 @@ export const dynamic = "force-dynamic";
 export default async function HomePage() {
   const stats = getSuiteStats();
   const tracks = getAllTracks();
+  const readyTracks = tracks.filter((t) => t.status === "ready");
+  const plannedTracks = tracks.filter((t) => t.status !== "ready");
   const featuredLabs = labManifests.slice(0, 4);
   const user = await getCurrentUser();
 
@@ -20,261 +22,286 @@ export default async function HomePage() {
       <SiteHeader user={user} />
 
       <main className="flex-1">
-        {/* 1. Asymmetric Editorial Hero (Collate + Avenpath) */}
-        <section className="relative overflow-hidden">
-          <div className="mx-auto w-full max-w-[1320px] px-4 sm:px-6 lg:px-8 py-12 sm:py-16 lg:py-22">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-center">
-              <div className="lg:col-span-6 space-y-6">
-                <div className="space-y-3">
-                  <p className="text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
-                    Software Engineering Curriculum
-                  </p>
-                  <h1 className="text-[2rem] sm:text-[2.65rem] lg:text-[3rem] font-medium leading-[1.12] text-[var(--neutral-900)]">
-                    Learn software engineering and run real code in your browser
-                  </h1>
-                </div>
-                <p className="text-base sm:text-lg text-[var(--neutral-600)] max-w-[54ch] leading-relaxed">
-                  {SITE.name} brings {stats.totalTracks} tracks, {stats.totalLessons} lessons,{" "}
-                  {stats.totalInterviewQuestions.toLocaleString()} practice questions, and hands-on code labs
-                  together in one place.
+        {/* 1. Asymmetric Editorial Hero */}
+        <section className="mx-auto w-full max-w-[1200px] px-4 sm:px-6 lg:px-10 py-14 sm:py-20 lg:py-24">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-14 items-center">
+            <div className="lg:col-span-6 space-y-6">
+              <div className="space-y-4">
+                <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[var(--accent-600)]">
+                  Engineering Handbook &amp; Labs
                 </p>
-
-                <div className="flex flex-wrap items-center gap-3 pt-1">
-                  <Link
-                    href="/dashboard"
-                    className="inline-flex min-h-[44px] px-5 items-center gap-2 text-sm font-semibold text-white bg-[var(--accent-600)] hover:bg-[var(--accent-700)] rounded-[var(--radius-sm)] transition-colors"
-                  >
-                    <span>Start learning</span>
-                    <ArrowRight className="w-4 h-4" />
-                  </Link>
-                  <a
-                    href="/playground"
-                    className="inline-flex min-h-[44px] px-5 items-center gap-2 text-sm font-medium text-[var(--neutral-800)] bg-white border border-[var(--neutral-300)] hover:bg-[var(--neutral-100)] rounded-[var(--radius-sm)] transition-colors"
-                  >
-                    <Terminal className="w-4 h-4 text-[var(--accent-600)]" />
-                    <span>Open playground</span>
-                  </a>
-                </div>
-
-                <p className="text-sm text-[var(--neutral-600)] tabular-nums">
-                  {stats.populatedModules} of {stats.totalModules} modules ready ·{" "}
-                  {stats.totalArcades} practice challenges · {stats.totalRunnableLabs} code labs
-                </p>
+                <h1 className="text-[2.25rem] sm:text-[2.85rem] lg:text-[3.15rem] font-medium leading-[1.1] tracking-[-0.025em] text-[var(--neutral-900)]">
+                  Read clear lessons and run real code in your browser
+                </h1>
               </div>
 
-              {/* Layered editorial workbench preview card */}
-              <div className="lg:col-span-6 relative sm:pr-2.5 sm:pb-2.5">
-                <div
-                  aria-hidden="true"
-                  className="hidden sm:block absolute top-2.5 left-2.5 right-0 bottom-0 rounded-[var(--radius-md)] bg-[var(--neutral-100)] border border-[var(--neutral-200)]"
-                />
-                <div className="relative rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-white overflow-hidden shadow-[var(--shadow-subtle)]">
-                  <div className="flex items-center justify-between border-b border-[var(--neutral-200)] bg-[var(--neutral-50)] px-4 py-3">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-[var(--neutral-700)]">
-                      <Code2 className="w-4 h-4 text-[var(--accent-600)]" />
-                      <span>Lab check · Payment ledger</span>
-                    </div>
-                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-[var(--success-bg)] text-[var(--success-text)] border border-[var(--success-border)]">
-                      3 / 3 checks passed
-                    </span>
-                  </div>
-                  <div className="p-5 space-y-4">
-                    <pre className="m-0 rounded-[var(--radius-sm)] bg-[#171614] text-[#f3f1ec] p-4 text-xs leading-relaxed overflow-x-auto">
-                      <code>{`const r1 = ledger.transfer('t1', 'key-01', { fromId, toId, amountCents: 2500 });
-const r2 = ledger.transfer('t1', 'key-01', { fromId, toId, amountCents: 2500 });
-// Replay returns identical result without double-debiting balance`}</code>
-                    </pre>
-                    <ul className="divide-y divide-[var(--neutral-200)] border border-[var(--neutral-200)] rounded-[var(--radius-sm)] list-none p-0 m-0 text-xs">
-                      <li className="px-3 py-2 flex items-center justify-between">
-                        <span className="inline-flex items-center gap-2 text-[var(--neutral-800)]">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success-text)]" />
-                          Each customer only sees their own data
-                        </span>
-                        <span className="font-mono text-[var(--success-text)]">PASS</span>
-                      </li>
-                      <li className="px-3 py-2 flex items-center justify-between">
-                        <span className="inline-flex items-center gap-2 text-[var(--neutral-800)]">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success-text)]" />
-                          A repeated request never charges twice
-                        </span>
-                        <span className="font-mono text-[var(--success-text)]">PASS</span>
-                      </li>
-                      <li className="px-3 py-2 flex items-center justify-between">
-                        <span className="inline-flex items-center gap-2 text-[var(--neutral-800)]">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success-text)]" />
-                          Overdrafts are rejected and balances stay unchanged
-                        </span>
-                        <span className="font-mono text-[var(--success-text)]">PASS</span>
-                      </li>
-                    </ul>
-                  </div>
+              <p className="text-[16.5px] sm:text-[17.5px] text-[var(--neutral-600)] max-w-[48ch] leading-[1.65]">
+                {SITE.name} organizes {stats.totalLessons} written lessons,{" "}
+                {stats.totalInterviewQuestions.toLocaleString()} interview questions, and{" "}
+                {stats.totalRunnableLabs} graded code labs inside one quiet workspace.
+              </p>
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <Link
+                  href="/dashboard"
+                  className="inline-flex min-h-[44px] px-5 items-center gap-2 text-sm font-medium text-white bg-[var(--accent-600)] hover:bg-[var(--accent-700)] rounded-[var(--radius-sm)] transition-colors"
+                >
+                  <span>Start learning</span>
+                  <ArrowRight className="w-4 h-4" />
+                </Link>
+                <a
+                  href="/playground"
+                  className="inline-flex min-h-[44px] px-5 items-center text-sm font-medium text-[var(--neutral-800)] bg-white border border-[var(--neutral-300)] hover:border-[var(--neutral-400)] hover:bg-[var(--neutral-50)] rounded-[var(--radius-sm)] transition-colors"
+                >
+                  Open playground
+                </a>
+              </div>
+
+              <p className="text-[13px] text-[var(--neutral-500)] tabular-nums pt-1">
+                {stats.populatedTracks} of {stats.totalTracks} tracks ready &middot;{" "}
+                {stats.populatedModules} modules written &middot; {stats.totalArcades} practice arcades
+              </p>
+            </div>
+
+            {/* Single-surface code & assertion check preview */}
+            <div className="lg:col-span-6">
+              <div className="rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-white overflow-hidden shadow-[var(--shadow-subtle)]">
+                <div className="flex items-center justify-between px-4 py-2.5 bg-[#1f2126] border-b border-[#2e3138]">
+                  <span className="font-mono text-[12px] text-[#c9c4ba]">
+                    ledger.test.ts
+                  </span>
+                  <span className="font-mono text-[11px] text-[#86efac] tabular-nums">
+                    3 / 3 passed
+                  </span>
                 </div>
+                <pre className="m-0 bg-[#16171a] text-[#f1f0ec] px-5 py-4 text-[12.5px] sm:text-[13px] leading-[1.65] overflow-x-auto">
+                  <code>{`const first = ledger.transfer("acct_1", "key-01", {
+  from: "checking",
+  to: "savings",
+  amountCents: 2500,
+});
+
+// Safe retry: returns original receipt without double-debit
+const replay = ledger.transfer("acct_1", "key-01", {
+  from: "checking",
+  to: "savings",
+  amountCents: 2500,
+});`}</code>
+                </pre>
+                <ul className="divide-y divide-[var(--neutral-150)] list-none p-0 m-0 text-[13px] bg-white">
+                  <li className="px-4 py-2.5 flex items-center justify-between gap-3">
+                    <span className="inline-flex items-center gap-2 text-[var(--neutral-700)]">
+                      <Check className="w-3.5 h-3.5 text-[var(--success-text)] shrink-0" />
+                      Isolates balances per account owner
+                    </span>
+                    <span className="font-mono text-[11px] text-[var(--success-text)] shrink-0">pass</span>
+                  </li>
+                  <li className="px-4 py-2.5 flex items-center justify-between gap-3">
+                    <span className="inline-flex items-center gap-2 text-[var(--neutral-700)]">
+                      <Check className="w-3.5 h-3.5 text-[var(--success-text)] shrink-0" />
+                      Replayed idempotency key never charges twice
+                    </span>
+                    <span className="font-mono text-[11px] text-[var(--success-text)] shrink-0">pass</span>
+                  </li>
+                  <li className="px-4 py-2.5 flex items-center justify-between gap-3">
+                    <span className="inline-flex items-center gap-2 text-[var(--neutral-700)]">
+                      <Check className="w-3.5 h-3.5 text-[var(--success-text)] shrink-0" />
+                      Overdrafts reject with balances untouched
+                    </span>
+                    <span className="font-mono text-[11px] text-[var(--success-text)] shrink-0">pass</span>
+                  </li>
+                </ul>
               </div>
             </div>
           </div>
         </section>
 
-        {/* 2. All 15 Tracks Single-Surface Architectural Ledger */}
-        <section className="border-t border-[var(--neutral-200)] bg-white py-14 sm:py-20">
-          <div className="mx-auto w-full max-w-[1320px] px-4 sm:px-6 lg:px-8 space-y-8">
+        {/* 2. Ready Tracks Ledger (4 populated + clean disclosure for 11 planned) */}
+        <section className="border-t border-[var(--neutral-150)] bg-white py-16 sm:py-22">
+          <div className="mx-auto w-full max-w-[1200px] px-4 sm:px-6 lg:px-10 space-y-10">
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-              <div className="max-w-[66ch] space-y-2">
-                <h2 className="text-[1.75rem] sm:text-[2.125rem] font-medium">
-                  15 tracks, from CS foundations to AI
+              <div className="max-w-[60ch] space-y-2">
+                <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[var(--accent-600)]">
+                  Curriculum
+                </p>
+                <h2 className="text-[1.85rem] sm:text-[2.25rem] font-medium">
+                  Start with the four complete tracks
                 </h2>
-                <p className="text-[var(--neutral-600)]">
-                  Foundations, Frontend, Backend, and Databases are ready. Eleven more tracks are planned.
+                <p className="text-[15.5px] text-[var(--neutral-600)]">
+                  Every ready module includes structured lessons, practice challenges, and interview questions.
                 </p>
               </div>
               <Link
                 href="/curriculum"
-                className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--accent-600)] hover:text-[var(--accent-700)] shrink-0"
+                className="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--accent-600)] hover:text-[var(--accent-700)] shrink-0"
               >
-                <span>See all tracks</span>
+                <span>Browse catalog</span>
                 <ArrowRight className="w-4 h-4" />
               </Link>
             </div>
 
-            <div className="border border-[var(--neutral-200)] rounded-[var(--radius-md)] overflow-hidden divide-y divide-[var(--neutral-200)] bg-[var(--neutral-50)]">
-              {tracks.map((track) => (
+            <div className="border-t border-b border-[var(--neutral-200)] divide-y divide-[var(--neutral-150)]">
+              {readyTracks.map((track, idx) => (
                 <Link
                   key={track.slug}
                   href={`/curriculum/${track.slug}`}
-                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-5 py-4 bg-white hover:bg-[var(--neutral-50)] transition-colors"
+                  className="group grid grid-cols-1 sm:grid-cols-12 sm:items-center gap-3 py-5 px-2 -mx-2 rounded-[var(--radius-sm)] hover:bg-[var(--neutral-50)] transition-colors"
                 >
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <span
-                      className="w-2.5 h-2.5 rounded-full shrink-0"
-                      style={{ backgroundColor: track.accent }}
-                      aria-hidden="true"
-                    />
-                    <span className="text-base font-medium text-[var(--neutral-900)] truncate">
+                  <div className="sm:col-span-6 flex items-baseline gap-4 min-w-0">
+                    <span className="font-mono text-xs text-[var(--neutral-400)] tabular-nums shrink-0">
+                      {String(idx).padStart(2, "0")}
+                    </span>
+                    <span className="text-[18px] font-medium text-[var(--neutral-900)] group-hover:text-[var(--accent-600)] transition-colors truncate" style={{ fontFamily: "var(--font-serif)" }}>
                       {track.title}
                     </span>
                   </div>
-                  <div className="flex flex-wrap items-center gap-3 text-xs tabular-nums shrink-0 pl-6 sm:pl-0">
-                    <span className="text-[var(--neutral-600)]">
-                      {track.populatedModuleCount}/{track.moduleCount} modules
-                    </span>
-                    {track.lessonCount > 0 && (
-                      <span className="text-[var(--neutral-600)]">
-                        {track.lessonCount} lessons · {track.qaCount.toLocaleString()} Q&amp;As
-                      </span>
-                    )}
-                    <span
-                      className={`px-2 py-0.5 rounded font-semibold border ${
-                        track.status === "ready"
-                          ? "bg-[var(--success-bg)] text-[var(--success-text)] border-[var(--success-border)]"
-                          : "bg-[var(--neutral-100)] text-[var(--neutral-600)] border-[var(--neutral-200)]"
-                      }`}
-                    >
-                      {track.status === "ready" ? "Ready" : "Coming soon"}
-                    </span>
+                  <div className="sm:col-span-5 flex flex-wrap items-center gap-x-5 gap-y-1 text-[13.5px] text-[var(--neutral-600)] tabular-nums pl-8 sm:pl-0">
+                    <span>{track.populatedModuleCount} modules</span>
+                    <span>{track.lessonCount} lessons</span>
+                    <span>{track.qaCount.toLocaleString()} Q&amp;As</span>
+                  </div>
+                  <div className="hidden sm:flex sm:col-span-1 justify-end">
+                    <ArrowRight className="w-4 h-4 text-[var(--neutral-400)] group-hover:text-[var(--accent-600)] transition-colors" />
                   </div>
                 </Link>
               ))}
             </div>
+
+            {plannedTracks.length > 0 && (
+              <details className="group border border-[var(--neutral-200)] rounded-[var(--radius-md)] bg-[var(--neutral-50)]">
+                <summary className="list-none cursor-pointer px-5 py-3.5 flex items-center justify-between gap-3 text-sm font-medium text-[var(--neutral-700)] hover:text-[var(--neutral-900)]">
+                  <span>
+                    View {plannedTracks.length} upcoming tracks on the roadmap
+                  </span>
+                  <ChevronDown className="w-4 h-4 text-[var(--neutral-500)] transition-transform group-open:rotate-180 shrink-0" />
+                </summary>
+                <div className="border-t border-[var(--neutral-200)] bg-white px-5 py-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-2.5">
+                  {plannedTracks.map((track) => (
+                    <Link
+                      key={track.slug}
+                      href={`/curriculum/${track.slug}`}
+                      className="flex items-center justify-between gap-2 py-1 text-[13.5px] text-[var(--neutral-600)] hover:text-[var(--accent-600)] transition-colors"
+                    >
+                      <span className="truncate">{track.title}</span>
+                      <span className="text-[12px] text-[var(--neutral-400)] tabular-nums shrink-0">
+                        {track.moduleCount} mod
+                      </span>
+                    </Link>
+                  ))}
+                </div>
+              </details>
+            )}
           </div>
         </section>
 
-        {/* 3. Three-Tier Code Execution Architecture */}
-        <section id="execution-tiers" className="border-t border-[var(--neutral-200)] bg-[var(--neutral-50)] py-14 sm:py-20">
-          <div className="mx-auto w-full max-w-[1320px] px-4 sm:px-6 lg:px-8 space-y-8">
-            <div className="max-w-[66ch] space-y-2">
-              <h2 className="text-[1.75rem] sm:text-[2.125rem] font-medium">
-                How practice works across every track
-              </h2>
-              <p className="text-[var(--neutral-600)]">
-                Run code in your browser for quick feedback, or open a Linux shell for full projects.
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 border border-[var(--neutral-200)] rounded-[var(--radius-md)] bg-white overflow-hidden divide-y md:divide-y-0 md:divide-x divide-[var(--neutral-200)]">
-              <article className="p-6 space-y-3">
-                <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
-                  <Code2 className="w-4 h-4" />
-                  <span>Browser Labs</span>
-                </div>
-                <h3 className="text-xl font-medium">Runs in your browser</h3>
-                <p className="text-sm text-[var(--neutral-600)] leading-relaxed">
-                  HTML and CSS, JavaScript and React, Python, PostgreSQL, SQLite, and MongoDB run in your tab.
-                  Nothing to install.
+        {/* 3. How Practice Works (Asymmetric editorial ledger — no 3-card icon grid) */}
+        <section className="border-t border-[var(--neutral-150)] bg-[var(--neutral-50)] py-16 sm:py-22">
+          <div className="mx-auto w-full max-w-[1200px] px-4 sm:px-6 lg:px-10">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-14 items-start">
+              <div className="lg:col-span-5 space-y-3">
+                <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[var(--accent-600)]">
+                  Workflow
                 </p>
-              </article>
-
-              <article className="p-6 space-y-3">
-                <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
-                  <Terminal className="w-4 h-4" />
-                  <span>Terminal &amp; Containers</span>
-                </div>
-                <h3 className="text-xl font-medium">A real shell for full projects</h3>
-                <p className="text-sm text-[var(--neutral-600)] leading-relaxed">
-                  Open a shell for Node.js and multi-file projects, or a Linux container for Go, Java, C#, PHP,
-                  and Ruby exercises.
+                <h2 className="text-[1.85rem] sm:text-[2.25rem] font-medium">
+                  Three ways to practice what you read
+                </h2>
+                <p className="text-[15.5px] text-[var(--neutral-600)] leading-relaxed max-w-[42ch]">
+                  Move from prose explanations to running code and active recall without switching tools.
                 </p>
-              </article>
+              </div>
 
-              <article className="p-6 space-y-3">
-                <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
-                  <Layers className="w-4 h-4" />
-                  <span>Interview Practice</span>
+              <div className="lg:col-span-7 border-t border-[var(--neutral-200)] divide-y divide-[var(--neutral-200)]">
+                <div className="py-6 grid grid-cols-12 gap-4 items-baseline">
+                  <span className="col-span-2 sm:col-span-1 font-mono text-xs text-[var(--neutral-400)] tabular-nums">
+                    01
+                  </span>
+                  <div className="col-span-10 sm:col-span-11 space-y-1.5">
+                    <h3 className="text-[17px] font-semibold text-[var(--neutral-900)]">
+                      In-browser code labs
+                    </h3>
+                    <p className="text-[14.5px] text-[var(--neutral-600)] leading-relaxed max-w-[54ch]">
+                      HTML, CSS, JavaScript, React, Python, PostgreSQL, SQLite, and MongoDB execute directly in your tab with no local setup.
+                    </p>
+                  </div>
                 </div>
-                <h3 className="text-xl font-medium">{stats.totalInterviewQuestions.toLocaleString()} practice questions</h3>
-                <p className="text-sm text-[var(--neutral-600)] leading-relaxed">
-                  Filter by track, module, or level, flip flashcards, and mark what you have learned.
-                </p>
-              </article>
+
+                <div className="py-6 grid grid-cols-12 gap-4 items-baseline">
+                  <span className="col-span-2 sm:col-span-1 font-mono text-xs text-[var(--neutral-400)] tabular-nums">
+                    02
+                  </span>
+                  <div className="col-span-10 sm:col-span-11 space-y-1.5">
+                    <h3 className="text-[17px] font-semibold text-[var(--neutral-900)]">
+                      Terminal &amp; container exercises
+                    </h3>
+                    <p className="text-[14.5px] text-[var(--neutral-600)] leading-relaxed max-w-[54ch]">
+                      Open a real shell for multi-file Node.js projects, or run Go, Java, C#, PHP, and Ruby labs inside isolated Linux environments.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="py-6 grid grid-cols-12 gap-4 items-baseline">
+                  <span className="col-span-2 sm:col-span-1 font-mono text-xs text-[var(--neutral-400)] tabular-nums">
+                    03
+                  </span>
+                  <div className="col-span-10 sm:col-span-11 space-y-1.5">
+                    <h3 className="text-[17px] font-semibold text-[var(--neutral-900)]">
+                      {stats.totalInterviewQuestions.toLocaleString()} interview questions
+                    </h3>
+                    <p className="text-[14.5px] text-[var(--neutral-600)] leading-relaxed max-w-[54ch]">
+                      Filter flashcards by track, module, and difficulty level, reveal answers when ready, and track what you have reviewed.
+                    </p>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </section>
 
-        {/* 4. Featured Runnable Labs */}
-        <section className="border-t border-[var(--neutral-200)] bg-white py-14 sm:py-20">
-          <div className="mx-auto w-full max-w-[1320px] px-4 sm:px-6 lg:px-8 space-y-8">
+        {/* 4. Featured Runnable Labs (Open hairline list) */}
+        <section className="border-t border-[var(--neutral-150)] bg-white py-16 sm:py-22">
+          <div className="mx-auto w-full max-w-[1200px] px-4 sm:px-6 lg:px-10 space-y-10">
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
               <div className="space-y-2">
-                <h2 className="text-[1.75rem] sm:text-[2.125rem] font-medium">
+                <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[var(--accent-600)]">
+                  Hands-on
+                </p>
+                <h2 className="text-[1.85rem] sm:text-[2.25rem] font-medium">
                   Try a code lab
                 </h2>
-                <p className="text-[var(--neutral-600)]">
-                  Edit real files and run the lab&apos;s checks when you are ready.
+                <p className="text-[15.5px] text-[var(--neutral-600)]">
+                  Edit real files and run automated checks right in your browser.
                 </p>
               </div>
               <Link
                 href="/labs"
-                className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--accent-600)] hover:text-[var(--accent-700)]"
+                className="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--accent-600)] hover:text-[var(--accent-700)] shrink-0"
               >
                 <span>View all {stats.totalRunnableLabs} labs</span>
                 <ArrowRight className="w-4 h-4" />
               </Link>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-10 border-t border-[var(--neutral-200)]">
               {featuredLabs.map((lab) => (
                 <Link
                   key={lab.id}
                   href={`/labs/${lab.id}`}
-                  className="rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-[var(--neutral-50)] hover:bg-white hover:border-[var(--accent-600)] p-5 transition-colors flex flex-col justify-between gap-4"
+                  className="group py-6 border-b border-[var(--neutral-150)] flex flex-col justify-between gap-3"
                 >
                   <div className="space-y-2">
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="font-semibold px-2 py-0.5 rounded bg-[var(--accent-100)] text-[var(--accent-600)]">
-                        {getRuntimeLabel(lab.runtime)}
-                      </span>
-                      <span className="text-[var(--neutral-500)]">
-                        {lab.difficulty} · {lab.estimatedMinutes} min
-                      </span>
-                    </div>
-                    <h3 className="text-lg font-medium text-[var(--neutral-900)]">
+                    <p className="font-mono text-[11.5px] text-[var(--neutral-500)] tabular-nums">
+                      {getRuntimeLabel(lab.runtime)} &middot; {lab.difficulty} &middot; {lab.estimatedMinutes} min
+                    </p>
+                    <h3 className="text-[17px] font-semibold text-[var(--neutral-900)] group-hover:text-[var(--accent-600)] transition-colors">
                       <FormattedText text={lab.title} />
                     </h3>
-                    <p className="text-sm text-[var(--neutral-600)] leading-relaxed">
+                    <p className="text-[14.5px] text-[var(--neutral-600)] leading-relaxed">
                       <FormattedText text={lab.summary} />
                     </p>
                   </div>
-                  <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--accent-600)]">
+                  <span className="inline-flex items-center gap-1.5 text-[13.5px] font-medium text-[var(--accent-600)] pt-1">
                     <span>Open lab</span>
-                    <ArrowRight className="w-4 h-4" />
+                    <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
                   </span>
                 </Link>
               ))}

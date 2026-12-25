@@ -1,8 +1,9 @@
 /**
  * JAVASCRIPT LESSON 5.1: ARRAY.PROTOTYPE.FOREACH()
  *
- * Scope: the callback signature, thisArg, return value, iteration semantics,
- * differences from for and for...of, mutation behavior, and error propagation.
+ * This lesson explains how `forEach()` loops through an array and runs a
+ * callback for each item. Knowing what it skips and why it ignores `return`
+ * and `await` helps you choose the right loop for each job.
  */
 
 // ============================================================================
@@ -10,9 +11,9 @@
 // ============================================================================
 
 /*
- * forEach(callback, thisArg) calls callback once for each present element of
- * the array, in ascending index order. The callback receives the element, the
- * index, and the array itself. The method returns undefined.
+ * `forEach(callback, thisArg)` runs your callback once for each existing item,
+ * from index 0 to the end. It passes `(element, index, array)` to your
+ * callback and always returns `undefined`.
  */
 
 const shoppingCart = ["Apples", "Milk", "Bread"];
@@ -45,9 +46,9 @@ heroes.forEach((hero, index) => console.log(`${index}: ${hero}`));
 // ============================================================================
 
 /*
- * The optional second argument becomes the value of `this` inside a
- * traditional function callback. Arrow function callbacks ignore thisArg
- * because they capture this lexically.
+ * The optional second argument (`thisArg`) sets `this` inside a regular
+ * function callback. Arrow functions ignore it because they keep `this` from
+ * the surrounding scope.
  */
 
 const club = {
@@ -69,8 +70,9 @@ club.printMembers(["Alice", "Bob"]);
 // ============================================================================
 
 /*
- * forEach returns undefined. A return statement inside the callback ends that
- * call only; it does not produce an output array and does not stop iteration.
+ * `forEach()` always returns `undefined`. Writing `return` inside the callback
+ * only leaves that single call — it does not build a new array or stop the
+ * loop.
  */
 
 const salaries = [50000, 60000, 70000];
@@ -88,9 +90,9 @@ console.log(result); // Output: undefined
 // ============================================================================
 
 /*
- * forEach cannot be stopped with break or continue. `return` skips the rest of
- * the current callback. A callback that throws stops iteration and propagates
- * the error.
+ * You cannot use `break` or `continue` inside `forEach()`. Use `return` to
+ * skip just the current item. If the callback throws an error, iteration stops
+ * immediately and the error bubbles out.
  */
 
 const values = [1, 2, 3, 4];
@@ -106,9 +108,9 @@ values.forEach((value) => {
 // ============================================================================
 
 /*
- * forEach skips holes in sparse arrays. The length is captured at call time;
- * elements appended during iteration are not visited. Elements changed before
- * being visited use their current value.
+ * `forEach()` skips empty slots (holes) in sparse arrays and locks the array
+ * length when it starts. New items pushed during the loop are ignored, while
+ * later items changed in place use their updated value.
  */
 
 const sparse = ["A", , "C"]; // index 1 is a hole
@@ -121,17 +123,17 @@ growing.forEach((value) => {
 });
 // Output: 1, 2 (the appended 3 is not visited)
 
-// Removing elements during iteration can skip later elements; iterate over a
-// copy when removal is required.
+// Removing items mid-loop can shift indexes and skip items. Loop over a copy
+// if you need to delete items as you go.
 
 // ============================================================================
 // 6. Asynchronous work
 // ============================================================================
 
 /*
- * forEach does not await the callback. Async callbacks start concurrently and
- * the loop finishes before they settle. Use for...of with await for sequential
- * work, or Promise.all over the mapped values for parallel work.
+ * `forEach()` never waits for `async` callbacks. All promises start at once,
+ * and the line after `forEach()` runs before they finish. Use `for...of` with
+ * `await` to run one by one, or `Promise.all(items.map(...))` to run in parallel.
  */
 
 async function sequential(items) {

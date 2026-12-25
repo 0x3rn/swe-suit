@@ -21,13 +21,13 @@
       <span class="hero-eyebrow">Lesson 12 · Concurrency and production operations</span>
       <h1>PHP-FPM, OPcache, JIT, FrankenPHP, fibers and Io\Poll</h1>
       <p>
-        Scope: PHP-FPM (FastCGI Process Manager) pool sizing and lifecycle, OPcache and the just-in-time (JIT) compiler, preloading, FrankenPHP classic and worker modes, PHP fibers, the PHP 8.6 <code>Io\Poll</code> polling API, and production deployment checks. The lesson assumes the request model from lesson 1, Composer and deployment from lesson 7, and durations from lesson 11.
+        Running PHP fast and reliably in production comes down to sizing workers to real memory, configuring OPcache safely, and understanding when persistent workers or fibers fit. In this lesson, you will learn PHP-FPM pooling, OPcache/JIT, FrankenPHP worker mode, fibers, and PHP 8.6's <code>Io\Poll</code> API.
       </p>
     </section>
 
     <section class="card">
       <h2>1. PHP-FPM process management and pool sizing</h2>
-      <p>PHP-FPM (FastCGI Process Manager) is a PHP Server Application Programming Interface (SAPI) that runs a master process and a configurable pool of worker processes. A front-end web server such as Nginx forwards requests over the FastCGI protocol to the pool; each worker handles one request at a time. A PHP-FPM pool is a named group of workers with shared configuration for listening socket or address, process manager mode, memory limits, and process recycling. The request model is shared-nothing for ordinary PHP variables, but OPcache, optional APCu shared memory, and persistent database connections live outside individual request variables and must be considered separately.</p>
+      <p><strong>PHP-FPM</strong> runs a master process managing a pool of worker processes behind Nginx or Caddy over FastCGI. Each worker handles one request at a time and clears normal PHP variables afterward—though OPcache, APCu, and persistent DB connections live outside request state.</p>
       <table>
         <thead>
           <tr><th>Process manager mode</th><th>Behavior</th><th>Trade-off</th></tr>
@@ -38,8 +38,8 @@
           <tr><td><code>ondemand</code></td><td>Starts workers only when requests arrive and stops idle workers</td><td>Lowest idle memory; higher first-request latency after idle periods</td></tr>
         </tbody>
       </table>
-      <p><code>pm.max_children</code> is the hard cap on concurrent requests handled by the pool. A planning estimate starts from a memory budget reserved for PHP, subtracts shared memory such as OPcache, and divides by the measured peak resident set size (RSS) of a worker under realistic load. Resident set size is the amount of physical memory a process currently occupies. The estimate is a starting point: <code>memory_limit</code> is a per-request ceiling, not the worker process size, and a worker can temporarily exceed its steady-state RSS while handling a large request.</p>
-      <p>For example, the lab uses the planning heuristic <code>floor((container_RAM × 0.8 − shared_OPcache_MB) / average_worker_RSS)</code>. With 2048 MiB of container memory, a 256 MiB OPcache segment, and an assumed 64 MiB average worker RSS, the heuristic gives <code>floor((1638 − 256) / 64) = 21</code>. The 80 percent figure and 256 MiB figure are explicit planning assumptions, not universal rules; the operating system, web server, Go runtime in a FrankenPHP container, database clients, and traffic bursts need separate headroom, and actual worker RSS must be measured before the value is trusted.</p>
+      <p><code>pm.max_children</code> caps concurrent requests. Size it from your real memory budget minus shared OPcache, divided by each worker's measured peak <strong>RSS</strong> (physical RAM per process)—never assume PHP's <code>memory_limit</code> equals worker RSS.</p>
+      <p>With 2048 MiB RAM, 256 MiB OPcache, and ~64 MiB average worker RSS, the planning heuristic <code>floor((2048 × 0.8 − 256) / 64)</code> suggests <code>21</code> workers—always verify against real peak RSS and OS headroom.</p>
       <pre><code>; Example PHP-FPM pool configuration. Values are illustrative and must be
 ; recalculated from measured memory use and traffic.
 [www]
@@ -55,13 +55,18 @@ pm.max_spare_servers = 8
 pm.max_requests = 500
 request_terminate_timeout = 30s
 catch_workers_output = yes</code></pre>
-      <p><strong>Effect:</strong> the pool listens on a Unix socket, starts four workers, keeps between two and eight idle spare workers, refuses to create more than 21 concurrent workers, and recycles a worker after it has handled 500 requests. When all 21 workers are busy, new requests queue until a worker becomes free or the web server times out with a gateway error. A <code>pm.max_children</code> value larger than the memory budget allows the kernel out-of-memory killer to terminate worker processes or the container during a spike; a value that is too small produces latency and 502 or 504 errors while memory remains unused.</p>
-      <p><code>pm.max_requests</code> recycles workers after a request count so that gradual memory growth in third-party extensions is reclaimed. Recycling is a mitigation for leaks, not a repair: a leak that grows faster than the recycle interval still exhausts memory, and frequent recycling adds process startup cost. <code>request_terminate_timeout</code> terminates a request that exceeds its limit; the application should still enforce its own timeouts and avoid performing irreversible external actions after a client has already timed out.</p>
+      <p>This pool starts 4 workers, scales up to 21, and recycles each worker after 500 requests. Too high a cap triggers OOM kills during spikes; too low queues traffic into <code>502</code>/<code>504</code> timeouts.</p>
+      <p><code>pm.max_requests</code> helps reclaim gradual extension memory leaks (it mitigates leaks rather than fixing them). <code>request_terminate_timeout</code> kills hung requests, though your app should still enforce its own shorter timeouts.</p>
     </section>
 
     <section class="card">
       <h2>2. OPcache, JIT and preloading</h2>
-      <p>OPcache is the opcode cache bundled with PHP. It stores compiled script bytecode in shared memory so that worker processes do not parse and compile unchanged PHP files on every request. The just-in-time (JIT) compiler is an optional OPcache feature that compiles selected opcodes into machine code at run time; it requires an OPcache JIT buffer and is not a replacement for the opcode cache. Preloading runs a configured PHP script when the PHP process starts and keeps the classes and functions it declares available for the lifetime of the workers. OPcache memory is shared by workers in the same pool and is not multiplied by the number of workers, while JIT buffer memory is also a shared allocation.</p>
+      <p>Three features share memory across workers in a pool:</p>
+      <ul>
+        <li><strong>OPcache:</strong> stores compiled PHP bytecode so requests skip re-parsing files.</li>
+        <li><strong>JIT:</strong> compiles hot bytecode to machine code (needs OPcache + a non-zero buffer).</li>
+        <li><strong>Preloading:</strong> loads fixed classes once at process start so they stay warm forever.</li>
+      </ul>
       <table>
         <thead>
           <tr><th>Setting</th><th>Effect</th><th>Operational consequence</th></tr>
@@ -98,13 +103,13 @@ declare(strict_types=1);
 require_once __DIR__ . '/vendor/autoload.php';
 require_once __DIR__ . '/src/Domain/Money.php';
 require_once __DIR__ . '/src/Domain/Order.php';</code></pre>
-      <p><strong>Effect:</strong> PHP compiles and stores scripts in shared OPcache memory, skips modification-time checks after startup, preloads the listed classes once, and enables tracing JIT with a 64 MiB buffer. The script's output and behavior are unchanged; the effect is on how the engine executes the same code. With <code>opcache.validate_timestamps = 0</code>, a deploy that replaces files on disk does not take effect until PHP-FPM workers are restarted or reloaded and the shared cache is cleared. In a container deployment, replacing the container achieves the same result. Development environments should keep timestamp validation enabled so that edited files take effect immediately.</p>
-      <p>Preloading is most useful for immutable framework and domain classes that are present in every request. A preload script has several constraints: it executes before normal requests, requires the configured preload user to have read permission on all included files, cannot unload declarations until restart, and fails startup if a preloaded file has a parse or fatal error. Classes that are generated, conditionally declared, or modified between requests should not be preloaded. JIT can improve CPU-bound loops, parsing, and computation, but applications dominated by database or network waiting see little benefit from JIT while still paying its memory cost. JIT settings should be compared with a representative benchmark and with production error logging enabled before rollout.</p>
+      <p>This config caches bytecode, disables per-request file stat checks (<code>validate_timestamps = 0</code>), preloads core classes, and turns on tracing JIT. Restart PHP-FPM (or replace the container) on every deploy so new code loads; keep timestamp checks on locally.</p>
+      <p>Preload only immutable classes used on every request—preloaded files cannot be unloaded until restart. JIT helps CPU-heavy loops, not database-bound endpoints, so always benchmark before turning it on.</p>
     </section>
 
     <section class="card">
       <h2>3. FrankenPHP classic mode and persistent worker mode</h2>
-      <p>FrankenPHP is a PHP application server written in Go and built on the Caddy web server. It can execute PHP directly without a separate PHP-FPM process; Caddy provides HTTP/1.1, HTTP/2, HTTP/3 over QUIC, and automatic Transport Layer Security (TLS) through the Automated Certificate Management Environment (ACME) when configured with a public hostname. FrankenPHP classic mode behaves like a per-request PHP server, while worker mode boots a PHP script once, keeps the application state in memory, and calls a handler for each incoming request through <code>frankenphp_handle_request()</code>.</p>
+      <p><strong>FrankenPHP</strong> embeds PHP inside Caddy (Go) with built-in HTTP/2, HTTP/3, and automatic TLS—no separate PHP-FPM required. Classic mode resets per request; <strong>worker mode</strong> boots once and loops through <code>frankenphp_handle_request()</code>.</p>
       <table>
         <thead>
           <tr><th>Runtime model</th><th>Application boot</th><th>Per-request state</th><th>Operational notes</th></tr>
@@ -115,7 +120,8 @@ require_once __DIR__ . '/src/Domain/Order.php';</code></pre>
           <tr><td>FrankenPHP worker mode</td><td>Once per worker at startup, then reused</td><td>Only request input is reset; application globals, static variables, and container singletons persist unless reset</td><td>Lower bootstrap work per request; requires strict state reset and worker recycling</td></tr>
         </tbody>
       </table>
-      <p>Worker mode changes the correctness model. A static property that is safe in PHP-FPM because each request starts with fresh userland state becomes shared state across every request handled by that worker. An authenticated user identifier stored in a static variable or a singleton service can leak from one request to the next. The worker script and framework integration must reset request-scoped services, authentication context, validation state, and error handlers after each request, and must not retain unbounded per-user data in memory. FrankenPHP resets superglobals such as <code>$_GET</code>, <code>$_POST</code>, <code>$_COOKIE</code>, <code>$_FILES</code>, and <code>$_SERVER</code>, and the <code>php://input</code> stream for each request, but it cannot know which application objects contain request-specific state.</p>
+      <p>Worker mode changes your state rules: FrankenPHP resets superglobals (<code>$_GET</code>, <code>$_POST</code>, etc.) and <code>php://input</code>, but static properties, globals, and singletons stay alive across users.</p>
+      <p>Reset auth context, request-scoped services, and error state inside <code>terminate()</code> after every request so user A's data never leaks to user B.</p>
       <pre><code>&lt;?php
 declare(strict_types=1);
 
@@ -187,13 +193,15 @@ RUN composer dump-autoload --no-dev --optimize --classmap-authoritative
 
 ENV FRANKENPHP_CONFIG="worker ./public/index.php"
 EXPOSE 80 443 443/udp</code></pre>
-      <p><strong>Effect:</strong> the PHP script runs as a FrankenPHP worker when the environment points to <code>./public/index.php</code>; the application boots once, each incoming request invokes the handler, and the loop exits after <code>MAX_REQUESTS</code> requests when that environment variable is non-zero so the server can start a fresh worker. The Dockerfile installs PHP extensions, installs production Composer dependencies into the image while keeping dependency layers separate, copies application source, then generates an authoritative class map after the source is present. The image exposes TCP ports 80 and 443 and UDP port 443 for HTTP/3. The worker count is not specified in this environment string; FrankenPHP's default is two workers per available CPU, and the count should be tuned from memory, CPU, and load-test results. Performance relative to PHP-FPM depends on bootstrap cost and workload, so vendor benchmarks are not a substitute for measuring the application's own requests.</p>
-      <p>FrankenPHP also exposes <code>max_requests</code> as an experimental server configuration option that restarts PHP threads after a number of requests, and the worker loop above implements application-level recycling with <code>MAX_REQUESTS</code>. The two mechanisms should not be confused. An uncaught exception in worker mode can terminate the worker if it escapes the loop; the handler in the example catches <code>Throwable</code> and returns a generic 500 response. Worker mode does not remove the need for database connection cleanup, transaction rollback, or explicit locking; those rules remain the same as in earlier lessons.</p>
+      <p>The app boots once and handles requests in a loop, exiting cleanly after <code>MAX_REQUESTS</code> so FrankenPHP spawns a fresh worker. The Dockerfile installs extensions, locks dependencies, builds an authoritative class map, and exposes ports 80/443 (TCP + UDP for HTTP/3).</p>
+      <p>Default worker count is 2 per CPU—tune it explicitly from measured RAM and load tests.</p>
+      <p>Catch <code>Throwable</code> inside the request closure so a single bug returns <code>500</code> instead of killing the worker loop. All database cleanup and locking rules stay identical.</p>
     </section>
 
     <section class="card">
       <h2>4. Fibers and cooperative concurrency</h2>
-      <p>A fiber is a stackful unit of cooperative concurrency introduced in PHP 8.1. A fiber runs until it calls <code>Fiber::suspend()</code>, which returns control and a value to the code that resumed it; the scheduler or caller later resumes the fiber with <code>Fiber::resume($value)</code>, and execution continues inside the fiber at the suspension point. Fibers are cooperative because they yield explicitly and are not preempted. They are not operating-system threads and do not provide parallel CPU execution; only one fiber in a given execution context runs at a time. A blocking call such as <code>sleep()</code> or a synchronous database driver blocks the whole process even when fibers are in use.</p>
+      <p>A <strong>fiber</strong> (PHP 8.1+) is a pause-and-resume function: <code>Fiber::suspend()</code> pauses it and hands a value back to the caller, and <code>resume()</code> picks up right where it left off.</p>
+      <p>Fibers are <em>not</em> threads and give no parallel CPU execution—any blocking call like <code>sleep()</code> or a sync DB query freezes the whole process.</p>
       <table>
         <thead>
           <tr><th>Unit</th><th>Execution</th><th>Sharing and switching</th><th>Typical PHP use</th></tr>
@@ -224,13 +232,13 @@ echo $fiber-&gt;getReturn(), PHP_EOL;     // resumed with payload</code></pre>
 bool(false)
 bool(true)
 resumed with payload</code></pre>
-      <p>The fiber starts, suspends with the value <code>paused</code>, and returns that value from <code>start()</code>. The caller then resumes it with the value <code>payload</code>; <code>Fiber::suspend()</code> returns that value inside the fiber, the closure returns a string, and <code>getReturn()</code> retrieves it after the fiber has terminated. Calling <code>resume()</code> on a terminated fiber, suspending outside a fiber, or starting a fiber twice throws <code>FiberError</code>. Exceptions thrown inside a fiber propagate to the caller of <code>start()</code> or <code>resume()</code> unless the fiber catches them.</p>
-      <p>Asynchronous PHP libraries build on fibers and event loops to provide non-blocking I/O. AMPHP provides an event loop and fiber-based concurrency primitives, while ReactPHP provides an event loop and asynchronous streams with callback and promise APIs; the exact fiber integration depends on the component and version. In these designs, the event loop waits for socket readability or writability and resumes the fibers or callbacks whose I/O is ready. Fibers make asynchronous code read like sequential code, but they do not make blocking extensions or database clients asynchronous. Every I/O operation in a fiber-based server must use a non-blocking integration or run in a separate process.</p>
+      <p>The fiber pauses with <code>paused</code>, then resumes with <code>payload</code> and finishes with <code>resumed with payload</code>. Resuming a finished fiber throws <code>FiberError</code>.</p>
+      <p>Async frameworks like <strong>AMPHP</strong> and <strong>ReactPHP</strong> pair fibers with event loops so non-blocking sockets pause instead of tying up processes. Every I/O library inside must still be non-blocking.</p>
     </section>
 
     <section class="card">
       <h2>5. PHP 8.6 <code>Io\Poll</code> and production operations</h2>
-      <p><code>Io\Poll</code> is a low-level polling API added in PHP 8.6 for waiting on readiness events on streams and custom handles. It consists of <code>Io\Poll\Context</code>, <code>Io\Poll\Watcher</code>, the <code>Io\Poll\Backend</code> and <code>Io\Poll\Event</code> enums, the <code>Io\Poll\Handle</code> interface, and <code>StreamPollHandle</code> for wrapping a PHP stream. A <code>Context</code> is created with an optional backend such as <code>Backend::Auto</code>, which selects the platform mechanism (event ports, kqueue, epoll, WSAPoll, or poll depending on availability). <code>add()</code> registers a handle with an array of events and optional data, and <code>wait()</code> blocks for events or a <code>\Time\Duration</code> timeout and returns an array of watcher objects.</p>
+      <p>Added in PHP 8.6, <strong><code>Io\Poll</code></strong> is a low-level API that watches streams and handles for readiness using the OS backend (<code>epoll</code>, <code>kqueue</code>, <code>WSAPoll</code>, etc.)—returning ready watchers from <code>wait()</code> with a <code>\Time\Duration</code> timeout.</p>
       <table>
         <thead>
           <tr><th>API element</th><th>Signature or value</th><th>Role</th></tr>
@@ -269,7 +277,8 @@ foreach ($context-&gt;wait(Duration::fromSeconds(1)) as $watcher) {
       <p><strong>Output:</strong></p>
       <pre><code>int(0)
 reader: ping</code></pre>
-      <p>The first wait expires after 10 milliseconds because the reader has no data ready. After the writer sends <code>ping</code>, the second wait returns the reader watcher; the optional data <code>reader</code> identifies which watcher fired, and the stream read returns the four bytes. The event enum also defines <code>Write</code>, <code>Error</code>, <code>HangUp</code>, <code>ReadHangUp</code>, and modifier flags such as <code>OneShot</code> and <code>EdgeTriggered</code>; edge-triggered mode is supported only by backends that report support. <code>Io\Poll</code> is a building block for event loops, not an asynchronous framework: it does not make blocking database calls, file operations, or DNS lookups non-blocking, and it does not create threads or run PHP code in parallel. Code using it must handle errors and hangups, remove or close watchers when work completes, and choose a finite timeout for production loops so that signals and shutdown checks can run.</p>
+      <p>The first <code>wait()</code> times out empty after 10 ms; once <code>ping</code> is written, the second returns the <code>reader</code> watcher and prints <code>reader: ping</code>.</p>
+      <p><code>Io\Poll</code> is an event-loop building block, not a full async framework—it does not make blocking DB calls non-blocking. Always pass a finite timeout and close finished watchers.</p>
       <table>
         <thead>
           <tr><th>Operational concern</th><th>Practice</th><th>Observable check</th></tr>
@@ -283,7 +292,7 @@ reader: ping</code></pre>
           <tr><td>Capacity and performance</td><td>Benchmark before and after OPcache, JIT, or worker-mode changes; include database and network latency</td><td>Results are repeatable on the same hardware and workload; regressions block rollout</td></tr>
         </tbody>
       </table>
-      <p><strong>Effect:</strong> the table defines observable checks rather than assumed numbers. A production deployment demonstrates memory headroom under load, serves only the new code version after a rollout, hides internal errors from clients, reports dependency failures through readiness, drains in-flight work, and records before-and-after benchmark evidence for configuration changes. Exact memory, latency, and throughput values are specific to the application, hardware, and data volume; they are measured, not taken from a universal table.</p>
+      <p>Use these checks as your release checklist—measure actual RAM, latency, and throughput on your real hardware rather than copying generic numbers.</p>
     </section>
 
     <section class="lab-panel">

@@ -1,18 +1,17 @@
 /* ============================================================================
    TYPESCRIPT LESSON 12: MODERN TYPESCRIPT AND JAVASCRIPT MIGRATION
 
-   Scope: explicit resource management, JSDoc type checking, a migration
-   playbook, and common type-safety anti-patterns. Feature availability depends
-   on the TypeScript version, the configured lib, and the runtime.
+   This lesson wraps up with modern cleanup syntax (`using`), adding type
+   checks to plain JS via JSDoc, a step-by-step JavaScript-to-TypeScript
+   migration plan, and the most common TypeScript mistakes to avoid.
    ============================================================================ */
 
 // ============================================================================
 // 1. Explicit resource management
 // ============================================================================
-// The explicit resource management proposal adds using and await using
-// declarations. A resource with a Symbol.dispose method is disposed when its
-// block exits, including when it exits by a throw. Support depends on the
-// TypeScript version and the runtime lib; check both before relying on it.
+// `using` and `await using` clean up resources automatically when a block
+// ends (even if an error is thrown), as long as the object defines
+// `[Symbol.dispose]()`. Check your TypeScript version and runtime support first.
 
 export interface DisposableHandle {
   readonly name: string;
@@ -52,10 +51,9 @@ export function runWithManagedResource(name: string): { used: string; closedAuto
 // ============================================================================
 // 2. JSDoc type checking in JavaScript files
 // ============================================================================
-// A JavaScript file with // @ts-check is type-checked by the TypeScript
-// compiler using JSDoc annotations. No build step is required; the file runs as
-// JavaScript, and tsc reports errors. JSDoc supports @param, @returns, @type,
-// @satisfies, and @template.
+// Add `// @ts-check` to the top of a plain `.js` file to get TypeScript error
+// checking from JSDoc comments—no build step needed. JSDoc supports `@param`,
+// `@returns`, `@type`, `@satisfies`, and `@template`.
 //
 //   // @ts-check
 //   /**
@@ -70,8 +68,8 @@ export function runWithManagedResource(name: string): { used: string; closedAuto
 // ============================================================================
 // 3. JavaScript-to-TypeScript migration
 // ============================================================================
-// Migrate incrementally from leaf modules toward the application boundary. Keep
-// the type checker in CI so regressions are caught before merge.
+// Convert a codebase one piece at a time—start with small helper files that
+// depend on nothing else, then run `tsc --noEmit` in CI to prevent backsliding.
 
 export const JS_TO_TS_MIGRATION_STEPS = [
   "Add TypeScript and a tsconfig.json with allowJs: true, checkJs: false, and noEmit: true.",
@@ -85,8 +83,8 @@ export const JS_TO_TS_MIGRATION_STEPS = [
 // ============================================================================
 // 4. Type-safety anti-patterns
 // ============================================================================
-// Each entry states the problematic pattern, the reason it fails, and the safer
-// alternative.
+// Common shortcuts that look convenient at first, why they backfire, and the
+// safer habit to use instead:
 
 export interface AntiPatternGuide {
   readonly bad: string;

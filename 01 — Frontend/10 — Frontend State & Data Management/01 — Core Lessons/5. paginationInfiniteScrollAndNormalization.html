@@ -12,7 +12,7 @@
     <div class="container" style="padding: 0 20px;">
       <nav class="breadcrumb"><a href="../index.html">← Frontend state module</a> <span aria-hidden="true">/</span> <span>Lesson 5 of 10</span></nav>
       <h1>Pagination, infinite scrolling, and normalization</h1>
-      <p style="color: var(--muted); margin: 0;">Scope: offset and cursor pagination, incremental loading with <code>useInfiniteQuery</code>, the accessibility constraints of infinite scrolling, and when to normalize entity data instead of storing nested server responses. The lesson assumes the query-cache model from lesson 3.</p>
+      <p style="color: var(--muted); margin: 0;">Compare offset and cursor pagination, wire up accessible infinite scrolling with <code>useInfiniteQuery</code>, and decide when normalizing records into ID lookup tables is worth the extra work. These patterns keep large lists fast and free of duplicate rows.</p>
     </div>
   </header>
 
@@ -20,7 +20,7 @@
 
     <section class="card">
       <h2>1. Pagination models</h2>
-      <p>Pagination limits the number of rows a server returns per request. Two families are common: <strong>offset pagination</strong>, which selects a window by a numeric offset, and <strong>keyset</strong> or <strong>cursor pagination</strong>, which selects rows that follow a stable sort key from a known position.</p>
+      <p>Pagination loads large lists one slice at a time. <strong>Offset pagination</strong> skips a fixed number of rows ("give me rows 41–60"), while <strong>cursor pagination</strong> asks for rows after the last item you saw ("give me 20 rows after this item").</p>
 
       <h3>1.1 Offset pagination</h3>
       <pre>SELECT id, title, created_at
@@ -28,8 +28,8 @@ FROM posts
 ORDER BY created_at DESC, id DESC
 LIMIT 20 OFFSET 40;
 -- Effect: rows 41 through 60 of the current ordering.</pre>
-      <p>Offset pagination supports random access: page 5 can be requested directly. Its costs are proportional to the offset, because the database must locate and discard the preceding rows. The larger problem is stability. If a row is inserted at the top of the ordering between two requests, the row that was last on page 1 moves to page 2, and a client that appends pages renders it twice. A deletion produces the opposite error: an item is skipped. The result is a duplicate or missing item even though each individual query is correct.</p>
-      <p>Offset pagination also needs a stable, total ordering. Ordering by a non-unique column alone leaves ties resolved arbitrarily; add a unique tiebreaker such as the primary key.</p>
+      <p>Offset pagination makes jumping straight to page 5 easy, but it breaks when data changes between clicks. If a new post arrives while you read page 1, every row shifts down by one—so page 2 repeats the last post from page 1.</p>
+      <p>Large offsets also slow databases down because they must scan and throw away earlier rows. Always add a unique tiebreaker like <code>id</code> to <code>ORDER BY</code>.</p>
 
       <h3>1.2 Cursor pagination</h3>
       <pre>SELECT id, title, created_at
@@ -38,7 +38,7 @@ WHERE (created_at, id) &lt; ($1, $2)
 ORDER BY created_at DESC, id DESC
 LIMIT 20;
 -- Effect: the next 20 rows after the supplied (created_at, id) cursor.</pre>
-      <p>The cursor is the last row's sort key plus a unique tiebreaker. The query asks for rows strictly after that position, so inserts elsewhere in the ordering do not shift the window. With an index on the sort columns, the database can seek to the position instead of scanning the skipped rows. The trade-off is that a client cannot jump to page 5 without walking the preceding pages, and the cursor is opaque to the interface.</p>
+      <p>Because the query seeks straight past the last seen <code>(created_at, id)</code> pair, new inserts never shift your spot or create duplicate items. The trade-off is no random "Jump to page 5" button.</p>
       <table>
         <thead><tr><th>Property</th><th>Offset</th><th>Cursor</th></tr></thead>
         <tbody>
@@ -51,13 +51,12 @@ LIMIT 20;
       </table>
 
       <h3>1.3 Cursor design</h3>
-      <p>A cursor should be opaque to the client, stable for one ordering, and validated by the server. Common designs encode the sort values and the unique tiebreaker, optionally with a signature so that clients cannot forge a position. The cursor must change when the sort or filter changes, because a position in one ordering has no meaning in another. If the cursor contains a timestamp, define its timezone and precision; ties must still be broken by a unique value.</p>
-      <p>Cursor pagination does not by itself prevent duplicates if the underlying ordering is non-deterministic. Two rows with identical sort values and no unique tiebreaker can be returned in different orders across requests. The index must match the <code>ORDER BY</code> and the comparison predicate.</p>
+      <p>Treat cursors as opaque server-generated tokens, and always reset the cursor whenever the user changes sort order or filters. Include a unique tiebreaker (like <code>id</code>) and an index matching your <code>ORDER BY</code> so seeks stay fast and deterministic.</p>
     </section>
 
     <section class="card">
       <h2>2. Infinite scrolling</h2>
-      <p><strong>Infinite scrolling</strong> appends the next page when the user approaches the end of the current list. It suits feeds and search results where users scan rather than jump to a known page. It is a presentation pattern layered on cursor pagination; it does not remove the need for a stable cursor.</p>
+      <p><strong>Infinite scrolling</strong> fetches the next cursor page automatically as you near the bottom of a feed. It builds on cursor pagination—it does not replace it.</p>
 
       <h3>2.1 <code>useInfiniteQuery</code> in TanStack Query v5</h3>
       <pre>import { useInfiniteQuery } from "@tanstack/react-query";
@@ -74,8 +73,7 @@ const posts = useInfiniteQuery({
 // posts.hasNextPage        true when getNextPageParam returned a cursor
 // posts.fetchNextPage()    loads the next page
 // posts.isFetchingNextPage true while that request is in flight</pre>
-      <p>In v5, <code>initialPageParam</code> is required because the query cannot infer the first cursor. <code>getNextPageParam</code> receives the last page, all pages loaded so far, the last page parameter, and the list of page parameters; returning <code>undefined</code> or <code>null</code> marks the end of the list. <code>maxPages</code> caps the number of pages retained when the query supports fetching in both directions and removes pages from the opposite end.</p>
-      <p>Each page result should include its own <code>nextCursor</code>. Do not derive the next cursor from the length of the accumulated array; concurrent inserts make counts unreliable.</p>
+      <p>TanStack Query v5 requires <code>initialPageParam</code> so the first cursor is explicit. Return <code>null</code> or <code>undefined</code> from <code>getNextPageParam</code> when no pages remain, and always trust the server's <code>nextCursor</code> instead of counting loaded array items.</p>
 
       <h3>2.2 Triggering the next page</h3>
       <pre>const sentinel = document.getElementById("feed-end");
@@ -86,14 +84,13 @@ const observer = new IntersectionObserver(([entry]) =&gt; {
 });
 if (sentinel) observer.observe(sentinel);
 // Cleanup: observer.disconnect() when the list unmounts.</pre>
-      <p>The guard matters. Without <code>!isFetchingNextPage</code> and <code>hasNextPage</code>, the observer can fire repeatedly while a request is pending and enqueue duplicate pages. The sentinel should sit after the list, not inside a row that is replaced on each render.</p>
+      <p>Always guard with <code>hasNextPage &amp;&amp; !isFetchingNextPage</code>, or the observer will fire duplicate requests while a page is still loading.</p>
 
       <h3>2.3 Accessibility and scroll behaviour</h3>
-      <p>Infinite scrolling changes the document length while the user is reading. It must not trap keyboard focus, hide the footer from keyboard users, or remove the only way to reach content when the observer fails. Provide a visible <strong>Load more</strong> button that performs the same action, keep focus on the button after activation, and announce the loading state through a live region. Preserve the scroll position when returning from a detail view; a route change that resets the document to the top loses the reader's place.</p>
-      <p>Automatically loading on scroll is also a data cost: it can consume a metered connection and memory without an explicit user action. Offer a manual mode or a page-size control where the content is large. Do not rely on scroll position alone as a navigation history; the Back button may leave the page entirely rather than returning to the list position.</p>
+      <p>Endless feeds can push footers out of reach forever and trap keyboard users. Always include a visible <strong>Load more</strong> button, announce loading updates with a live region, and keep scroll position intact when users navigate back from a detail page.</p>
 
       <h3>2.4 Memory and caching</h3>
-      <p>Every appended page remains in the query's <code>pages</code> array until it is removed. A long session can accumulate thousands of records. Options include <code>maxPages</code>, virtualized rendering, or converting the list back to explicit page navigation. A cache entry with a large <code>gcTime</code> also retains those pages after the component unmounts. Decide which constraint matters: memory, network, or scroll restoration.</p>
+      <p>Every loaded page sits in memory inside <code>pages</code>. For long feeds, cap retained pages with <code>maxPages</code>, virtualize rows so only visible items mount, or switch to numbered pagination.</p>
     </section>
 
     <section class="card">
@@ -122,8 +119,8 @@ if (sentinel) observer.observe(sentinel);
       <p>Redux Toolkit provides <code>createEntityAdapter</code>, which produces the <code>{ ids, entities }</code> shape, CRUD reducers, and memoized selectors. The same shape can be used in a Zustand store, a Jotai atom family, or a hand-written reducer. Normalization is a storage decision, not a library feature.</p>
 
       <h3>3.2 What normalization costs</h3>
-      <p>Normalization moves work from reads to writes. Every response must be split into entities, relationships must be merged, ordering must be maintained per list, and missing entities must be handled when a page references a record that has not been fetched. Optimistic updates must update both the entity and the list order. Deleting an entity leaves dangling IDs unless the delete path also removes references or the read path tolerates missing entries.</p>
-      <p>A query cache already stores results under keys and can deduplicate identical requests. Its cache is not an entity database: the same record returned by two different queries may exist twice. Normalization is useful when the same entity appears in several views and must stay consistent during edits. It is unnecessary for a small list that one component renders from one query, where invalidation already provides consistency.</p>
+      <p>Normalization trades simpler reads for more work on writes: you have to split nested API responses into tables, keep list orders in sync, and handle deleted or missing IDs gracefully.</p>
+      <p>Only normalize when the same record shows up in several panels and gets edited live. For a single table refreshed by TanStack Query invalidation, plain nested responses are simpler and safer.</p>
 
       <h3>3.3 Choosing the boundary</h3>
       <table>

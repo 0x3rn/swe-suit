@@ -6,14 +6,14 @@ export const lessonsPart2: readonly NextLesson[] = [
     slug: "server-actions-and-mutations",
     title: "Server Actions, Forms & Mutations",
     subtitle:
-      "Server Actions: form mutations, runtime validation, action state, and framework protections.",
+      "Updating database state directly from React forms with Server Actions, showing pending/error states, and securing every mutation.",
     mentalModel:
-      "A Server Action is an async function marked with use server and invoked through a form action, an action state hook, or a transition. The build replaces the client-side function with an action identifier that posts to the server, so every action is a reachable POST endpoint that requires authentication, authorization, and runtime input validation.",
+      "A Server Action is an `async` function marked with `\"use server\"` that you pass to a `<form action={...}>` or call from a transition. Under the hood, Next.js turns it into a public `POST` endpoint—so treat every Server Action like an API route that checks who is calling, what they own, and whether the input is valid.",
     sections: [
       {
         heading: "1. Defining a Server Action",
         plainEnglish:
-          "The use server directive marks a module or an inline function body. A dedicated actions module keeps the boundary explicit. An action that mutates data performs four steps in order: authenticate the caller, authorize the specific resource, validate the untrusted input at runtime, and perform the mutation. After the mutation, the action revalidates affected cache entries and returns a serializable result.",
+          "Add `\"use server\"` at the top of a file (recommended so server mutations stay clearly separated) or at the top of an inline async function body.\n\nEvery Server Action that changes data should follow the same four steps in order:\n- Authenticate: confirm who the user is.\n- Authorize: verify they are allowed to change this specific record.\n- Validate: check untrusted form inputs at runtime.\n- Mutate & revalidate: write the change, call `revalidatePath` or `updateTag`, and return a plain serializable result object.",
         code: `"use server";
 import { revalidatePath } from "next/cache";
 import { createNote } from "@/lib/notesStore";
@@ -35,21 +35,21 @@ export async function addNoteAction(
   return { status: "ok", message: "Note saved!" };
 }`,
         gotcha:
-          "An uncaught throw in a Server Action surfaces through an error boundary. Expected validation failures are returned as plain result objects so the form can render field-level feedback.",
+          "If a Server Action throws an uncaught error, the page jumps to the nearest `error.tsx` boundary. Return expected validation errors as plain objects (like `{ status: 'error', message }`) so the form stays on screen and shows helpful feedback.",
       },
       {
         heading: "2. Forms and action state",
         plainEnglish:
-          "useActionState binds an action to a form, returns the latest action state, and reports a pending flag. useOptimistic renders an expected result before the server confirms it and reverts when the action fails or completes without the change. Both hooks are Client Component APIs from React.",
+          "React gives Client Components two hooks that pair well with Server Actions:\n- `useActionState(action, initialState)` connects an action to a `<form>`, hands back the latest returned state (great for validation messages), and provides an `isPending` boolean to disable buttons while saving.\n- `useOptimistic` updates the screen immediately with the expected result while the request is in flight, then automatically snaps back if the server fails or does not keep the change.",
         gotcha:
-          "Server Actions dispatch sequentially from one client. Two rapid submissions do not run in parallel; the second waits for the first to finish.",
+          "From a single browser client, Server Actions run one after another in order—not in parallel. If a user submits twice quickly, the second call waits for the first to finish.",
       },
       {
         heading: "3. Framework protections",
         plainEnglish:
-          "Next.js compares the Origin header of a Server Action request with the Host header, or with X-Forwarded-Host when present, and rejects a mismatch. Requests without an Origin header bypass the comparison. The request body is limited to 1 MB by default. allowedOrigins and bodySizeLimit are configured under experimental.serverActions in next.config.ts. Action identifiers and closed-over variables are encrypted at build time; multi-instance deployments set NEXT_SERVER_ACTIONS_ENCRYPTION_KEY to a stable shared value.",
+          "Next.js builds in two baseline protections for Server Actions:\n- **Origin check:** It compares the request's `Origin` header against `Host` (or `X-Forwarded-Host`) to block cross-site form posts from other domains. Requests without an `Origin` header bypass this check.\n- **Body size limit:** Request bodies are capped at 1 MB by default. Both `allowedOrigins` and `bodySizeLimit` can be adjusted under `experimental.serverActions` in `next.config.ts`.\n\nNext.js also encrypts action IDs and closed-over variables at build time. If you deploy to multiple servers, set the same `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY` across all instances so they can decode each other's actions.",
         gotcha:
-          "Framework protections do not replace application checks. A rendered form is not an authorization boundary, because a request can be sent without the UI.",
+          "Built-in protections do not replace authorization. Hiding a button or protecting a page UI never stops someone from sending a `POST` request straight to the action endpoint.",
       },
       {
         heading: "References",
@@ -63,10 +63,10 @@ export async function addNoteAction(
       },
     ],
     takeaways: [
-      "A Server Action is a POST endpoint and requires authentication, authorization, and runtime input validation.",
-      "Expected validation failures are returned as state; uncaught throws reach an error boundary.",
-      "useActionState reports pending state and the latest returned action state.",
-      "Origin matching and the 1 MB body limit are framework protections, not authorization.",
+      "Every Server Action is a reachable `POST` endpoint—authenticate, authorize, and validate input inside it.",
+      "Return expected validation errors as plain objects; reserve throws for unexpected crashes.",
+      "Use `useActionState` for pending flags and error messages in Client Component forms.",
+      "Origin matching and the 1 MB cap help against abuse, but never replace real authorization.",
     ],
   },
   {
@@ -74,14 +74,14 @@ export async function addNoteAction(
     slug: "route-handlers-and-apis",
     title: "Route Handlers (`route.ts`), Cookies & Streaming APIs",
     subtitle:
-      "HTTP endpoints in the app directory: route files, request and response APIs, cookies, and streaming responses.",
+      "Building REST endpoints, receiving webhooks, reading and setting cookies, and streaming responses from `route.ts`.",
     mentalModel:
-      "A Route Handler is a route file that exports functions named after HTTP methods. It uses the Web Request and Response APIs, extended by NextRequest and NextResponse. Route Handlers are not part of layouts or client-side navigation, and they are not cached by default.",
+      "A Route Handler (`route.ts`) lets you build custom HTTP endpoints right inside `app/` using standard Web `Request` and `Response` objects (plus Next.js conveniences `NextRequest` and `NextResponse`). They sit outside layouts and client-side navigation, and they are uncached by default.",
     sections: [
       {
         heading: "1. Route files and HTTP methods",
         plainEnglish:
-          "A route file can export GET, POST, PUT, PATCH, DELETE, HEAD, and OPTIONS. A request for a method the file does not export receives 405 Method Not Allowed. A route file cannot share a segment with a page file. GET handlers are not cached by default; caching is opted into with a route segment config such as dynamic set to force-static, or with a cached helper when Cache Components is enabled.",
+          "Export functions named after HTTP methods: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, or `OPTIONS`. If someone sends a method your file does not export, Next.js automatically replies with `405 Method Not Allowed`.\n\nRemember that `route.ts` and `page.tsx` cannot share the same folder—put API routes under folders like `app/api/notes/route.ts`. `GET` handlers are not cached by default unless you explicitly opt in (for example with `export const dynamic = 'force-static'`, or by calling a cached helper when Cache Components is enabled).",
         code: `// src/app/api/notes/route.ts
 import { NextResponse } from "next/server";
 import { createNote, listNotes } from "@/lib/notesStore";
@@ -99,21 +99,21 @@ export async function POST(request: Request) {
   return NextResponse.json({ note: created.value }, { status: 201 });
 }`,
         gotcha:
-          "A Server Component calls the underlying data function directly instead of fetching its own Route Handler over HTTP. The HTTP request adds a network hop and requires an absolute URL.",
+          "Do not make a Server Component `fetch()` your own Route Handler over HTTP. That adds a pointless network hop and requires an absolute URL—call the shared data function directly instead.",
       },
       {
         heading: "2. Cookies, headers, and webhooks",
         plainEnglish:
-          "cookies and headers are async functions in Next.js 15 and later. Cookies can be read in Server Components, but they can be set or deleted only in Server Actions and Route Handlers, because a cookie change modifies response headers and those cannot be set during Server Component rendering. Session cookies are set with httpOnly, secure, and sameSite attributes. A webhook handler verifies its signature against the raw request body, read with request.text(), because parsing and re-serializing the JSON changes the bytes.",
+          "In Next.js 15 and later, `cookies()` and `headers()` are async—always `await` them.\n\nYou can read cookies inside Server Components, but you can only set or delete cookies inside **Server Actions** or **Route Handlers**. Changing a cookie modifies HTTP response headers, which cannot happen after a Server Component starts rendering.\n\nFor login/session cookies, always enable `httpOnly` (blocks JavaScript from reading it), `secure` (HTTPS only), and `sameSite`. When verifying a webhook signature (like Stripe), read the exact raw bytes using `await request.text()`—parsing JSON first changes formatting and breaks the signature check.",
         gotcha:
-          "Signature verification uses the raw body. request.json() parses and discards the original bytes, so a signature computed over the parsed object does not match.",
+          "Never verify a webhook signature against `request.json()`. Re-serializing parsed JSON alters whitespace or key order, so the cryptographic signature will not match.",
       },
       {
         heading: "3. Streaming responses",
         plainEnglish:
-          "A Route Handler can return a ReadableStream and can emit text/event-stream for Server-Sent Events. Streaming works on the default Node.js runtime; a runtime export is not required. The proxy file also runs on Node.js in Next.js 16.",
+          "A Route Handler can return a `ReadableStream` to send chunks of data as they are generated—ideal for AI text streams or Server-Sent Events (`text/event-stream`).\n\nStreaming works out of the box on the default Node.js runtime; you do not need a special runtime export. In Next.js 16, `proxy.ts` also runs on Node.js.",
         gotcha:
-          "A streamed response commits its status and headers before the body finishes. An error after the first chunk cannot change the status code, so the stream reports failures in-band.",
+          "Once a streamed response sends its first chunk, the HTTP status code (such as `200 OK`) and headers are already locked in. If an error happens mid-stream, you cannot switch the status to `500`—send an error message inside the stream payload instead.",
       },
       {
         heading: "References",
@@ -127,10 +127,10 @@ export async function POST(request: Request) {
       },
     ],
     takeaways: [
-      "A route file exports one function per supported HTTP method; an unexported method returns 405.",
-      "Route Handlers are not cached by default and are separate from layouts and client navigation.",
-      "cookies and headers are async in Next.js 15 and later.",
-      "Streaming responses work on the default Node.js runtime; no runtime export is required.",
+      "Export functions named after HTTP methods in `route.ts`; unexported methods return `405`.",
+      "Route Handlers are uncached by default and do not wrap inside layouts.",
+      "`cookies()` and `headers()` are async in Next.js 15+, and cookies can only be modified in Actions or Route Handlers.",
+      "Verify webhook signatures against raw bytes from `request.text()`, never parsed JSON.",
     ],
   },
   {
@@ -138,14 +138,14 @@ export async function POST(request: Request) {
     slug: "proxy-auth-and-security",
     title: "Proxy (`proxy.ts`), Auth & Security Architecture",
     subtitle:
-      "The proxy file convention, authorization boundaries, and defense in depth.",
+      "Intercepting incoming requests with `proxy.ts`, enforcing real authorization in a data access layer, and keeping secrets off the browser.",
     mentalModel:
-      "The proxy file runs before a request reaches a route and can rewrite, redirect, and modify headers. Next.js 16 renamed the middleware convention to proxy to describe that it operates at a network boundary. Proxy is appropriate for optimistic checks and redirects; authorization is enforced where data is read.",
+      "`proxy.ts` (renamed from `middleware.ts` in Next.js 16) sits at the front door of your app: it runs before a route renders so you can redirect, rewrite URLs, or attach headers. Treat it as a fast routing helper, while enforcing real authentication and ownership checks inside a server-only Data Access Layer right where data is read.",
     sections: [
       {
         heading: "1. The proxy file",
         plainEnglish:
-          "proxy.ts is placed in the project root, or in src at the same level as app. It exports a default function or a named proxy function, and optionally a config object with a matcher. Without a matcher, proxy runs on every request, including static files and image optimization, which can block CSS, JavaScript, and images. Proxy is not intended for slow data fetching, and directives such as use cache and use server have no effect inside it.",
+          "Place `proxy.ts` in your project root (or inside `src/` next to `app/`). Export a `proxy` function (or default export) and a `config` object with a `matcher`.\n\nAlways define a `matcher`. Without one, `proxy.ts` runs on every single request—including CSS, JS bundles, and optimized images—which wastes work and can accidentally block static files.\n\nKeep `proxy.ts` lightweight: do not run slow database queries here, and note that `\"use cache\"` and `\"use server\"` do not work inside it.",
         code: `// src/proxy.ts
 import { NextResponse, type NextRequest } from "next/server";
 
@@ -159,12 +159,12 @@ export const config = {
   matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"],
 };`,
         gotcha:
-          "A matcher that excludes a path also skips Server Action requests on that path, because an action posts to the route where it is used. Authentication is enforced inside each action as well.",
+          "If your matcher excludes a route, Server Actions invoked on that route also skip `proxy.ts` (because actions `POST` back to the route URL). Always verify authentication inside each action itself.",
       },
       {
         heading: "2. Authorization in a data access layer",
         plainEnglish:
-          "A data access layer is a server-only module that combines database access with session and ownership checks. Pages, actions, and route handlers call the layer, so authorization is enforced where data is read rather than only at the route. React cache memoizes the session lookup for the duration of one request. The server-only package turns an accidental client import into a build error.",
+          "A **Data Access Layer (DAL)** is a server-only module that wraps every database call with session and ownership checks. When pages, Server Actions, and Route Handlers all read data through the DAL, authorization happens in one consistent place.\n\nWrap `getSession` in React's `cache()` so multiple components rendering the same page reuse one session check per request. Add `import \"server-only\"` at the top so the build immediately catches any accidental import into client code.",
         code: `// src/lib/dal.ts
 import "server-only";
 import { cache } from "react";
@@ -180,14 +180,14 @@ export async function requireUser() {
   return session.user;
 }`,
         gotcha:
-          "Rendering a page only for an authenticated user is not an authorization check. A request can reach the same data path without the UI, so the layer verifies the session and the resource owner on every call.",
+          "Showing a page only to signed-in users is not enough to secure the data behind it. Requests can still reach Server Actions or Route Handlers directly, so the DAL must verify both who the caller is and whether they own the requested record.",
       },
       {
         heading: "3. Secrets and response headers",
         plainEnglish:
-          "Environment variables prefixed with NEXT_PUBLIC_ are included in the client bundle at build time. Secrets, database URLs, and API keys use variables without that prefix and are read only in server code. Response headers such as X-Content-Type-Options: nosniff, X-Frame-Options: DENY, and Referrer-Policy are set in next.config.ts. poweredByHeader set to false removes the X-Powered-By header.",
+          "Any environment variable starting with `NEXT_PUBLIC_` is baked straight into browser JavaScript during `next build`—anyone can read it, and changing it requires rebuilding.\n\nKeep database URLs, signing secrets, and private API keys without the `NEXT_PUBLIC_` prefix so they stay strictly on the server.\n\nYou can also add standard security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`) inside `next.config.ts`, and set `poweredByHeader: false` to stop advertising `X-Powered-By: Next.js`.",
         gotcha:
-          "NEXT_PUBLIC_ values are compiled into browser JavaScript and are public. Changing one requires a new build.",
+          "Never store a secret in a `NEXT_PUBLIC_` variable, even if it is only used inside an internal component. If the prefix is there, it ships to the browser.",
       },
       {
         heading: "References",
@@ -201,10 +201,10 @@ export async function requireUser() {
       },
     ],
     takeaways: [
-      "Next.js 16 renamed middleware to proxy; the proxy runs before a route renders.",
-      "A matcher is required to keep proxy off static assets and image requests.",
-      "Authorization is enforced in a server-only data access layer, not in proxy or a layout.",
-      "Only NEXT_PUBLIC_ environment variables are included in the client bundle.",
+      "Next.js 16 renamed `middleware.ts` to `proxy.ts` to clarify that it runs at the network boundary.",
+      "Always configure a `matcher` so `proxy.ts` skips static assets and optimized images.",
+      "Enforce real auth and ownership checks in a `server-only` Data Access Layer, not just in `proxy.ts` or layouts.",
+      "Only `NEXT_PUBLIC_` environment variables enter the browser bundle; keep secrets unprefixed.",
     ],
   },
   {
@@ -212,14 +212,14 @@ export async function requireUser() {
     slug: "metadata-images-fonts-scripts",
     title: "Metadata, SEO, Images, Fonts & Scripts",
     subtitle:
-      "Metadata exports, file-based SEO routes, image and font optimization, and script loading strategies.",
+      "Setting page titles and social previews, generating SEO files, and optimizing images, fonts, and third-party scripts.",
     mentalModel:
-      "The Metadata API generates head tags from a metadata object or a generateMetadata function in a Server Component. File conventions produce robots.txt, sitemap.xml, icons, and social images. next/image, next/font, and next/script handle images, fonts, and third-party scripts at the framework level.",
+      "Next.js generates `<head>` tags from either a static `metadata` object or an async `generateMetadata()` function in Server Components. Special filenames create `robots.txt`, `sitemap.xml`, and social images, while built-in components (`next/image`, `next/font`, `next/script`) keep media and third-party scripts fast.",
     sections: [
       {
         heading: "1. Static and generated metadata",
         plainEnglish:
-          "Export a metadata object for values known at build time, or an async generateMetadata function for values that depend on route parameters or fetched data. Both exports are supported only in Server Components, and a segment cannot export both. Metadata is evaluated from the root segment to the page and shallowly merged: a field set in a child replaces the parent value, and nested objects such as openGraph are replaced rather than deep-merged. title.template applies to child segments and requires title.default.",
+          "Export a `metadata` object when a page's title and description never change. Export an async `generateMetadata()` function when they depend on URL parameters or database content.\n\nBoth work only in Server Components, and a single file cannot export both. Next.js merges metadata from the root layout down to the page—shallowly! That means a child setting `openGraph` replaces the parent's entire `openGraph` object instead of merging keys inside it.\n\nIf a parent layout defines `title.template` (like `'%s | My App'`), child titles plug into `%s`, and `title.default` provides the fallback title for the parent segment.",
         code: `import type { Metadata } from "next";
 
 export async function generateMetadata({
@@ -234,21 +234,21 @@ export async function generateMetadata({
   };
 }`,
         gotcha:
-          "Metadata and generateMetadata are not supported in Client Components. The page remains a Server Component, and interactive code moves into a separate Client Component.",
+          "You cannot export `metadata` or `generateMetadata` from a `\"use client\"` file. Keep the page as a Server Component and move interactive parts into a child Client Component.",
       },
       {
         heading: "2. File-based metadata routes",
         plainEnglish:
-          "A robots file generates /robots.txt, and a sitemap file generates /sitemap.xml. An opengraph-image file adds an Open Graph image for its segment, and a more specific file takes precedence over one higher in the tree. These files are generated at build time unless they read request data. robots.txt controls crawling and is not an access control mechanism.",
+          "Drop special files into `app/` and Next.js serves standard SEO assets automatically:\n- `robots.ts` generates `/robots.txt` (telling search crawlers which URLs to index).\n- `sitemap.ts` generates `/sitemap.xml` (listing your public pages).\n- `opengraph-image.png` (or `.tsx`) creates the preview image shown when links are shared on social media; closer folders override parent ones.\n\nUnless these files read live request data, Next.js builds them once at build time.",
         gotcha:
-          "Listing a private path in robots.txt does not protect it. The file is advisory, and the path remains reachable without authentication.",
+          "`robots.txt` is only a polite request to search crawlers—it is not security. Any private URL listed in `robots.txt` stays publicly accessible unless your server requires authentication.",
       },
       {
         heading: "3. Images, fonts, and scripts",
         plainEnglish:
-          "next/image serves images with width and height constraints, generates responsive sizes, and can convert to modern formats such as WebP or AVIF. Remote hosts are allowlisted with images.remotePatterns in next.config.ts. next/font downloads font files at build time and serves them from the application origin, which removes a runtime request to the font provider and supports size-adjusted fallbacks. next/script provides the loading strategies beforeInteractive, afterInteractive, and lazyOnload.",
+          "Next.js includes three components that solve common performance problems:\n- `next/image` requires dimensions (preventing layout shifts), generates responsive sizes, and serves smaller formats like WebP or AVIF. Allow external domains explicitly using `images.remotePatterns` in `next.config.ts`.\n- `next/font` downloads font files at build time and serves them from your own origin, avoiding extra third-party network lookups and generating size-matched fallback metrics.\n- `next/script` controls when third-party scripts load using `beforeInteractive`, `afterInteractive`, or `lazyOnload`.",
         gotcha:
-          "Remote image sources are rejected unless their hostname is listed in images.remotePatterns. Broad wildcard patterns allow any host and are avoided.",
+          "External image URLs fail to optimize unless their hostname is listed in `images.remotePatterns`. Avoid broad wildcards—list only the exact hosts your app trusts.",
       },
       {
         heading: "References",
@@ -262,10 +262,10 @@ export async function generateMetadata({
       },
     ],
     takeaways: [
-      "Metadata and generateMetadata are supported only in Server Components, and a segment cannot export both.",
-      "Metadata merges shallowly; nested objects such as openGraph are replaced by the last segment that defines them.",
-      "robots.txt and sitemap.xml are generated from file conventions, and robots.txt is advisory.",
-      "Remote image hosts are allowlisted with images.remotePatterns.",
+      "Export `metadata` or `generateMetadata` only from Server Components (never both in one file).",
+      "Metadata merges shallowly—a child's nested object (like `openGraph`) replaces the parent's object.",
+      "`robots.txt` guides crawlers but never protects private URLs.",
+      "Always allowlist external image hosts explicitly with `images.remotePatterns`.",
     ],
   },
   {
@@ -273,14 +273,14 @@ export async function generateMetadata({
     slug: "error-handling-observability-testing",
     title: "Error Handling, Instrumentation & Testing",
     subtitle:
-      "Error and not-found boundaries, instrumentation hooks, and the split between unit and end-to-end tests.",
+      "Handling crashes gracefully with error boundaries, capturing server errors with `instrumentation.ts`, and choosing the right test layer.",
     mentalModel:
-      "Expected failures are returned as values or rendered as a specific UI state. Unexpected failures are uncaught exceptions that an error boundary renders. The error file handles rendering failures in its segment, not-found handles absent resources, and instrumentation forwards unhandled request errors to an observability provider.",
+      "Return expected failures (like invalid form input) as normal data values; let unexpected crashes bubble up to `error.tsx` boundaries. Use `not-found.tsx` for missing records, `instrumentation.ts` to report server errors to monitoring tools, and pair fast unit tests with end-to-end browser tests.",
     sections: [
       {
         heading: "1. Error and not-found boundaries",
         plainEnglish:
-          "An error file is a Client Component. It wraps its segment and nested children in a React error boundary and renders a fallback when rendering throws. It does not wrap the layout above it in the same segment. Errors from Server Components arrive as Error instances with a digest; in production the message is replaced with a generic value so server details are not exposed. The component receives retry, which re-fetches and re-renders the segment, and reset, which clears the error state without re-fetching. A global-error file handles failures in the root layout and renders its own html and body elements.",
+          "An `error.tsx` file must be a Client Component (`\"use client\"`). It wraps its page and nested child segments in a React error boundary, showing a recovery UI instead of a blank screen when rendering throws. Note that it does not catch errors thrown by a `layout.tsx` in the same folder—put `error.tsx` one level above, or add `global-error.tsx` (with its own `<html>` and `<body>`) to catch root layout crashes.\n\nIn production, Next.js strips internal details from Server Component error messages so secrets never leak. Instead, it attaches a `digest` string—a short hash you can match against your server logs.\n\nTwo recovery callbacks are available: `retry()` re-fetches and re-renders the segment, while `reset()` clears the error state without re-fetching.",
         code: `"use client";
 export default function ErrorBoundary({
   error,
@@ -297,21 +297,21 @@ export default function ErrorBoundary({
   );
 }`,
         gotcha:
-          "A not-found file handles notFound() and unmatched URLs. An uncaught exception in a Server Component renders the error boundary instead.",
+          "Use `not-found.tsx` for missing resources (`notFound()` or unmatched URLs). Unexpected thrown exceptions in Server Components trigger `error.tsx` instead.",
       },
       {
         heading: "2. Instrumentation",
         plainEnglish:
-          "instrumentation.ts is placed in the project root or in src. Its optional register function runs once when a server instance starts and finishes before the instance handles requests. The optional onRequestError function receives the error, request information, and context that identifies the router, route path, route type (render, route, action, or proxy), and render source. The error value is typed unknown because React may replace the original error during Server Component rendering; the digest property identifies the server-side error.",
+          "`instrumentation.ts` sits in your project root or `src/` folder and wires up monitoring tools.\n- `register()` runs once when a new server instance starts—and finishes before the server handles its first request.\n- `onRequestError(error, request, context)` fires whenever a server request crashes. The `context` tells you the router, route path, `routeType` (`render`, `route`, `action`, or `proxy`), and render source. Because React may sanitize the error object, match it with server logs using `error.digest`.",
         gotcha:
-          "register runs once per server instance, not once per request. Per-request work belongs in the request path, not in register.",
+          "`register()` runs once per server boot, not once per request. Do not put per-user or per-request logic inside it.",
       },
       {
         heading: "3. Testing strategy",
         plainEnglish:
-          "Pure functions, validators, and synchronous Client Components are tested in a unit test runner such as Vitest. Route handlers, data access functions, and Server Actions are tested by calling them directly with constructed inputs. Async Server Components, routing, cookies, streaming, and hydration are exercised end to end in a browser runner such as Playwright. End-to-end tests cover integration; they do not replace unit tests for logic.",
+          "Different layers of a Next.js app call for different test runners:\n- **Unit tests (Vitest):** Fast checks for pure functions, validators, and synchronous Client Components.\n- **Direct calls:** Test Route Handlers, Data Access Layer helpers, and Server Actions by calling them directly with sample inputs.\n- **End-to-end tests (Playwright):** Run the real app in a browser to test async Server Components, routing, cookies, streaming, and hydration.\n\nE2E tests prove everything works together, while unit tests quickly catch logic bugs.",
         gotcha:
-          "A unit test renderer does not support async Server Components. Those components are tested through the application in an end-to-end run.",
+          "Unit test renderers do not execute async Server Components directly. Cover those through your real app in an end-to-end test suite.",
       },
       {
         heading: "References",
@@ -325,10 +325,10 @@ export default function ErrorBoundary({
       },
     ],
     takeaways: [
-      "error.tsx is a Client Component error boundary for its segment and nested children.",
-      "Server Component errors expose a digest and a generic message in production.",
-      "register runs once per server instance; onRequestError reports server-side request errors.",
-      "Async Server Components and full routing flows are covered by end-to-end tests.",
+      "`error.tsx` is a Client Component boundary that catches errors in its page and child folders (not its sibling layout).",
+      "In production, Server Component errors hide raw messages and include a `digest` to match logs.",
+      "`register()` runs once per server instance; `onRequestError` captures unhandled server errors.",
+      "Use Vitest for pure logic and Playwright E2E tests for async Server Components and full user flows.",
     ],
   },
   {
@@ -336,30 +336,30 @@ export default function ErrorBoundary({
     slug: "production-builds-deployment-and-pages-router",
     title: "Production Builds, Deployment & Pages Router Reference",
     subtitle:
-      "Reading next build output, selecting a deployment target, and mapping Pages Router APIs to the App Router.",
+      "Reading the route table printed by `next build`, picking a hosting mode, and mapping older Pages Router APIs to the App Router.",
     mentalModel:
-      "next build compiles the application, classifies routes for prerendering, and prints a route table. next start serves the production build on a Node.js server. Deployment targets differ in feature support: a Node.js server or container supports all features, while a static export supports only features that need no server at request time.",
+      "`next build` compiles your app, checks types, decides which pages can be pre-built, and prints a summary route table. Where you deploy determines which features work: a Node.js server or Docker container supports everything, whereas a static export only supports features that need zero server code at request time.",
     sections: [
       {
         heading: "1. The build and its route table",
         plainEnglish:
-          "next build runs setup, route discovery, compilation, static analysis, prerendering, and output. The build type-checks the project unless typescript.ignoreBuildErrors is enabled. Turbopack is the default bundler in Next.js 16, and webpack is selected with the --webpack flag. Without Cache Components, the route table marks routes as Static (○), SSG (●), or Dynamic (ƒ). With Cache Components, the symbols are Static (○), Partial Prerender (◐), and Dynamic (ƒ).",
+          "Running `next build` discovers routes, compiles code, type-checks TypeScript (unless `typescript.ignoreBuildErrors` is turned on), prerenders static pages, and writes the final output. In Next.js 16, **Turbopack** is the default bundler (pass `--webpack` if you need webpack).\n\nThe route table uses symbols to show how each URL will render:\n- Without Cache Components: `○` Static (pre-rendered HTML), `●` SSG (pre-rendered with `generateStaticParams`), `ƒ` Dynamic (runs per request).\n- With Cache Components: `○` Static, `◐` Partial Prerender (static shell plus streamed dynamic slots), `ƒ` Dynamic.",
         gotcha:
-          "The route table reports the classification the build produced. A route's classification changes when it starts reading request data or when a cache directive is added.",
+          "The symbols reflect what your code actually reads. Reading `cookies()` or `headers()` in a page flips it from Static to Dynamic on the next build.",
       },
       {
         heading: "2. Deployment targets",
         plainEnglish:
-          "A Node.js server and a Docker container support all Next.js features. output: 'standalone' produces a minimal runtime bundle that contains only the files needed at runtime. A static export with output: 'export' produces HTML, CSS, and JavaScript files and does not support features that require a server at request time, including Server Actions, Proxy, cookies, Incremental Static Regeneration, request-dependent Route Handlers, and intercepting routes. Platform adapters vary in feature support.",
+          "Choose the output mode that matches your hosting setup:\n- **Node.js server / Docker (`next start`):** Supports every Next.js feature. Setting `output: 'standalone'` in `next.config.ts` trims the bundle down to only the files needed at runtime, making Docker images much smaller.\n- **Static export (`output: 'export'`):** Outputs plain HTML, CSS, and JS files for static hosts. Because no server runs at request time, features like Server Actions, `proxy.ts`, cookies, ISR, dynamic Route Handlers, and intercepting routes are unavailable.\n- **Hosting platforms:** Adapters vary—check which Next.js features your provider supports.",
         gotcha:
-          "next dev is not a production server. A production deployment runs next build followed by next start or a platform runtime that serves the build output.",
+          "Never run `next dev` in production. Always run `next build` followed by `next start` (or your host's production adapter).",
       },
       {
         heading: "3. Pages Router reference",
         plainEnglish:
-          "The Pages Router remains supported for existing applications, and its data-fetching functions map to App Router equivalents.\n- getStaticProps maps to a Server Component that reads cached data or a use cache function.\n- getStaticPaths maps to generateStaticParams.\n- getServerSideProps maps to a dynamic Server Component that reads request data.\n- pages/api routes map to route files in the app directory.\n- _app and _document map to the root layout.",
+          "The older Pages Router still works in existing projects. If you migrate a page to the App Router, here is how each API maps over:\n- `getStaticProps` → a Server Component reading cached data (or a `\"use cache\"` function).\n- `getStaticPaths` → `generateStaticParams`.\n- `getServerSideProps` → a dynamic Server Component reading live request data.\n- `pages/api/*` → `app/api/*/route.ts`.\n- `_app.tsx` and `_document.tsx` → root `app/layout.tsx`.",
         gotcha:
-          "The routers have different data-fetching APIs. A page's data-fetching function is rewritten during a migration rather than carried across unchanged.",
+          "Because the two routers handle data fetching differently, plan to rewrite a page's data-loading function when moving it from `pages/` to `app/` rather than copying it verbatim.",
       },
       {
         heading: "References",
@@ -373,10 +373,10 @@ export default function ErrorBoundary({
       },
     ],
     takeaways: [
-      "next build type-checks and classifies routes before printing the route table.",
-      "Without Cache Components the symbols are Static, SSG, and Dynamic; with Cache Components they are Static, Partial Prerender, and Dynamic.",
-      "A Node.js server or container supports all features; a static export supports only features that need no server at request time.",
-      "Pages Router data-fetching functions map to Server Components, generateStaticParams, and route files.",
+      "`next build` compiles, type-checks, and prints whether each route is Static, SSG, Partial Prerender, or Dynamic.",
+      "Node.js/Docker supports every feature (`output: 'standalone'` shrinks container size); `output: 'export'` is static-only.",
+      "Never serve traffic with `next dev`; always run a production build.",
+      "Pages Router APIs map cleanly to Server Components, `generateStaticParams`, `route.ts`, and root `layout.tsx`.",
     ],
   },
 ];

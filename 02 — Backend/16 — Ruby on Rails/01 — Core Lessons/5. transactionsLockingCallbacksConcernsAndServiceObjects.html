@@ -23,17 +23,20 @@
     <section class="hero">
       <span class="hero-eyebrow">Lesson 05 · Data integrity, concurrency, and domain design</span>
       <h1>Transactions, locking, callbacks, and service objects</h1>
-      <p>Scope: This lesson explains database transactions, Active Record callback order and transaction timing, optimistic and pessimistic locking, write methods that bypass validations, and service objects and concerns. It corrects the earlier claim that deferred job enqueueing is enabled by default in Rails 8.2.</p>
+      <p>Learn how to keep multi-step writes atomic with transactions, prevent lost updates with locking, time callbacks safely around commits, and extract complex workflows into service objects. You will also see which write methods skip validations entirely.</p>
     </section>
 
     <section class="card">
       <h2>1. Transactions group writes so they commit or roll back together</h2>
       <p>
-        <strong>Definition.</strong> A <strong>database transaction</strong> is a group of SQL statements that the database
-        treats as one unit. <strong>Atomicity</strong> means either all statements commit or all roll back.
-        <strong>ACID</strong> stands for atomicity, consistency, isolation, and durability. <code>ActiveRecord::Base.transaction</code>
-        wraps the block in a transaction; raising an exception inside the block rolls it back after the exception
-        propagates.
+        Transferring money requires two updates and a ledger row; if the server crashes halfway, balances go out of
+        sync. A <strong>database transaction</strong> groups SQL statements so they either all commit or all roll back
+        together (<strong>atomicity</strong>, the "A" in <strong>ACID</strong>: atomicity, consistency, isolation, and
+        durability).
+      </p>
+      <p>
+        <code>ActiveRecord::Base.transaction</code> opens a transaction around a block; raising an exception inside
+        rolls every write back.
       </p>
       <pre><code>class TransferFunds
   class InsufficientFunds &lt; StandardError; end
@@ -55,28 +58,27 @@
   end
 end</code></pre>
       <p>
-        <strong>Output or effect:</strong> if any call raises, the database rolls back both balance updates and the
-        transfer row. If all succeed, all three writes become visible together at commit. The bang methods
-        <code>update!</code> and <code>create!</code> raise on validation failure. Non-bang methods such as
-        <code>update</code> return <code>false</code> without raising, so a transaction can commit partial changes if
-        failures are ignored.
+        Use bang methods (<code>update!</code>, <code>create!</code>) inside transactions: if any step fails, both
+        balance updates and the transfer row roll back together. Plain <code>update</code> returns <code>false</code>
+        without raising, which can quietly commit partial work.
       </p>
       <p>
-        Nested transaction blocks normally join the outer transaction. Passing <code>requires_new: true</code> starts a
-        savepoint for the inner block so its failure can be rolled back independently where the adapter supports
-        savepoints. Raising <code>ActiveRecord::Rollback</code> inside a transaction also rolls back without propagating
-        the exception. Rescuing an exception inside the transaction block prevents the automatic rollback; the block
-        must re-raise, raise <code>ActiveRecord::Rollback</code>, or otherwise explicitly roll back.
+        Nested transaction blocks join the outer transaction unless you pass <code>requires_new: true</code> (creating
+        a savepoint where supported). Raising <code>ActiveRecord::Rollback</code> rolls back without re-raising, while
+        rescuing an error inside the block cancels automatic rollback unless you re-raise.
       </p>
     </section>
 
     <section class="card">
       <h2>2. Callbacks run inside the transaction; commit callbacks run after commit</h2>
       <p>
-        <strong>Definition.</strong> An <strong>Active Record callback</strong> is a method registered to run at a
-        lifecycle point such as validation, save, create, update, destroy, or commit. A <strong>transaction callback</strong>
-        runs after the database transaction commits or rolls back. Transactions wrap save and destroy operations in
-        Active Record, so ordinary save callbacks run while the transaction is still open.
+        <strong>Active Record callbacks</strong> let you hook into validation, save, update, or destroy events.
+        Because Rails wraps writes in a transaction, regular callbacks like <code>after_create</code> run while the
+        transaction is still open—before the row is durable.
+      </p>
+      <p>
+        <strong>Transaction callbacks</strong> (<code>after_commit</code>, <code>after_rollback</code>) wait until the
+        database actually finishes committing or rolling back.
       </p>
       <table>
         <thead>
@@ -111,31 +113,31 @@ class ApplicationJob &lt; ActiveJob::Base
   self.enqueue_after_transaction_commit = true
 end</code></pre>
       <p>
-        <strong>Output or effect:</strong> <code>write_audit_marker</code> inserts its row in the same transaction as the
-        order; if the order creation rolls back, the marker rolls back too. <code>after_create_commit</code> runs only
-        after commit, so <code>ReceiptJob</code> cannot observe a rolled-back order. Setting
-        <code>enqueue_after_transaction_commit = true</code> on <code>ApplicationJob</code> (or on a specific job class)
-        defers jobs enqueued during a transaction until that transaction commits. It is an opt-in setting in Rails 8.1,
-        not a default.
+        <code>write_audit_marker</code> runs inside the order's transaction, so it rolls back if the order fails.
+        <code>after_create_commit</code> waits until commit so <code>ReceiptJob</code> never sees a missing order.
       </p>
       <p>
-        The callbacks guide documents these commit variants: <code>after_commit</code>,
-        <code>after_create_commit</code>, <code>after_update_commit</code>, <code>after_destroy_commit</code>, and
-        <code>after_save_commit</code>. <code>after_rollback</code> runs when the transaction rolls back. The
-        <code>after_all_transactions_commit</code> callback runs after the outermost transaction commits and is not called
-        if the transaction rolls back. Avoid database writes or external side effects inside callbacks that run before
-        commit.
+        Setting <code>self.enqueue_after_transaction_commit = true</code> on <code>ApplicationJob</code> (or a specific
+        job) defers jobs enqueued inside transactions until commit. In Rails 8.1, this option is opt-in—not a default.
+      </p>
+      <p>
+        Commit variants include <code>after_commit</code>, <code>after_create_commit</code>,
+        <code>after_update_commit</code>, <code>after_destroy_commit</code>, <code>after_save_commit</code>, and
+        <code>after_all_transactions_commit</code> (outermost commit only). Keep external API calls and emails out of
+        pre-commit callbacks.
       </p>
     </section>
 
     <section class="card">
       <h2>3. Optimistic and pessimistic locking prevent lost updates</h2>
       <p>
-        <strong>Definition.</strong> A <strong>lost update</strong> occurs when two transactions read the same row and the
-        second write overwrites the first without accounting for it. <strong>Optimistic locking</strong> detects conflicts
-        at update time using a version column. <strong>Pessimistic locking</strong> acquires a database row lock before
-        reading so competing writers wait.
+        When two requests read a <code>$100</code> balance and each writes back <code>$20</code>, the second silently
+        overwrites the first—a <strong>lost update</strong>. Rails offers two fixes:
       </p>
+      <ul>
+        <li><strong>Optimistic locking:</strong> checks a <code>lock_version</code> column on update and fails if someone else edited the row first.</li>
+        <li><strong>Pessimistic locking:</strong> locks the database row while you read and update it so competing writers wait in line.</li>
+      </ul>
       <table>
         <thead>
           <tr><th>Strategy</th><th>Mechanism</th><th>Conflict behavior</th><th>Typical use</th></tr>
@@ -173,11 +175,9 @@ Account.transaction do
   # update rows while locks are held
 end</code></pre>
       <p>
-        <strong>Output or effect:</strong> with optimistic locking, the second stale update raises
-        <code>ActiveRecord::StaleObjectError</code> and the row keeps the first update's value; applications typically
-        rescue the error, reload, and retry or return HTTP 409. With pessimistic locking, the second transaction blocks
-        until the first commits, then reads the committed value. Locking rows in a consistent order, such as ascending
-        primary key, reduces deadlock risk when multiple rows are locked.
+        With optimistic locking, the stale write raises <code>ActiveRecord::StaleObjectError</code>—rescue it to reload
+        and retry or return HTTP 409. With pessimistic locking, the second transaction waits for commit. Lock multiple
+        rows in a consistent order (such as ascending ID) to prevent deadlocks.
       </p>
       <div class="warning-box">
         <strong>Lock scope.</strong> Pessimistic locks are meaningful inside a transaction and depend on the database
@@ -189,14 +189,14 @@ end</code></pre>
     <section class="card">
       <h2>4. Several Active Record write methods bypass validations and callbacks</h2>
       <p>
-        <strong>Definition.</strong> Validation-skipping methods are documented Active Record methods that write directly to
-        the database or skip the normal callback chain. The validations guide lists the methods that skip validations,
-        including <code>update_all</code>, <code>update_column</code>, <code>update_columns</code>,
-        <code>update_attribute</code>, <code>update_attribute!</code>, <code>save(validate: false)</code>,
-        <code>insert</code>, <code>insert!</code>, <code>insert_all</code>, <code>insert_all!</code>,
-        <code>upsert</code>, <code>upsert_all</code>, <code>toggle!</code>, <code>touch</code>, <code>touch_all</code>,
-        <code>delete_all</code>, <code>decrement!</code>, <code>increment!</code>, and counter methods.
+        Some Active Record helpers issue SQL straight to the database for speed, skipping Ruby validations and
+        callbacks completely. Know which ones bypass them so you rely on database constraints where it counts:
       </p>
+      <ul>
+        <li><strong>Bulk / direct updates:</strong> <code>update_all</code>, <code>update_column</code>, <code>update_columns</code>, <code>update_attribute</code>, <code>update_attribute!</code>, <code>save(validate: false)</code>.</li>
+        <li><strong>Bulk inserts / upserts:</strong> <code>insert</code>, <code>insert!</code>, <code>insert_all</code>, <code>insert_all!</code>, <code>upsert</code>, <code>upsert_all</code>.</li>
+        <li><strong>Shortcut writes:</strong> <code>toggle!</code>, <code>touch</code>, <code>touch_all</code>, <code>delete_all</code>, <code>decrement!</code>, <code>increment!</code>, and counter methods.</li>
+      </ul>
       <pre><code># Bulk update: one SQL UPDATE for all matching rows. Validations and callbacks do not run.
 Account.where(status: :pending).update_all(status: :active)
 
@@ -206,20 +206,18 @@ account.update_column(:balance_cents, -500) # fails only if a database constrain
 # Safe alternative with normal validations and callbacks:
 account.update(balance_cents: -500)          # returns false and adds validation errors</code></pre>
       <p>
-        <strong>Output or effect:</strong> <code>update_all</code> returns the number of updated rows and does not
-        instantiate model objects, run validations, or trigger callbacks such as <code>after_commit</code>. If a
-        <code>CHECK</code> constraint exists for nonnegative balances, <code>update_column(:balance_cents, -500)</code>
-        raises <code>ActiveRecord::StatementInvalid</code> at the database. Without the constraint, invalid data is
-        persisted silently.
+        <code>update_all</code> returns the affected row count without loading models or firing
+        <code>after_commit</code>. <code>update_column(:balance_cents, -500)</code> fails only if a database
+        <code>CHECK</code> constraint rejects it; otherwise invalid data saves quietly.
       </p>
     </section>
 
     <section class="card">
       <h2>5. Service objects and concerns isolate multi-step business logic</h2>
       <p>
-        <strong>Definition.</strong> A <strong>concern</strong> is a module using <code>ActiveSupport::Concern</code> that
-        groups reusable model behavior. A <strong>service object</strong> is a plain Ruby object that coordinates a
-        multi-model operation in a single callable entry point.
+        As features grow, cramming billing, locks, and job enqueues into one model makes it hard to test. Use a
+        <strong>concern</strong> (<code>ActiveSupport::Concern</code>) to share cohesive model behavior, and a
+        <strong>service object</strong> (a plain Ruby class) to coordinate one multi-step workflow.
       </p>
       <pre><code># app/models/concerns/archivable.rb
 module Archivable
@@ -264,19 +262,15 @@ class Orders::Cancel
   end
 end</code></pre>
       <p>
-        <strong>Output or effect:</strong> the service either returns a failed result without writing, or commits the
-        cancellation and then enqueues the refund job. Keeping the job enqueue after the transaction avoids exposing an
-        uncommitted order to a worker. The concern adds scopes and a method to any model that includes it without
-        requiring inheritance.
+        The service either returns a failure result cleanly or commits the cancellation and queues
+        <code>RefundOrderJob</code> after the lock releases. The <code>Archivable</code> concern shares scopes and
+        <code>archive!</code> across models without inheritance.
       </p>
     </section>
 
     <section class="card">
       <h2>6. Failure modes and edge cases</h2>
-      <p>
-        <strong>Definition.</strong> These failures are specific to transactions, callbacks, locks, and direct write
-        methods.
-      </p>
+      <p>Check for these concurrency and transaction traps before shipping state-changing code.</p>
       <ul>
         <li><strong>Side effects in callbacks before commit.</strong> An <code>after_save</code> or <code>after_create</code> callback that sends email, calls an external API, or enqueues a job runs while the transaction can still roll back. If the transaction rolls back, the external effect cannot be undone. Use <code>after_commit</code> variants, and note that jobs enqueued inside a transaction can be picked up by a worker before commit unless deferred.</li>
         <li><strong>Assuming <code>enqueue_after_transaction_commit</code> is enabled by default.</strong> On Rails 8.1 it is opt-in per job or on <code>ApplicationJob</code>. Rails 8 configures Solid Queue with a separate database by default, so shared-database transaction visibility must not be assumed. Either set the class attribute or enqueue from <code>after_commit</code>.</li>
@@ -292,7 +286,7 @@ end</code></pre>
 
     <section class="card">
       <h2>7. References</h2>
-      <p><strong>Definition.</strong> The official sources below were checked on 2026-12-24.</p>
+      <p>Official Rails documentation checked on 2026-12-24:</p>
       <ul>
         <li><a href="https://guides.rubyonrails.org/active_record_transactions.html" target="_blank" rel="noopener noreferrer">Rails Guides: Active Record Transactions</a></li>
         <li><a href="https://guides.rubyonrails.org/active_record_callbacks.html" target="_blank" rel="noopener noreferrer">Rails Guides: Active Record Callbacks</a></li>

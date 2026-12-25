@@ -20,13 +20,14 @@
     <header class="lesson-header">
       <span class="lesson-badge">Lesson 3 &bull; The request pipeline</span>
       <h1>Middleware, <code>next()</code> and execution order in Express</h1>
-      <p>Scope: what Express middleware functions are, how the router executes them in registration order, the three ways a middleware ends its turn, how request-scoped data is passed with <code>res.locals</code>, and the order in which production middleware is mounted. The lesson assumes lesson 1 and lesson 2; error-handling mechanics are introduced here and covered in full in lesson 4.</p>
+      <p>Every request in Express flows through a chain of middleware functions in the exact order you mount them. You will learn how <code>next()</code> controls that chain, where to store per-request data safely, and why production middleware order prevents security and parsing bugs.</p>
     </header>
 
     <section class="card">
       <h2>1. What a middleware function is</h2>
-      <p>A <strong>middleware function</strong> in Express is a function with the signature <code>(req, res, next)</code> that runs during the request-response cycle. It can read or modify the request and response, end the cycle by sending a response, or call <code>next()</code> to pass control to the next matching middleware or route handler. Express middleware functions are documented in five categories: application-level (<code>app.use()</code>, <code>app.METHOD()</code>), router-level (<code>router.use()</code>, <code>router.METHOD()</code>), error-handling (four parameters), built-in (<code>express.json()</code>, <code>express.static()</code>), and third-party middleware installed from npm.</p>
-      <p>The <code>next</code> argument is a function supplied by the Express router. Calling <code>next()</code> with no argument continues to the next matching entry. Calling <code>next(err)</code> with any other argument skips every remaining normal middleware and route handler and searches for the next error-handling middleware. In Express 5, middleware that returns a promise is also observed by the router: if the promise rejects or throws, the router calls <code>next(err)</code> with the rejected value. A function that returns a promise and forgets to handle rejection therefore no longer leaves the request hanging.</p>
+      <p>A <strong>middleware function</strong> is a checkpoint with the signature <code>(req, res, next)</code> that sits between an incoming HTTP request and your route handler. It can inspect or update the request, end the cycle with a response, or call <code>next()</code> to move on.</p>
+      <p>Express groups middleware into five types: application-level (<code>app.use</code>, <code>app.METHOD</code>), router-level (<code>router.use</code>, <code>router.METHOD</code>), error-handling (four arguments), built-in (<code>express.json()</code>, <code>express.static()</code>), and third-party npm packages.</p>
+      <p>Calling <code>next()</code> continues to the next matching step, while <code>next(err)</code> jumps straight to the next error handler. In Express 5, if a middleware returns a rejected promise (including from an <code>async</code> function), Express calls <code>next(err)</code> automatically so the request never hangs.</p>
       <pre><code>// requireAuth.mjs — an application-level middleware function
 export function requireAuth(req, res, next) {
   const header = req.get('authorization') ?? '';
@@ -45,13 +46,14 @@ export function requireAuth(req, res, next) {
 // app.mjs
 app.use('/v1/orders', requireAuth, ordersRouter); // runs for every /v1/orders path</code></pre>
       <div class="warn">
-        <strong>Every middleware must end the cycle or advance it.</strong> A middleware that neither sends a response nor calls <code>next()</code> nor throws leaves the request open. The client waits until its own timeout or the proxy's timeout expires; the socket and any resources acquired by the middleware stay allocated until the connection closes.
+        <strong>Every middleware must finish or pass control.</strong> If a function neither sends a response, calls <code>next()</code>, nor throws, the client hangs until its timeout expires and the socket stays tied up.
       </div>
     </section>
 
     <section class="card">
       <h2>2. Registration order is execution order</h2>
-      <p>Express stores middleware and routes in the order they are registered. For a given request, the router starts at the top and runs every matching entry until a handler sends a response or calls <code>next(err)</code> or <code>next('route')</code>. A middleware mounted with <code>app.use('/v1/orders', fn)</code> matches every path under <code>/v1/orders</code> by prefix and also matches <code>/v1/orders</code> itself. The mount path is removed from <code>req.url</code> while the middleware or router runs; <code>req.baseUrl</code> contains the removed prefix and <code>req.originalUrl</code> contains the full path and query string.</p>
+      <p>Express runs middleware and routes strictly from top to bottom in registration order. The chain stops as soon as a handler sends a response, calls <code>next(err)</code>, or calls <code>next('route')</code>.</p>
+      <p>Mounting with <code>app.use('/v1/orders', fn)</code> matches <code>/v1/orders</code> and every path beneath it by prefix. Inside <code>fn</code>, that prefix is stripped from <code>req.url</code>, saved in <code>req.baseUrl</code>, and kept intact in <code>req.originalUrl</code>.</p>
       <table>
         <thead><tr><th>Registration</th><th>Example</th><th>Matches</th><th>When it does not run</th></tr></thead>
         <tbody>
@@ -64,7 +66,8 @@ app.use('/v1/orders', requireAuth, ordersRouter); // runs for every /v1/orders p
       </table>
 
       <h3>2.1 Recommended production order</h3>
-      <p>The ordering below reflects the dependencies between middleware: logging needs to see every request including rejected ones; security headers and Cross-Origin Resource Sharing (CORS, a browser mechanism for permitting cross-origin reads) must be set before any response is sent; rate limiting should reject abusive traffic before expensive body parsing or database access; a webhook route that verifies a signature needs the raw body before the global JSON parser consumes it; and the error handler must be mounted after every route so it can catch errors from all of them.</p>
+      <p>In production, middleware order reflects what each step depends on—for example, rate limiting runs before body parsing so abusive traffic is dropped cheaply, and raw webhook routes run before <code>express.json()</code> consumes the bytes.</p>
+      <p>Security headers and <strong>CORS</strong> (Cross-Origin Resource Sharing, the browser rule controlling which origins may read responses) also run early so even error responses carry them.</p>
       <table>
         <thead><tr><th>Order</th><th>Middleware</th><th>Reason for the position</th></tr></thead>
         <tbody>
@@ -106,12 +109,14 @@ export function createApp({ orderService }) {
   app.use(errorHandler); // four parameters: (err, req, res, next)
   return app;
 }</code></pre>
-      <p>Pages that serve only Hypertext Markup Language (HTML) from disk usually mount <code>express.static()</code> ahead of the API routes. The static middleware calls <code>next()</code> when no file matches, so an API router mounted after it still receives those requests. In Express 5 the static middleware's <code>dotfiles</code> option defaults to <code>"ignore"</code>, which returns <code>404</code> for paths containing a dot-prefixed directory such as <code>/.well-known</code> unless <code>dotfiles: 'allow'</code> is set.</p>
+      <p>Apps serving static files usually mount <code>express.static()</code> ahead of API routes; when no file matches, it calls <code>next()</code> so requests continue to the API.</p>
+      <p>In Express 5, <code>dotfiles</code> defaults to <code>"ignore"</code>, which returns <code>404</code> for dot-prefixed paths like <code>/.well-known</code> unless you pass <code>dotfiles: 'allow'</code>.</p>
     </section>
 
     <section class="card">
       <h2>3. Passing request-scoped data with <code>res.locals</code></h2>
-      <p><code>res.locals</code> is an object created for each request-response cycle. The Express documentation states that values stored on it are available within a single cycle and are not shared between requests. It is the supported place to put the authenticated user, a validated request body or a parsed query. <code>app.locals</code> is different: it persists for the lifetime of the application and is shared by every request, so it is suitable only for constants such as configuration or view helpers.</p>
+      <p><code>res.locals</code> is a fresh object created for each request-response cycle and never shared with other callers. Store the authenticated user, validated payload, or parsed query there.</p>
+      <p>By contrast, <code>app.locals</code> lives for the entire process and is shared across all requests—keep only read-only settings and template helpers there.</p>
       <table>
         <thead><tr><th>Location</th><th>Lifetime</th><th>Shared between requests</th><th>Appropriate contents</th></tr></thead>
         <tbody>
@@ -138,12 +143,13 @@ export function createOrder(req, res, next) {
   if (!userId) return next(new Error('loadCaller did not run before createOrder'));
   // ...
 }</code></pre>
-      <p>The documentation warns that template engines read <code>res.locals</code> keys as variables, so user-controlled keys can affect rendering. The example assigns one fixed key, <code>auth</code>, whose value is built from server-side data rather than copied from the request body.</p>
+      <p>Template engines expose keys on <code>res.locals</code> directly as variables, so never copy raw client keys onto it. The example writes one fixed key, <code>auth</code>, built strictly from server-side data.</p>
     </section>
 
     <section class="card">
       <h2>4. Ending a turn: response, <code>next()</code> or <code>next(err)</code></h2>
-      <p>Each middleware has exactly three valid outcomes: send a complete response and stop; call <code>next()</code> to continue; or call <code>next(err)</code> or throw to enter error handling. Mixing the first and second outcomes is a defect. If a middleware sends a response and then calls <code>next()</code>, the next handler runs and attempts a second response, which raises a headers-sent error. If it calls <code>next()</code> before an asynchronous operation finishes, the operation continues in the background and its result or error arrives after the response, where nothing handles it.</p>
+      <p>Every middleware should choose exactly one exit: send a response and return, call <code>next()</code>, or call <code>next(err)</code> (or throw).</p>
+      <p>Mixing them causes subtle bugs: calling <code>next()</code> after responding triggers a headers-sent error, and calling <code>next()</code> before an async call finishes drops errors outside the request cycle.</p>
       <pre><code>// Correct: respond and return; no next() after a response.
 export function requireJson(req, res, next) {
   if (!req.is('application/json')) {
@@ -165,12 +171,12 @@ app.get('/v1/orders/:id', (req, res) =&gt; res.json({ id: req.params.id, format:
 
 // GET /v1/orders/42?format=raw -&gt; {"id":"42","format":"raw"}
 // GET /v1/orders/42            -&gt; {"id":"42","format":"summary"}</code></pre>
-      <p>Calling <code>next('route')</code> outside a route with multiple handlers, or from middleware mounted with <code>app.use()</code>, has no useful effect and can fall through to the 404 handler. Error handling via <code>next(err)</code> and the four-argument error handler is the subject of lesson 4; for ordering purposes, the rule is that error handlers never run for normal requests and normal middleware never runs once an error is active.</p>
+      <p>Only use <code>next('route')</code> inside a route with multiple callbacks; calling it inside <code>app.use()</code> has no effect or falls through to 404. Remember the core separation: normal middleware stops once an error is active, and error handlers run only for errors (lesson 4).</p>
     </section>
 
     <section class="card">
       <h2>5. Demonstration: middleware pipeline tracer</h2>
-      <p>The tracer models one <code>POST /v1/orders</code> request against the pipeline in section 2.1. The first two steps (structured logger, then security headers) always run. The three checkboxes model the rate limiter, the authentication middleware and the request-body validation. Clearing a checkbox stops the trace at that stage and reports the status code that stage would send; later stages do not run.</p>
+      <p>Step a <code>POST /v1/orders</code> request through the production pipeline. Uncheck any gate below to see where the chain stops and which HTTP status goes back to the client.</p>
       <div class="demo-box">
         <div class="controls">
           <label><input type="checkbox" id="mwRateOk" checked> Under Rate Limit</label>
@@ -180,7 +186,7 @@ app.get('/v1/orders/:id', (req, res) =&gt; res.json({ id: req.params.id, format:
         </div>
         <div id="mwOut" class="output-panel"></div>
       </div>
-      <p>The identifier <code>req_8a1</code> and the user identifier <code>u_7</code> are fixed values in the model. In a live application the logger would generate or accept a request identifier per request, and the authentication middleware would resolve the user from a verified token.</p>
+      <p>The trace uses sample IDs <code>req_8a1</code> and <code>u_7</code>; a live server generates the request ID per request and resolves the user from a verified token.</p>
     </section>
 
     <section class="card">

@@ -1,9 +1,9 @@
 /* ============================================================================
    TYPESCRIPT LESSON 11: DOM, REACT, AND NODE TYPING
 
-   Scope: typing DOM elements and events, the idiomatic React typing patterns,
-   and typed fetch wrappers with runtime validation. The React patterns are
-   shown as reference code in comments so the lesson compiles without React.
+   This lesson applies TypeScript to everyday environments: browser DOM
+   queries, React components and hooks, and `fetch()` calls with runtime
+   validation. React snippets stay in comments so this file runs standalone.
    ============================================================================ */
 
 
@@ -12,9 +12,9 @@
 // ============================================================================
 import type { Result } from "./10. runtimeValidationAndBoundaries.ts";
 import { err, ok } from "./10. runtimeValidationAndBoundaries.ts";
-// querySelector returns Element | null, not the specific element interface.
-// Narrow with instanceof rather than asserting the type, because a wrong
-// assertion fails at runtime.
+// `querySelector` returns `Element | null` because TypeScript cannot read
+// your HTML. Narrow with `instanceof` instead of casting with `as`, so a
+// mismatch fails safely instead of crashing later.
 
 export function readInputValue(element: Element | null): string | null {
   if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
@@ -23,9 +23,9 @@ export function readInputValue(element: Element | null): string | null {
   return null;
 }
 
-// event.target is EventTarget | null; event.currentTarget is the element the
-// listener was attached to. Narrow the target before reading element-specific
-// properties.
+// `event.target` is whatever element was clicked (`EventTarget | null`);
+// `event.currentTarget` is the element holding the listener. Narrow `target`
+// before reading properties like `dataset`.
 
 export function extractClickedDataId(target: EventTarget | null): string | null {
   if (target instanceof HTMLElement) {
@@ -37,8 +37,8 @@ export function extractClickedDataId(target: EventTarget | null): string | null 
 // ============================================================================
 // 2. React typing patterns
 // ============================================================================
-// The patterns below are the standard React 19 + TypeScript approach. They are
-// documented as comments so this lesson compiles without installing React.
+// These are the everyday React 19 + TypeScript patterns (kept in comments so
+// this lesson compiles without installing React):
 
 // Props and children:
 //   interface CardProps {
@@ -48,15 +48,15 @@ export function extractClickedDataId(target: EventTarget | null): string | null 
 //   }
 //   function Card({ title, children, onClose }: CardProps) { ... }
 //
-// children is typed as React.ReactNode. Plain functions with typed props are
-// preferred over React.FC because they preserve generic parameters.
+// Use `React.ReactNode` for `children`. Prefer plain typed functions over
+// `React.FC` because plain functions work cleanly with generic props.
 
 // Extending native element props:
 //   type ButtonProps = React.ComponentPropsWithoutRef<"button"> & {
 //     variant?: "primary" | "ghost";
 //   };
 //
-// ComponentPropsWithoutRef<"button"> supplies the standard button attributes.
+// `ComponentPropsWithoutRef<"button">` inherits all native `<button>` attributes.
 
 // State:
 //   const [count, setCount] = useState(0);          // inferred number
@@ -73,7 +73,7 @@ export function extractClickedDataId(target: EventTarget | null): string | null 
 //   }
 //   function handleClick(event: React.MouseEvent<HTMLButtonElement>) {}
 //
-// Inline handlers infer the event type; extracted handlers need an annotation.
+// Inline handlers get their event type inferred; separate handler functions need an explicit type.
 
 // Context with a guarded hook:
 //   const AuthContext = createContext<AuthValue | null>(null);
@@ -83,7 +83,7 @@ export function extractClickedDataId(target: EventTarget | null): string | null 
 //     return context;
 //   }
 
-// Generic components use ordinary functions with a type parameter:
+// Generic components are just normal functions with `<T>`:
 export interface SelectOption<T> {
   readonly label: string;
   readonly value: T;
@@ -103,9 +103,9 @@ export function findSelectedLabel<T>(props: GenericSelectProps<T>): string {
 // ============================================================================
 // 3. Node and fetch typing
 // ============================================================================
-// A typed fetch wrapper must validate the parsed body; a type assertion on
-// response.json() is not a runtime check. Under strict mode,
-// useUnknownInCatchVariables types catch parameters as unknown.
+// Never cast `await response.json() as MyType`—validate the `unknown` JSON
+// body before trusting it. In strict mode, `catch (error)` is typed as
+// `unknown`, so narrow it before reading `error.message`.
 
 export async function fetchValidated<T>(
   url: string,

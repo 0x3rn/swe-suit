@@ -22,9 +22,10 @@ export default function LessonSeven() {
           7. Mobile-first breakpoints, container queries, and dark mode
         </h1>
         <p className="mt-2 text-slate-600">
-          Scope: how viewport variants are generated, how container queries differ from
-          viewport queries, and how the <code>dark:</code> variant is configured for
-          system or manual themes.
+          One layout needs to work on a phone screen, inside a narrow sidebar card, and
+          in both light and dark themes. This lesson shows how Tailwind&apos;s
+          mobile-first breakpoints, container queries, and <code>dark:</code> variant
+          handle all three.
         </p>
       </header>
 
@@ -33,15 +34,15 @@ export default function LessonSeven() {
 
         <h3 className="font-semibold text-slate-900">1.1 Mobile-first semantics</h3>
         <p className="text-slate-700">
-          Responsive variants are minimum-width conditions. An unprefixed utility applies
-          at every viewport size. A prefixed utility applies at its breakpoint and above.
-          The generated media query uses range syntax, for example{" "}
-          <code>@media (width &gt;= 40rem)</code>.
+          Tailwind starts from mobile screens first. Unprefixed classes apply at every
+          width; adding a prefix like <code>md:</code> applies a class at that width{" "}
+          <em>and wider</em> (compiling to <code>@media (width &gt;= 48rem)</code>).
         </p>
         <p className="text-sm text-slate-700">
-          The prefix names a breakpoint, not a device class. <code>sm:</code> does not mean
-          &ldquo;small screens&rdquo;; it means &ldquo;at the small breakpoint and
-          above&rdquo;. Mobile styles therefore use unprefixed utilities.
+          A common trap is thinking <code>sm:</code> means &ldquo;phones only.&rdquo; It
+          actually means &ldquo;640px and up.&rdquo; Write phone styles without a prefix,
+          then layer larger-screen overrides with <code>sm:</code>, <code>md:</code>, and{" "}
+          <code>lg:</code>.
         </p>
         <div className="overflow-x-auto rounded-lg border border-slate-200">
           <table className="w-full text-left text-sm">
@@ -64,12 +65,10 @@ export default function LessonSeven() {
 
         <h3 className="font-semibold text-slate-900">1.2 Maximum-width variants and ranges</h3>
         <p className="text-slate-700">
-          Each breakpoint also provides a <code>max-*</code> variant, which applies below
-          that breakpoint. Stacking a minimum-width variant with a maximum-width variant
-          limits a style to a range. Arbitrary values such as{" "}
-          <code>min-[320px]:</code> and <code>max-[600px]:</code> are available for one-off
-          conditions. Custom breakpoints are defined with <code>--breakpoint-*</code> theme
-          variables.
+          To style only <em>below</em> a breakpoint, use <code>max-md:</code>. Combine
+          a min and max prefix (like <code>md:max-xl:flex</code>) to target a middle
+          window. For custom sizes, use <code>min-[320px]:</code> or add a{" "}
+          <code>--breakpoint-*</code> variable in <code>@theme</code>.
         </p>
         <pre className="overflow-x-auto rounded-lg bg-slate-900 p-4 text-sm text-slate-100">
 {`<!-- md and above only -->
@@ -88,27 +87,24 @@ export default function LessonSeven() {
 
         <h3 className="font-semibold text-slate-900">2.1 Marking a container</h3>
         <p className="text-slate-700">
-          A viewport breakpoint describes the browser window, not the space a component
-          actually occupies. Container queries style descendants according to the size of
-          an ancestor. The <code>@container</code> class marks an element as an inline-size
-          query container; child elements then use variants such as{" "}
-          <code>@sm:</code> and <code>@md:</code>. Like viewport variants, container
-          variants are minimum-width conditions.
+          A reusable card might sit inside a wide main column on one page and a narrow
+          sidebar on another—even on the exact same desktop screen. Container queries let
+          a card adapt to its <em>parent&apos;s</em> width instead of the browser window.
         </p>
         <p className="text-sm text-slate-700">
-          The default container scale starts at <code>@3xs</code> (16rem) and ends at{" "}
-          <code>@7xl</code> (80rem). <code>@sm</code> is 24rem (384px), a different value
-          from the viewport <code>sm</code> breakpoint (40rem). Named containers use{" "}
-          <code>@container/main</code> and <code>@sm/main:</code>.
+          Put <code>@container</code> on the parent, then use prefixes like{" "}
+          <code>@sm:</code> (24rem / 384px—smaller than viewport <code>sm:</code> at
+          40rem) on children. The scale runs from <code>@3xs</code> (16rem) to{" "}
+          <code>@7xl</code> (80rem); name containers with <code>@container/main</code>{" "}
+          and target them with <code>@sm/main:</code>.
         </p>
 
         <h3 className="font-semibold text-slate-900">2.2 Maximum-width and range variants</h3>
         <p className="text-slate-700">
-          Container variants also provide <code>@max-*</code> forms for conditions below a
-          container size, and <code>@min-*</code> forms for explicit minimum values. Stack
-          a container variant with a maximum-width variant to target a range. Use{" "}
-          <code>@container-size</code> instead of <code>@container</code> when query units
-          must depend on the block size, such as <code>cqb</code>.
+          You can also target narrow containers with <code>@max-*</code>, or combine
+          min and max for a range. Use <code>@container-size</code> instead of{" "}
+          <code>@container</code> if you also need to query height (such as{" "}
+          <code>cqb</code> units).
         </p>
         <pre className="overflow-x-auto rounded-lg bg-slate-900 p-4 text-sm text-slate-100">
 {`<div class="@container">
@@ -122,9 +118,8 @@ export default function LessonSeven() {
         </pre>
 
         <p className="text-sm text-slate-600">
-          The slider changes the width of the <code>@container</code> element below. The
-          card switches from a stacked layout to a row when the container reaches{" "}
-          <code>24rem</code> (384px).
+          Drag the slider to resize this <code>@container</code> box. Watch the card
+          switch from stacked to horizontal right at <code>24rem</code> (384px).
         </p>
         <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-5">
           <div className="flex items-center gap-3 text-sm">
@@ -162,29 +157,30 @@ export default function LessonSeven() {
 
         <h3 className="font-semibold text-slate-900">3.1 System strategy</h3>
         <p className="text-slate-700">
-          By default, the <code>dark:</code> variant compiles to{" "}
-          <code>@media (prefers-color-scheme: dark)</code>. No configuration is required,
-          but the user cannot override the operating system preference from the page.
+          Out of the box, <code>dark:</code> follows the user&apos;s operating system
+          setting via <code>@media (prefers-color-scheme: dark)</code>. It needs zero
+          setup, though users cannot toggle the theme manually on your site.
         </p>
 
         <h3 className="font-semibold text-slate-900">3.2 Manual strategy</h3>
         <p className="text-slate-700">
-          Overriding the <code>dark</code> variant with <code>@custom-variant</code> makes
-          the variant respond to a selector instead of the media query. The class strategy
-          below applies <code>dark:</code> utilities whenever a <code>.dark</code> class is
-          present on the element or an ancestor. The <code>:where()</code> wrapper adds no
-          specificity for the theme selector, so <code>dark:</code> utilities behave like
-          ordinary utilities in the cascade.
+          To let users click a light/dark toggle button, redefine <code>dark</code> in
+          your CSS with <code>@custom-variant</code>. Now adding a <code>.dark</code>{" "}
+          class on <code>&lt;html&gt;</code> (or any wrapper div, like the sandbox below)
+          activates every <code>dark:</code> utility inside it.
+        </p>
+        <p className="text-sm text-slate-700">
+          The <code>:where()</code> wrapper keeps CSS specificity flat so normal
+          overrides still behave predictably.
         </p>
         <pre className="overflow-x-auto rounded-lg bg-slate-900 p-4 text-sm text-slate-100">
 {`@import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));`}
         </pre>
         <p className="text-sm text-slate-700">
-          A data attribute works the same way:{" "}
+          Want a data attribute instead? Use{" "}
           <code>@custom-variant dark (&amp;:where([data-theme=dark], [data-theme=dark] *));</code>.
-          With a manual strategy, the page is responsible for setting the class or
-          attribute and for persisting the choice.
+          Your app is responsible for toggling the attribute and saving the choice.
         </p>
 
         <div className={localDark ? "dark" : ""}>
@@ -211,35 +207,33 @@ export default function LessonSeven() {
         <h2 className="text-xl font-bold text-slate-900">4. Failure modes and edge cases</h2>
         <ul className="list-disc space-y-1 pl-6 text-slate-700">
           <li>
-            <strong><code>sm:</code> is not a mobile prefix.</strong> It starts at 40rem.
-            Styles intended for phones use unprefixed utilities and are overridden at
-            larger breakpoints.
+            <strong>Using <code>sm:</code> for mobile styles.</strong> Mobile styles have
+            no prefix; <code>sm:</code> starts at 40rem (640px).
           </li>
           <li>
-            <strong>Breakpoint units must be consistent.</strong> Mixing units such as{" "}
-            <code>px</code> and <code>rem</code> in <code>--breakpoint-*</code> can sort the
-            generated rules unexpectedly, so a later class may not override an earlier one.
+            <strong>Mixing <code>px</code> and <code>rem</code> in custom breakpoints.</strong>{" "}
+            Stick to one unit in <code>--breakpoint-*</code> so generated media queries
+            stay sorted in the right order.
           </li>
           <li>
-            <strong>A container query needs a container ancestor.</strong>{" "}
-            <code>@sm:</code> does nothing if no ancestor has <code>@container</code>{" "}
-            (or <code>@container-size</code>). The nearest eligible ancestor is used.
+            <strong>Forgetting <code>@container</code> on the parent.</strong>{" "}
+            <code>@sm:</code> does nothing until an ancestor has <code>@container</code>{" "}
+            (or <code>@container-size</code>).
           </li>
           <li>
-            <strong>The viewport breakpoint and the container breakpoint are separate scales.</strong>{" "}
-            <code>sm:</code> is 40rem, while <code>@sm:</code> is 24rem. They are not
-            interchangeable.
+            <strong>Confusing <code>sm:</code> with <code>@sm:</code>.</strong> Viewport{" "}
+            <code>sm:</code> is 40rem; container <code>@sm:</code> is 24rem.
           </li>
           <li>
-            <strong><code>dark:</code> does not invert colors automatically.</strong> Every
-            utility that should change needs a <code>dark:</code> counterpart. Add{" "}
-            <code>scheme-dark</code> or the <code>color-scheme</code> property when native
-            form controls and scrollbars must also switch.
+            <strong>Expecting <code>dark:</code> to auto-invert colors.</strong> Pair
+            each light surface or text color with its <code>dark:</code> class. Add{" "}
+            <code>scheme-dark</code> to also switch native scrollbars and form inputs.
           </li>
           <li>
-            <strong>A manual theme can flash on load.</strong> If the class or attribute is
-            set after first paint, the light theme is briefly visible. Apply the stored
-            preference in an inline script in the document head, before the page renders.
+            <strong>White flash on initial dark load.</strong> If JavaScript adds{" "}
+            <code>.dark</code> after first paint, users see a brief light flash. Apply
+            the saved theme via a tiny inline script inside <code>&lt;head&gt;</code>{" "}
+            before the body renders.
           </li>
         </ul>
       </section>

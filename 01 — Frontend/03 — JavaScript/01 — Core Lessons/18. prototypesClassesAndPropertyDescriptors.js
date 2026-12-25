@@ -1,9 +1,9 @@
 /**
  * JAVASCRIPT LESSON 18: PROTOTYPES, CLASSES, AND PROPERTY DESCRIPTORS
  *
- * Scope: the prototype chain, constructor functions and new, class syntax and
- * inheritance, private members, property descriptors and accessors, object
- * utilities, and composition with mixins.
+ * This lesson explains how JavaScript shares methods between objects through
+ * prototypes, how modern `class` syntax sits on top of them, and how property
+ * descriptors control whether fields can be changed, looped over, or deleted.
  */
 
 // ============================================================================
@@ -11,10 +11,12 @@
 // ============================================================================
 
 /*
- * Every ordinary object has an internal [[Prototype]] reference to another
- * object or to null. Property lookup starts on the object and follows the
- * chain until the property is found or the chain ends. Functions stored on a
- * prototype are shared by every object that inherits from it.
+ * Objects in JavaScript can inherit properties from another object called their
+ * prototype. When you access `dog.breathe`, JavaScript checks `dog` first, then
+ * walks up the chain until it finds the property or hits `null`.
+ *
+ * Putting shared methods on a prototype keeps one copy in memory instead of
+ * duplicating them on every object.
  */
 
 const animalPrototype = {
@@ -33,33 +35,36 @@ console.log(dog.bark()); // Output: Rex barks
 console.log(dog.breathe()); // Output: Rex breathes
 console.log(Object.getPrototypeOf(dog) === animalPrototype); // Output: true
 
-// `in` checks the whole chain. Object.hasOwn checks only the object itself.
+// `in` searches the whole chain; `Object.hasOwn` checks only the object itself.
 console.log("breathe" in dog); // Output: true (inherited)
 console.log(Object.hasOwn(dog, "breathe")); // Output: false
 console.log(Object.hasOwn(dog, "name")); // Output: true
 
-// Object.create(null) produces an object with no prototype, which is useful for
-// lookup dictionaries because no inherited keys can collide.
+// `Object.create(null)` builds a bare object with no prototype—great for lookup
+// maps where user keys like `"toString"` must never clash with built-in methods.
 const dictionary = Object.create(null);
 dictionary.toString = "a user value";
 console.log(dictionary.toString); // Output: a user value
 
-// Prefer Object.getPrototypeOf over the legacy __proto__ accessor. Changing an
-// object's prototype with Object.setPrototypeOf deoptimizes property access;
-// design the chain at creation time instead.
+// Use `Object.getPrototypeOf()` instead of the legacy `__proto__` property.
+// Avoid swapping prototypes later with `Object.setPrototypeOf()` because it
+// slows down property lookups—pick the prototype when you create the object.
 
 // ============================================================================
 // 2. Constructor functions and new
 // ============================================================================
 
 /*
- * Calling new Fn(args) performs these steps:
- * 1. Create a new object.
- * 2. Set its [[Prototype]] to Fn.prototype.
- * 3. Call Fn with this bound to the new object.
- * 4. Return the new object, or the returned object if Fn returns one.
+ * Calling a function with `new Fn(args)` sets up a fresh object for you in four
+ * quick steps:
  *
- * new.target is Fn when the call used new and undefined for a plain call.
+ * 1. Create an empty object.
+ * 2. Link its prototype to `Fn.prototype`.
+ * 3. Run `Fn` with `this` set to that new object.
+ * 4. Return the new object (unless `Fn` explicitly returns a different object).
+ *
+ * Inside `Fn`, `new.target` points to `Fn` when called with `new`, or
+ * `undefined` if someone forgot `new`.
  */
 
 function Person(name) {
@@ -76,18 +81,19 @@ Person.prototype.greet = function () {
 const ada = new Person("Ada");
 console.log(ada.greet()); // Output: I am Ada
 
-// Methods placed on Person.prototype are shared by all instances. Assigning a
-// method inside the constructor creates a separate function per instance.
+// Put shared methods on `Person.prototype` instead of assigning them inside
+// the constructor, which would allocate a brand-new function per instance.
 
 // ============================================================================
 // 3. Classes
 // ============================================================================
 
 /*
- * Class declarations are syntactic sugar over constructor functions and
- * prototypes, with stricter semantics: class bodies are always strict, the
- * constructor must be called with new, methods are non-enumerable, and class
- * declarations have a temporal dead zone.
+ * Classes give you cleaner syntax for constructor functions and prototypes.
+ * Under the hood, they still use the prototype chain, plus safer defaults:
+ * class bodies are always strict mode, forgetting `new` throws an error,
+ * methods are hidden from `Object.keys()`, and you cannot use a class before
+ * its declaration runs (temporal dead zone).
  */
 
 class Animal {
@@ -128,17 +134,18 @@ console.log(rex.speak()); // Output: Rex barks
 console.log(rex instanceof Dog); // Output: true
 console.log(rex instanceof Animal); // Output: true
 
-// super() calls the parent constructor and must run before this is used.
-// super.method() calls the parent implementation.
+// Call `super()` before touching `this` in a subclass constructor so the parent
+// sets up the instance first. Use `super.method()` to call a parent method.
 
 // ============================================================================
 // 4. Private members and brand checks
 // ============================================================================
 
 /*
- * A #-prefixed field or method is private to the class body. Access outside the
- * body throws a SyntaxError at parse time. The `#field in object` expression
- * checks whether an object has the private brand without throwing.
+ * Prefix a class field or method with `#` to make it truly private—trying to
+ * read it outside the class is a syntax error. Inside the class, use
+ * `#field in obj` (a brand check) to safely test if an object is a real
+ * instance before touching its private state.
  */
 
 class Vault {
@@ -187,11 +194,12 @@ console.log(Vault.isVault({ owner: "Fake" })); // Output: false
 // ============================================================================
 
 /*
- * A property descriptor defines a value or an accessor plus three attributes:
- * writable (data properties only), enumerable, and configurable. A
- * non-enumerable property is hidden from Object.keys, for...in, and
- * JSON.stringify. A non-configurable property cannot be deleted or
- * redefined.
+ * Every property has hidden settings called a descriptor that control how it
+ * behaves:
+ *
+ * - `writable`: can its value be reassigned? (data properties only)
+ * - `enumerable`: does it show up in `Object.keys()`, `for...in`, and `JSON.stringify()`?
+ * - `configurable`: can it be deleted or have its descriptor changed later?
  */
 
 const product = { name: "Laptop" };
@@ -208,7 +216,7 @@ console.log(Object.keys(product)); // Output: [ 'name' ]
 console.log(Object.getOwnPropertyDescriptor(product, "sku"));
 // Output: { value: 'SKU-9981', writable: false, enumerable: false, configurable: false }
 
-// Accessor descriptors define get and set functions instead of a value.
+// Accessors run `get()` / `set()` functions when you read or assign a property.
 const rectangle = { width: 10, height: 5 };
 
 Object.defineProperty(rectangle, "area", {
@@ -220,19 +228,18 @@ Object.defineProperty(rectangle, "area", {
 
 console.log(rectangle.area); // Output: 50
 
-// A getter with no setter is read-only. Assigning to it is ignored in sloppy
-// mode and throws in strict mode.
+// A getter without a setter is read-only: assigning to it fails silently in
+// sloppy mode and throws a `TypeError` in strict mode.
 
 // ============================================================================
 // 6. Object utilities
 // ============================================================================
 
 /*
- * Computed property names build keys from expressions. Object.entries and
- * Object.fromEntries convert between objects and arrays of pairs.
- * Object.assign copies own enumerable properties from sources to a target, in
- * order, invoking getters and returning the target. Object spread performs the
- * same copy as part of an object literal.
+ * Handy everyday helpers for building and reshaping objects: computed keys
+ * (`[expr]`) name properties from variables, `Object.entries()` /
+ * `Object.fromEntries()` flip between objects and `[key, value]` arrays, and
+ * `Object.assign()` or spread (`{ ...a }`) copy own enumerable properties.
  */
 
 const field = "favoriteLanguage";
@@ -248,17 +255,17 @@ console.log(doubled); // Output: { coffee: 8, cake: 12 }
 const merged = Object.assign({}, { a: 1 }, { b: 2 });
 console.log(merged); // Output: { a: 1, b: 2 }
 
-// Both Object.assign and spread are shallow copies. Object.assign overwrites
-// the target; spread creates a new object.
+// Both `Object.assign` and spread make shallow copies (nested objects are still
+// shared). `Object.assign` mutates its first argument; spread creates a new object.
 
 // ============================================================================
 // 7. Composition with mixins
 // ============================================================================
 
 /*
- * A class may extend only one superclass. Composition shares behavior through
- * factory functions or functions that copy methods, avoiding deep inheritance
- * hierarchies.
+ * A class can only `extends` one parent. When you want to share a trait across
+ * unrelated classes, wrap them with a mixin function instead of building a
+ * tall, brittle inheritance tree.
  */
 
 const withTimestamp = (Base) =>
@@ -278,28 +285,23 @@ const note = new TimestampedNote("Write notes");
 console.log(note.text); // Output: Write notes
 console.log(typeof note.createdAt); // Output: string
 
-// A mixin function that copies methods onto a prototype also works, but class
-// mixins preserve instanceof behavior and are easier to type-check.
+// Class mixins like `withTimestamp(Base)` keep `instanceof` working and are
+// easier for TypeScript to type-check than copying methods manually.
 
 // ============================================================================
 // 8. Common errors and edge cases
 // ============================================================================
 
 /*
- * 1. Calling a class without new; it throws TypeError.
- * 2. Using this before super() in a derived constructor; it throws
- *    ReferenceError.
- * 3. Forgetting that class fields are per-instance while methods on the
- *    prototype are shared.
- * 4. Mutating Object.prototype; every object inherits the change.
- * 5. Expecting Object.keys to list non-enumerable properties.
- * 6. Deleting a non-configurable property; it fails silently in sloppy mode
- *    and throws in strict mode.
- * 7. Reading a private field from outside the class body; it is a SyntaxError.
- * 8. Assuming instanceof works across realms; objects from another realm have a
- *    different global and prototype chain.
- * 9. Replacing an object's prototype after creation; avoid it for performance
- *    and predictability.
+ * 1. Calling a class without `new` (throws a `TypeError`).
+ * 2. Reading or assigning `this` before `super()` in a subclass constructor (`ReferenceError`).
+ * 3. Forgetting that class fields live on each instance while methods are shared on the prototype.
+ * 4. Adding methods to `Object.prototype`, which alters every object in your program.
+ * 5. Expecting `Object.keys()` to include non-enumerable properties.
+ * 6. Trying to `delete` a non-configurable property (silent no-op in sloppy mode, error in strict mode).
+ * 7. Accessing a `#private` field outside the class body (`SyntaxError`).
+ * 8. Trusting `instanceof` across iframes or realms, where each environment has its own prototypes.
+ * 9. Changing an object's prototype after creation instead of setting it upfront.
  */
 
 // ============================================================================

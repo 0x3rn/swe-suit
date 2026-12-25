@@ -1,17 +1,17 @@
 /* ============================================================================
    TYPESCRIPT LESSON 5: GENERICS
 
-   Scope: generic functions and inference, generic interfaces and default type
-   parameters, constraints with extends and keyof, const type parameters,
-   NoInfer, variance annotations, and the cases where a generic is not needed.
+   Generics let you write one reusable function, class, or type that still
+   keeps exact input and output types connected—no falling back to `any`.
+   This lesson covers constraints, `keyof`, `const` type params, and `NoInfer`.
    ============================================================================ */
 
 // ============================================================================
 // 1. Generic functions and inference
 // ============================================================================
-// A type parameter lets a function relate the types of its parameters and
-// return value. TypeScript infers the type argument at the call site, so an
-// explicit argument is rarely required.
+// A type parameter (like `<T>`) acts as a placeholder that links input types
+// to output types. TypeScript usually fills it in automatically from the
+// arguments you pass, so you rarely have to write `<string>` by hand.
 
 export function identity<T>(value: T): T {
   return value;
@@ -44,8 +44,8 @@ export class Stack<T> {
 // ============================================================================
 // 2. Generic interfaces and default type parameters
 // ============================================================================
-// A type parameter may declare a default, used when the caller omits the type
-// argument. Defaults must come after required parameters.
+// You can give type parameters default values (just like function parameters),
+// used whenever the caller leaves them out. Defaults must go last.
 
 export interface ApiResponse<TData = unknown, TMeta = Record<string, never>> {
   ok: true;
@@ -61,8 +61,8 @@ export const defaultResponse: ApiResponse = {
 // ============================================================================
 // 3. Constraints with extends
 // ============================================================================
-// A constraint restricts the type arguments accepted. `T extends { length:
-// number }` accepts any type with a numeric length property.
+// `extends` limits which types a caller can pass in. Here, `T` must at least
+// have a numeric `length` property (like a string or an array).
 
 export function longest<T extends { length: number }>(a: T, b: T): T {
   return a.length >= b.length ? a : b;
@@ -71,8 +71,8 @@ export function longest<T extends { length: number }>(a: T, b: T): T {
 // ============================================================================
 // 4. keyof constraints
 // ============================================================================
-// `K extends keyof T` requires the key to be one of T's property names, and the
-// return type T[K] is the type of that property.
+// `K extends keyof T` guarantees `key` really exists on `obj`, and `T[K]`
+// gives the exact type of that property back.
 
 export function getProperty<T extends object, K extends keyof T>(obj: T, key: K): T[K] {
   return obj[key];
@@ -81,9 +81,8 @@ export function getProperty<T extends object, K extends keyof T>(obj: T, key: K)
 // ============================================================================
 // 5. const type parameters
 // ============================================================================
-// A const type parameter preserves literal types and readonly tuple structure
-// that would otherwise widen during inference. The caller does not need to write
-// as const.
+// Adding `const` to a type parameter keeps exact literal values and tuple
+// shapes instead of widening them to `string[]`—so callers skip `as const`.
 
 export function defineRoutes<const T extends readonly string[]>(routes: T): T {
   return routes;
@@ -95,9 +94,8 @@ export const appRoutes = defineRoutes(["/", "/dashboard", "/settings"]);
 // ============================================================================
 // 6. NoInfer
 // ============================================================================
-// NoInfer<T> removes a parameter from inference. In the example, C is inferred
-// only from colors; defaultColor is then checked against that union, so a value
-// outside the list is a compile error.
+// `NoInfer<C>` stops TypeScript from guessing `C` from `defaultColor`. Here,
+// `C` comes strictly from `colors`, so an invalid default triggers an error.
 
 export function createPalette<C extends string>(
   colors: readonly C[],
@@ -112,10 +110,9 @@ export const validPalette = createPalette(["red", "green", "blue"], "blue");
 // ============================================================================
 // 7. Variance annotations
 // ============================================================================
-// Variance describes how assignability of T affects the generic type.
-// A type that only produces T is covariant (out). A type that only consumes T
-// is contravariant (in). TypeScript infers variance structurally; the in and out
-// annotations document the intent and let the compiler verify it.
+// Variance explains whether a generic type can widen or narrow with `T`.
+// Use `out T` when a type only returns `T` (covariant), and `in T` when it only
+// accepts `T` (contravariant). Leaving both off handles types that do both.
 
 export interface Producer<out T> {
   get(): T;
@@ -125,15 +122,14 @@ export interface Consumer<in T> {
   accept(value: T): void;
 }
 
-// A unannotated generic with both reads and writes is invariant.
+// A generic that does both reading and writing (without `in`/`out`) is invariant.
 
 // ============================================================================
 // 8. When not to use a generic
 // ============================================================================
-// A type parameter that appears only once in a signature does not relate
-// anything; the concrete type is simpler. Generics are appropriate when two or
-// more positions must share a type, such as an argument and a return value, or
-// an array and a callback.
+// If a type parameter appears only once, it is not connecting anything—just
+// use the real type directly. Save generics for when two or more places need
+// to share a type (like input -> output, or array -> callback).
 
 // Unnecessary: function greet<Str extends string>(value: Str): void
 // Appropriate: function greet(value: string): void

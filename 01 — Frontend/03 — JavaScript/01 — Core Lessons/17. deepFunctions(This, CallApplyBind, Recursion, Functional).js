@@ -1,9 +1,9 @@
 /**
  * JAVASCRIPT LESSON 17: FUNCTION BINDING, RECURSION, AND FUNCTIONAL PATTERNS
  *
- * Scope: the `this` binding rules, call/apply/bind, recursion and stack limits,
- * pure functions, currying and partial application, composition, memoization,
- * debouncing, and throttling.
+ * This lesson explains how JavaScript decides what `this` points to, how to
+ * set it manually with `call`, `apply`, and `bind`, and how to solve problems
+ * cleanly with recursion and functional patterns like memoization and debounce.
  */
 
 // ============================================================================
@@ -11,16 +11,19 @@
 // ============================================================================
 
 /*
- * For ordinary functions, `this` is determined by the call site, not by where
- * the function was defined. Arrow functions do not have their own `this`; they
- * capture the surrounding lexical `this`. The binding rules, in precedence
- * order, are: new, explicit binding, implicit binding, and default binding.
+ * In regular functions, `this` depends on how the function is called—not
+ * where you wrote it. Arrow functions are different: they borrow `this` from
+ * the surrounding scope where they were created.
+ *
+ * When deciding `this` for a regular function, JavaScript checks four rules
+ * from highest priority to lowest: `new`, explicit (`call`/`apply`/`bind`),
+ * implicit (`obj.fn()`), and default (plain `fn()`).
  */
 
 // ---------------------------------------------------------
 // 1.1 Implicit binding
 // ---------------------------------------------------------
-// When a function is called as a property of an object, `this` is that object.
+// When you call a function as `object.method()`, `this` points to `object`.
 
 const player = {
     name: "Kratos",
@@ -31,17 +34,15 @@ const player = {
 
 console.log(player.greet()); // Output: I am Kratos
 
-// The binding depends on the call expression, not on the property access that
-// produced the function:
+// Save the method into a plain variable and the object link is lost:
 const detachedGreet = player.greet;
 // detachedGreet(); // TypeError in strict mode: this is undefined
 
 // ---------------------------------------------------------
 // 1.2 Default binding and strict mode
 // ---------------------------------------------------------
-// A plain call in strict mode or a module gives `this` the value undefined. In
-// sloppy mode, the global object is used instead. Class bodies and modules are
-// always strict.
+// A standalone function call sets `this` to `undefined` in strict mode, modules,
+// and classes. In non-strict ("sloppy") mode, it falls back to the global object.
 
 function showThis() {
     return this;
@@ -52,8 +53,9 @@ console.log(typeof showThis()); // Output: object (browser global object in slop
 // ---------------------------------------------------------
 // 1.3 Arrow functions
 // ---------------------------------------------------------
-// Arrow functions close over `this` from the enclosing scope. They cannot be
-// bound with call, apply, or bind, and they are not constructors.
+// Arrow functions keep `this` from the code that wraps them. `call`, `apply`,
+// and `bind` cannot change an arrow function's `this`, and you cannot use `new`
+// with one.
 
 const counter = {
     count: 0,
@@ -73,10 +75,12 @@ console.log(counter.count); // Output: 1
 // ============================================================================
 
 /*
- * call(thisArg, ...args) invokes the function with an explicit this.
- * apply(thisArg, argsArray) does the same, taking arguments as an array-like.
- * bind(thisArg, ...partialArgs) returns a new function with `this` and any
- * given arguments fixed.
+ * These three methods let you control what `this` points to when a regular
+ * function runs:
+ *
+ * - `call(thisArg, a, b)` runs the function now with comma-separated arguments.
+ * - `apply(thisArg, [a, b])` runs the function now with an array of arguments.
+ * - `bind(thisArg, a)` returns a new function with `this` (and optional starting arguments) locked in for later.
  */
 
 function introduce(city, role) {
@@ -92,22 +96,24 @@ console.log(introduce.apply(linus, ["Helsinki", "creator"])); // Output: Linus i
 const boundAda = introduce.bind(ada, "London");
 console.log(boundAda("architect")); // Output: Ada is a architect from London
 
-// bind also restores a detached method:
+// `bind` is a handy way to keep a method's `this` intact when passing it around:
 const safeGreet = player.greet.bind(player);
 console.log(safeGreet()); // Output: I am Kratos
 
-// A bound function called with new ignores the bound this and uses the newly
-// created object, while keeping the bound arguments.
+// If you call a bound function with `new`, the new object wins as `this`,
+// though any pre-filled arguments still stay bound.
 
 // ============================================================================
 // 3. Recursion
 // ============================================================================
 
 /*
- * A recursive function calls itself with a smaller input until a base case is
- * reached. Every recursive function requires a base case and a recursive case
- * that moves toward it. Each call adds a frame to the call stack; exceeding the
- * host limit throws RangeError (Maximum call stack size exceeded).
+ * Recursion is when a function calls itself on a smaller piece of the same
+ * problem. Every recursive function needs two parts: a base case that stops the
+ * calls, and a recursive step that moves closer to that base case.
+ *
+ * Each call uses a frame on the call stack (memory tracking active calls). Too
+ * many nested calls overflow the stack and throw a `RangeError`.
  */
 
 // ---------------------------------------------------------
@@ -124,8 +130,8 @@ console.log(factorial(5)); // Output: 120
 // ---------------------------------------------------------
 // 3.2 Tree traversal
 // ---------------------------------------------------------
-// Recursion is appropriate for arbitrarily nested structures, such as a
-// directory tree or a comment thread.
+// Recursion shines on nested data whose depth you do not know upfront, like
+// folder trees, JSON objects, or comment threads.
 
 const folderTree = {
     name: "root",
@@ -156,9 +162,9 @@ console.log(totalSize(folderTree)); // Output: 177
 // ---------------------------------------------------------
 // 3.3 Stack limits
 // ---------------------------------------------------------
-// Deep recursion can overflow the stack. Convert to an explicit stack or a loop
-// when depth is unbounded. Tail-call optimization is not guaranteed in
-// JavaScript engines; do not rely on it.
+// Very deep recursion crashes the call stack. When input depth can grow large,
+// use a loop with your own stack array instead—most JavaScript engines do not
+// guarantee tail-call optimization (reusing stack frames).
 
 function sumTo(n) {
     return n === 0 ? 0 : n + sumTo(n - 1);
@@ -172,10 +178,9 @@ console.log(sumTo(1000)); // Output: 500500
 // ============================================================================
 
 /*
- * A pure function returns the same output for the same inputs and produces no
- * observable side effects. Purity makes functions easier to test, cache, and
- * compose. Functions that read or write external state are impure by
- * definition.
+ * A pure function always gives the same output for the same inputs and changes
+ * nothing outside itself (no side effects). Because it is self-contained, you
+ * can test, cache, and combine pure functions with confidence.
  */
 
 const add = (a, b) => a + b; // pure
@@ -196,9 +201,9 @@ console.log(impure(2)); // Output: 4
 // ============================================================================
 
 /*
- * Currying transforms a function of several arguments into a chain of unary
- * functions. Partial application fixes some arguments now and supplies the
- * rest later. The two are related but not identical.
+ * These patterns build specialized or multi-step functions out of small ones.
+ * Currying turns `fn(a, b)` into single-argument steps `fn(a)(b)`. Partial
+ * application fixes some arguments up front and leaves the rest for later.
  */
 
 // ---------------------------------------------------------
@@ -221,8 +226,8 @@ console.log(logError("Database timed out")); // Output: [ERROR] Database timed o
 // ---------------------------------------------------------
 // 5.3 Composition
 // ---------------------------------------------------------
-// Composition combines functions so that the output of one becomes the input
-// of the next. pipe applies left to right; compose applies right to left.
+// Composition chains functions so one function's output feeds straight into
+// the next. `pipe` runs left to right; `compose` runs right to left.
 
 const trim = (text) => text.trim();
 const toLowerCase = (text) => text.toLowerCase();
@@ -241,9 +246,9 @@ console.log(slugify("  Learn Modern JavaScript  ")); // Output: learn-modern-jav
 // ============================================================================
 
 /*
- * Memoization caches a function's results by argument key. It is effective
- * only for pure functions, because cached results must remain valid. The cache
- * key must distinguish all distinct inputs.
+ * Memoization remembers past function outputs so you skip repeating slow work
+ * for the same arguments. Only memoize pure functions—otherwise a cached value
+ * can go stale—and make sure your cache key uniquely represents every input.
  */
 
 function memoize(fn) {
@@ -269,18 +274,19 @@ console.log(square(9)); // Output: 81
 console.log(square(9)); // Output: 81 (cached)
 console.log(computations); // Output: 1
 
-// JSON.stringify keys lose values that are not JSON-serializable, collapse
-// object key order in some cases, and throw on BigInt or circular structures.
-// Use a purpose-built key function when inputs are not primitives.
+// Watch out with `JSON.stringify` as a key: it drops `undefined` and functions,
+// throws on `BigInt` or circular objects, and cares about property order. Use
+// a custom key builder or nested `Map` when inputs are complex objects.
 
 // ============================================================================
 // 7. Debouncing and throttling
 // ============================================================================
 
 /*
- * Debouncing delays a call until a period of inactivity has passed. Throttling
- * limits calls to at most one per interval. Both return a wrapper function and
- * preserve the call-site this and arguments.
+ * Both patterns tame rapid-fire events like typing, resizing, or scrolling:
+ *
+ * - Debounce waits until calls stop for `delayMs`, then runs once (great for search boxes).
+ * - Throttle runs at most once every `intervalMs` while events keep firing (great for scroll handlers).
  */
 
 // ---------------------------------------------------------
@@ -326,26 +332,24 @@ onScroll();
 onScroll();
 console.log(scrollCalls); // Output: 1
 
-// Production implementations add leading/trailing options and a cancel method.
-// Both wrappers should be cleared when the component or listener is disposed.
+// Real-world helpers often add leading/trailing options and a `cancel()` method
+// so you can clean up pending timers when a component unmounts.
 
 // ============================================================================
 // 8. Common errors and edge cases
 // ============================================================================
 
 /*
- * 1. Assuming `this` is fixed at definition time for ordinary functions.
- * 2. Passing a method as a callback without binding it.
- * 3. Using an arrow function where a dynamic `this` is required.
- * 4. Calling bind repeatedly on an already bound function; this cannot be
- *    rebound.
- * 5. Recursion without a base case, or with a base case that is not reached.
- * 6. Relying on tail-call optimization for deep recursion.
- * 7. Memoizing an impure function or using a key that cannot distinguish
- *    inputs.
- * 8. Expecting bind to change an arrow function's this.
- * 9. Debouncing per render or per request without clearing the previous timer.
- * 10. Throttling with a wrapper that does not forward arguments or this.
+ * 1. Thinking `this` is locked to where a normal function was written.
+ * 2. Passing `obj.method` as a callback without binding `this`.
+ * 3. Using an arrow function when you need dynamic `this` (like an object method).
+ * 4. Calling `.bind()` again expecting it to change an already-bound `this`.
+ * 5. Writing recursion with no base case, or one the inputs never reach.
+ * 6. Counting on tail-call optimization to prevent stack overflows.
+ * 7. Memoizing an impure function or building colliding cache keys.
+ * 8. Trying to override an arrow function's `this` with `call`/`apply`/`bind`.
+ * 9. Creating a new debounced wrapper on every render so the timer never shares state.
+ * 10. Writing throttle/debounce wrappers that drop `this` or arguments.
  */
 
 // ============================================================================

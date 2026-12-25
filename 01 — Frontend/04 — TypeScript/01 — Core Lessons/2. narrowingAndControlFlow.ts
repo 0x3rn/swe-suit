@@ -1,19 +1,17 @@
 /* ============================================================================
    TYPESCRIPT LESSON 2: NARROWING AND CONTROL FLOW ANALYSIS
 
-   Scope: typeof, truthiness, equality, in, and instanceof narrowing,
-   discriminated unions with exhaustiveness checks, custom and inferred type
-   predicates, and assertion functions. Runtime validation is covered in
-   lesson 10.
+   When a variable could be more than one type (a union), TypeScript watches
+   your `if` and `switch` checks to figure out which type it is inside each
+   branch. This lesson covers every way to narrow types safely.
    ============================================================================ */
 
 // ============================================================================
 // 1. Narrowing with typeof
 // ============================================================================
-// TypeScript follows the control flow of checks and narrows a union inside each
-// branch. A typeof check narrows primitives; the `typeof null === "object"`
-// result means null must be handled separately before treating a value as an
-// object.
+// TypeScript tracks your `if` checks and narrows a union automatically.
+// Use `typeof` for primitives—remember `typeof null` is `"object"`, so check
+// for `null` (or arrays with `Array.isArray()`) separately.
 
 export function padLeft(padding: number | string, input: string): string {
   if (typeof padding === "number") {
@@ -35,9 +33,9 @@ export function printAll(strs: string | string[] | null): string {
 // ============================================================================
 // 2. Truthiness and equality narrowing
 // ============================================================================
-// A truthiness check removes the falsy members of a union, which can be incorrect
-// when 0 or "" are valid values. A loose comparison with null (`value != null`)
-// removes exactly null and undefined and preserves other falsy values.
+// `if (value)` drops falsy values—be careful, because that also drops valid
+// inputs like `0` or `""`. Checking `value == null` removes only `null` and
+// `undefined` while keeping `0`, `false`, and `""`.
 
 export function multiplyIfPresent(value: number | null | undefined, factor: number): number | null {
   if (value == null) {
@@ -49,8 +47,8 @@ export function multiplyIfPresent(value: number | null | undefined, factor: numb
 // ============================================================================
 // 3. Narrowing with in and instanceof
 // ============================================================================
-// The in operator narrows by property presence. instanceof narrows by
-// constructor and prototype chain.
+// Use `"prop" in obj` to check whether an object has a property, and
+// `val instanceof Class` to check what class created it.
 
 export type Fish = { name: string; swim: () => string };
 export type Bird = { name: string; fly: () => string };
@@ -75,9 +73,9 @@ export function formatErrorMessage(err: unknown): string {
 // ============================================================================
 // 4. Discriminated unions and exhaustiveness
 // ============================================================================
-// A discriminated union gives every member a shared literal property. Switching
-// on that property narrows each branch to one member. An assertNever helper
-// turns an unhandled member into a compile error.
+// Give every object in a union a shared literal tag (like `kind` or `status`).
+// A `switch` on that tag tells TypeScript the exact object shape in each case,
+// and passing `default` to `assertNever` makes missing cases a compile error.
 
 export type Shape =
   | { kind: "circle"; radius: number }
@@ -101,8 +99,8 @@ export function getArea(shape: Shape): number {
   }
 }
 
-// Modeling asynchronous state as a discriminated union makes invalid states
-// unrepresentable: a success state always has data, and a loading state never does.
+// Modeling async states this way prevents impossible combos—a `"success"`
+// state always has `data`, and `"loading"` never does:
 export type AsyncState<T> =
   | { status: "idle" }
   | { status: "loading" }
@@ -125,9 +123,9 @@ export function renderAsyncSummary<T>(state: AsyncState<T>, format: (data: T) =>
 // ============================================================================
 // 5. Custom type predicates
 // ============================================================================
-// A function declared to return `param is T` narrows the argument at every call
-// site where its return value is used in a condition. The predicate must be
-// sound: it asserts a fact at compile time that is not checked by the compiler.
+// A helper returning `param is T` teaches TypeScript what an `if` check
+// proves. TypeScript trusts your check here—if your logic is wrong, the type
+// will lie, so keep predicates simple and accurate.
 
 export interface AdminUser {
   id: string;
@@ -156,9 +154,8 @@ export function listAdminPermissions(user: AppUser): string[] {
 // ============================================================================
 // 6. Inferred type predicates
 // ============================================================================
-// TypeScript 5.5 and later infer a type predicate for simple filter callbacks.
-// The result of a callback that removes null or undefined is typed as T[] rather
-// than (T | null | undefined)[].
+// Starting in TypeScript 5.5, simple `.filter()` callbacks automatically
+// narrow out `null` and `undefined`—no manual `item is T` annotation needed.
 
 export function removeNullish<T>(items: readonly (T | null | undefined)[]): T[] {
   return items.filter((item) => item != null);
@@ -167,9 +164,8 @@ export function removeNullish<T>(items: readonly (T | null | undefined)[]): T[] 
 // ============================================================================
 // 7. Assertion functions
 // ============================================================================
-// An assertion function returns nothing and throws when the condition fails.
-// After a normal return, TypeScript narrows the value for the rest of the scope.
-// The assertion signature must name an explicit type.
+// An assertion function checks a value and throws if it is invalid. If it
+// returns normally, TypeScript narrows that variable for every line after it.
 
 export function assertNonEmptyString(value: unknown, fieldName: string): asserts value is string {
   if (typeof value !== "string" || value.trim().length === 0) {

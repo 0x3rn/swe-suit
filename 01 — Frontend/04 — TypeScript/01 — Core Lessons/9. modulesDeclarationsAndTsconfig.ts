@@ -1,18 +1,17 @@
 /* ============================================================================
    TYPESCRIPT LESSON 9: MODULES, DECLARATION FILES, AND TSCONFIG
 
-   Scope: type-only imports and exports, declaration files and @types packages,
-   module augmentation and global declarations, deferred module evaluation, and
-   the compiler options that control module behavior and strictness.
+   This lesson explains how TypeScript handles modules, `.d.ts` type files
+   for JavaScript libraries, global type extensions, and the `tsconfig.json`
+   flags that matter most in real projects.
    ============================================================================ */
 
 // ============================================================================
 // 1. Type-only imports and exports
 // ============================================================================
-// With verbatimModuleSyntax, a type-only import must be written with import
-// type, and a type-only re-export with export type. This makes the erasure of
-// type imports explicit, which matters for single-file transpilers (Vite,
-// esbuild, SWC, Babel) and for Node's type stripping.
+// With `verbatimModuleSyntax` on, type-only imports must say `import type`
+// (and re-exports `export type`). That way Vite, esbuild, SWC, Babel, and
+// Node's type stripping know for sure the import vanishes at runtime.
 
 import type { Role } from "./4. objectsInterfacesAndTypes.ts";
 
@@ -24,17 +23,15 @@ export interface SessionInfo {
 
 export type SessionSummary = Pick<SessionInfo, "sessionId" | "role">;
 
-// isolatedModules enforces that each file can be transpiled independently, and
-// verbatimModuleSyntax enforces explicit type imports. Both are recommended for
-// bundler-based projects.
+// Turn on both `isolatedModules` (each file compiles on its own) and
+// `verbatimModuleSyntax` (explicit `import type`) for modern bundler setups.
 
 // ============================================================================
 // 2. Declaration files and @types packages
 // ============================================================================
-// A .d.ts file contains type declarations without runtime code. A package that
-// ships its own declarations needs no extra dependency. A JavaScript package
-// without declarations uses a community package from DefinitelyTyped
-// (@types/<package>). Internal or legacy modules can be described locally.
+// A `.d.ts` file describes the types of JavaScript code with zero runtime
+// output. Packages without built-in types usually have a `@types/<name>`
+// package on npm, or you can write a quick local declaration like this:
 //
 // declare module "legacy-analytics" {
 //   export function track(event: string, payload?: Record<string, unknown>): void;
@@ -46,15 +43,14 @@ export type SessionSummary = Pick<SessionInfo, "sessionId" | "role">;
 //   export default src;
 // }
 //
-// Declaration files are not type-checked for implementation correctness; they
-// assert the runtime shape. An incorrect declaration produces a runtime failure
-// that the compiler cannot detect.
+// TypeScript trusts `.d.ts` files without checking the real JavaScript behind
+// them—if a declaration lies, your app will fail at runtime instead.
 
 // ============================================================================
 // 3. Module augmentation and global declarations
 // ============================================================================
-// Inside a module, declare global adds declarations to the global scope. The
-// export {} marker makes the file a module so the augmentation is scoped.
+// Inside a module file, `declare global` adds properties to built-in globals
+// like `Window`. Include `export {}` so TypeScript treats the file as a module.
 //
 // export {};
 // declare global {
@@ -63,26 +59,24 @@ export type SessionSummary = Pick<SessionInfo, "sessionId" | "role">;
 //   }
 // }
 
-// Module augmentation targets an existing module path and merges new members
-// into its declarations. It is used by libraries to let consumers extend types.
+// Module augmentation extends an existing library's types without editing its
+// source—handy when plugins add fields to a framework object.
 
 // ============================================================================
 // 4. Deferred module evaluation
 // ============================================================================
-// A regular namespace import evaluates the module's top-level code at load time.
-// Deferred module evaluation is a TC39 proposal that loads the module without
-// running its top-level code until a binding is accessed. The syntax and runtime
-// support are not universal; do not rely on it without checking the target
-// toolchain.
+// Normal namespace imports run a module's top-level code immediately. Deferred
+// imports (`import defer`) are a newer TC39 proposal that wait until you use
+// an export—check runtime and bundler support before using them.
 //
 // import defer * as heavy from "./heavy.ts";
 
 // ============================================================================
 // 5. tsconfig options
 // ============================================================================
-// tsconfig.json controls the module system, the strictness checks, and emit.
-// The options below are the ones that most affect correctness in application
-// code. The value in `recommended` is a starting point, not a universal rule.
+// `tsconfig.json` tells TypeScript how strict to be, how to resolve imports,
+// and whether to output JavaScript files. Start with these defaults and tweak
+// them to fit your app:
 
 export interface TsConfigFlagGuide {
   flag: string;

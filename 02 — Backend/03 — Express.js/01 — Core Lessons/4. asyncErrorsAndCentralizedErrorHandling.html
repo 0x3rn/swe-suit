@@ -20,12 +20,13 @@
     <header class="lesson-header">
       <span class="lesson-badge">Lesson 4 &bull; Errors across the pipeline</span>
       <h1>Asynchronous errors and centralized error-handling middleware in Express 5</h1>
-      <p>Scope: how Express 5 converts synchronous throws and rejected promises into calls to error-handling middleware, which failures still bypass Express, the four-argument error handler, and how to map known errors to consistent HTTP responses without leaking internal details. The lesson assumes the middleware pipeline from lesson 3 and the body-parser errors from lesson 2.</p>
+      <p>Express 5 automatically forwards rejected promises from <code>async</code> handlers into your error middleware, removing the wrapper boilerplate Express 4 required. You will learn which errors Express catches, how to write a four-argument error handler, and how to return clean HTTP errors without leaking internals.</p>
     </header>
 
     <section class="card">
       <h2>1. How errors travel to the error handler</h2>
-      <p>An <strong>error</strong> in Express is any value passed to <code>next(value)</code> where <code>value</code> is not the literal string <code>'route'</code> or <code>'router'</code>, or any exception the router catches on the way out of a middleware or handler. When an error becomes active, the router skips every remaining normal middleware and route handler and invokes the next matching error-handling middleware, which is a function with four parameters: <code>(err, req, res, next)</code>. The Express 5 migration guide documents one behavioural change that removes most wrapper code written for Express 4: middleware and handlers that return a rejected promise have the rejection forwarded through <code>next(err)</code> automatically. This covers <code>async</code> functions, because an <code>async</code> function always returns a promise, and it covers any function that returns a promise chain.</p>
+      <p>In Express, an error is either a thrown exception or any value passed to <code>next(value)</code> except the routing keywords <code>'route'</code> and <code>'router'</code>. Once triggered, Express skips every remaining normal middleware and jumps to the next four-argument error handler: <code>(err, req, res, next)</code>.</p>
+      <p>In Express 5, handlers that return a rejected promise—including all <code>async</code> functions—automatically pass the rejection to <code>next(err)</code>. You no longer need manual <code>try/catch</code> blocks around every route just to avoid hanging requests.</p>
       <table>
         <thead><tr><th>Where the failure occurs</th><th>Is it forwarded to the Express error handler in version 5?</th><th>Reason</th></tr></thead>
         <tbody>
@@ -38,7 +39,8 @@
           <tr><td>Rejection thrown after the handler already called <code>res.json()</code> and returned</td><td>Reaches the error handler with <code>res.headersSent === true</code></td><td>The error handler can only delegate to Express's default handler, which closes the connection.</td></tr>
         </tbody>
       </table>
-      <p>Since Node.js 15, the default behaviour for an unhandled promise rejection is to raise it as an uncaught exception and terminate the process. A floating promise is therefore a process-level defect, not a request-level one. In Express 4 every asynchronous handler needed a <code>try/catch</code> or a wrapper such as <code>express-async-handler</code>; in Express 5 the wrapper is unnecessary and can be removed during migration.</p>
+      <p>Since Node.js 15, an unhandled promise rejection crashes the entire process by default. A "floating" promise that is neither awaited nor returned is therefore a process-level bug.</p>
+      <p>Because Express 5 tracks returned promises, upgrade-era wrappers like <code>express-async-handler</code> are no longer needed.</p>
       <pre><code>// Express 5: the rejection from orderService.findOwned is forwarded automatically.
 app.get('/v1/orders/:id', async (req, res) =&gt; {
   const order = await orderService.findOwned(req.params.id, res.locals.auth.userId);
@@ -55,7 +57,8 @@ app.post('/v1/orders/:id/receipt', (req, res) =&gt; {
 
     <section class="card">
       <h2>2. The four-argument error-handling middleware</h2>
-      <p>Express identifies an error-handling middleware by the number of declared parameters before the first default value or rest parameter. The function must declare four parameters, conventionally <code>(err, req, res, next)</code>. A function declared with three parameters is ordinary middleware and is never called for an error. Omitting the fourth parameter because it is unused breaks detection; the parameter must remain in the signature even when the body does not call it, often renamed <code>_next</code>. The error handler is registered with <code>app.use()</code> after all routes and after the not-found middleware.</p>
+      <p>Express spots an error handler purely by counting its declared parameters before the first default or rest parameter. It must declare four parameters—conventionally <code>(err, req, res, next)</code>.</p>
+      <p>Drop the fourth parameter and Express treats it as normal middleware that never receives errors. Keep it in the signature as <code>_next</code> even if you do not call it, and mount the handler last.</p>
       <pre><code>// errors.mjs — shared error types
 export class AppError extends Error {
   constructor(status, code, message, details) {
@@ -73,7 +76,14 @@ export class NotFoundError extends AppError {
     super(404, 'route_not_found', `No route matched ${target}`);
   }
 }</code></pre>
-      <p>An error handler that writes a response has four responsibilities: log the error with its request context; choose a status code from a known classification; write a response body that exposes nothing internal; and delegate when a response is already in progress. If an error handler calls <code>next(err)</code> without responding, Express invokes the next error handler in the stack, and if none is left, the built-in final handler runs. The built-in handler uses the error's <code>status</code> or <code>statusCode</code> property when it holds a valid code, otherwise <code>500</code>; it sends the stack trace only when <code>NODE_ENV</code> is not <code>'production'</code>.</p>
+      <p>A good centralized error handler does four things:</p>
+      <ul>
+        <li>Delegate to <code>next(err)</code> if <code>res.headersSent</code> is already <code>true</code>.</li>
+        <li>Log the error with request context (<code>requestId</code>, method, path).</li>
+        <li>Map known error types to an HTTP status code.</li>
+        <li>Return a safe response body without leaking stack traces or SQL details.</li>
+      </ul>
+      <p>If no custom handler responds, Express's built-in final handler reads <code>err.status</code> or <code>err.statusCode</code> (defaulting to <code>500</code>) and hides stack traces when <code>NODE_ENV === 'production'</code>.</p>
       <pre><code>// errorHandler.mjs — mounted last: app.use(errorHandler)
 export function errorHandler(err, req, res, next) {
   // Headers already sent (streaming or partial response): hand back to Express.
@@ -115,7 +125,8 @@ function toStatus(err) {
   const raw = err?.status ?? err?.statusCode;
   return Number.isInteger(raw) &amp;&amp; raw &gt;= 400 &amp;&amp; raw &lt;= 599 ? raw : 500;
 }</code></pre>
-      <p>The response media type <code>application/problem+json</code> and the members <code>type</code>, <code>title</code>, <code>status</code>, <code>detail</code> and <code>instance</code> come from RFC 9457, "Problem Details for HTTP APIs". The members are extensible, which is why <code>code</code> and <code>errors</code> can be added. <code>type: 'about:blank'</code> means the problem has no more specific documentation; the <code>title</code> should then be the standard reason phrase for the status, or a specific summary when <code>type</code> points to documentation. The example simplifies RFC 9457 by reusing the title for a specific message; production APIs typically give each error class a documentation URL in <code>type</code>.</p>
+      <p>The <code>application/problem+json</code> media type and its fields (<code>type</code>, <code>title</code>, <code>status</code>, <code>detail</code>, <code>instance</code>) follow <strong>RFC 9457</strong>, "Problem Details for HTTP APIs", and allow extra fields like <code>code</code> and <code>errors</code>.</p>
+      <p>Setting <code>type: 'about:blank'</code> indicates no dedicated docs URL exists for the error. Production APIs often put a documentation link in <code>type</code> and keep <code>title</code> generic per error class.</p>
 
       <h3>2.1 Detecting the handler correctly</h3>
       <table>
@@ -132,7 +143,8 @@ function toStatus(err) {
 
     <section class="card">
       <h2>3. Wiring the 404 middleware and the handler</h2>
-      <p>A not-found middleware is ordinary three-argument middleware placed after every route. It converts an unmatched request into an error so that the same error handler formats the response. Mounting it before the routes makes every request return 404; mounting it after the error handler leaves unmatched requests with Express's default plain-text response.</p>
+      <p>A 404 handler is ordinary three-argument middleware placed after all routes. It forwards a <code>NotFoundError</code> so your single error handler formats 404s just like every other error.</p>
+      <p>Put it above your routes and every request returns 404; put it below your error handler and Express sends plain text instead of JSON.</p>
       <pre><code>// app.mjs — ordering of the error-related entries
 app.use('/v1/orders', ordersRouter);            // routes
 app.use('/v1/users', usersRouter);
@@ -142,12 +154,17 @@ app.use((req, _res, next) =&gt; next(new NotFoundError(`${req.method} ${req.path
 
 // 2. The only error handler; it is last.
 app.use(errorHandler);</code></pre>
-      <p>With this arrangement, <code>POST /v1/orders</code> that throws inside an async service reaches <code>errorHandler</code> through <code>next(err)</code>, an unmatched <code>GET /nope</code> reaches it through the 404 middleware, and a malformed JSON body reaches it through <code>express.json()</code>. Every response in those cases uses the same Problem Details shape and the same request identifier.</p>
+      <p>With this order, an async route error, an unmatched URL, and malformed JSON from <code>express.json()</code> all flow through <code>errorHandler</code>. Clients always receive the same Problem Details JSON shape with a matching request ID.</p>
     </section>
 
     <section class="card">
       <h2>4. Classifying errors and protecting internal detail</h2>
-      <p>An <strong>operational error</strong> is an expected failure of a request — a missing record, a validation failure, a conflict — that maps to a 4xx status and a message that is safe to show. A <strong>programmer error</strong> is an unexpected defect such as a <code>TypeError</code> on <code>undefined</code>; it maps to <code>500 Internal Server Error</code> with a generic body, while the stack trace and original message go only to the server log. The <code>AppError</code> class marks expected failures by construction and trusts its own status; anything else is treated as a programmer error.</p>
+      <p>Split failures into two groups so users get helpful feedback without exposing bugs:</p>
+      <ul>
+        <li><strong>Operational error</strong>: an expected failure like a missing row, bad input, or version conflict. Return a 4xx status with a clear client-facing message.</li>
+        <li><strong>Programmer error</strong>: an unexpected bug like reading a property on <code>undefined</code>. Return <code>500 Internal Server Error</code> with a generic body, and log the full stack trace internally.</li>
+      </ul>
+      <p>The <code>AppError</code> class flags expected errors automatically via <code>this.expose = status &lt; 500</code>; anything else is treated as a 500.</p>
       <table>
         <thead><tr><th>Condition</th><th>Status</th><th>Client-visible title</th><th>Logged as</th></tr></thead>
         <tbody>
@@ -159,12 +176,13 @@ app.use(errorHandler);</code></pre>
           <tr><td>Unknown <code>TypeError</code>, database outage, bug</td><td><code>500</code></td><td><code>Internal Server Error</code> only</td><td>Error with stack trace</td></tr>
         </tbody>
       </table>
-      <p>Express 5 validates the status passed to <code>res.status()</code>. An error object with a malformed <code>status</code>, such as <code>'404'</code>, <code>200.5</code> or <code>99</code>, makes the error handler itself throw, and Express then falls back to its default handler, which responds with <code>500</code> and logs the second exception. The <code>toStatus()</code> helper in section 2 exists to keep that from happening: only integers from <code>400</code> to <code>599</code> pass through, and everything else becomes <code>500</code>.</p>
+      <p>Because Express 5 validates <code>res.status()</code> strictly, a bad value like <code>'404'</code> or <code>99</code> on a third-party error can crash the error handler itself.</p>
+      <p>The <code>toStatus()</code> helper in section 2 allows only integers from <code>400</code> to <code>599</code> and falls back to <code>500</code> for everything else.</p>
     </section>
 
     <section class="card">
       <h2>5. Demonstration: error middleware response simulator</h2>
-      <p>The simulator applies the mapping from section 4 to four errors and shows both the client response and the server-side log action. The values are fixed examples; the request identifiers are labels for the four cases. In every case the stack trace stays on the server, and only the <code>404</code>, <code>422</code> and <code>400</code> titles are written for the client.</p>
+      <p>Pick an error below to compare what the client receives against what gets written to server logs. Notice stack traces never leave the server.</p>
       <div class="demo-box">
         <div class="controls">
           <select id="errCase">

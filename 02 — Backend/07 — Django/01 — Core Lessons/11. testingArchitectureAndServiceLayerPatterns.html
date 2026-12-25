@@ -21,14 +21,14 @@
       <span class="hero-eyebrow">Lesson 11 · Application structure and testing</span>
       <h1>Application services, selectors and automated tests</h1>
       <p>
-        Scope: how to separate read and write workflows into explicit selector and service functions, and how Django's test tools isolate database state, assert query counts and capture transaction callbacks. The lesson assumes models and QuerySets from lessons 3 and 4, transactions from lesson 4, and views from lessons 2 and 5; it does not assume prior experience with a testing framework.
+        Putting business logic inside views makes it hard to reuse across APIs, admin actions, and background jobs. In this lesson, you will learn how to organize workflows into services and selectors, and write fast, isolated Django tests that catch N+1 and commit bugs.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Separating application workflows into services and selectors</h2>
-      <p>A <strong>service layer</strong> is a set of plain Python functions that implement application workflows and own their transaction boundaries. A <strong>selector</strong> is a function that returns querysets or read-only values for one read use case, with filtering, ownership scoping and related-object fetching applied in one place. The terms come from the HackSoft Django Styleguide, a community convention; Django itself does not generate a service or selector module.</p>
-      <p>Each function has one caller-facing contract: a service accepts primitive identifiers or validated values and returns a model instance or result; a selector accepts explicit scope arguments and returns an unevaluated <code>QuerySet</code> or a list. Views, forms, admin actions, application programming interface (API) handlers and background tasks become thin adapters around these functions, so the same workflow is reused instead of duplicated in each interface.</p>
+      <p>A <strong>selector</strong> holds read queries (filtering, ownership scoping, and eager loading) in one place. A <strong>service layer</strong> holds plain Python write functions that own validation order and <code>transaction.atomic()</code> boundaries.</p>
+      <p>Both come from the HackSoft Django Styleguide convention. Once extracted, views, forms, admin actions, APIs, and tasks all call the exact same functions instead of duplicating logic.</p>
 
       <table>
         <thead><tr><th>Module or layer</th><th>Responsibility</th><th>Keep out of it</th></tr></thead>
@@ -86,7 +86,8 @@ def refund_order(*, order_id: int, actor) -&gt; Order:
         order.save(update_fields=["status"])
         transaction.on_commit(lambda: send_refund_email(order.pk))
     return order</code></pre>
-      <p>The effect is that a refund runs in one transaction: <code>select_for_update()</code> locks the row for the selected order, an order that is not <code>paid</code> raises <code>OrderNotRefundable</code> and rolls back, and the email call is queued only after the transaction commits. If the order does not exist or belongs to another customer, the query raises <code>Order.DoesNotExist</code>; the calling view maps that exception to HTTP (Hypertext Transfer Protocol) 404 rather than revealing whether the primary key exists. The function takes an integer identifier and a user object, not a request, so an admin action or a management command can call the same workflow.</p>
+      <p><code>refund_order()</code> runs atomically: it locks the row, rejects non-paid orders (rolling back), and queues the email only after commit.</p>
+      <p>If the order belongs to someone else or does not exist, <code>Order.DoesNotExist</code> lets the calling view return <code>404</code>. Because it takes plain IDs—not an <code>HttpRequest</code>—tasks and admin actions can reuse it directly.</p>
     </section>
 
     <section class="card">
@@ -156,13 +157,14 @@ class OrderListTests(TestCase):
             send_email.assert_called_once_with(self.order.pk)
         self.order.refresh_from_db()
         self.assertEqual(self.order.status, Order.Status.REFUNDED)</code></pre>
-      <p>The effect is that three tests run against a clean database state. The first executes exactly one SQL query through the selector and fails if that selector starts issuing extra queries. The second sends a request as <code>ada</code> and checks that the rendered response contains her 25.00 order and not the other customer's 99.00 order; <code>response.text</code> returns the decoded response body and was added in Django 5.2. The third captures the callback registered by <code>transaction.on_commit()</code>, executes it when the context exits, verifies that the email function was called with the order identifier, and reloads the row to confirm the saved status.</p>
+      <p>Each test runs against a clean database: test 1 asserts the selector runs exactly 1 query, test 2 confirms <code>ada</code> cannot see <code>bob</code>'s order (using <code>response.text</code>, added in Django 5.2), and test 3 executes <code>on_commit()</code> callbacks inside <code>captureOnCommitCallbacks(execute=True)</code>.</p>
     </section>
 
     <section class="card">
       <h2>3. Query-count regression checks and strict fetch modes</h2>
       <p><code>assertNumQueries()</code> is a test assertion that runs a block or callable and fails when the number of SQL statements on a database connection differs from the expected count. It turns an N+1 query pattern, in which one query loads a list and one more query runs for each item, into a failing test instead of a production slowdown.</p>
-      <p>The assertion is reliable when the measured block has a narrow, known boundary. Wrapping a full authenticated view can include session, user, permission and template-context queries in addition to the query under test, so a change in middleware or authentication can break the count without a performance regression. Measure the selector or service directly, as in section 2, or record the baseline count with <code>CaptureQueriesContext</code> and assert it only when the surrounding stack is fixed.</p>
+      <p>Keep <code>assertNumQueries()</code> tightly scoped around a selector or service—wrapping an entire authenticated view mixes in session and permission queries that break whenever middleware changes.</p>
+      <p>Use <code>CaptureQueriesContext</code> when inspecting the exact SQL statements during debugging.</p>
 
       <pre><code># Debugging a count in a test or shell
 from django.db import connection

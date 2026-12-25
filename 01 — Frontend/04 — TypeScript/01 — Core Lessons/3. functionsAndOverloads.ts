@@ -1,17 +1,17 @@
 /* ============================================================================
    TYPESCRIPT LESSON 3: FUNCTIONS, SIGNATURES, AND OVERLOADS
 
-   Scope: function type expressions and contextual typing, call and construct
-   signatures, optional/default/rest parameters, the void callback rule,
-   overloads, the this parameter, and async return types.
+   This lesson covers typing functions cleanly: parameter defaults, callbacks
+   that return `void`, overloads for varying return types, typing `this`, and
+   `async` functions returning `Promise<T>`.
    ============================================================================ */
 
 // ============================================================================
 // 1. Function types and contextual typing
 // ============================================================================
-// A function type is written as (parameters) => returnType. When a function is
-// passed where a function type is expected, its parameter types are inferred
-// from that type (contextual typing).
+// Write a function type as `(params) => returnType`. When you pass an inline
+// callback where a type is expected, TypeScript fills in the parameter types
+// automatically (contextual typing)—you rarely need to annotate them twice.
 
 export type Formatter = (value: number) => string;
 
@@ -24,8 +24,8 @@ export const asDollars: Formatter = (amount) => `$${amount.toFixed(2)}`;
 // ============================================================================
 // 2. Call signatures and construct signatures
 // ============================================================================
-// A call signature describes a callable object that also carries properties.
-// A construct signature describes a value that can be called with new.
+// A call signature describes a function that also has properties attached to
+// it. A construct signature (`new (...) => T`) describes a class or constructor.
 
 export type DescribableCalculator = {
   description: string;
@@ -47,9 +47,9 @@ export function instantiate<T>(Ctor: new () => T): T {
 // ============================================================================
 // 3. Optional, default, and rest parameters
 // ============================================================================
-// An optional parameter has type T | undefined. A default parameter infers its
-// type from the default and is optional at the call site. A rest parameter
-// collects the remaining arguments into a typed array and must be last.
+// Optional parameters (`suffix?`) can be `undefined`. Default parameters
+// (`times = 1`) are optional for callers and infer their type from the default.
+// Rest parameters (`...nums`) gather extra arguments into an array at the end.
 
 export function repeatMessage(message: string, times = 1, suffix?: string): string {
   const repeated = Array.from({ length: Math.max(0, times) }, () => message).join(" ");
@@ -63,10 +63,10 @@ export function sumAll(...nums: number[]): number {
 // ============================================================================
 // 4. The void callback rule
 // ============================================================================
-// A callback type that returns void means the caller ignores the return value.
-// A function returning a value is therefore assignable to a void-returning
-// callback type: `() => number` is assignable to `() => void`. A function
-// declaration annotated to return void may not return a value.
+// When a callback type returns `void`, it means "the caller ignores whatever
+// you return." That is why `() => bucket.push(42)` (which returns a number) is
+// allowed for `() => void`, while a standalone `void` function still cannot
+// return a value.
 
 export function runCallback(cb: () => void): void {
   cb();
@@ -78,10 +78,10 @@ runCallback(() => bucket.push(42)); // allowed: the return value is ignored
 // ============================================================================
 // 5. Function overloads
 // ============================================================================
-// Overloads describe one callable with several signatures whose return types
-// depend on their inputs. The implementation signature follows the overload
-// signatures and is not directly callable from outside the function. Prefer a
-// union parameter when the return type does not vary.
+// Overloads let one function accept different input shapes with matching
+// signatures. Callers can only use the overload lines above—the final
+// implementation line is hidden from them. If a simple union parameter works,
+// prefer that over overloads.
 
 export function parseDate(timestamp: number): Date;
 export function parseDate(year: number, month: number, day: number): Date;
@@ -99,8 +99,8 @@ export function getLength(input: string | readonly unknown[]): number {
 // ============================================================================
 // 6. Declaring this in a function
 // ============================================================================
-// A parameter named this declares the expected receiver type. It is erased at
-// compile time and is not a runtime argument.
+// A fake first parameter named `this` tells TypeScript what object `this` must
+// be when the function is called. TypeScript removes it before the code runs.
 
 export interface CounterBox {
   count: number;
@@ -118,9 +118,8 @@ export const counterBox: CounterBox = {
 // ============================================================================
 // 7. Async functions and Promise<T>
 // ============================================================================
-// An async function always returns a Promise. The annotation describes the
-// resolved value, so `Promise<T>` is written explicitly when the function has
-// no return expression that would infer it.
+// Every `async` function wraps its return value in a `Promise`. Annotate it as
+// `Promise<T>`, where `T` is the value you get after `await`.
 
 export async function fetchSimulatedUser(id: number): Promise<{ id: number; name: string }> {
   return Promise.resolve({ id, name: `User #${id}` });

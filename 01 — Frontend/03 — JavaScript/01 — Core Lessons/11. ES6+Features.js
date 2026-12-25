@@ -1,10 +1,10 @@
 /**
  * JAVASCRIPT LESSON 11: ES2015+ LANGUAGE FEATURES
  *
- * Scope: template literals, destructuring, spread and rest, default
- * parameters, optional chaining, nullish coalescing, logical assignment, and
- * the Map and Set collections. Edition years are those of the specifications
- * that introduced each feature.
+ * This lesson brings together the modern syntax used across almost every
+ * JavaScript codebase today: template literals, destructuring, spread/rest,
+ * optional chaining, nullish coalescing, and `Map`/`Set`. Knowing these keeps
+ * your code shorter and safer.
  */
 
 // ============================================================================
@@ -12,8 +12,9 @@
 // ============================================================================
 
 /*
- * A template literal is delimited by backticks. It supports multiline text,
- * embedded expressions with ${expression}, and tagged templates.
+ * Template literals use backticks (`` ` ``) instead of quotes. They allow
+ * multiline strings and let you drop any expression straight into text with
+ * `${expression}`.
  */
 
 let hero = "Batman";
@@ -51,10 +52,9 @@ console.log(tag`Name: ${hero}, City: ${city}`); // Output: Name: [Batman], City:
 // ============================================================================
 
 /*
- * Destructuring assigns values from objects or iterables to bindings. Object
- * destructuring matches by property name; array destructuring matches by
- * position and uses the iterator protocol. Defaults apply only when the
- * source value is undefined.
+ * Destructuring unpacks object properties or array items into local variables
+ * in one line. Objects match by key name; arrays match by position. Defaults
+ * only apply when the value is `undefined`.
  */
 
 // ---------------------------------------------------------
@@ -107,9 +107,9 @@ console.log(a, b); // Output: 20 10
 // ============================================================================
 
 /*
- * Spread expands an iterable or the own enumerable properties of an object
- * into a list. In an array literal or object literal it creates a new value;
- * in a call it expands arguments. The copy is shallow.
+ * Spread (`...`) unpacks an array or object's own properties into a new list,
+ * object, or function call. Remember that the copy is shallow — nested objects
+ * stay shared.
  */
 
 // ---------------------------------------------------------
@@ -157,9 +157,8 @@ console.log(user1.stats.level); // Output: 99
 // ============================================================================
 
 /*
- * A rest parameter appears in a function parameter list and collects the
- * remaining arguments into an array. It must be the last parameter. It is the
- * inverse of spread: spread expands values, rest collects them.
+ * Rest (`...`) is the opposite of spread: inside a function's parameters, it
+ * gathers all remaining arguments into one array. It must be the last parameter.
  */
 
 function calculateTotal(currency, ...prices) {
@@ -178,9 +177,8 @@ console.log(head, tail); // Output: 1 [ 2, 3, 4 ]
 // ============================================================================
 
 /*
- * A default parameter expression is evaluated at call time when the argument
- * is undefined. It may reference earlier parameters. It is not applied for
- * null.
+ * Default parameters supply a fallback whenever a caller omits an argument or
+ * passes `undefined`. Passing `null` keeps `null` instead of triggering the default.
  */
 
 function createProfile(username = "guest", role = "user") {
@@ -197,9 +195,9 @@ console.log(createProfile(null)); // Output: { username: null, role: 'user' }
 // ============================================================================
 
 /*
- * Optional chaining returns undefined when the value before ?. is null or
- * undefined. The form ?.prop reads a property, ?.[expr] reads a computed
- * property, and ?.(args) calls a function. The whole chain short-circuits.
+ * Optional chaining (`?.`) safely stops and returns `undefined` if the value
+ * before it is `null` or `undefined`. It works for properties (`?.prop`),
+ * bracket lookups (`?.[key]`), and function calls (`?.()`).
  */
 
 const gameCharacter = {
@@ -223,8 +221,8 @@ console.log(dataList?.[0]); // Output: undefined
 // ============================================================================
 
 /*
- * The nullish coalescing operator returns the right operand only when the left
- * operand is null or undefined. Unlike ||, it preserves 0, "", and false.
+ * Nullish coalescing (`??`) falls back only on `null` or `undefined`, keeping
+ * real values like `0`, `""`, and `false` that `||` would accidentally replace.
  */
 
 const score = 0;
@@ -252,9 +250,9 @@ console.log(playerConfig); // Output: { volume: 50, difficulty: 'normal' }
 // ============================================================================
 
 /*
- * A Set stores unique values. A Map stores key-value pairs and accepts any
- * value as a key. Both preserve insertion order. Object keys are compared by
- * reference; primitive keys by value with SameValueZero.
+ * `Set` stores unique values with no duplicates. `Map` stores key-value pairs
+ * and lets you use any value (even objects or numbers) as a key. Both remember
+ * insertion order.
  */
 
 // ---------------------------------------------------------

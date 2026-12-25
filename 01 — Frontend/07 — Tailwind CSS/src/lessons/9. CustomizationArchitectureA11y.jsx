@@ -16,9 +16,10 @@ export default function LessonNine() {
           9. Tailwind v4 directives, reuse strategies, and accessibility
         </h1>
         <p className="mt-2 text-slate-600">
-          Scope: the CSS directives that configure and extend Tailwind, when to extract a
-          component instead of using <code>@apply</code>, and the utilities that support
-          interactive controls, tables, SVG, and accessible interfaces.
+          Once a project grows, you need a clean way to register brand tokens, share
+          repeated button styles, and keep keyboard focus visible. This lesson covers
+          Tailwind v4&apos;s CSS directives, when to build a component instead of using{" "}
+          <code>@apply</code>, and key accessibility utilities.
         </p>
       </header>
 
@@ -27,11 +28,12 @@ export default function LessonNine() {
 
         <h3 className="font-semibold text-slate-900">1.1 Theme and utility directives</h3>
         <p className="text-slate-700">
-          Directives are Tailwind-specific at-rules processed by the build. The primary
-          v4 directives are <code>@import</code>, <code>@theme</code>,{" "}
-          <code>@source</code>, <code>@utility</code>, <code>@custom-variant</code>,{" "}
-          <code>@variant</code>, <code>@apply</code>, and <code>@reference</code>.{" "}
-          <code>@config</code> and <code>@plugin</code> exist for v3 compatibility.
+          Directives are special <code>@...</code> instructions that Tailwind expands at
+          build time. The main v4 directives are <code>@import</code>,{" "}
+          <code>@theme</code>, <code>@source</code>, <code>@utility</code>,{" "}
+          <code>@custom-variant</code>, <code>@variant</code>, <code>@apply</code>, and{" "}
+          <code>@reference</code>. (<code>@config</code> and <code>@plugin</code> stay
+          around only for older v3 setups.)
         </p>
         <pre className="overflow-x-auto rounded-lg bg-slate-900 p-4 text-sm text-slate-100">
 {`@import "tailwindcss";
@@ -70,19 +72,18 @@ export default function LessonNine() {
 @reference "../index.css";`}
         </pre>
         <p className="text-sm text-slate-600">
-          <code>@theme</code> must be top-level. A token must use a known namespace, such
-          as <code>--color-*</code>, <code>--font-*</code>, <code>--breakpoint-*</code>, or{" "}
-          <code>--spacing-*</code>, for a utility to be generated from it.{" "}
-          <code>@source</code> paths are resolved relative to the stylesheet that contains
-          the directive.
+          Put <code>@theme</code> at the top level of your CSS file (not inside{" "}
+          <code>:root</code>). Use a recognized prefix like <code>--color-*</code>,{" "}
+          <code>--font-*</code>, <code>--breakpoint-*</code>, or{" "}
+          <code>--spacing-*</code> so Tailwind creates utility classes for it.
         </p>
 
         <h3 className="font-semibold text-slate-900">1.2 Variants and utilities in custom CSS</h3>
         <p className="text-slate-700">
-          <code>@variant</code> applies a Tailwind variant inside a custom rule, and{" "}
-          <code>@apply</code> inlines existing utilities into a rule. Both are useful when
-          styling markup that cannot be edited directly, such as third-party output or
-          rendered Markdown.
+          When you cannot edit HTML directly—for example, rendered Markdown or a widget
+          from a third-party library—<code>@apply</code> lets you reuse Tailwind classes
+          inside a normal CSS rule, and <code>@variant</code> adds conditions like{" "}
+          <code>dark:</code>.
         </p>
         <pre className="overflow-x-auto rounded-lg bg-slate-900 p-4 text-sm text-slate-100">
 {`.card-title {
@@ -103,32 +104,28 @@ export default function LessonNine() {
 
         <h3 className="font-semibold text-slate-900">2.1 Extract a component</h3>
         <p className="text-slate-700">
-          When the same set of utilities appears repeatedly in a component-based UI, the
-          clearest reuse unit is usually a component. In React, the repeated classes belong
-          inside a component such as <code>Button</code>, and the component accepts the
-          small number of variations it actually supports.
+          If you paste the same ten button classes across five pages, turn that button
+          into a reusable React component (like <code>&lt;Button /&gt;</code>) instead of
+          creating a new CSS class. That keeps markup and styling in one place.
         </p>
         <p className="text-sm text-slate-700">
-          Caller overrides such as <code>className=&quot;px-8&quot;</code> do not reliably
-          replace conflicting utilities in a plain string concatenation. A class-merging
-          function built on <code>clsx</code> and <code>tailwind-merge</code> resolves
-          conflicts by utility group, so the last value in the merged result wins.
+          When callers pass override classes like <code>className=&quot;px-8&quot;</code>,
+          plain string joining leaves both <code>px-4</code> and <code>px-8</code> active.
+          Combine <code>clsx</code> with <code>tailwind-merge</code> so the override
+          cleanly replaces the conflicting class.
         </p>
 
         <h3 className="font-semibold text-slate-900">2.2 Use <code>@apply</code> sparingly</h3>
         <p className="text-slate-700">
-          <code>@apply</code> inlines utilities into a CSS class. It is appropriate for
-          third-party HTML that cannot be given utility classes. Applied broadly, it
-          recreates a custom stylesheet with fewer of Tailwind&apos;s advantages: the
-          styles are no longer visible in the markup, and the applied declarations are
-          emitted as part of the rule rather than generated only when a matching class
-          appears.
+          Save <code>@apply</code> for HTML you do not control (like Markdown output or
+          embedded widgets). Overusing it hides styles back inside separate CSS files and
+          loses the main advantage of reading a component&apos;s styling right in JSX.
         </p>
         <p className="text-sm text-slate-600">
-          In CSS modules, Vue, Svelte, or Astro <code>&lt;style&gt;</code> blocks, a
-          separately bundled stylesheet does not receive the theme, utilities, and variants
-          from the main entry file. Add <code>@reference &quot;../index.css&quot;;</code>{" "}
-          before using <code>@apply</code> or <code>@variant</code> in that context.
+          Using CSS modules or component <code>&lt;style&gt;</code> blocks in Vue,
+          Svelte, or Astro? Add <code>@reference &quot;../index.css&quot;;</code> at the
+          top so <code>@apply</code> and <code>@variant</code> can see your theme tokens
+          without duplicating your CSS bundle.
         </p>
       </section>
 
@@ -137,17 +134,17 @@ export default function LessonNine() {
 
         <h3 className="font-semibold text-slate-900">3.1 Interactive controls, tables, and SVG</h3>
         <ul className="list-disc space-y-1.5 pl-6 text-sm text-slate-700">
-          <li><strong>Interactivity:</strong> <code>cursor-pointer</code>, <code>select-none</code>, <code>pointer-events-none</code>, <code>resize-y</code>, <code>scroll-smooth</code>, <code>snap-x snap-mandatory</code>, and <code>touch-pan-y</code>. In v4, buttons use <code>cursor: default</code> unless a cursor utility is added.</li>
-          <li><strong>Tables:</strong> <code>table-auto</code> and <code>table-fixed</code> select the layout algorithm; <code>border-collapse</code> and <code>border-spacing-2</code> control border model and spacing; <code>caption-bottom</code> moves the caption below the table.</li>
-          <li><strong>SVG:</strong> <code>fill-current</code> and <code>fill-sky-500</code> set fill; <code>stroke-slate-700</code> and <code>stroke-2</code> set stroke; <code>size-5</code> sets both dimensions.</li>
+          <li><strong>Interactivity:</strong> <code>cursor-pointer</code>, <code>select-none</code>, <code>pointer-events-none</code>, <code>resize-y</code>, <code>scroll-smooth</code>, <code>snap-x snap-mandatory</code>, and <code>touch-pan-y</code>. Remember that v4 buttons default to <code>cursor: default</code> unless you add <code>cursor-pointer</code>.</li>
+          <li><strong>Tables:</strong> <code>table-auto</code> vs. <code>table-fixed</code> for column sizing; <code>border-collapse</code> and <code>border-spacing-2</code> for borders; <code>caption-bottom</code> for caption placement.</li>
+          <li><strong>SVG:</strong> <code>fill-current</code> and <code>fill-sky-500</code> for fill; <code>stroke-slate-700</code> and <code>stroke-2</code> for lines; <code>size-5</code> for equal width and height.</li>
         </ul>
 
         <h3 className="font-semibold text-slate-900">3.2 Accessibility utilities</h3>
         <ul className="list-disc space-y-1.5 pl-6 text-sm text-slate-700">
-          <li><code>sr-only</code> hides content visually while leaving it available to assistive technology; <code>not-sr-only</code> reverses it and is commonly combined with <code>focus:</code> so a skip link becomes visible when focused.</li>
-          <li><code>focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600</code> provides a visible keyboard focus indicator without requiring a mouse-click outline.</li>
-          <li><code>outline-hidden</code> sets a transparent outline that remains visible in forced-colors mode, preserving a focus indicator for users of high-contrast themes.</li>
-          <li>The <code>forced-colors:</code> variant targets <code>@media (forced-colors: active)</code> when a component needs explicit handling in that mode.</li>
+          <li><code>sr-only</code> keeps text readable for screen readers while hiding it visually. Pair it with <code>focus:not-sr-only</code> on &ldquo;Skip to content&rdquo; links so keyboard users see them.</li>
+          <li><code>focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600</code> draws a crisp keyboard focus ring without flashing on mouse clicks.</li>
+          <li><code>outline-hidden</code> removes the visual outline while preserving it in Windows High Contrast (forced-colors) mode.</li>
+          <li><code>forced-colors:</code> lets you fine-tune borders or icons when a user turns on system high-contrast colors.</li>
         </ul>
 
         <div className="flex flex-wrap items-center gap-4 rounded-xl border border-slate-200 bg-slate-50 p-5">
@@ -162,8 +159,9 @@ export default function LessonNine() {
           </svg>
         </div>
         <p className="text-sm text-slate-600">
-          The color token and the utility are defined in <code>src/index.css</code>, so the
-          demo verifies both the CSS-first theme and the custom utility registration.
+          Both <code>bg-brand-500</code> and <code>glass-panel</code> come from{" "}
+          <code>src/index.css</code>, proving that custom tokens and utilities compile
+          right alongside built-in classes.
         </p>
       </section>
 
@@ -171,49 +169,42 @@ export default function LessonNine() {
         <h2 className="text-xl font-bold text-slate-900">4. Failure modes and edge cases</h2>
         <ul className="list-disc space-y-1 pl-6 text-slate-700">
           <li>
-            <strong>Theme variables must be top-level.</strong> <code>@theme</code> cannot
-            be nested inside another selector or media query. Tokens declared inside{" "}
-            <code>:root</code> are ordinary CSS variables and do not generate utilities.
+            <strong>Nesting <code>@theme</code> inside <code>:root</code>.</strong> It
+            must live at the top level, or Tailwind will not generate utilities for it.
           </li>
           <li>
-            <strong>Not every custom property creates a utility.</strong> The property name
-            must use a supported namespace. A token in an unknown namespace remains a CSS
-            variable only.
+            <strong>Inventing unsupported variable prefixes.</strong> Only recognized
+            namespaces (like <code>--color-*</code> or <code>--spacing-*</code>) generate
+            utility classes; custom names remain plain CSS variables.
           </li>
           <li>
-            <strong>Custom utilities are sorted by the number of properties they declare.</strong>{" "}
-            A custom utility that sets several properties can therefore be overridden by a
-            single-property utility. Order custom utilities with the cascade in mind rather
-            than assuming source order.
+            <strong>Multi-property custom utilities losing overrides.</strong> Tailwind
+            sorts utilities by how many properties they set, so a single-property utility
+            can override a multi-property custom one.
           </li>
           <li>
-            <strong>A separately bundled stylesheet needs <code>@reference</code>.</strong>{" "}
-            Without it, <code>@apply</code> and <code>@variant</code> fail or use only the
-            default theme. The reference imports definitions without duplicating CSS.
+            <strong>Missing <code>@reference</code> in scoped stylesheets.</strong> CSS
+            modules and component <code>&lt;style&gt;</code> blocks cannot see your main
+            theme without <code>@reference</code>.
           </li>
           <li>
-            <strong>JavaScript compatibility has limits.</strong> <code>@config</code> is
-            not detected automatically, and the <code>corePlugins</code>,{" "}
-            <code>safelist</code>, and <code>separator</code> options are unsupported in
-            v4. Use <code>@source inline()</code> instead of a safelist.
+            <strong>Dropped v3 config options.</strong> <code>corePlugins</code>,{" "}
+            <code>safelist</code>, and <code>separator</code> are gone in v4. Replace{" "}
+            <code>safelist</code> with <code>@source inline()</code>.
           </li>
           <li>
-            <strong>Class merging is not string concatenation.</strong> Two conflicting
-            utilities in one class attribute both remain in the markup; only a merge
-            function or the generated CSS order decides the result. Use a merge function at
-            component boundaries.
+            <strong>Concatenating conflicting class names.</strong> Plain string joining
+            keeps both classes in the DOM; use <code>tailwind-merge</code> at component
+            boundaries.
           </li>
           <li>
-            <strong><code>outline-none</code> and <code>outline-hidden</code> are different.</strong>{" "}
-            <code>outline-none</code> sets <code>outline-style: none</code>;{" "}
-            <code>outline-hidden</code> sets a transparent outline that survives
-            forced-colors mode. Removing focus indication entirely is an accessibility
-            failure.
+            <strong>Hiding focus rings completely.</strong> Never drop focus indicators
+            without a clear replacement—prefer <code>outline-hidden</code> over{" "}
+            <code>outline-none</code> when styling custom focus states.
           </li>
           <li>
-            <strong>A visually hidden control still needs a label.</strong> <code>sr-only</code>{" "}
-            hides text visually, not semantically. Form controls still require an accessible
-            name from a <code>&lt;label&gt;</code> or an ARIA attribute.
+            <strong><code>sr-only</code> does not replace labels.</strong> Inputs still
+            need a real <code>&lt;label&gt;</code> or ARIA name for screen readers.
           </li>
         </ul>
       </section>

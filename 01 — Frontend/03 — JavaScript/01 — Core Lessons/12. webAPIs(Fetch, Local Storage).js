@@ -1,9 +1,10 @@
 /**
  * JAVASCRIPT LESSON 12: BROWSER STORAGE AND NETWORK APIS
  *
- * Scope: Web Storage, JSON serialization, the fetch API for GET and POST
- * requests, URL construction, response handling, CORS, timeouts, and storage
- * security. Examples are written as functions so they can be run on demand.
+ * This lesson explains how browser apps save data locally and talk to servers
+ * using `localStorage`, `sessionStorage`, JSON, and `fetch()`. You will also
+ * learn common pitfalls like checking `response.ok`, setting timeouts, and
+ * keeping sensitive tokens out of Web Storage.
  */
 
 // ============================================================================
@@ -11,11 +12,12 @@
 // ============================================================================
 
 /*
- * localStorage and sessionStorage synchronously store string key-value pairs
- * scoped to an origin. localStorage persists across sessions; sessionStorage is
- * cleared when the tab's session ends. Values are converted to strings on write.
- * Storage is shared by every script on the origin and is readable by any
- * successful XSS payload.
+ * `localStorage` and `sessionStorage` save string key-value pairs in the
+ * browser for one site origin (protocol + domain + port). `localStorage` stays
+ * until deleted; `sessionStorage` clears when the tab closes.
+ *
+ * Never store passwords or auth tokens here — any script running on the page
+ * (including an XSS attack) can read them.
  */
 
 // ---------------------------------------------------------
@@ -68,9 +70,9 @@ window.addEventListener("storage", (event) => {
 // ============================================================================
 
 /*
- * JSON.stringify produces a JSON text from a value. JSON.parse parses text into
- * a value. JSON is a data format, not an executable format; do not evaluate it
- * with eval or Function.
+ * JSON is a plain-text format for sending and storing structured data.
+ * `JSON.stringify()` turns a JS value into text; `JSON.parse()` turns text
+ * back into a JS value. Never run `eval()` on JSON text.
  */
 
 // ---------------------------------------------------------
@@ -96,9 +98,9 @@ if (stored !== null) {
 // ---------------------------------------------------------
 // 2.2 Serialization limits
 // ---------------------------------------------------------
-// stringify omits undefined values and functions from objects, converts them
-// to null inside arrays, throws on BigInt and on circular references, and uses
-// toJSON when present. parse throws SyntaxError for invalid input.
+// `JSON.stringify()` drops `undefined` and functions inside objects, turns
+// them into `null` inside arrays, and throws on `BigInt` or circular links.
+// `JSON.parse()` throws a SyntaxError if the text is malformed.
 
 console.log(JSON.stringify({ a: undefined, b: () => {}, c: 1 })); // Output: {"c":1}
 console.log(JSON.stringify([undefined, () => {}])); // Output: [null,null]
@@ -114,11 +116,9 @@ try {
 // ============================================================================
 
 /*
- * fetch returns a promise for a Response. The promise fulfills for any HTTP
- * response, including 4xx and 5xx, and rejects only for network failures and
- * aborts. Check response.ok or response.status before reading the body.
- * response.json() reads and parses the body as JSON and itself returns a
- * promise.
+ * `fetch()` sends an HTTP request and returns a Promise for the response.
+ * Watch out: `fetch()` only rejects on network failures — a 404 or 500 still
+ * resolves! Always check `response.ok` before calling `response.json()`.
  */
 
 async function fetchUser() {
@@ -141,9 +141,8 @@ async function fetchUser() {
 // ---------------------------------------------------------
 // 3.1 Response body formats
 // ---------------------------------------------------------
-// The body can be read once. Choose json, text, blob, or arrayBuffer according
-// to the content type. response.body exposes a ReadableStream for large
-// payloads.
+// A response body stream can only be read once. Pick `json()`, `text()`,
+// `blob()`, or `arrayBuffer()` based on what the server sends back.
 
 async function readText(url) {
     const response = await fetch(url);
@@ -156,10 +155,8 @@ async function readText(url) {
 // ============================================================================
 
 /*
- * A POST request supplies method, headers, and body. The Content-Type header
- * must match the body encoding; a JSON body uses application/json and
- * JSON.stringify. Cross-origin application/json requests trigger a CORS
- * preflight.
+ * To send data with `POST`, pass `method`, `headers`, and a serialized `body`.
+ * Set `Content-Type: application/json` to match `JSON.stringify(post)`.
  */
 
 async function createPost() {
@@ -199,9 +196,8 @@ async function createPost() {
 // ============================================================================
 
 /*
- * URL parses, builds, and encodes URLs. URLSearchParams handles
- * application/x-www-form-urlencoded data. Both encode reserved characters,
- * which prevents malformed query strings.
+ * Use `URL` and `URLSearchParams` to build URLs with query strings instead of
+ * gluing strings together. They automatically escape spaces and special characters.
  */
 
 function buildUrl() {
@@ -222,12 +218,13 @@ const requestUrl = buildUrl();
 // ============================================================================
 
 /*
- * CORS: a cross-origin response is readable only if the server sends matching
- * Access-Control-Allow-Origin headers. The request may still reach the server.
- * Timeouts: fetch has no default timeout. Use AbortSignal.timeout(ms) or an
- * AbortController. Credentials: cookies are omitted from cross-origin requests
- * unless credentials: "include" is set and the server allows it. Caching:
- * fetch uses the HTTP cache by default; pass cache: "no-store" to bypass it.
+ * Keep these four real-world `fetch()` rules in mind:
+ *
+ * - CORS: cross-origin responses are only readable if the server allows your
+ *   origin with `Access-Control-Allow-Origin`.
+ * - Timeouts: `fetch()` waits forever by default. Pass `AbortSignal.timeout(ms)`.
+ * - Credentials: cross-origin cookies are skipped unless `credentials: "include"`.
+ * - Caching: pass `cache: "no-store"` if you must bypass the HTTP cache.
  */
 
 async function fetchWithTimeout(url) {

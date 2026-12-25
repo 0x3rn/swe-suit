@@ -20,13 +20,13 @@
     <header class="lesson-header">
       <span class="lesson-badge">Lesson 8 &bull; Data Layer Integration</span>
       <h1>Database pools, SQL access layers, transactions and Redis caching in Express</h1>
-      <p>Scope: how an Express application opens a bounded set of database connections once at startup, how raw SQL (Structured Query Language), query builders and object-relational mapping (ORM) libraries differ, where transaction boundaries belong, and how to cache reads with Redis. The lesson assumes the layered architecture from lesson 6 and basic knowledge of relational tables; it does not teach SQL syntax or database administration.</p>
+      <p>Databases and caches are limited shared resources—opening a connection per request quickly exhausts them, and sloppy queries invite SQL injection or lost updates. You will learn how to manage one connection pool per process, compare SQL, Drizzle, and Prisma, run safe transactions, and apply Redis cache-aside caching.</p>
     </header>
 
     <section class="card">
       <h2>1. One connection pool per process, created at startup</h2>
-      <p>A <strong>connection pool</strong> is a bounded set of reusable connections to a database server. Opening a connection requires a network handshake and authentication; a pool keeps established connections open and lends one to each query or transaction that needs it. In the Node.js driver <code>pg</code> (the official PostgreSQL client for Node.js), the pool is the <code>PgPool</code> class. In Prisma it is the generated <code>PrismaClient</code>; in Drizzle it is the <code>pg.Pool</code> instance passed to the Drizzle initializer. All three hold sockets that belong to the process, and the database server has a finite limit on concurrent connections configured by its <code>max_connections</code> setting.</p>
-      <p>The pool is created once when the application boots, typically in the server entry point or a small database module, and passed to each repository that needs it. Creating a pool or client inside a route handler opens new connections on every request; connections are returned only when the pool or client is closed, so the server eventually refuses further connections.</p>
+      <p>Opening a fresh database connection requires a network handshake and authentication. A <strong>connection pool</strong> keeps a bounded set of connections open and lends them out to queries as needed.</p>
+      <p>Whether you use <code>pg</code> (<code>Pool</code>), Prisma (<code>PrismaClient</code>), or Drizzle (wrapping <code>pg.Pool</code>), create one instance at startup and pass it into repositories. Creating pools inside route handlers quickly hits the database's <code>max_connections</code> cap.</p>
       <table>
         <thead><tr><th>Concern</th><th>Created once at startup</th><th>Created per request (defect)</th></tr></thead>
         <tbody>
@@ -52,13 +52,13 @@ export function createPool(connectionString) {
   });
   return pool;
 }</code></pre>
-      <p>The <code>max</code> value is per process, so the total connections the application can open is the value multiplied by the number of running processes. It must leave room on the database server for migrations, administrative tools and other applications. The maximum useful value also depends on the database server's configured connection limit and worker capacity; raising it is not a way to make a busy server faster. An idle-client error must be handled on the pool; an unhandled <code>'error'</code> event on a connection would otherwise crash the process.</p>
-      <p>Closing the pool belongs to graceful shutdown (lesson 10): <code>pool.end()</code> waits for in-flight queries to finish and closes idle connections. On shutdown the server must stop accepting new HTTP requests first, then close the pool, so that no handler uses a pool that has been ended.</p>
+      <p>Multiply <code>max</code> by your number of running Node.js processes, and leave headroom for migrations and admin tools. Raising <code>max</code> blindly does not make an overloaded database faster.</p>
+      <p>Always attach a <code>pool.on('error', ...)</code> listener so an idle connection drop does not crash the process, and call <code>pool.end()</code> during shutdown only <em>after</em> HTTP traffic stops (lesson 10).</p>
     </section>
 
     <section class="card">
       <h2>2. SQL, query builders and ORM libraries</h2>
-      <p><strong>SQL</strong> is the standard language for querying and modifying relational databases. A <strong>query builder</strong> is a library that composes SQL from method calls while keeping the query's shape explicit. An <strong>object-relational mapping</strong> (ORM) is a library that maps database tables to classes or objects and provides higher-level methods for queries and relations. The data-access layer chooses one of these per project or per repository; the service layer above it is unaffected.</p>
+      <p>Your repository layer can talk to PostgreSQL using raw <strong>SQL</strong>, a <strong>query builder</strong> (SQL-shaped method calls), or an <strong>ORM</strong> (object-relational mapping, which maps tables to typed objects). The service layer above stays the same either way.</p>
       <table>
         <thead><tr><th>Approach</th><th>What the developer writes</th><th>Schema source</th><th>Typical trade-off</th></tr></thead>
         <tbody>
@@ -67,7 +67,11 @@ export function createPool(connectionString) {
           <tr><td>Prisma ORM</td><td>A separate schema file; generated client methods such as <code>findMany</code></td><td>Prisma schema plus generated migrations</td><td>Schema-first modelling and generated types; complex SQL may fall back to raw queries</td></tr>
         </tbody>
       </table>
-      <p>The product names describe each library's approach, not a ranking. Whatever the choice, two rules apply. First, values from the request must be passed as bound parameters such as <code>$1</code> and never concatenated into the SQL text: the driver sends the query and the values separately, so a value cannot change the query's structure. String concatenation of a request value is the classic cause of <strong>SQL injection</strong>, in which request data is executed as part of the query. Second, authorization predicates belong in the query: a read for a customer's order filters by both the order identifier and the caller's user identifier, so a row owned by someone else is not returned.</p>
+      <p>Whichever tool you pick, follow two strict safety rules:</p>
+      <ul>
+        <li><strong>Parameterize every value</strong> (<code>$1</code>, <code>$2</code>): concatenating user input into SQL strings enables <strong>SQL injection</strong>, letting input rewrite the query itself.</li>
+        <li><strong>Filter by owner in the query</strong>: include <code>AND user_id = $2</code> so one customer can never read another customer's row.</li>
+      </ul>
       <pre><code>// modules/orders/orders.repo.mjs — parameterized query with an ownership predicate
 export function makeOrdersRepo(pool) {
   return {
@@ -97,16 +101,18 @@ const order = await prisma.order.findFirst({
   where: { id: orderId, userId },
   select: { id: true, sku: true, qty: true, totalCents: true, status: true },
 });</code></pre>
-      <p>Identifiers such as column names cannot be bound as parameters. A sort parameter from the query string is mapped through an allowlist to a fixed SQL fragment rather than interpolated. Every repository method returns either a mapped data transfer object (DTO) or <code>null</code>, never a raw driver row with columns the API should not expose, and database error objects are not passed to the response.</p>
+      <p>Column names and sort directions cannot be bound as <code>$1</code> parameters—map them through an explicit allowlist. Return clean DTOs (or <code>null</code>) from repositories, never raw driver rows or database errors.</p>
 
       <h3>2.1 The N+1 query problem</h3>
-      <p>The <strong>N+1 query problem</strong> is a pattern in which a handler loads a list of N records with one query and then issues one additional query per record to load a related value. The total is N+1 round trips, so latency grows with the page size. ORM relation loaders commonly produce this pattern: a loop that awaits <code>getOrderItems(order.id)</code> for each order in a page issues one query per row. The remedies are a join, an <code>IN</code> query for all parent identifiers at once, or the ORM's documented batch-loading mechanism such as Prisma's <code>include</code> with a single parent query. A fixed page size limits the worst case but does not remove the extra round trips.</p>
+      <p>An <strong>N+1 query</strong> happens when you load N parent rows in 1 query, then loop to run 1 more query per row (for example, fetching line items for 50 orders triggers 51 round trips).</p>
+      <p>Fix it with a SQL <code>JOIN</code>, a batched <code>IN (...)</code> query, or your ORM's eager-loading helper like Prisma's <code>include</code>.</p>
     </section>
 
     <section class="card">
       <h2>3. Transactions inside the service layer</h2>
-      <p>A <strong>transaction</strong> is a group of SQL statements that the database treats as one unit: either all of its changes are committed or none are. The acronym <strong>ACID</strong> names the guarantees: atomicity (all or nothing), consistency (constraints hold across the transition), isolation (concurrent transactions do not see each other's uncommitted changes) and durability (a committed change survives a crash when the database is configured with durable storage). A <strong>transaction boundary</strong> is the place in code that begins, commits or rolls back a transaction. It belongs in the service that owns the business rule, because the rule (for example, "debit one wallet and credit another, or change neither") spans more than one statement and possibly more than one repository.</p>
-      <p>With a pool, a transaction must run on one checked-out client. Calling <code>pool.query()</code> several times in a row may use different connections, and a <code>BEGIN</code> issued on one connection does not apply to a statement executed on another. The checked-out client must be released in a <code>finally</code> block; failing to release it leaks a connection from the pool.</p>
+      <p>Suppose a transfer debits Alice's wallet and credits Bob's—if the second step fails, the first must undo itself. A <strong>transaction</strong> groups multiple SQL statements into one all-or-nothing unit.</p>
+      <p>Relational databases provide <strong>ACID</strong> guarantees: <strong>A</strong>tomicity (all or nothing), <strong>C</strong>onsistency (constraints hold), <strong>I</strong>solation (concurrent transactions stay separated), and <strong>D</strong>urability (committed writes survive crashes). Put transaction boundaries in the <strong>service layer</strong>, because business rules often span multiple queries.</p>
+      <p>When using a pool, check out <em>one</em> client with <code>pool.connect()</code> for the whole transaction and always release it in <code>finally</code>; calling <code>pool.query()</code> repeatedly can land on different connections.</p>
       <pre><code>// modules/wallets/wallets.service.mjs — transaction boundary in the service
 export function makeWalletsService(pool) {
   return {
@@ -148,13 +154,14 @@ export function makeWalletsService(pool) {
     },
   };
 }</code></pre>
-      <p>The debit uses a conditional <code>UPDATE</code> with <code>RETURNING</code> instead of reading the balance into JavaScript and writing back a new value. Two concurrent transfers from the same wallet therefore cannot both pass the check: under PostgreSQL's default isolation level, <code>READ COMMITTED</code>, the second <code>UPDATE</code> waits for the first transaction's row lock, then re-evaluates its <code>WHERE</code> clause against the committed row. If the balance is now too low, the statement affects zero rows and the service returns <code>409 Conflict</code>. A read-then-write pattern in application code would allow both transfers to pass and lose an update. <code>UPDATE ... RETURNING</code> is a PostgreSQL extension; other database engines use a different mechanism such as a locked read or an output clause.</p>
-      <p>Not every database error means the same thing. PostgreSQL reports a serialization failure with SQLSTATE <code>40001</code>. A service that uses the <code>SERIALIZABLE</code> isolation level must catch that code, roll back and retry the whole transaction. Retrying requires the operation to be safe to repeat, which is why the transaction body must contain no already-completed side effects such as sending mail.</p>
+      <p>Notice the conditional <code>UPDATE ... WHERE balance_cents &gt;= $1 RETURNING</code>: it prevents two simultaneous transfers from both passing an outdated JavaScript balance check. Under PostgreSQL's default <code>READ COMMITTED</code> isolation, the second update waits for the first lock and re-checks the fresh balance.</p>
+      <p>If you use <code>SERIALIZABLE</code> isolation, catch PostgreSQL SQLSTATE <code>40001</code> (serialization failure), roll back, and retry—keeping non-database side effects like emails outside the transaction body.</p>
     </section>
 
     <section class="card">
       <h2>4. Caching reads with Redis</h2>
-      <p><strong>Redis</strong> is a data store that keeps its working data in memory and is accessed over a network protocol. A <strong>time to live</strong> (TTL) is an expiry set on a key, after which the key is removed or treated as absent. A <strong>cache-aside</strong> pattern is a read strategy in which the application checks the cache first, loads from the database on a miss, writes the result to the cache with a TTL, and returns it. The cache is a copy of data owned by the database; Redis is not the system of record for orders, balances or any value whose loss is unacceptable. Redis persistence options such as snapshots and append-only logs reduce data loss but should not be assumed to make Redis durable by default.</p>
+      <p><strong>Redis</strong> is a fast in-memory store accessed over the network. With <strong>cache-aside</strong> reads, your route checks Redis first; on a miss, it loads from PostgreSQL, stores the JSON with a <strong>TTL</strong> (time-to-live expiry), and returns it.</p>
+      <p>Treat Redis as a speed layer, never the only copy of critical records like orders or wallet balances.</p>
       <pre><code>// modules/products/products.routes.mjs — cache-aside read with explicit miss handing
 const CACHE_TTL_SECONDS = 60;
 
@@ -185,13 +192,13 @@ await redis.del(`product:${productId}`);</code></pre>
           <tr><td>Set a timeout on Redis calls and bound retries</td><td>A slow or unreachable Redis holds request handlers open</td><td>Requests hang, then fail after the client gives up</td></tr>
         </tbody>
       </table>
-      <p>A popular key that expires can produce a <strong>cache stampede</strong>: many concurrent requests miss together and all query the database. Mitigations include a short lock so one request recomputes while others wait or serve a slightly stale value, or randomized TTLs to spread expirations. Deleting the key after a mutation is only reliable after the database transaction has committed; a delete issued inside an uncommitted transaction can be overwritten by a concurrent reader that still saw the old row and then writes its stale copy back with a fresh TTL.</p>
-      <p>The same Redis deployment is commonly used for data that must be shared between instances: rate-limit counters (lesson 7), sessions and short-lived idempotency records. Those uses depend on Redis being reachable for every request, unlike read caching, so an outage has a different effect and should be handled as an explicit dependency failure.</p>
+      <p>When a hot key expires, a burst of concurrent misses hitting PostgreSQL at once is called a <strong>cache stampede</strong>. Mitigate it with jittered (slightly randomized) TTLs or a short lock so only one request recomputes the value.</p>
+      <p>Delete cache keys <em>after</em> the database transaction commits, not before—otherwise a concurrent reader can re-cache the old row. Shared Redis uses like rate limits and sessions depend on Redis being up, so handle outages differently from read-cache misses.</p>
     </section>
 
     <section class="card">
       <h2>5. Demonstration: database pattern recommender</h2>
-      <p>The demonstration maps each of the three data-access approaches to a fixed summary of its intended fit. It is a lookup table and does not measure an application; the phrases shown in its output are the script's own labels, not benchmark results. The summaries correspond to the trade-offs in section 2.</p>
+      <p>Pick a data-access approach to compare its typical fit and trade-offs from section 2.</p>
       <div class="demo-box">
         <div class="controls">
           <select id="dbChoice">
@@ -203,7 +210,7 @@ await redis.del(`product:${productId}`);</code></pre>
         </div>
         <div id="dbOut" class="output-panel"></div>
       </div>
-      <p>For the orders example in this lesson, the <code>pg</code> entry corresponds to the hand-written SQL repository in section 2, the Drizzle entry to a typed schema whose queries resemble that SQL, and the Prisma entry to the generated client call with an ownership filter in <code>where</code>. All three pass bound values rather than concatenated strings.</p>
+      <p>Whichever option you pick—<code>pg</code>, Drizzle, or Prisma—keep query values parameterized and ownership predicates inside the <code>WHERE</code> clause.</p>
     </section>
 
     <section class="card">

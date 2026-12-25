@@ -33,9 +33,9 @@ export default function PhaseSevenNotes() {
         Phase 7: Testing
       </h1>
       <p>
-        Automated tests verify behavior repeatedly and catch regressions when code
-        changes. They do not replace exploratory testing, but they make previously
-        verified behavior cheap to check before a release.
+        Automated tests let you double-check that your app still works after every edit
+        instead of clicking through every screen by hand. They won't catch every design
+        flaw, but they catch regressions fast before you ship.
       </p>
 
       {/* =====================================================================
@@ -61,9 +61,10 @@ npm install -D vitest @testing-library/react @testing-library/user-event jsdom`}
       <section style={sectionStyle}>
         <h2>2. Unit tests</h2>
         <p>
-          A unit test exercises one function or module in isolation: provide input,
-          assert the output. Vitest discovers files named *.test.js or *.test.ts.
-          Arrange the input, act on the unit, then assert the result.
+          A unit test checks one small function in isolation: feed it known inputs and
+          verify the output (often summarized as <strong>Arrange, Act, Assert</strong>).
+          Vitest automatically picks up files named <code>*.test.js</code> or{" "}
+          <code>*.test.ts</code>.
         </p>
 
         <pre style={codeStyle}>
@@ -95,9 +96,10 @@ describe('Math Utilities', () => {
       <section style={sectionStyle}>
         <h2>3. Component tests</h2>
         <p>
-          React Testing Library encourages testing behavior instead of internals. A
-          test renders the component, queries the visible output, and interacts with
-          it; it should not assert on component state or implementation details.
+          <strong>React Testing Library</strong> focuses on what a real user sees and
+          does, not your component's internal state variable names. Render the
+          component, find elements by their visible role or label, interact with them,
+          and check what shows up on screen.
         </p>
 
         <pre style={codeStyle}>
@@ -135,9 +137,10 @@ describe('Greeting Component', () => {
       <section style={sectionStyle}>
         <h2>4. User interactions</h2>
         <p>
-          @testing-library/user-event simulates interactions as a browser does:
-          typing produces keydown, input, and keyup events. Each interaction returns a
-          promise and must be awaited so React can process the update.
+          <code>@testing-library/user-event</code> replays real browser events—typing
+          fires keydown, input, and keyup just like a human keyboard. Every interaction
+          returns a Promise, so always put <code>await</code> in front of it so React
+          finishes updating before your assertion runs.
         </p>
 
         <pre style={codeStyle}>
@@ -172,10 +175,10 @@ test('increments counter on button click', async () => {
       <section style={sectionStyle}>
         <h2>5. Mocking network requests</h2>
         <p>
-          Tests must not depend on a live API. A request-level mock intercepts the
-          network call, so the component still uses its real fetch code. Mock Service
-          Worker is a common choice: it serves handlers through a service worker in the
-          browser and through an interceptor in Node.js.
+          Tests should never break because a live third-party server went down or is
+          slow. <strong>Mock Service Worker (MSW)</strong> intercepts HTTP requests at
+          the network boundary, so your component runs its real <code>fetch()</code>{" "}
+          code and still receives predictable fake JSON back.
         </p>
 
         <pre style={codeStyle}>
@@ -213,10 +216,10 @@ test('loads and displays user data', async () => {
       <section style={sectionStyle}>
         <h2>6. End-to-end tests</h2>
         <p>
-          An end-to-end test drives a real browser against a running application,
-          covering the frontend, the API, and dependencies. Playwright runs the test
-          across Chromium, Firefox, and WebKit. E2E tests are slower and more fragile
-          than lower-level tests, so reserve them for critical user flows.
+          An <strong>end-to-end (E2E)</strong> test opens a real browser (Chromium,
+          Firefox, or WebKit) against your running app to verify the frontend, API, and
+          database together. Because E2E tests are slower than unit tests, focus them
+          on critical journeys like sign-up, login, and checkout.
         </p>
 
         <pre style={codeStyle}>
@@ -249,9 +252,9 @@ test('user can log in successfully', async ({ page }) => {
       <section style={sectionStyle}>
         <h2>7. Project: test-runner simulation</h2>
         <p>
-          The project below renders a login form and a simulated test runner. Running the
-          suite fills the inputs, submits the form, and reports each assertion the way a
-          component-test framework would.
+          Click <strong>Run Tests</strong> below to watch a simulated test runner fill
+          in the login form, submit invalid and valid credentials, and report each
+          assertion live.
         </p>
         
         <div style={{ border: "2px solid #ccc", padding: "20px", borderRadius: "10px", backgroundColor: "#f9f9f9" }}>

@@ -92,10 +92,12 @@ const MOBILE_TABS = [
 export function WorkspaceShell({
   children,
   fullWidth = false,
+  defaultCollapsed = false,
   initialUser,
 }: {
   children: ReactNode;
   fullWidth?: boolean;
+  defaultCollapsed?: boolean;
   initialUser?: PublicUser | null;
 }) {
   const pathname = usePathname() || "/";
@@ -103,7 +105,9 @@ export function WorkspaceShell({
   const [searchOpen, setSearchOpen] = useState(false);
   const [user, setUser] = useState<{ id: string; name: string; email: string } | null>(initialUser ?? null);
   const [signingOut, setSigningOut] = useState(false);
-  const collapsed = useSyncExternalStore(subscribeSidebar, readSidebarCollapsed, () => false);
+  const persistedCollapsed = useSyncExternalStore(subscribeSidebar, readSidebarCollapsed, () => false);
+  const [readerCollapsed, setReaderCollapsed] = useState(true);
+  const collapsed = defaultCollapsed ? readerCollapsed : persistedCollapsed;
 
   useEffect(() => {
     if (initialUser) {
@@ -142,6 +146,10 @@ export function WorkspaceShell({
   }
 
   const toggleCollapsed = () => {
+    if (defaultCollapsed) {
+      setReaderCollapsed((v) => !v);
+      return;
+    }
     try {
       window.localStorage.setItem(SIDEBAR_KEY, collapsed ? "0" : "1");
     } catch {}
@@ -167,7 +175,7 @@ export function WorkspaceShell({
   ) => (
     <div className="space-y-1">
       {!compact && (
-        <p className="px-2.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--neutral-400)]">
+        <p className="px-2.5 text-[11px] font-medium uppercase tracking-wider text-[var(--neutral-400)] mb-1">
           {heading}
         </p>
       )}
@@ -175,18 +183,18 @@ export function WorkspaceShell({
         {items.map((item) => {
           const active = item.match(pathname);
           const Icon = item.icon;
-          const classes = `min-h-[38px] px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-sm transition-colors duration-150 ${
+          const classes = `min-h-[36px] px-2.5 py-1.5 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-[13.5px] transition-colors duration-150 ${
             compact ? "justify-center" : ""
           } ${
             active
-              ? "bg-[var(--accent-100)] text-[var(--accent-600)] font-semibold"
-              : "text-[var(--neutral-700)] font-medium hover:bg-[var(--neutral-100)] hover:text-[var(--neutral-900)]"
+              ? "bg-[var(--neutral-100)] text-[var(--neutral-900)] font-semibold"
+              : "text-[var(--neutral-600)] font-medium hover:bg-[var(--neutral-50)] hover:text-[var(--neutral-900)]"
           }`;
           const inner = (
             <>
               <Icon
-                className={`w-[17px] h-[17px] shrink-0 ${
-                  active ? "text-[var(--accent-600)]" : "text-[var(--neutral-500)]"
+                className={`w-[16px] h-[16px] shrink-0 ${
+                  active ? "text-[var(--accent-600)]" : "text-[var(--neutral-400)]"
                 }`}
               />
               {!compact && <span className="truncate">{item.label}</span>}
@@ -224,16 +232,16 @@ export function WorkspaceShell({
 
   return (
     <div className="min-h-screen flex bg-[var(--neutral-50)] text-[var(--neutral-900)]">
-      {/* Desktop collapsible sidebar (Avenpath + Collate) */}
+      {/* Desktop collapsible sidebar */}
       <aside
-        className={`hidden lg:flex flex-col shrink-0 border-r border-[var(--neutral-200)] bg-white transition-[width] duration-200 sticky top-0 h-screen ${
-          collapsed ? "w-[68px]" : "w-[244px]"
+        className={`hidden lg:flex flex-col shrink-0 border-r border-[var(--neutral-150)] bg-white transition-[width] duration-200 sticky top-0 h-screen ${
+          collapsed ? "w-[64px]" : "w-[236px]"
         }`}
       >
-        <div className={`h-15 border-b border-[var(--neutral-200)] px-4 flex items-center ${collapsed ? "justify-center" : ""}`}>
+        <div className={`h-14 border-b border-[var(--neutral-150)] px-3.5 flex items-center ${collapsed ? "justify-center" : ""}`}>
           <Link
             href="/dashboard"
-            className="inline-flex items-center gap-2.5 text-base font-semibold text-[var(--neutral-900)] min-w-0"
+            className="inline-flex items-center gap-2 text-[15px] font-semibold text-[var(--neutral-900)] min-w-0"
             style={{ fontFamily: "var(--font-serif)" }}
             title={SITE.name}
           >
@@ -242,12 +250,12 @@ export function WorkspaceShell({
           </Link>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-3 space-y-6">
+        <div className="flex-1 overflow-y-auto p-2.5 space-y-5">
           {renderLinks("Learn", LEARN_NAV, collapsed)}
           {renderLinks("Practice", PRACTICE_NAV, collapsed)}
         </div>
 
-        <div className="p-3 border-t border-[var(--neutral-200)]">
+        <div className="p-2.5 border-t border-[var(--neutral-150)]">
           {user ? (
             collapsed ? (
               <div className="flex flex-col items-center gap-2">
@@ -339,14 +347,14 @@ export function WorkspaceShell({
 
       {/* Main Workspace Column */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="sticky top-0 z-30 h-15 border-b border-[var(--neutral-200)] bg-white px-4 sm:px-6 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+        <header className="sticky top-0 z-30 h-14 border-b border-[var(--neutral-150)] bg-white px-4 sm:px-6 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
             <button
               type="button"
               onClick={toggleCollapsed}
               aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
               title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-              className="hidden lg:inline-flex min-h-[38px] min-w-[38px] items-center justify-center rounded-[var(--radius-sm)] border border-[var(--neutral-200)] bg-white text-[var(--neutral-700)] hover:bg-[var(--neutral-100)] hover:text-[var(--neutral-900)] shrink-0 cursor-pointer"
+              className="hidden lg:inline-flex min-h-[34px] min-w-[34px] items-center justify-center rounded-[var(--radius-sm)] text-[var(--neutral-500)] hover:bg-[var(--neutral-100)] hover:text-[var(--neutral-900)] shrink-0 cursor-pointer transition-colors"
             >
               {collapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
             </button>
@@ -361,13 +369,13 @@ export function WorkspaceShell({
             <button
               type="button"
               onClick={() => setSearchOpen(true)}
-              className="min-h-[38px] px-3 rounded-[var(--radius-sm)] border border-[var(--neutral-200)] bg-[var(--neutral-50)] hover:bg-[var(--neutral-100)] text-sm text-[var(--neutral-600)] inline-flex items-center gap-2.5 transition-colors w-full sm:w-80 justify-between min-w-0"
+              className="min-h-[34px] px-3 rounded-[var(--radius-sm)] border border-[var(--neutral-200)] bg-[var(--neutral-50)] hover:bg-[var(--neutral-100)] text-[13px] text-[var(--neutral-500)] inline-flex items-center gap-2.5 transition-colors w-full sm:w-72 justify-between min-w-0 cursor-pointer"
             >
               <span className="inline-flex items-center gap-2 truncate">
-                <Search className="w-4 h-4 text-[var(--neutral-500)] shrink-0" />
+                <Search className="w-3.5 h-3.5 text-[var(--neutral-400)] shrink-0" />
                 <span className="truncate">Search lessons, tracks, or labs</span>
               </span>
-              <kbd className="hidden sm:inline-block text-[11px] font-mono px-1.5 py-0.5 rounded border border-[var(--neutral-300)] bg-white text-[var(--neutral-500)] shrink-0">
+              <kbd className="hidden sm:inline-block text-[10px] font-mono px-1.5 py-0.5 rounded border border-[var(--neutral-200)] bg-white text-[var(--neutral-500)] shrink-0">
                 Ctrl K
               </kbd>
             </button>
@@ -376,11 +384,10 @@ export function WorkspaceShell({
           <div className="flex items-center gap-2 shrink-0">
             <a
               href="/playground"
-              className="min-h-[36px] px-3 inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-white bg-[var(--accent-600)] hover:bg-[var(--accent-700)] rounded-[var(--radius-sm)] transition-colors"
+              className="min-h-[34px] px-3 inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--neutral-800)] border border-[var(--neutral-200)] bg-white hover:bg-[var(--neutral-50)] hover:border-[var(--neutral-300)] rounded-[var(--radius-sm)] transition-colors"
             >
-              <Terminal className="w-4 h-4" />
-              <span className="hidden sm:inline">Open playground</span>
-              <span className="sm:hidden">Playground</span>
+              <Terminal className="w-3.5 h-3.5 text-[var(--accent-600)]" />
+              <span className="hidden sm:inline">Playground</span>
             </a>
           </div>
         </header>
@@ -389,7 +396,7 @@ export function WorkspaceShell({
           className={`flex-1 page-enter ${
             fullWidth
               ? "w-full pb-20 lg:pb-0"
-              : "mx-auto w-full max-w-[1280px] px-4 sm:px-6 lg:px-8 py-6 sm:py-8 pb-24 lg:pb-10"
+              : "mx-auto w-full max-w-[1200px] px-4 sm:px-6 lg:px-10 py-8 sm:py-10 pb-24 lg:pb-12"
           }`}
         >
           {children}

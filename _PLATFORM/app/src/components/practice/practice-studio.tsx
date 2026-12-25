@@ -114,26 +114,26 @@ export function PracticeStudio({
   }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-[var(--neutral-200)] pb-5">
+    <div className="space-y-7">
+      <header className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-[var(--neutral-150)] pb-6">
         <div className="space-y-1">
-          <p className="text-xs font-semibold uppercase tracking-wider text-[var(--accent-600)]">
-            Interview practice
+          <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[var(--accent-600)]">
+            Active recall
           </p>
-          <h1 className="text-2xl sm:text-3xl font-medium">Interview Practice</h1>
+          <h1 className="text-3xl sm:text-4xl font-medium">Interview practice</h1>
         </div>
-        <div className="text-sm text-[var(--neutral-600)] tabular-nums">
-          <strong className="text-[var(--neutral-900)]">{filtered.length.toLocaleString()}</strong> matching questions ·{" "}
-          <strong className="text-[var(--neutral-900)]">{progress.reviewedQuestions.length}</strong> mastered
+        <div className="text-[13.5px] text-[var(--neutral-600)] tabular-nums">
+          <strong className="text-[var(--neutral-900)] font-semibold">{filtered.length.toLocaleString()}</strong> matching &middot;{" "}
+          <strong className="text-[var(--neutral-900)] font-semibold">{progress.reviewedQuestions.length}</strong> mastered
         </div>
-      </div>
+      </header>
 
       {/* Filter Bar */}
-      <div className="rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-white p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
-        <label className="text-xs font-semibold text-[var(--neutral-600)] flex flex-col gap-1 lg:col-span-2">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+        <label className="text-xs font-medium text-[var(--neutral-500)] flex flex-col gap-1.5 lg:col-span-2">
           <span>Search questions or answers</span>
           <span className="relative">
-            <Search className="w-4 h-4 text-[var(--neutral-400)] absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search className="w-3.5 h-3.5 text-[var(--neutral-400)] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="search"
               value={query}
@@ -142,13 +142,13 @@ export function PracticeStudio({
                 setCardIndex(0);
                 setRevealed(false);
               }}
-              placeholder="Try indexes, caching, authentication, or React state..."
-              className="w-full min-h-[38px] pl-9 pr-3 rounded-[var(--radius-sm)] border border-[var(--neutral-300)] text-sm text-[var(--neutral-900)]"
+              placeholder="Indexes, caching, authentication, React state..."
+              className="w-full min-h-[38px] pl-9 pr-3 rounded-[var(--radius-sm)] border border-[var(--neutral-200)] bg-white text-sm text-[var(--neutral-900)]"
             />
           </span>
         </label>
 
-        <label className="text-xs font-semibold text-[var(--neutral-600)] flex flex-col gap-1">
+        <label className="text-xs font-medium text-[var(--neutral-500)] flex flex-col gap-1.5">
           <span>Track</span>
           <select
             value={trackFilter}
@@ -158,9 +158,9 @@ export function PracticeStudio({
               setCardIndex(0);
               setRevealed(false);
             }}
-            className="min-h-[38px] px-2.5 rounded-[var(--radius-sm)] border border-[var(--neutral-300)] text-sm text-[var(--neutral-900)] bg-white"
+            className="min-h-[38px] px-2.5 rounded-[var(--radius-sm)] border border-[var(--neutral-200)] text-sm text-[var(--neutral-900)] bg-white"
           >
-            <option value="all">All Tracks</option>
+            <option value="all">All tracks</option>
             {tracks.map(([slug, title]) => (
               <option key={slug} value={slug}>
                 {title}
@@ -169,7 +169,7 @@ export function PracticeStudio({
           </select>
         </label>
 
-        <label className="text-xs font-semibold text-[var(--neutral-600)] flex flex-col gap-1">
+        <label className="text-xs font-medium text-[var(--neutral-500)] flex flex-col gap-1.5">
           <span>Module</span>
           <select
             value={moduleFilter}
@@ -178,9 +178,9 @@ export function PracticeStudio({
               setCardIndex(0);
               setRevealed(false);
             }}
-            className="min-h-[38px] px-2.5 rounded-[var(--radius-sm)] border border-[var(--neutral-300)] text-sm text-[var(--neutral-900)] bg-white"
+            className="min-h-[38px] px-2.5 rounded-[var(--radius-sm)] border border-[var(--neutral-200)] text-sm text-[var(--neutral-900)] bg-white"
           >
-            <option value="all">All Modules</option>
+            <option value="all">All modules</option>
             {modules.map(([slug, title]) => (
               <option key={slug} value={slug}>
                 {title}
@@ -189,7 +189,7 @@ export function PracticeStudio({
           </select>
         </label>
 
-        <label className="text-xs font-semibold text-[var(--neutral-600)] flex flex-col gap-1">
+        <label className="text-xs font-medium text-[var(--neutral-500)] flex flex-col gap-1.5">
           <span>Level</span>
           <select
             value={levelFilter}
@@ -198,24 +198,24 @@ export function PracticeStudio({
               setCardIndex(0);
               setRevealed(false);
             }}
-            className="min-h-[38px] px-2.5 rounded-[var(--radius-sm)] border border-[var(--neutral-300)] text-sm text-[var(--neutral-900)] bg-white"
+            className="min-h-[38px] px-2.5 rounded-[var(--radius-sm)] border border-[var(--neutral-200)] text-sm text-[var(--neutral-900)] bg-white"
           >
-            <option value="all">All Levels</option>
+            <option value="all">All levels</option>
             <option value="Core">Core</option>
             <option value="Advanced">Advanced</option>
           </select>
         </label>
       </div>
 
-      {/* Mode Switch */}
-      <div className="flex items-center gap-2">
+      {/* Mode Switch — quiet underline tabs */}
+      <div className="border-b border-[var(--neutral-200)] flex items-center gap-6">
         <button
           type="button"
           onClick={() => setMode("flashcards")}
-          className={`min-h-[38px] px-4 rounded-[var(--radius-sm)] text-sm font-semibold border cursor-pointer ${
+          className={`pb-2.5 text-[13.5px] border-b-2 transition-colors cursor-pointer ${
             mode === "flashcards"
-              ? "bg-[var(--accent-600)] text-white border-[var(--accent-600)]"
-              : "bg-white text-[var(--neutral-700)] border-[var(--neutral-300)]"
+              ? "border-[var(--accent-600)] text-[var(--neutral-900)] font-semibold"
+              : "border-transparent text-[var(--neutral-500)] font-medium hover:text-[var(--neutral-900)]"
           }`}
         >
           Flashcards
@@ -223,13 +223,13 @@ export function PracticeStudio({
         <button
           type="button"
           onClick={() => setMode("ledger")}
-          className={`min-h-[38px] px-4 rounded-[var(--radius-sm)] text-sm font-semibold border cursor-pointer ${
+          className={`pb-2.5 text-[13.5px] border-b-2 transition-colors cursor-pointer ${
             mode === "ledger"
-              ? "bg-[var(--accent-600)] text-white border-[var(--accent-600)]"
-              : "bg-white text-[var(--neutral-700)] border-[var(--neutral-300)]"
+              ? "border-[var(--accent-600)] text-[var(--neutral-900)] font-semibold"
+              : "border-transparent text-[var(--neutral-500)] font-medium hover:text-[var(--neutral-900)]"
           }`}
         >
-          Browse All
+          Browse all
         </button>
       </div>
 
@@ -238,41 +238,36 @@ export function PracticeStudio({
           No questions match your current filters. Clear the search box or switch tracks.
         </div>
       ) : mode === "flashcards" && activeCard ? (
-        <div className="rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-white p-6 sm:p-8 space-y-6 max-w-3xl">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-semibold px-2 py-0.5 rounded bg-[var(--accent-100)] text-[var(--accent-600)]">
-                {activeCard.trackTitle} · {activeCard.moduleTitle}
-              </span>
-              <span className="px-2 py-0.5 rounded bg-[var(--neutral-100)] text-[var(--neutral-700)]">
-                {activeCard.level} · {activeCard.category}
-              </span>
-            </div>
-            <span className="font-mono text-[var(--neutral-500)] tabular-nums">
-              Card {safeIndex + 1} / {filtered.length}
+        <div className="rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-white p-6 sm:p-9 space-y-6 max-w-3xl">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--neutral-500)]">
+            <span className="font-medium">
+              {activeCard.trackTitle} &middot; {activeCard.moduleTitle} &middot; {activeCard.level}
+            </span>
+            <span className="font-mono tabular-nums">
+              {safeIndex + 1} / {filtered.length}
             </span>
           </div>
 
-          <h2 className="text-xl sm:text-2xl font-medium leading-snug">
+          <h2 className="text-[1.4rem] sm:text-[1.65rem] font-medium leading-snug text-[var(--neutral-900)]">
             <FormattedText text={activeCard.question} />
           </h2>
 
           {revealed ? (
-            <div className="rounded-[var(--radius-sm)] border border-[var(--neutral-200)] bg-[var(--neutral-50)] p-5 text-sm sm:text-base text-[var(--neutral-800)] leading-relaxed">
+            <div className="border-l-3 border-[var(--accent-600)] bg-[var(--neutral-50)] px-5 py-4 text-[15px] text-[var(--ink-body)] leading-[1.7] rounded-r-[var(--radius-sm)]">
               <FormattedText text={activeCard.answer} />
             </div>
           ) : (
             <button
               type="button"
               onClick={() => setRevealed(true)}
-              className="w-full min-h-[52px] rounded-[var(--radius-sm)] border border-dashed border-[var(--neutral-300)] bg-[var(--neutral-50)] hover:bg-[var(--neutral-100)] text-sm font-semibold text-[var(--accent-600)] inline-flex items-center justify-center gap-2 cursor-pointer"
+              className="w-full min-h-[50px] rounded-[var(--radius-sm)] border border-dashed border-[var(--neutral-300)] bg-[var(--neutral-50)] hover:bg-[var(--neutral-100)] text-sm font-medium text-[var(--accent-600)] inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
             >
               <Eye className="w-4 h-4" />
               <span>Reveal answer</span>
             </button>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-[var(--neutral-200)]">
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-5 border-t border-[var(--neutral-150)]">
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -281,7 +276,7 @@ export function PracticeStudio({
                   setCardIndex((i) => Math.max(0, i - 1));
                   setRevealed(false);
                 }}
-                className="min-h-[38px] px-3.5 rounded-[var(--radius-sm)] border border-[var(--neutral-300)] bg-white text-sm font-medium disabled:opacity-40 cursor-pointer"
+                className="min-h-[36px] px-3.5 rounded-[var(--radius-sm)] border border-[var(--neutral-200)] bg-white hover:bg-[var(--neutral-50)] text-[13px] font-medium disabled:opacity-40 cursor-pointer"
               >
                 Previous
               </button>
@@ -292,9 +287,9 @@ export function PracticeStudio({
                   setCardIndex(rnd);
                   setRevealed(false);
                 }}
-                className="min-h-[38px] px-3.5 rounded-[var(--radius-sm)] border border-[var(--neutral-300)] bg-white text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[36px] px-3.5 rounded-[var(--radius-sm)] border border-[var(--neutral-200)] bg-white hover:bg-[var(--neutral-50)] text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <Shuffle className="w-4 h-4" />
+                <Shuffle className="w-3.5 h-3.5" />
                 <span>Random</span>
               </button>
             </div>
@@ -304,7 +299,7 @@ export function PracticeStudio({
                 <button
                   type="button"
                   onClick={() => setRevealed(false)}
-                  className="min-h-[38px] px-3 rounded-[var(--radius-sm)] border border-[var(--neutral-300)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                  className="min-h-[36px] px-3 rounded-[var(--radius-sm)] text-[13px] font-medium text-[var(--neutral-600)] hover:bg-[var(--neutral-100)] inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <EyeOff className="w-3.5 h-3.5" />
                   Hide
@@ -319,9 +314,9 @@ export function PracticeStudio({
                     setRevealed(false);
                   }
                 }}
-                className="min-h-[38px] px-4 rounded-[var(--radius-sm)] bg-[var(--accent-600)] hover:bg-[var(--accent-700)] text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[36px] px-4 rounded-[var(--radius-sm)] bg-[var(--accent-600)] hover:bg-[var(--accent-700)] text-white text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
-                <CheckCircle2 className="w-4 h-4" />
+                <CheckCircle2 className="w-3.5 h-3.5" />
                 <span>Mark mastered</span>
               </button>
             </div>
@@ -329,15 +324,15 @@ export function PracticeStudio({
         </div>
       ) : (
         <div className="space-y-4">
-          <div className="rounded-[var(--radius-md)] border border-[var(--neutral-200)] bg-white divide-y divide-[var(--neutral-200)]">
+          <div className="border-t border-b border-[var(--neutral-200)] divide-y divide-[var(--neutral-150)]">
             {filtered.slice(0, pageSize).map((item) => (
-              <details key={item.id} className="group p-4">
+              <details key={item.id} className="group py-4 px-2 -mx-2 rounded-[var(--radius-sm)] hover:bg-white transition-colors">
                 <summary className="cursor-pointer list-none flex items-start justify-between gap-4">
                   <div className="space-y-1">
-                    <span className="text-[11px] font-semibold text-[var(--neutral-500)]">
-                      {item.trackTitle} · {item.moduleTitle} · {item.level}
+                    <span className="text-[11.5px] font-medium text-[var(--neutral-500)]">
+                      {item.trackTitle} &middot; {item.moduleTitle} &middot; {item.level}
                     </span>
-                    <p className="text-sm sm:text-base font-medium text-[var(--neutral-900)]">
+                    <p className="text-[15px] font-medium text-[var(--neutral-900)]">
                       <FormattedText text={item.question} />
                     </p>
                   </div>
@@ -345,7 +340,7 @@ export function PracticeStudio({
                     <CheckCircle2 className="w-4 h-4 text-[var(--success-text)] shrink-0 mt-1" />
                   )}
                 </summary>
-                <p className="mt-3 pt-3 border-t border-[var(--neutral-200)] text-sm text-[var(--neutral-700)] leading-relaxed">
+                <p className="mt-3 pl-4 border-l-2 border-[var(--neutral-200)] text-[14.5px] text-[var(--ink-body)] leading-[1.68] max-w-[68ch]">
                   <FormattedText text={item.answer} />
                 </p>
               </details>

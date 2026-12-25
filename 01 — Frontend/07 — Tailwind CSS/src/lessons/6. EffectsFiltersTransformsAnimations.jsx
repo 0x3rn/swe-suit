@@ -20,9 +20,10 @@ export default function LessonSix() {
           6. Shadows, filters, 3D transforms, and animations
         </h1>
         <p className="mt-2 text-slate-600">
-          Scope: elevation and filter utilities, transitions and keyframe animations,
-          the 3D transform utilities added in v4, and the <code>starting:</code> variant
-          for entry transitions.
+          Depth, smooth transitions, and subtle motion make buttons and cards feel
+          responsive when users interact with them. This lesson covers v4 shadows,
+          frosted-glass blur, animations, reduced-motion accessibility, and 3D card
+          flips.
         </p>
       </header>
 
@@ -31,16 +32,15 @@ export default function LessonSix() {
 
         <h3 className="font-semibold text-slate-900">1.1 Box shadows, colored shadows, and inset shadows</h3>
         <p className="text-slate-700">
-          The shadow scale runs from <code>shadow-2xs</code> to <code>shadow-2xl</code>. In
-          v4 the scale was renamed: the v3 <code>shadow-sm</code> became{" "}
-          <code>shadow-xs</code>, and the v3 <code>shadow</code> became{" "}
-          <code>shadow-sm</code>. A shadow color utility sets the shadow color
-          independently of the offset and blur.
+          Shadows run from <code>shadow-2xs</code> (barely there) to{" "}
+          <code>shadow-2xl</code> (floating high off the page). Note the v4 rename: old
+          v3 <code>shadow-sm</code> is now <code>shadow-xs</code>, and old{" "}
+          <code>shadow</code> is now <code>shadow-sm</code>.
         </p>
         <p className="text-slate-700">
-          <code>inset-shadow-*</code> paints the shadow inside the box.{" "}
-          <code>drop-shadow-*</code> is a filter rather than a box shadow, so it follows
-          the alpha channel of an image or SVG instead of its rectangular box.
+          Use <code>inset-shadow-*</code> to sink an element inward (like a pressed
+          input). Use <code>drop-shadow-*</code> for transparent PNGs or SVGs—unlike box
+          shadow, it wraps around the actual shape instead of a rectangular box.
         </p>
         <div className="grid gap-4 sm:grid-cols-3 text-sm">
           <div className="rounded-xl bg-white p-5 shadow-xs ring-1 ring-slate-200">
@@ -66,10 +66,10 @@ export default function LessonSix() {
 
         <h3 className="font-semibold text-slate-900">1.2 Backdrop blur</h3>
         <p className="text-slate-700">
-          <code>backdrop-blur-*</code> applies a filter to the area behind an element.
-          Combined with a partially transparent background, it produces a frosted-glass
-          surface. The effect requires a transparent or semi-transparent background;
-          otherwise the backdrop is hidden.
+          <code>backdrop-blur-*</code> blurs whatever sits behind an element, creating
+          a frosted-glass look. Make sure the element itself has a semi-transparent
+          background like <code>bg-white/30</code>—if it is solid white, you will not
+          see the blur through it.
         </p>
       </section>
 
@@ -78,19 +78,19 @@ export default function LessonSix() {
 
         <h3 className="font-semibold text-slate-900">2.1 Transition utilities</h3>
         <p className="text-slate-700">
-          <code>transition</code> sets a default property list that includes color,
-          background color, border color, outline color, opacity, box shadow, and the
-          individual transform properties. <code>duration-*</code>, <code>ease-*</code>,
-          and <code>delay-*</code> set the timing. State variants such as{" "}
-          <code>hover:</code> and <code>active:</code> supply the end state.
+          Adding <code>transition</code> smoothly animates common changes like colors,
+          opacity, shadows, and transforms instead of snapping instantly. Pair it with{" "}
+          <code>duration-*</code>, <code>ease-*</code>, and <code>delay-*</code>, plus a
+          trigger like <code>hover:</code> or <code>active:</code>.
         </p>
 
         <h3 className="font-semibold text-slate-900">2.2 Built-in animations</h3>
         <p className="text-slate-700">
-          The default theme defines <code>animate-spin</code>, <code>animate-ping</code>,{" "}
-          <code>animate-pulse</code>, and <code>animate-bounce</code>. Custom keyframes
-          are registered with <code>--animate-*</code> theme variables and a{" "}
-          <code>@keyframes</code> rule.
+          Tailwind includes four ready-made animations: <code>animate-spin</code>{" "}
+          (loaders), <code>animate-ping</code> (live status dots),{" "}
+          <code>animate-pulse</code> (loading skeletons), and <code>animate-bounce</code>.
+          Define custom ones with <code>@keyframes</code> and an{" "}
+          <code>--animate-*</code> theme variable.
         </p>
         <div className="flex flex-wrap items-center gap-4 rounded-xl border border-slate-200 bg-slate-50 p-6">
           <button className="rounded-lg bg-violet-600 px-5 py-2.5 font-semibold text-white shadow transition duration-200 ease-out hover:-translate-y-0.5 hover:scale-105 hover:bg-violet-700 active:scale-95 cursor-pointer">
@@ -117,11 +117,10 @@ export default function LessonSix() {
 
         <h3 className="font-semibold text-slate-900">2.3 Reduced motion</h3>
         <p className="text-sm text-slate-700">
-          <code>motion-safe:</code> applies a utility only when the user has not requested
-          reduced motion. <code>motion-reduce:</code> applies it only when{" "}
-          <code>prefers-reduced-motion: reduce</code> matches. Animations and transitions
-          that move or scale content should be disabled or simplified under{" "}
-          <code>motion-reduce:</code>.
+          Some users enable &ldquo;reduce motion&rdquo; in their device settings because
+          bouncing or sliding animations trigger dizziness or discomfort. Wrap big motion
+          in <code>motion-safe:</code>, or turn it off with{" "}
+          <code>motion-reduce:animate-none</code>.
         </p>
       </section>
 
@@ -130,13 +129,14 @@ export default function LessonSix() {
 
         <h3 className="font-semibold text-slate-900">3.1 Perspective and transform style</h3>
         <p className="text-slate-700">
-          Tailwind v4 exposes the 3D transform system directly.{" "}
-          <code>perspective-*</code> sets the perspective on the parent;{" "}
-          <code>transform-3d</code> sets <code>transform-style: preserve-3d</code> on the
-          transformed element; <code>rotate-x-*</code>, <code>rotate-y-*</code>, and{" "}
-          <code>rotate-z-*</code> rotate around the corresponding axes;{" "}
-          <code>translate-z-*</code> moves along the z axis; and{" "}
-          <code>backface-hidden</code> hides the reverse side of a face.
+          Flipping a card in 3D takes two setup classes: put <code>perspective-*</code>{" "}
+          on the parent (to create depth) and <code>transform-3d</code> on the flipping
+          card (so its front and back faces keep their 3D angle).
+        </p>
+        <p className="text-slate-700">
+          Rotate with <code>rotate-x-*</code>, <code>rotate-y-*</code>, or{" "}
+          <code>rotate-z-*</code>, shift depth with <code>translate-z-*</code>, and add{" "}
+          <code>backface-hidden</code> so you do not see the mirrored backside of a face.
         </p>
         <div className="flex flex-col items-center gap-4 rounded-xl border border-slate-200 bg-slate-50 p-6 perspective-distant">
           <div
@@ -163,12 +163,10 @@ export default function LessonSix() {
 
         <h3 className="font-semibold text-slate-900">3.2 Entry transitions with <code>starting:</code></h3>
         <p className="text-slate-700">
-          The <code>starting:</code> variant wraps a utility in an{" "}
-          <code>@starting-style</code> rule. That rule supplies the style the browser
-          starts from when an element is first rendered or becomes displayed, which makes
-          an entry transition possible without JavaScript. For a popover, the variant is
-          stacked with <code>open:</code> so the starting style applies when the popover
-          opens.
+          Normally a newly opened popover pops onto the screen instantly because it had
+          no &ldquo;before&rdquo; state to animate from. The <code>starting:</code>{" "}
+          variant wraps CSS <code>@starting-style</code>, giving the browser an initial
+          state (like <code>opacity-0</code>) so popovers fade in with zero JavaScript.
         </p>
         <pre className="overflow-x-auto rounded-lg bg-slate-900 p-4 text-sm text-slate-100">
 {`<div popover id="my-popover"
@@ -182,43 +180,37 @@ export default function LessonSix() {
         <h2 className="text-xl font-bold text-slate-900">4. Failure modes and edge cases</h2>
         <ul className="list-disc space-y-1 pl-6 text-slate-700">
           <li>
-            <strong>Transform utilities use individual properties.</strong> In v4,{" "}
-            <code>rotate-*</code>, <code>scale-*</code>, and <code>translate-*</code> set
-            the CSS <code>rotate</code>, <code>scale</code>, and <code>translate</code>{" "}
-            properties. <code>transform-none</code> no longer resets them; use{" "}
-            <code>rotate-none</code>, <code>scale-none</code>, and{" "}
-            <code>translate-none</code>.
+            <strong><code>transform-none</code> does not clear v4 rotates or scales.</strong>{" "}
+            v4 uses standalone CSS <code>rotate</code>, <code>scale</code>, and{" "}
+            <code>translate</code> properties—reset them with <code>rotate-none</code>,{" "}
+            <code>scale-none</code>, and <code>translate-none</code>.
           </li>
           <li>
-            <strong>Explicit transform lists can omit the animated property.</strong> If a
-            custom <code>transition-[...]</code> list names <code>transform</code>, an
-            individual <code>rotate</code> or <code>scale</code> change is not animated.
-            List the individual properties instead.
+            <strong>Custom <code>transition-[transform]</code> misses standalone rotates.</strong>{" "}
+            List the individual property names (<code>rotate</code>, <code>scale</code>,{" "}
+            <code>translate</code>) instead of only <code>transform</code>.
           </li>
           <li>
-            <strong>3D transforms need both the perspective and the transform style.</strong>{" "}
-            Without <code>perspective-*</code> on the parent, the rotation is projected
-            flat. Without <code>transform-3d</code>, child faces are flattened into the
-            parent plane.
+            <strong>Flat-looking 3D flips.</strong> Missing <code>perspective-*</code>{" "}
+            flattens depth; missing <code>transform-3d</code> flattens both faces onto
+            the same plane.
           </li>
           <li>
-            <strong><code>@starting-style</code> has narrower browser support.</strong>{" "}
-            Treat entry transitions as an enhancement and provide a usable static state
-            when the rule is unsupported.
+            <strong><code>@starting-style</code> support varies.</strong> Popovers should
+            still look right when they appear immediately in older browsers.
           </li>
           <li>
-            <strong>Reduced-motion preferences are a requirement, not a preference.</strong>{" "}
-            Continuous or large-scale motion can trigger vestibular symptoms. Disable it
-            with <code>motion-reduce:</code> rather than assuming the user will tolerate it.
+            <strong>Always respect reduced motion.</strong> Do not leave large spinning
+            or sliding loops running when a user asks for reduced motion.
           </li>
           <li>
-            <strong>Backdrop filters are expensive on large areas.</strong> Limit backdrop
-            blur to small surfaces and avoid animating the blur radius.
+            <strong>Large blurred panels slow down scrolling.</strong> Keep{" "}
+            <code>backdrop-blur-*</code> on compact headers or badges, and avoid
+            animating the blur size.
           </li>
           <li>
-            <strong>Shadows and rings compose as box-shadow layers.</strong> A ring is not
-            a border and does not reserve layout space; combine ring and shadow utilities
-            deliberately.
+            <strong>Rings and shadows share <code>box-shadow</code>.</strong> Rings take
+            no layout space, so leave padding around them to avoid overlapping neighbors.
           </li>
         </ul>
       </section>

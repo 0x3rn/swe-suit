@@ -1,9 +1,9 @@
 /**
  * JAVASCRIPT LESSON 3: CONTROL FLOW
  *
- * Scope: conditional statements, the switch statement, for and while loops,
- * nested iteration, break and continue, labels, and the iteration statements
- * for...of and for...in. All examples state their output.
+ * This lesson explains how programs make decisions and repeat work using
+ * `if/else`, `switch`, loops, and loop controls. You will also learn when to
+ * use `for...of` versus `for...in` and how to avoid infinite loops.
  */
 
 // ============================================================================
@@ -11,9 +11,9 @@
 // ============================================================================
 
 /*
- * An if statement evaluates its condition with ToBoolean and executes the
- * consequent block when the result is true. The else if form is a chain of
- * conditions; the first true branch runs and the rest are skipped.
+ * Conditionals let your code choose a path based on whether an expression is
+ * truthy or falsy. In an `if / else if / else` chain, JavaScript runs the
+ * first matching branch and skips the rest.
  */
 
 // ---------------------------------------------------------
@@ -30,16 +30,14 @@ if (timeOfDay < 12) {
     console.log("Good evening");
 }
 
-// Only the first matching branch executes. Conditions are evaluated in order,
-// so the most specific condition belongs first.
+// JavaScript checks conditions from top to bottom and stops at the first
+// match, so put the narrowest checks first.
 
 // ---------------------------------------------------------
 // 1.2 Block statements
 // ---------------------------------------------------------
-// The body of an if statement may be a single statement or a block. A block
-// creates a new lexical scope for let and const declarations. A single
-// statement without braces is valid but is a common source of defects when a
-// second statement is added later.
+// Always wrap `if` bodies in `{ }` braces, even for one line. Skipping
+// braces works today, but adding a second line later silently breaks logic.
 
 if (timeOfDay === 14) console.log("Exactly 2 PM");
 
@@ -66,8 +64,7 @@ if (isWeekend) {
     console.log("Work day");
 }
 
-// Combine independent conditions with && when nesting is not required. The
-// two forms below are equivalent.
+// When nesting is not needed, combine checks with `&&` to keep code flat.
 if (isWeekend && hasMoney) {
     console.log("Dinner out");
 }
@@ -77,9 +74,9 @@ if (isWeekend && hasMoney) {
 // ============================================================================
 
 /*
- * switch evaluates its discriminant, then compares it with each case label
- * using the strict equality comparison. execution continues from the matching
- * case until a break statement or the end of the switch is reached.
+ * A `switch` statement matches one value against several `case` options using
+ * strict equality (`===`). Execution runs from the matching case downward
+ * until it hits `break` or the end of the `switch` block.
  */
 
 // ---------------------------------------------------------
@@ -102,8 +99,8 @@ switch (userRole) {
         console.log("Unknown role");
 }
 
-// Without break, execution falls through to the following cases. The
-// fall-through is intentional when several case labels share one body.
+// Leaving out `break` causes execution to "fall through" into the next case.
+// Use that on purpose only when multiple cases should share one body.
 
 // ---------------------------------------------------------
 // 2.2 Intentional fall-through
@@ -126,17 +123,14 @@ switch (currentMonth) {
         console.log("Other month");
 }
 
-// Case labels are compared with strict equality, so case "1" does not match
-// the number 1. The default clause may appear anywhere, but it runs only when
-// no case matches.
+// Cases use `===`, so `"1"` will not match `1`. `default` runs only if no
+// case matched, no matter where you place it inside the switch.
 
 // ---------------------------------------------------------
 // 2.3 switch with blocks and declarations
 // ---------------------------------------------------------
-// All cases share one block scope unless braces are added. Declaring a lexical
-// binding in one case without braces can make it visible to later cases, which
-// is a SyntaxError if both cases declare the same name. Wrap each case body in
-// braces when it declares variables.
+// All cases inside a `switch` share one scope unless you wrap them in `{ }`.
+// Wrap any case that declares `let` or `const` so names do not collide.
 
 switch (userRole) {
     case "admin": {
@@ -158,9 +152,11 @@ switch (userRole) {
 // ============================================================================
 
 /*
- * A for statement has three clauses: initialization, condition, and update.
- * The initialization runs once before the first test; the condition is tested
- * before each iteration; the update runs after each iteration.
+ * A `for` loop repeats a block a known number of times using three parts:
+ *
+ * 1. Initialization — runs once before the loop starts.
+ * 2. Condition — checked before every pass; stops the loop when false.
+ * 3. Update — runs after every pass (for example, `i++`).
  */
 
 // ---------------------------------------------------------
@@ -178,8 +174,8 @@ for (let i = 1; i <= 3; i++) {
 // ---------------------------------------------------------
 // 3.2 Multiple bindings and updates
 // ---------------------------------------------------------
-// The initialization and update clauses may contain comma-separated
-// expressions. The condition is a single expression.
+// You can declare or update multiple counters with commas. The condition
+// itself is still a single boolean expression.
 
 for (let i = 0, j = 10; i < j; i++, j--) {
     console.log(`i=${i}, j=${j}`);
@@ -194,9 +190,8 @@ for (let i = 0, j = 10; i < j; i++, j--) {
 // ---------------------------------------------------------
 // 3.3 Loop variable scope
 // ---------------------------------------------------------
-// Declaring the counter with let creates a new binding for each iteration and
-// restricts it to the loop. Declaring it with var creates one function-scoped
-// binding that remains visible after the loop.
+// `let` keeps the loop counter inside the loop and gives each pass its own
+// copy. `var` shares one variable that stays visible after the loop ends.
 
 for (let x = 0; x < 2; x++) {
     console.log(x);
@@ -222,9 +217,9 @@ for (let i = 5; i > 0; i -= 2) {
 // ============================================================================
 
 /*
- * A while loop tests its condition before each iteration. A do...while loop
- * executes its body once before testing the condition, so the body always runs
- * at least once.
+ * Use `while` when you do not know in advance how many passes you need.
+ * `while` checks the condition before each pass; `do...while` runs the body
+ * once first and checks the condition afterward.
  */
 
 // ---------------------------------------------------------
@@ -242,8 +237,8 @@ while (batteryLevel > 0) {
 // Battery at 2%
 // Battery at 1%
 
-// The loop must change the condition variable; otherwise it runs forever.
-// A while loop is appropriate when the number of iterations is unknown.
+// Make sure something inside the loop moves the condition toward `false`,
+// or the loop will run forever and freeze the program.
 
 // ---------------------------------------------------------
 // 4.2 do...while
@@ -262,9 +257,9 @@ do {
 // ============================================================================
 
 /*
- * A loop placed inside another loop completes all of its iterations for each
- * iteration of the outer loop. The total number of iterations is the product
- * of the iteration counts, which matters for complexity analysis.
+ * A nested loop runs all of its inner passes for every single outer pass.
+ * Total work multiplies (outer count × inner count), so deep nesting gets
+ * slow quickly on large inputs.
  */
 
 for (let outer = 1; outer <= 2; outer++) {
@@ -288,9 +283,11 @@ for (let outer = 1; outer <= 2; outer++) {
 // ============================================================================
 
 /*
- * break exits the nearest enclosing loop or switch. continue skips the rest of
- * the current iteration and proceeds to the update and next test. A label lets
- * break and continue target an outer loop.
+ * Loop controls adjust normal iteration flow:
+ *
+ * - `break` stops the nearest loop (or `switch`) right away.
+ * - `continue` skips the rest of the current pass and moves to the next one.
+ * - A label lets `break` or `continue` jump out of an outer loop.
  */
 
 // ---------------------------------------------------------
@@ -336,9 +333,11 @@ matrixLoop: for (let row = 1; row <= 3; row++) {
 // ============================================================================
 
 /*
- * for...of iterates the values produced by an iterable (arrays, strings, maps,
- * sets, generators). for...in iterates the enumerable string-keyed properties
- * of an object, including properties inherited through the prototype chain.
+ * JavaScript offers two shorthand loops for collections:
+ *
+ * - `for...of` walks through the values of iterables (arrays, strings, maps, sets).
+ * - `for...in` walks through an object's enumerable string property names,
+ *   including keys inherited from its prototype.
  */
 
 // ---------------------------------------------------------
@@ -351,7 +350,7 @@ for (const fruit of fruits) {
 }
 // Output: Apple, Banana, Cherry
 
-// for...of respects the iterable protocol, including break and continue.
+// `for...of` works with `break`, `continue`, and any iterable object.
 
 // ---------------------------------------------------------
 // 7.2 for...in
@@ -365,10 +364,8 @@ for (const key in person) {
 // name: John
 // age: 30
 
-// for...in also lists inherited enumerable properties. Filter them with
-// Object.hasOwn before reading, and do not use for...in to iterate arrays:
-// it enumerates index strings and any added properties, in no guaranteed
-// order relative to numeric order.
+// `for...in` also visits inherited keys, so guard reads with `Object.hasOwn`.
+// Avoid `for...in` on arrays — use `for...of` or a regular index loop.
 
 const child = Object.create({ inherited: true });
 child.own = true;

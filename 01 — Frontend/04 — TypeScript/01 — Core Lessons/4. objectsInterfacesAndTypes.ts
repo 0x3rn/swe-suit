@@ -1,18 +1,17 @@
 /* ============================================================================
    TYPESCRIPT LESSON 4: OBJECTS, INTERFACES, TYPE ALIASES, AND STRUCTURAL TYPING
 
-   Scope: interface versus type alias, optional and readonly properties,
-   extension and intersection, excess property checks, index signatures and
-   Record, declaration merging, and branded types for nominal checking.
+   TypeScript checks objects by their shape ("does it have these properties?"),
+   not by their name. This lesson shows how to define shapes with `interface`
+   and `type`, catch typos, type dynamic keys, and add ID safety with brands.
    ============================================================================ */
 
 // ============================================================================
 // 1. Interfaces and type aliases
 // ============================================================================
-// An interface describes an object shape and supports extends and declaration
-// merging. A type alias can name any type, including primitives, unions,
-// tuples, and computed types, but cannot be reopened. Use interfaces for public
-// object contracts and type aliases for unions, tuples, and computed types.
+// Both `interface` and `type` can describe object shapes. Use `interface` for
+// public object contracts (it supports `extends` and merging). Use `type` for
+// unions, tuples, primitives, and computed types.
 
 export interface UserProfile {
   readonly id: string;
@@ -25,9 +24,8 @@ export type Role = "owner" | "editor" | "viewer";
 // ============================================================================
 // 2. Optional and readonly properties
 // ============================================================================
-// A property marked with ? may be absent and reads as T | undefined. A readonly
-// property cannot be assigned after initialization; readonly is checked by the
-// compiler only and does not freeze the runtime value.
+// `?` marks a property as optional (`T | undefined`). `readonly` stops code
+// from reassigning it during type checking—it does NOT freeze the object at runtime.
 
 export interface Article {
   readonly slug: string;
@@ -40,10 +38,9 @@ export const article: Article = { slug: "typescript", title: "TypeScript" };
 // ============================================================================
 // 3. Extending interfaces and intersection types
 // ============================================================================
-// An interface extends one or more interfaces. An intersection type combines
-// types with &. If two intersected types declare the same property with
-// incompatible types, that property becomes never; interface extends reports a
-// conflict at the declaration instead.
+// Interfaces reuse other shapes with `extends`; `type` aliases combine shapes
+// with `&` (intersection). If two combined types clash on a property, `extends`
+// flags an error right away, while `&` quietly turns that property into `never`.
 
 export interface Timestamped {
   readonly createdAt: string;
@@ -59,9 +56,9 @@ export type AuditableEntity = { id: string } & Timestamped;
 // ============================================================================
 // 4. Excess property checks
 // ============================================================================
-// TypeScript checks object literals assigned to a typed target for unknown
-// properties. This catches misspelled keys on fresh literals. A value that is
-// assigned through a variable is not subject to the same check.
+// When you pass a brand-new object literal `{ label: "Save", disbled: true }`,
+// TypeScript rejects unknown keys to catch typos. Assigning via an existing
+// variable skips that extra check as long as the required keys are there.
 
 export interface ButtonConfig {
   label: string;
@@ -77,10 +74,9 @@ export const saveBtn = describeButton({ label: "Save", disabled: false });
 // ============================================================================
 // 5. Index signatures and Record
 // ============================================================================
-// An index signature describes properties whose names are not known in advance.
-// Record<K, V> is a mapped type over a finite key union. With
-// noUncheckedIndexedAccess, reading through an index signature includes
-// undefined.
+// Use an index signature (`[key: string]: string`) when key names are unknown
+// ahead of time. Use `Record<Keys, Value>` when you know the exact union of
+// keys. With `noUncheckedIndexedAccess`, dynamic reads include `undefined`.
 
 export interface TranslationMap {
   [locale: string]: string;
@@ -96,14 +92,14 @@ export const ROLE_LEVEL: Record<Role, number> = {
   owner: 3,
 };
 
-// ROLE_LEVEL requires every member of Role to be present.
+// TypeScript checks that every key in `Role` is listed here.
 
 // ============================================================================
 // 6. Declaration merging
 // ============================================================================
-// Interfaces with the same name in the same scope merge. Type aliases do not.
-// Library declarations use interface merging to let consumers extend built-in
-// types such as Window.
+// Two `interface` blocks with the same name in the same scope merge into one
+// shape (`type` cannot do this). Libraries rely on merging so apps can add
+// custom fields to globals like `Window`.
 
 export interface PluginRegistry {
   auth: boolean;
@@ -120,11 +116,9 @@ export const activePlugins: PluginRegistry = {
 // ============================================================================
 // 7. Structural typing and branded types
 // ============================================================================
-// TypeScript compares object types structurally, so two aliases of string are
-// interchangeable. A branded type attaches a phantom property to distinguish
-// values that are identical at runtime. The brand exists only in the type
-// system and costs nothing at runtime, but construction requires an explicit
-// assertion after validation.
+// Because TypeScript checks shapes, two plain `string` types (like a user ID
+// and an order ID) are freely interchangeable. Adding a fake compile-time tag
+// (a brand) stops you from swapping them by mistake—with zero runtime overhead.
 
 declare const brand: unique symbol;
 export type Brand<T, Name extends string> = T & { readonly [brand]: Name };
@@ -150,7 +144,7 @@ export function fetchOrderForUser(userId: BrandedUserId, orderId: BrandedOrderId
   return `Order ${orderId} belongs to ${userId}`;
 }
 
-// Passing an order ID where a user ID is expected is now a compile-time error.
+// Swapping `orderId` and `userId` now fails immediately at compile time.
 
 // ============================================================================
 // 8. REFERENCES

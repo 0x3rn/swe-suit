@@ -23,21 +23,18 @@
       <span class="hero-eyebrow">Lesson 10 · Database access</span>
       <h1>JDBC, prepared statements, connection pools and transactions</h1>
       <p>
-        Scope: the Java Database Connectivity (JDBC) API, prepared statements and SQL injection, transaction boundaries,
-        JDBC 4.2 date-time mappings, batching, connection pooling with HikariCP, and how JDBC relates to object-relational
-        mapping (ORM) frameworks. The lesson assumes SQL basics, exceptions and try-with-resources.
+        Even if you use Hibernate or Spring Data, every database query runs over JDBC underneath. This lesson covers
+        prepared statements (stopping SQL injection), transaction boundaries, batching, HikariCP connection pooling,
+        and how JDBC compares to ORMs.
       </p>
     </section>
 
     <section class="card">
       <h2>1. JDBC and the core interfaces</h2>
       <p>
-        <strong>JDBC</strong> (Java Database Connectivity) is the standard API in <code>java.sql</code> for executing SQL
-        against relational databases. A database vendor or open-source project supplies a <strong>JDBC driver</strong>
-        that implements the API; an application depends on the interface and configures a <strong>DataSource</strong>
-        that produces <code>Connection</code> objects. The main types are <code>Connection</code> (a session with the
-        database), <code>PreparedStatement</code> (precompiled SQL with parameters) and <code>ResultSet</code> (a cursor
-        over returned rows).
+        <strong>JDBC</strong> (<code>java.sql</code>) is Java's standard API for talking to relational databases.
+        A <strong>DataSource</strong> hands out <code>Connection</code> sessions, <code>PreparedStatement</code> runs
+        parameterized SQL, and <code>ResultSet</code> streams back the matching rows.
       </p>
       <table>
         <thead>
@@ -74,11 +71,9 @@ try (Connection conn = dataSource.getConnection();
 
       <h3>1.1 Prepared statements and SQL injection</h3>
       <p>
-        <strong>SQL injection</strong> occurs when untrusted input changes the structure of a SQL statement. Concatenating
-        input into SQL is the cause; a <strong>prepared statement</strong> sends the statement template with
-        <code>?</code> placeholders separately from the bound values, so input is treated as data and cannot become SQL
-        syntax. Placeholders can bind values only; they cannot bind table names, column names, sort directions or SQL
-        keywords, which must be selected from a fixed allowlist when they come from user input.
+        <strong>SQL injection</strong> happens when concatenated user input alters your SQL command.
+        A <strong>prepared statement</strong> keeps the SQL template separate from <code>?</code> parameter values,
+        so input is always treated as data. For table names or sort directions, validate against a fixed allowlist.
       </p>
       <pre><code>// Vulnerable: input "x' OR '1'='1" changes the WHERE clause.
 String bad = "SELECT id FROM users WHERE email = '" + email + "'";
@@ -118,12 +113,12 @@ try (PreparedStatement stmt = conn.prepareStatement(good)) {
         </tbody>
       </table>
       <pre><code>// Schema:
-// CREATE TABLE accounts (id text PRIMARY KEY, balance numeric(19,2) NOT NULL CHECK (balance >= 0));
+// CREATE TABLE accounts (id text PRIMARY KEY, balance numeric(19,2) NOT NULL CHECK (balance &gt;= 0));
 void transfer(DataSource dataSource, String fromId, String toId, BigDecimal amount) throws SQLException {
     try (Connection conn = dataSource.getConnection()) {
         conn.setAutoCommit(false);
         try (PreparedStatement debit = conn.prepareStatement(
-                     "UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?");
+                     "UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance &gt;= ?");
              PreparedStatement credit = conn.prepareStatement(
                      "UPDATE accounts SET balance = balance + ? WHERE id = ?")) {
             debit.setBigDecimal(1, amount);
@@ -152,23 +147,17 @@ void transfer(DataSource dataSource, String fromId, String toId, BigDecimal amou
     }
 }</code></pre>
       <p>
-        The statements are declared in one try-with-resources block so they close before the connection returns to the
-        pool. The debit uses a conditional update with <code>balance &gt;= ?</code>, which prevents a concurrent debit
-        from driving the balance negative under read-committed isolation. The two updates are not ordered by ID, so
-        concurrent transfers in opposite directions can deadlock; the database detects the deadlock and rolls one
-        transaction back. The caller retries the whole transaction on a recognised deadlock or serialization failure
-        code, with a bounded number of attempts and an idempotency key so a retry cannot double-apply a completed
-        transfer.
+        The debit checks <code>balance &gt;= ?</code> in SQL so two concurrent withdrawals cannot overdraft the
+        account. Always wrap retries of deadlocks or serialization errors with a bounded attempt limit and an
+        idempotency key so a transfer is never applied twice.
       </p>
 
       <h3>2.1 Isolation, deadlocks and transaction length</h3>
       <p>
-        PostgreSQL's default isolation level is read committed; MySQL InnoDB defaults to repeatable read. A
-        <strong>deadlock</strong> occurs when two transactions each hold a lock the other needs; the database aborts one
-        with a deadlock error (PostgreSQL SQLSTATE <code>40P01</code>). A <strong>serialization failure</strong>
-        (SQLSTATE <code>40001</code>) occurs when a transaction cannot be serialised at the requested isolation level.
-        Both are retryable at the transaction boundary, provided the transaction is idempotent. Keeping transactions
-        short, avoiding external HTTP calls inside a transaction and locking rows in a consistent order reduce contention.
+        PostgreSQL defaults to read committed; MySQL InnoDB defaults to repeatable read. Both
+        <strong>deadlocks</strong> (SQLSTATE <code>40P01</code>) and <strong>serialization failures</strong>
+        (<code>40001</code>) can be retried safely if the work is idempotent. Keep transactions short—never make
+        HTTP calls while holding a database lock.
       </p>
     </section>
 
@@ -194,24 +183,18 @@ void transfer(DataSource dataSource, String fromId, String toId, BigDecimal amou
 }
 // Effect: inserts 100 audit rows in a batched round trip.</code></pre>
       <p>
-        For PostgreSQL, the JDBC driver option <code>reWriteBatchedInserts=true</code> rewrites simple batches into
-        multi-row <code>INSERT</code> statements. Batch sizes must be bounded: a very large batch increases memory use
-        and lock duration, and an error inside a batch can leave earlier rows applied unless the batch runs inside an
-        explicit transaction. Column values of type <code>timestamptz</code> should be read with
-        <code>getObject(column, OffsetDateTime.class)</code> and written with <code>setObject</code>; converting through
-        <code>getTimestamp</code> or a <code>LocalDateTime</code> can introduce the JVM default time zone or lose the
-        offset.
+        Add <code>reWriteBatchedInserts=true</code> on PostgreSQL to collapse batches into fast multi-row inserts.
+        Keep batch sizes bounded inside a transaction, and read <code>timestamptz</code> columns as
+        <code>OffsetDateTime</code>—not <code>LocalDateTime</code>—to preserve UTC offsets.
       </p>
     </section>
 
     <section class="card">
       <h2>4. Connection pools and HikariCP</h2>
       <p>
-        A <strong>connection pool</strong> keeps a set of open database connections and lends them to application code,
-        so a request does not pay the cost of a new TCP, TLS and authentication handshake. <strong>HikariCP</strong> is a
-        third-party pool that implements <code>DataSource</code>; its <code>HikariDataSource</code> is configured with a
-        JDBC URL, credentials and pool settings. When application code calls <code>Connection.close()</code> on a pooled
-        connection, the pool returns it to the pool instead of closing the database session.
+        Opening a fresh TCP/TLS database connection per request is slow. A <strong>connection pool</strong> like
+        <strong>HikariCP</strong> keeps connections warm and lends them out—calling <code>close()</code> simply
+        returns the connection to the pool for reuse.
       </p>
       <table>
         <thead>
@@ -227,12 +210,12 @@ void transfer(DataSource dataSource, String fromId, String toId, BigDecimal amou
         </tbody>
       </table>
       <p>
-        A common starting heuristic, documented by HikariCP and the PostgreSQL wiki, is
-        <code>connections = (CPU cores * 2) + effective_spindle_count</code>, where solid-state storage is counted as one
-        effective spindle. It is a starting point, not a law: databases use CPU, memory and locks as well as I/O, and
-        over-provisioned pools increase context switching and lock contention. Fewer connections per instance plus
-        queueing in the application is often faster than hundreds of connections. When many application instances share
-        one database, a server-side pool such as PgBouncer in transaction mode can multiplex connections.
+        A classic starting heuristic is <code>(CPU cores * 2) + 1</code> (counting SSD storage as 1 spindle).
+        Smaller pools are often faster than huge ones because fewer threads fight over CPU and locks.
+      </p>
+      <p>
+        When running many app replicas against one database, put a pooler like <strong>PgBouncer</strong> in front
+        to multiplex connections.
       </p>
       <pre><code>HikariConfig config = new HikariConfig();
 config.setJdbcUrl("jdbc:postgresql://db:5432/app");

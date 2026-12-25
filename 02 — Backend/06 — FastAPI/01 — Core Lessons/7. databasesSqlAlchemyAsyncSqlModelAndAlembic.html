@@ -21,13 +21,14 @@
       <span class="hero-eyebrow">Lesson 07 · Persistence &amp; Data Integrity</span>
       <h1>Async databases with SQLAlchemy, SQLModel and Alembic</h1>
       <p>
-        Scope: how FastAPI applications use an Object-Relational Mapping (ORM) library with an asynchronous driver, how to configure SQLAlchemy's <code>AsyncEngine</code> and <code>AsyncSession</code>, why implicit lazy loading fails in async sessions and how eager loading and pagination address it, and how Alembic manages schema migrations. The lesson assumes Structured Query Language (SQL) basics, the dependency scopes from lesson 5 and the concurrency rules from lesson 6; it lists the packages needed for the runnable example.
+        Most APIs read and write relational databases without blocking the async event loop. In this lesson, you will learn how to set up SQLAlchemy's async engine and sessions, prevent <code>MissingGreenlet</code> and N+1 query bugs, paginate large tables reliably, and version schema changes with Alembic.
       </p>
     </section>
 
     <section class="card">
       <h2>1. ORM models, async sessions and the SQLModel alternative</h2>
-      <p>An <strong>Object-Relational Mapping (ORM)</strong> is a library that maps Python classes and attributes to relational tables and columns. SQLAlchemy is the ORM and SQL toolkit used by FastAPI's documentation; SQLModel is a library built on SQLAlchemy and Pydantic that combines table definitions and validation models in one class hierarchy. An ORM table class (for example <code>User</code>) is not an Application Programming Interface (API) schema: input and output contracts are separate Pydantic models, which act as <strong>data transfer objects (DTOs)</strong> at the API boundary (lesson 4).</p>
+      <p>An <strong>ORM (Object-Relational Mapping)</strong> library lets you work with database tables as Python classes instead of writing every SQL query by hand. SQLAlchemy is the standard choice in FastAPI apps, and SQLModel wraps SQLAlchemy and Pydantic together.</p>
+      <p>Keep one boundary sharp: a database table class (like <code>User</code>) should not double as your API response schema. Always expose separate Pydantic models as <strong>DTOs (data transfer objects)</strong> (lesson 4).</p>
       <table>
         <thead>
           <tr>
@@ -62,7 +63,8 @@
       <p>The package versions checked for this lesson on 2026-12-20 were SQLAlchemy 2.1.10 and Alembic 1.20.1. The code uses the SQLAlchemy 2.0-style API, which is the supported style in the 2.x series.</p>
 
       <h3>1.1 Engine, session factory and models</h3>
-      <p>An <strong>engine</strong> owns the database connection pool for a process. A <strong>session</strong> is a short-lived unit of work that tracks loaded objects, groups queries and controls transactions. <code>async_sessionmaker</code> creates a factory for sessions bound to an async engine. The engine is created once per worker process and disposed at shutdown; a session is created once per request through a <code>yield</code> dependency.</p>
+      <p>Think of the <strong>engine</strong> as the long-lived pool of database connections for one worker process. A <strong>session</strong> is a short-lived workspace for one request: it tracks loaded rows, runs queries, and commits or rolls back transactions.</p>
+      <p>Create the engine once per worker (and dispose it at shutdown). Open a fresh session per request with a <code>yield</code> dependency.</p>
       <pre><code># db.py — PostgreSQL setup with asyncpg; create the engine once per process
 from collections.abc import AsyncIterator
 from typing import Annotated
@@ -109,15 +111,19 @@ class Order(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     total_cents: Mapped[int]
     user: Mapped["User"] = relationship(back_populates="orders")</code></pre>
-      <p>Effect: importing <code>db.py</code> creates one engine and one session factory for the process; connections are opened lazily when the first session runs a query. Each request that declares <code>SessionDep</code> receives its own <code>AsyncSession</code>, which is closed when the request-scoped dependency exits. <code>pool_size</code> plus <code>max_overflow</code> caps the connections a single worker can hold, so the total across all workers must fit PostgreSQL's own connection limit (lesson 12). In a full application, move engine creation into the <code>lifespan</code> handler and call <code>await engine.dispose()</code> at shutdown (lesson 9).</p>
+      <p>Importing <code>db.py</code> builds one engine and session factory; actual connections open when the first query runs. Each request declaring <code>SessionDep</code> gets its own <code>AsyncSession</code>, closed automatically when the request ends.</p>
+      <p>Watch your pool math: <code>pool_size + max_overflow</code> is the limit per worker process, so total connections across all workers must stay below PostgreSQL's limit (lesson 12). In production, move engine creation and <code>await engine.dispose()</code> into the <code>lifespan</code> handler (lesson 9).</p>
     </section>
 
     <section class="card">
       <h2>2. Sessions, transactions and the <code>MissingGreenlet</code> rule</h2>
-      <p>An <strong>async session</strong> exposes database work as coroutines that must be awaited: <code>await session.execute(stmt)</code> runs a statement, <code>await session.commit()</code> commits the transaction and <code>await session.rollback()</code> discards it. When an object is committed, SQLAlchemy normally expires its attributes so that the next access reloads current values. In an async session that reload is an input/output (I/O) operation and cannot be triggered by an ordinary attribute access, so the access raises <code>MissingGreenlet</code> (wrapped in a <code>StatementError</code> by SQLAlchemy 2.1.10). Setting <code>expire_on_commit=False</code> keeps the attributes populated after commit.</p>
+      <p>With an <strong>async session</strong>, every database operation is awaited: <code>await session.execute(stmt)</code>, <code>await session.commit()</code>, and <code>await session.rollback()</code>.</p>
+      <p>By default, SQLAlchemy expires an object's attributes right after <code>commit()</code> so the next read fetches fresh data from the database.</p>
+      <p>In async code, a plain attribute access like <code>user.email</code> cannot pause to <code>await</code> SQL, so it crashes with <code>MissingGreenlet</code> (wrapped in <code>StatementError</code> in SQLAlchemy 2.1.10). Setting <code>expire_on_commit=False</code> avoids that crash.</p>
 
       <h3>2.1 Implicit lazy loading fails in async sessions</h3>
-      <p><strong>Lazy loading</strong> means that a relationship such as <code>user.orders</code> is loaded only when the attribute is first read. That read has to send a query, which the async session cannot do from synchronous property access. The same restriction applies to reading an expired attribute on a committed object when <code>expire_on_commit</code> is left at its default <code>True</code>. The complete example below runs against an in-memory SQLite database using the <code>aiosqlite</code> driver.</p>
+      <p><strong>Lazy loading</strong> fetches a relationship like <code>user.orders</code> only on first read. An async session cannot send SQL from a plain attribute access, so that fails—same for expired attributes after commit when <code>expire_on_commit</code> is <code>True</code>.</p>
+      <p>The runnable example below demonstrates this using in-memory SQLite and <code>aiosqlite</code>.</p>
       <pre><code># pip install "sqlalchemy[asyncio]==2.1.10" aiosqlite
 # query_demo.py — complete and runnable
 import asyncio
@@ -173,12 +179,14 @@ async def main() -&gt; None:
     await engine.dispose()
 
 asyncio.run(main())</code></pre>
-      <p>Output: the first query prints <code>[('ada@example.com', [800, 1200])]</code> because <code>selectinload</code> loaded the orders ahead of time. The second block prints <code>implicit lazy load raised MissingGreenlet (wrapped in StatementError)</code>. In SQLAlchemy 2.1.10 the raised exception is a <code>StatementError</code> whose <code>orig</code> attribute is the <code>MissingGreenlet</code>; Python may also print a <code>RuntimeWarning</code> about an unawaited coroutine left by the failed lazy load. Effect: each request uses its own session; the first session commits and closes; the second loads users and orders explicitly; the third shows the failure mode when an attribute is not eagerly loaded. For PostgreSQL, replace the SQLite Uniform Resource Locator (URL) with <code>db.py</code>'s engine and session factory.</p>
+      <p>The first query succeeds and prints <code>[('ada@example.com', [800, 1200])]</code> because <code>selectinload</code> fetched orders upfront. The second access fails with <code>MissingGreenlet</code> (wrapped in <code>StatementError</code> in SQLAlchemy 2.1.10) because reading <code>user.orders</code> tries to fire an unawaited query.</p>
+      <p>Python may also emit a <code>RuntimeWarning</code> about an unawaited coroutine from that failed lazy load. To switch this runnable SQLite demo to PostgreSQL, swap in the engine and session factory from <code>db.py</code>.</p>
     </section>
 
     <section class="card">
       <h2>3. Loading strategies, N+1 queries and pagination</h2>
-      <p>The <strong>N+1 query problem</strong> occurs when code loads N parent rows with one query and then triggers one additional query per parent to read a relationship, for a total of N+1 queries. It is a performance and correctness concern because the number of round-trips grows with the page size. <strong>Eager loading</strong> loads related rows as part of the explicit query using a loader option.</p>
+      <p>Suppose you fetch 50 users (1 query) and then read <code>user.orders</code> in a loop (50 more queries). That 51-query pattern is the <strong>N+1 query problem</strong>, and it slows down linearly with page size.</p>
+      <p><strong>Eager loading</strong> fixes it by telling SQLAlchemy upfront to fetch related rows alongside the parent query.</p>
 
       <h3>3.1 Eager loading options</h3>
       <table>
@@ -241,7 +249,7 @@ result = await session.execute(stmt)
 users = result.scalars().all()
 for user in users:
     print(user.email, [order.total_cents for order in user.orders])</code></pre>
-      <p>Effect: both loops print values without issuing queries inside the loop. The first statement performs one join, and <code>.unique()</code> removes duplicate parent rows. The second performs two queries in total, independent of whether 10 or 50 users are returned.</p>
+      <p>Neither loop emits extra queries while iterating. The first runs one SQL join (using <code>.unique()</code> to deduplicate parent rows), and the second runs exactly two queries whether you load 10 users or 50.</p>
 
       <h3>3.2 Offset and keyset pagination</h3>
       <table>
@@ -283,12 +291,14 @@ async def page_of_orders(
         )
     rows = (await session.execute(stmt)).scalars().all()
     return rows</code></pre>
-      <p>Effect: the first request returns the newest page. The client passes the <code>created_at</code> and <code>id</code> of the last row it received as the cursor for the next request, and the query resumes strictly after that pair. The example assumes a <code>created_at</code> column exists on <code>Order</code>; add a composite index on <code>(created_at, id)</code> so the ordering and comparison can use an index scan instead of sorting.</p>
+      <p>The first call returns the newest page. For the next page, the client sends back the last row's <code>created_at</code> and <code>id</code>, and the query seeks strictly past that pair.</p>
+      <p>Add a composite index on <code>(created_at, id)</code> so PostgreSQL jumps straight to the cursor instead of sorting the table.</p>
     </section>
 
     <section class="card">
       <h2>4. Schema migrations with Alembic</h2>
-      <p>A <strong>database migration</strong> is a versioned script that transforms a database schema from one revision to the next, for example adding a column or creating an index. Alembic tracks the applied revision in a table named <code>alembic_version</code>. <code>Base.metadata.create_all()</code> only creates tables that are missing; it cannot alter existing tables, add constraints or transform data. It is convenient in throwaway examples and test databases, and insufficient for a deployed schema.</p>
+      <p><code>Base.metadata.create_all()</code> creates missing tables, which is handy for quick tests, but it cannot add columns, indexes, or constraints to existing production tables.</p>
+      <p>A <strong>database migration</strong> is a versioned script that moves your schema safely from one state to the next. Alembic tracks which revision is applied in an <code>alembic_version</code> table.</p>
       <table>
         <thead>
           <tr>
@@ -346,7 +356,8 @@ def upgrade() -&gt; None:
 def downgrade() -&gt; None:
     op.drop_index("ix_orders_user_id", table_name="orders")
     op.drop_table("orders")</code></pre>
-      <p>Effect: with <code>target_metadata</code> in the generated <code>env.py</code> set to <code>Base.metadata</code> and the database URL read from settings, autogenerate writes a revision file like the one above whose <code>upgrade()</code> creates the missing table and index and whose <code>downgrade()</code> reverses them. Review every generated revision, then run <code>alembic upgrade head</code> once per deployment before the new code starts. A migration that adds a non-nullable column to a populated table needs a default or a multi-step plan (add nullable column, backfill, then enforce not null) so that existing rows are handled.</p>
+      <p>With <code>target_metadata = Base.metadata</code> and the database URL coming from settings, autogenerate produces a revision like the one above. Always read the file before running <code>alembic upgrade head</code> once per deploy.</p>
+      <p>When adding a non-nullable column to a table that already has rows, give it a default or split the change into steps: add nullable, backfill existing rows, then enforce <code>NOT NULL</code>.</p>
     </section>
 
     <section class="lab-panel">
@@ -354,7 +365,7 @@ def downgrade() -&gt; None:
         <h3 class="lab-title">Interactive Lab: N+1 vs <code>selectinload</code> Query Counter</h3>
         <span class="lab-tag">Browser Model</span>
       </div>
-      <p>The counter models the number of SQL statements for the chosen loading strategy. For <code>n1</code> and <code>selectin</code> it models loading N users with their orders; for <code>joined</code> it models loading N orders with their users through <code>joinedload(Order.user)</code>. The millisecond estimate is an arithmetic illustration at 3 ms per statement, not a measurement.</p>
+      <p>This browser model counts SQL statements for each loading strategy. For <code>n1</code> and <code>selectin</code>, it loads N users with their orders; for <code>joined</code>, it loads N orders with their users. Times assume 3 ms per query for illustration only.</p>
       <div class="controls">
         <label>Number of Rows Loaded (users for lazy/selectin, orders for joinedload)
           <input id="nUsers" type="number" value="50" min="1" max="500" />

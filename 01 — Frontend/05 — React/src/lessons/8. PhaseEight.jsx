@@ -34,9 +34,10 @@ export default function PhaseEightNotes() {
         Phase 8: The Missing 5% (Mastery)
       </h1>
       <p>
-        This lesson covers the React 19 features that change everyday component
-        code, a composition pattern used by component libraries, the development
-        behavior of StrictMode, and the client-side boundaries of authentication.
+        These React 19 features remove boilerplate around forms, loading states, and
+        instant UI updates. You will also learn how component libraries share state
+        behind the scenes, why StrictMode mounts twice in development, and what must
+        live on the server for real security.
       </p>
 
       {/* =====================================================================
@@ -45,65 +46,87 @@ export default function PhaseEightNotes() {
       <section style={sectionStyle}>
         <h2>1. React 19 features</h2>
         <p>
-          React 19 adds form actions and hooks that model pending and optimistic
-          state directly. The same primitives underpin framework server actions,
-          but they also work in a client-only React application.
+          Submitting forms and showing feedback while a request is in flight used to
+          take three or four separate state variables. React 19 adds form actions and
+          dedicated hooks that handle pending states and instant previews directly.
+        </p>
+        <p>
+          These primitives power server actions in full-stack frameworks, but they also
+          work in a plain client-side React app.
         </p>
 
         <h3>1.1 React Compiler</h3>
         <p>
-          The React Compiler is an opt-in build-time transform that inserts
-          memoization automatically. It reduces the need for manual useMemo and
-          useCallback, but it does not make every component free to re-render, and
-          existing manual memoization may still be appropriate. Confirm that the
-          project's build enables it before removing manual optimizations.
+          Memoization means caching a calculation or function so React can skip redoing
+          work when nothing relevant changed. The React Compiler is an opt-in build tool
+          that adds memoization automatically, reducing the need for manual{" "}
+          <code>useMemo</code> and <code>useCallback</code> calls.
+        </p>
+        <p>
+          It does not make every re-render free, though, and existing manual memoization
+          can still make sense. Check that your build actually enables the compiler
+          before deleting manual optimizations.
         </p>
 
         <h3>1.2 useActionState</h3>
         <p>
-          useActionState wraps an action and returns the latest result, a form action
-          to pass to form action, and a pending flag. The action receives the previous
-          state and the submitted FormData, so validation errors and success messages
-          are returned as state instead of tracked manually.
+          Handling a form submit manually usually means juggling <code>isLoading</code>,{" "}
+          <code>error</code>, and <code>success</code> states. <code>useActionState</code>{" "}
+          wraps an action function and gives you three things back: the latest result, a
+          <code>formAction</code> handler for your form, and an <code>isPending</code> flag.
+        </p>
+        <p>
+          Each time the user submits, React calls your action with the previous state and
+          a <code>FormData</code> object (a built-in collection of the form&apos;s named
+          input values). Whatever your action returns becomes the new state.
         </p>
         <pre style={codeStyle}>
 {`import { useActionState } from 'react';
 
-// A fake API function
+// Simulated API call
 async function updateProfile(previousState, formData) {
   const name = formData.get("name");
-  if (name.length < 3) return { error: "Name too short!" };
-  
-  await new Promise(res => setTimeout(res, 1000)); // Simulate API
+  if (name.length < 3) return { error: "Name must be at least 3 characters." };
+
+  await new Promise(res => setTimeout(res, 1000));
   return { success: true, message: \`Profile updated to \${name}\` };
 }
 
 export function ModernForm() {
-  // useActionState manages the data, the action to call, and the pending state
   const [state, formAction, isPending] = useActionState(updateProfile, null);
 
   return (
-    // We pass formAction directly to the form's action prop!
     <form action={formAction}>
       <input name="name" disabled={isPending} />
       <button type="submit" disabled={isPending}>
         {isPending ? "Saving..." : "Save"}
       </button>
-      
+
       {state?.error && <p style={{color:'red'}}>{state.error}</p>}
       {state?.success && <p style={{color:'green'}}>{state.message}</p>}
     </form>
   );
 }`}
         </pre>
+        <p>
+          When the user submits &ldquo;Al&rdquo;, <code>updateProfile</code> returns{" "}
+          <code>{`{ error: ... }`}</code>, which becomes <code>state</code> and renders
+          the red error message. Submitting &ldquo;Alice&rdquo; sets{" "}
+          <code>isPending</code> to <code>true</code> for one second, disables the button,
+          and then renders the success message.
+        </p>
 
         <h3>1.3 useOptimistic</h3>
         <p>
-          useOptimistic derives a temporary value from the current state while an
-          action is pending. The derived value is displayed immediately and reverts to
-          the base state when the transition finishes, whether it succeeds or fails.
-          The server result is still authoritative; the optimistic value is only a
-          preview.
+          Think of clicking a Like button on a slow connection: waiting a full second
+          before the count changes feels sluggish. <code>useOptimistic</code> lets you
+          show a temporary updated value immediately while the real request is still
+          running.
+        </p>
+        <p>
+          Once the transition finishes, React discards the temporary preview and shows
+          the real state again—whether the request succeeded or failed. The server result
+          is always the source of truth.
         </p>
       </section>
 
@@ -113,19 +136,24 @@ export function ModernForm() {
       <section style={sectionStyle}>
         <h2>2. Compound components</h2>
         <p>
-          A compound component exposes a parent and child components that share
-          implicit state, as in Select.Option. The parent owns the state in a context
-          provider and the children read it. The API expresses relationships that
-          props alone would make verbose.
+          Consider HTML&apos;s <code>&lt;select&gt;</code> and <code>&lt;option&gt;</code>:
+          they work together without you manually wiring state between them. Compound
+          components bring that same pattern to React by pairing a parent component with
+          related child components like <code>Toggle.On</code> and <code>Toggle.Button</code>.
+        </p>
+        <p>
+          The parent stores the shared state inside a Context provider, and each child
+          reads what it needs from that Context. Callers can rearrange the children freely
+          without passing state props down to every piece.
         </p>
 
         <pre style={codeStyle}>
 {`import { useState, createContext, useContext } from 'react';
 
-// 1. Create a Context for the compound components
+// 1. Shared context for the toggle family
 const ToggleContext = createContext();
 
-// 2. The Parent Component
+// 2. Parent owns state and shares it via context
 export function Toggle({ children }) {
   const [on, setOn] = useState(false);
   const toggle = () => setOn(!on);
@@ -137,36 +165,38 @@ export function Toggle({ children }) {
   );
 }
 
-// 3. Child Component 1 (Attached to the Parent object)
+// 3. Child components attached to the parent
 Toggle.On = function ToggleOn({ children }) {
   const { on } = useContext(ToggleContext);
   return on ? children : null;
 };
 
-// 4. Child Component 2
 Toggle.Off = function ToggleOff({ children }) {
   const { on } = useContext(ToggleContext);
   return on ? null : children;
 };
 
-// 5. Child Component 3
 Toggle.Button = function ToggleButton() {
   const { on, toggle } = useContext(ToggleContext);
   return <button onClick={toggle}>{on ? "Turn Off" : "Turn On"}</button>;
 };
 
-// --- USAGE ---
-// Look how clean this is! The parent manages the state, the children just render.
+// Usage: parent manages state, children decide what to render
 export function App() {
   return (
     <Toggle>
-      <Toggle.On>The lights are ON!</Toggle.On>
-      <Toggle.Off>The lights are OFF!</Toggle.Off>
+      <Toggle.On>The lights are on.</Toggle.On>
+      <Toggle.Off>The lights are off.</Toggle.Off>
       <Toggle.Button />
     </Toggle>
   );
 }`}
         </pre>
+        <p>
+          When <code>Toggle.Button</code> is clicked, it calls <code>toggle</code> from
+          context and flips <code>on</code> in the parent. <code>Toggle.On</code> and{" "}
+          <code>Toggle.Off</code> re-render automatically with no manual prop wiring.
+        </p>
       </section>
 
       {/* =====================================================================
@@ -175,21 +205,41 @@ export function App() {
       <section style={sectionStyle}>
         <h2>3. StrictMode</h2>
         <p>
-          In development, StrictMode mounts each component, unmounts it, and mounts
-          it again to expose effects that do not clean up correctly. It does not
-          double-mount in production. Keep StrictMode enabled and write cleanup
-          functions rather than removing the wrapper.
+          If you have noticed a <code>useEffect</code> logging twice in development,
+          StrictMode is usually the reason. In development only, it mounts each component,
+          unmounts it, and mounts it again to catch missing cleanup functions—like a
+          timer or event listener that stays alive after a component leaves the screen.
+        </p>
+        <p>
+          Production builds do not double-mount. Keep StrictMode enabled and add proper
+          cleanup functions to your effects rather than removing the wrapper.
         </p>
 
         <h2>4. Authentication boundaries</h2>
         <p>
-          All client-side code is delivered to the browser and is readable by the
-          user. Authentication and authorization therefore belong on the server.
+          Everything in your React bundle is downloaded to the user&apos;s browser, where
+          anyone can inspect or modify it in DevTools. Because of that, real
+          authentication (verifying who a user is) and authorization (checking what they
+          can access) must always happen on the server.
         </p>
         <ul>
-          <li><strong>Secrets:</strong> never ship database credentials or private API keys in client code; call a server endpoint instead.</li>
-          <li><strong>Session storage:</strong> do not store tokens in localStorage, which any XSS payload can read. Prefer HttpOnly, Secure, SameSite cookies set by the server; cookie-based auth then requires CSRF protection.</li>
-          <li><strong>Protected routes:</strong> a client-side guard redirects unauthenticated users, but it is a usability feature, not a security boundary. The server must authorize every request for the resource.</li>
+          <li>
+            <strong>Secrets:</strong> never put database credentials or private API keys
+            in frontend code. Call your own server endpoint and let the server talk to
+            the private service.
+          </li>
+          <li>
+            <strong>Session storage:</strong> avoid storing login tokens in{" "}
+            <code>localStorage</code>, because any XSS (cross-site scripting) bug lets
+            injected scripts read it. Prefer <code>HttpOnly</code>, <code>Secure</code>,{" "}
+            <code>SameSite</code> cookies set by the server, paired with CSRF protection
+            (checks that block other sites from forging requests with that cookie).
+          </li>
+          <li>
+            <strong>Protected routes:</strong> redirecting logged-out users in React is
+            only a UX convenience, not a security wall. The server must check permissions
+            on every single API request.
+          </li>
         </ul>
       </section>
 
@@ -199,12 +249,16 @@ export function App() {
       <section style={sectionStyle}>
         <h2>5. Project: optimistic UI</h2>
         <p>
-          The project uses the real React 19 hooks. A simulated server request backs
-          the optimistic like, and a form demonstrates useActionState with
-          useFormStatus. When the simulated request fails, the optimistic value is
-          discarded and the error is shown.
+          This demo uses the real React 19 hooks with simulated network delays. Try
+          clicking Like a few times—the count jumps right away, and roughly one in four
+          requests fails so you can watch it automatically revert.
         </p>
-        
+        <p>
+          Below it, the display name form pairs <code>useActionState</code> with{" "}
+          <code>useFormStatus</code> so the submit button disables itself without
+          receiving any props.
+        </p>
+
         <div style={{ border: "2px solid #ccc", padding: "20px", borderRadius: "10px", backgroundColor: "#f9f9f9" }}>
           <OptimisticLikeButton />
         </div>
@@ -245,8 +299,8 @@ export function App() {
    ============================================================================ */
 
 function StatusSubmitButton({ idleLabel, pendingLabel }) {
-  // REAL React 19 `useFormStatus()` reads the parent <form>'s pending state
-  // WITHOUT receiving any props! (Must live in a child rendered inside <form>.)
+  // React 19 `useFormStatus()` reads the parent <form>'s pending state
+  // without receiving any props (must live in a child rendered inside <form>).
   const { pending } = useFormStatus();
   return (
     <button
@@ -273,7 +327,7 @@ async function saveProfileAction(_prevState, formData) {
   if (name.length < 3) {
     return { status: "error", message: "Display name must be at least 3 characters." };
   }
-  return { status: "success", message: `Saved profile name: "${name}"!` };
+  return { status: "success", message: `Saved profile name: "${name}".` };
 }
 
 function OptimisticLikeButton() {
@@ -281,9 +335,9 @@ function OptimisticLikeButton() {
   const [errorMsg, setErrorMsg] = useState("");
   const [isPending, startTransition] = useTransition();
 
-  // REAL React 19 `useOptimistic`:
+  // React 19 `useOptimistic`:
   // Shows `likes + delta` immediately while the async transition runs,
-  // and AUTOMATICALLY reverts back to `likes` if the action fails or finishes!
+  // and reverts back to `likes` when the action finishes or fails.
   const [optimisticLikes, addOptimisticLike] = useOptimistic(
     likes,
     (currentLikes, amount) => currentLikes + amount
@@ -295,11 +349,11 @@ function OptimisticLikeButton() {
   const handleLike = () => {
     setErrorMsg("");
     startTransition(async () => {
-      addOptimisticLike(1); // Instant optimistic bump!
+      addOptimisticLike(1); // Immediate optimistic preview
       try {
         await new Promise((resolve, reject) => {
           setTimeout(() => {
-            if (Math.random() < 0.25) reject(new Error("Simulated server failure — reverted automatically!"));
+            if (Math.random() < 0.25) reject(new Error("Simulated server failure — reverted to server state."));
             else resolve();
           }, 900);
         });

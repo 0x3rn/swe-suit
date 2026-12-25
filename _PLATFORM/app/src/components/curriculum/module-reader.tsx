@@ -57,6 +57,35 @@ function normalizePathForMatch(p: string): string {
   }
 }
 
+const IFRAME_FONTS_HREF =
+  "https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap";
+
+function injectReaderFonts(doc: Document) {
+  const head = doc.head || doc.documentElement;
+  if (!doc.getElementById("suite-reader-fonts-preconnect-api")) {
+    const preApi = doc.createElement("link");
+    preApi.id = "suite-reader-fonts-preconnect-api";
+    preApi.rel = "preconnect";
+    preApi.href = "https://fonts.googleapis.com";
+    head.appendChild(preApi);
+  }
+  if (!doc.getElementById("suite-reader-fonts-preconnect-static")) {
+    const preStatic = doc.createElement("link");
+    preStatic.id = "suite-reader-fonts-preconnect-static";
+    preStatic.rel = "preconnect";
+    preStatic.href = "https://fonts.gstatic.com";
+    preStatic.crossOrigin = "anonymous";
+    head.appendChild(preStatic);
+  }
+  if (!doc.getElementById("suite-reader-fonts")) {
+    const link = doc.createElement("link");
+    link.id = "suite-reader-fonts";
+    link.rel = "stylesheet";
+    link.href = IFRAME_FONTS_HREF;
+    head.appendChild(link);
+  }
+}
+
 export function ModuleReader({
   track,
   mod,
@@ -183,8 +212,9 @@ export function ModuleReader({
       const doc = iframe.contentDocument;
       if (!win || !doc) return;
 
-      // 1. Apply clean editorial reader styling synchronously via <style> (zero network/MIME risk)
+      // 1. Inject Google Fonts + editorial reader styling into iframe <head> (deduped by ID)
       doc.documentElement.classList.add("in-suite-reader");
+      injectReaderFonts(doc);
       if (!doc.getElementById("suite-reader-override")) {
         const styleEl = doc.createElement("style");
         styleEl.id = "suite-reader-override";
@@ -214,6 +244,12 @@ export function ModuleReader({
       measure();
       const t1 = window.setTimeout(measure, 150);
       const t2 = window.setTimeout(measure, 450);
+      let alive = true;
+      if (doc.fonts?.ready) {
+        void doc.fonts.ready.then(() => {
+          if (alive) measure();
+        });
+      }
 
       let ro: ResizeObserver | null = null;
       let rafId = 0;
@@ -255,6 +291,7 @@ export function ModuleReader({
           : () => {};
 
       cleanupObserverRef.current = () => {
+        alive = false;
         window.clearTimeout(t1);
         window.clearTimeout(t2);
         window.cancelAnimationFrame(rafId);
@@ -276,7 +313,11 @@ export function ModuleReader({
     }
     iframe.addEventListener("load", handleFrameLoad);
     const ensureTimer = window.setTimeout(() => {
-      if (iframe.contentDocument?.readyState === "complete" && !iframe.contentDocument.getElementById("suite-reader-override")) {
+      if (
+        iframe.contentDocument?.readyState === "complete" &&
+        (!iframe.contentDocument.getElementById("suite-reader-override") ||
+          !iframe.contentDocument.getElementById("suite-reader-fonts"))
+      ) {
         handleFrameLoad();
       }
     }, 150);
@@ -330,30 +371,32 @@ export function ModuleReader({
 
   const renderLessonDrawerContent = () => (
     <div className="flex flex-col h-full">
-      <div className="p-4 border-b border-[var(--neutral-200)] space-y-3">
+      <div className="px-4 py-4 border-b border-[var(--neutral-150)] space-y-3">
         <div className="flex items-start gap-2.5">
           <ModuleIcon slug={mod.slug} title={mod.title} size="sm" />
           <div className="min-w-0">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--neutral-500)]">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-[var(--neutral-500)]">
               {track.title}
             </p>
-            <h2 className="text-base font-semibold text-[var(--neutral-900)] mt-0.5 leading-snug">
+            <h2
+              className="text-[15px] font-semibold text-[var(--neutral-900)] mt-0.5 leading-snug"
+              style={{ fontFamily: "var(--font-sans)" }}
+            >
               {mod.title}
             </h2>
           </div>
         </div>
 
-        {/* Avenpath-style progress meter */}
+        {/* Quiet inline progress meter */}
         {mod.lessons.length > 0 && (
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-xs font-medium text-[var(--neutral-700)] tabular-nums">
+            <div className="flex items-center justify-between text-[11.5px] font-medium text-[var(--neutral-500)] tabular-nums">
               <span>{moduleCompletionPct}% complete</span>
               <span>
-                {completedInModuleCount} / {mod.lessons.length}{" "}
-                {mod.lessons.length === 1 ? "lesson" : "lessons"}
+                {completedInModuleCount} of {mod.lessons.length}
               </span>
             </div>
-            <div className="w-full h-1.5 bg-[var(--neutral-200)] rounded-full overflow-hidden">
+            <div className="w-full h-1 bg-[var(--neutral-150)] rounded-full overflow-hidden">
               <div
                 className="h-full bg-[var(--accent-600)] rounded-full transition-all duration-200"
                 style={{ width: `${moduleCompletionPct}%` }}
@@ -363,23 +406,23 @@ export function ModuleReader({
         )}
       </div>
 
-      <div className="flex-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden p-3 space-y-4">
+      <div className="flex-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden py-3 px-2 space-y-4">
         <div>
-          <p className="px-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--neutral-400)] mb-1.5">
+          <p className="px-2.5 text-[11px] font-medium uppercase tracking-wider text-[var(--neutral-400)] mb-1.5">
             Lessons
           </p>
-          <ul className="space-y-1 list-none p-0 m-0">
+          <ul className="space-y-0.5 list-none p-0 m-0">
             <li>
               <button
                 type="button"
                 onClick={() => navigateToTarget({ kind: "syllabus" })}
-                className={`w-full text-left px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-sm transition-colors cursor-pointer ${
+                className={`w-full text-left px-2.5 py-2 border-l-2 rounded-r-[var(--radius-sm)] flex items-center gap-2 text-[13px] transition-colors cursor-pointer ${
                   target.kind === "syllabus"
-                    ? "bg-[var(--accent-100)] text-[var(--accent-600)] font-semibold"
-                    : "text-[var(--neutral-700)] hover:bg-[var(--neutral-100)]"
+                    ? "border-[var(--accent-600)] bg-[var(--neutral-50)] text-[var(--neutral-900)] font-semibold"
+                    : "border-transparent text-[var(--neutral-600)] hover:bg-[var(--neutral-50)] hover:text-[var(--neutral-900)]"
                 }`}
               >
-                <LayoutList className="w-4 h-4 shrink-0" />
+                <LayoutList className="w-3.5 h-3.5 shrink-0" />
                 <span>Module overview</span>
               </button>
             </li>
@@ -391,21 +434,23 @@ export function ModuleReader({
                   <button
                     type="button"
                     onClick={() => navigateToTarget({ kind: "lesson", index: idx })}
-                    className={`w-full text-left px-2.5 py-2 rounded-[var(--radius-sm)] flex items-start gap-2.5 text-sm transition-colors cursor-pointer ${
+                    className={`w-full text-left px-2.5 py-1.5 border-l-2 rounded-r-[var(--radius-sm)] flex items-start gap-2.5 text-[13px] transition-colors cursor-pointer ${
                       active
-                        ? "bg-[var(--accent-100)] text-[var(--accent-600)] font-semibold"
-                        : "text-[var(--neutral-700)] hover:bg-[var(--neutral-100)]"
+                        ? "border-[var(--accent-600)] bg-[var(--neutral-50)] text-[var(--neutral-900)] font-semibold"
+                        : "border-transparent text-[var(--neutral-600)] hover:bg-[var(--neutral-50)] hover:text-[var(--neutral-900)]"
                     }`}
                   >
-                    <span className="shrink-0 mt-1">
+                    <span className="shrink-0 mt-0.5 tabular-nums w-4 text-center">
                       {done ? (
-                        <CheckCircle2 className="w-4 h-4 text-[var(--success-text)]" />
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success-text)] mt-0.5" />
                       ) : (
                         <span
-                          className={`block w-2 h-2 rounded-full mt-1 ml-1 mr-1 ${
-                            active ? "bg-[var(--accent-600)]" : "bg-[var(--neutral-300)]"
+                          className={`font-mono text-[11px] ${
+                            active ? "text-[var(--accent-600)] font-semibold" : "text-[var(--neutral-400)]"
                           }`}
-                        />
+                        >
+                          {String(idx + 1).padStart(2, "0")}
+                        </span>
                       )}
                     </span>
                     <span className="flex-1 leading-snug">{lesson.title}</span>
@@ -417,41 +462,41 @@ export function ModuleReader({
         </div>
 
         {(mod.arcade || mod.qaCount > 0) && (
-          <div className="pt-3 border-t border-[var(--neutral-200)] space-y-1">
-            <p className="px-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--neutral-400)] mb-1.5">
+          <div className="pt-3 border-t border-[var(--neutral-150)] space-y-0.5">
+            <p className="px-2.5 text-[11px] font-medium uppercase tracking-wider text-[var(--neutral-400)] mb-1.5">
               Practice
             </p>
             {mod.arcade && (
               <button
                 type="button"
                 onClick={() => navigateToTarget({ kind: "arcade" })}
-                className={`w-full text-left px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-sm transition-colors cursor-pointer ${
+                className={`w-full text-left px-2.5 py-1.5 border-l-2 rounded-r-[var(--radius-sm)] flex items-center gap-2 text-[13px] transition-colors cursor-pointer ${
                   target.kind === "arcade"
-                    ? "bg-[var(--accent-100)] text-[var(--accent-600)] font-semibold"
-                    : "text-[var(--neutral-700)] hover:bg-[var(--neutral-100)]"
+                    ? "border-[var(--accent-600)] bg-[var(--neutral-50)] text-[var(--neutral-900)] font-semibold"
+                    : "border-transparent text-[var(--neutral-600)] hover:bg-[var(--neutral-50)] hover:text-[var(--neutral-900)]"
                 }`}
               >
-                <Gamepad2 className="w-4 h-4 shrink-0" />
+                <Gamepad2 className="w-3.5 h-3.5 shrink-0" />
                 <span>Practice challenges</span>
               </button>
             )}
             {mod.qaCount > 0 && (
               <Link
                 href={`/practice?track=${encodeURIComponent(track.slug)}&module=${encodeURIComponent(mod.slug)}`}
-                className="w-full px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center justify-between text-sm text-[var(--neutral-700)] hover:bg-[var(--neutral-100)]"
+                className="w-full px-2.5 py-1.5 border-l-2 border-transparent rounded-r-[var(--radius-sm)] flex items-center justify-between text-[13px] text-[var(--neutral-600)] hover:bg-[var(--neutral-50)] hover:text-[var(--neutral-900)]"
               >
-                <span className="inline-flex items-center gap-2.5">
-                  <HelpCircle className="w-4 h-4 shrink-0" />
+                <span className="inline-flex items-center gap-2">
+                  <HelpCircle className="w-3.5 h-3.5 shrink-0" />
                   <span>Interview questions</span>
                 </span>
-                <span className="font-mono text-xs text-[var(--neutral-500)]">{mod.qaCount}</span>
+                <span className="font-mono text-[11px] text-[var(--neutral-400)] tabular-nums">{mod.qaCount}</span>
               </Link>
             )}
             <a
               href={playgroundHref}
-              className="w-full px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-sm text-[var(--neutral-700)] hover:bg-[var(--neutral-100)]"
+              className="w-full px-2.5 py-1.5 border-l-2 border-transparent rounded-r-[var(--radius-sm)] flex items-center gap-2 text-[13px] text-[var(--neutral-600)] hover:bg-[var(--neutral-50)] hover:text-[var(--neutral-900)]"
             >
-              <Terminal className="w-4 h-4 shrink-0" />
+              <Terminal className="w-3.5 h-3.5 shrink-0" />
               <span>Open playground</span>
             </a>
           </div>
@@ -461,29 +506,21 @@ export function ModuleReader({
   );
 
   return (
-    <div className="relative flex flex-col min-h-[calc(100vh-60px)] bg-[var(--neutral-50)]">
-      {/* Subtle 2px top reading progress bar (Avenpath LessonView pattern) */}
-      <div className="sticky top-[60px] z-30 h-[2px] w-full bg-[var(--neutral-200)]">
-        <div
-          className="h-full bg-[var(--accent-600)] transition-[width] duration-150"
-          style={{ width: `${target.kind === "lesson" ? readingProgress : 0}%` }}
-        />
-      </div>
-
-      {/* Single clean lesson reader bar */}
-      <div className="sticky top-[62px] z-20 border-b border-[var(--neutral-200)] bg-white px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2 min-w-0">
+    <div className="relative flex flex-col min-h-[calc(100vh-56px)] bg-white">
+      {/* Single sleek 48px lesson reader bar with integrated 2px reading progress line */}
+      <div className="sticky top-14 z-20 h-12 border-b border-[var(--neutral-150)] bg-white px-4 sm:px-6 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
           {/* Mobile lesson drawer button */}
           <button
             type="button"
             onClick={() => setMobileDrawerOpen(true)}
             aria-label="Open module lessons"
-            className="lg:hidden min-h-[36px] px-2.5 inline-flex items-center gap-1.5 text-xs font-semibold rounded-[var(--radius-sm)] border border-[var(--neutral-300)] bg-white text-[var(--neutral-800)] hover:bg-[var(--neutral-100)] shrink-0 cursor-pointer"
+            className="lg:hidden min-h-[32px] px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-[var(--radius-sm)] border border-[var(--neutral-200)] bg-white text-[var(--neutral-700)] hover:bg-[var(--neutral-50)] shrink-0 cursor-pointer"
           >
-            <Menu className="w-4 h-4" />
+            <Menu className="w-3.5 h-3.5" />
             <span>Lessons</span>
             {mod.lessons.length > 0 && target.kind === "lesson" && (
-              <span className="font-mono text-[11px] text-[var(--neutral-500)]">
+              <span className="font-mono text-[11px] text-[var(--neutral-500)] tabular-nums">
                 {target.index + 1}/{mod.lessons.length}
               </span>
             )}
@@ -495,51 +532,53 @@ export function ModuleReader({
             onClick={() => setDesktopDrawerOpen((v) => !v)}
             aria-label={desktopDrawerOpen ? "Hide lesson list" : "Show lesson list"}
             title={desktopDrawerOpen ? "Hide lesson list" : "Show lesson list"}
-            className="hidden lg:inline-flex min-h-[36px] px-2.5 items-center gap-1.5 text-xs font-semibold rounded-[var(--radius-sm)] border border-[var(--neutral-300)] bg-white text-[var(--neutral-800)] hover:bg-[var(--neutral-100)] shrink-0 cursor-pointer"
+            className="hidden lg:inline-flex min-h-[30px] px-2 items-center gap-1.5 text-xs font-medium rounded-[var(--radius-sm)] text-[var(--neutral-600)] hover:bg-[var(--neutral-100)] hover:text-[var(--neutral-900)] shrink-0 cursor-pointer transition-colors"
           >
-            <Menu className="w-4 h-4" />
-            <span>Lessons</span>
+            <Menu className="w-3.5 h-3.5" />
+            <span>{desktopDrawerOpen ? "Contents" : "Show contents"}</span>
           </button>
 
+          <span className="hidden lg:block h-4 w-px bg-[var(--neutral-150)] shrink-0" aria-hidden="true" />
+
           {/* Calm single-line breadcrumb */}
-          <nav aria-label="Lesson breadcrumb" className="hidden sm:flex items-center gap-1.5 text-xs font-medium text-[var(--neutral-500)] min-w-0">
+          <nav aria-label="Lesson breadcrumb" className="hidden sm:flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--neutral-500)] min-w-0">
             <Link href={`/curriculum/${track.slug}`} className="hover:text-[var(--neutral-900)] truncate max-w-[140px]">
               {track.title}
             </Link>
-            <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+            <ChevronRight className="w-3 h-3 text-[var(--neutral-300)] shrink-0" />
             <button
               type="button"
               onClick={() => navigateToTarget({ kind: "syllabus" })}
-              className="hover:text-[var(--neutral-900)] truncate max-w-[160px] cursor-pointer text-left"
+              className="hover:text-[var(--neutral-900)] truncate max-w-[180px] cursor-pointer text-left"
             >
               {mod.title}
             </button>
-            <ChevronRight className="w-3.5 h-3.5 shrink-0" />
-            <span className="text-[var(--neutral-900)] font-semibold truncate">{activeTitle}</span>
+            <ChevronRight className="w-3 h-3 text-[var(--neutral-300)] shrink-0" />
+            <span className="text-[var(--neutral-900)] font-medium truncate">{activeTitle}</span>
           </nav>
         </div>
 
-        {/* Focused reading actions */}
-        <div className="flex items-center gap-2 shrink-0">
+        {/* Crisp, subtle reading actions */}
+        <div className="flex items-center gap-1.5 shrink-0">
           {lessonKey && (
             <>
               <button
                 type="button"
                 onClick={() => toggleLessonBookmarked(lessonKey)}
                 aria-label={isBookmarked ? "Remove bookmark" : "Bookmark lesson"}
-                className={`min-h-[36px] px-2.5 sm:px-3 inline-flex items-center gap-1.5 text-xs font-semibold rounded-[var(--radius-sm)] border cursor-pointer transition-colors ${
+                className={`min-h-[30px] px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-[var(--radius-sm)] cursor-pointer transition-colors ${
                   isBookmarked
-                    ? "bg-[var(--accent-100)] text-[var(--accent-600)] border-[var(--accent-600)]"
-                    : "bg-white text-[var(--neutral-700)] border-[var(--neutral-300)] hover:bg-[var(--neutral-100)]"
+                    ? "bg-[var(--accent-100)] text-[var(--accent-600)]"
+                    : "text-[var(--neutral-600)] hover:bg-[var(--neutral-100)] hover:text-[var(--neutral-900)]"
                 }`}
               >
                 <Bookmark className={`w-3.5 h-3.5 ${isBookmarked ? "fill-current" : ""}`} />
-                <span className="hidden sm:inline">{isBookmarked ? "Saved" : "Bookmark"}</span>
+                <span className="hidden sm:inline">{isBookmarked ? "Saved" : "Save"}</span>
               </button>
               <button
                 type="button"
                 onClick={() => toggleLessonCompleted(lessonKey)}
-                className={`min-h-[36px] px-3 inline-flex items-center gap-1.5 text-xs font-semibold rounded-[var(--radius-sm)] border cursor-pointer transition-colors ${
+                className={`min-h-[30px] px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-[var(--radius-sm)] border cursor-pointer transition-colors ${
                   isCompleted
                     ? "bg-[var(--success-bg)] text-[var(--success-text)] border-[var(--success-border)]"
                     : "bg-[var(--accent-600)] text-white border-[var(--accent-600)] hover:bg-[var(--accent-700)]"
@@ -557,18 +596,29 @@ export function ModuleReader({
               rel="noopener noreferrer"
               title="Open standalone page"
               aria-label="Open standalone page"
-              className="hidden md:inline-flex min-h-[36px] px-2.5 items-center gap-1 text-xs font-medium text-[var(--neutral-600)] border border-[var(--neutral-300)] rounded-[var(--radius-sm)] hover:bg-[var(--neutral-100)]"
+              className="hidden md:inline-flex min-h-[30px] min-w-[30px] items-center justify-center text-[var(--neutral-500)] rounded-[var(--radius-sm)] hover:bg-[var(--neutral-100)] hover:text-[var(--neutral-900)] transition-colors"
             >
               <ExternalLink className="w-3.5 h-3.5" />
             </a>
           )}
+        </div>
+
+        {/* Flush 2px reading progress indicator along bottom edge */}
+        <div
+          aria-hidden="true"
+          className="absolute bottom-[-1px] left-0 right-0 h-[2px] bg-transparent pointer-events-none"
+        >
+          <div
+            className="h-full bg-[var(--accent-600)] transition-[width] duration-150"
+            style={{ width: `${target.kind === "lesson" ? readingProgress : 0}%` }}
+          />
         </div>
       </div>
 
       {/* Main Content Area: Toggleable Lesson Drawer + Centered Reading Canvas */}
       <div className="flex flex-1 w-full">
         {desktopDrawerOpen && (
-          <aside className="hidden lg:flex lg:flex-col w-72 shrink-0 border-r border-[var(--neutral-200)] bg-white sticky top-[112px] h-[calc(100vh-112px)] overflow-hidden">
+          <aside className="hidden lg:flex lg:flex-col w-[264px] shrink-0 border-r border-[var(--neutral-150)] bg-[var(--neutral-50)]/50 sticky top-[104px] h-[calc(100vh-104px)] overflow-hidden">
             {renderLessonDrawerContent()}
           </aside>
         )}
@@ -719,9 +769,9 @@ export function ModuleReader({
             </div>
           )}
 
-          {/* Single clean Avenpath bottom navigation bar */}
+          {/* Single clean bottom navigation bar */}
           {target.kind === "lesson" && mod.lessons.length > 0 && (
-            <div className="border-t border-[var(--neutral-200)] bg-[var(--neutral-50)] px-4 sm:px-8 pt-5 pb-24 lg:pb-5">
+            <div className="border-t border-[var(--neutral-150)] bg-[var(--neutral-50)] px-4 sm:px-8 pt-6 pb-24 lg:pb-8">
               <div className="mx-auto max-w-[780px] flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
                 {target.index > 0 ? (
                   <button

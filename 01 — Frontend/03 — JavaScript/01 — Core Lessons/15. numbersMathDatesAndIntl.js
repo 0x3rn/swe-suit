@@ -1,9 +1,9 @@
 /**
  * JAVASCRIPT LESSON 15: NUMBERS, DATES, AND INTL
  *
- * Scope: IEEE 754 representation, BigInt, the Number API, Object.is, the Math
- * object, randomness, the Date API, the Temporal proposal, and the Intl
- * formatting APIs.
+ * This lesson covers how JavaScript stores numbers (and why `0.1 + 0.2 !== 0.3`),
+ * handles huge integers with `BigInt`, works with `Date` timestamps, and formats
+ * currencies and dates using the built-in `Intl` API.
  */
 
 // ============================================================================
@@ -11,9 +11,9 @@
 // ============================================================================
 
 /*
- * Every Number is a 64-bit IEEE 754 double-precision value. It stores integers
- * exactly up to 2^53 - 1 and represents decimals in binary, so some decimal
- * fractions are not exact.
+ * JavaScript's `Number` uses 64-bit binary floating point (IEEE 754). It holds
+ * whole numbers safely up to `2^53 - 1`, and binary rounding means decimals
+ * like `0.1 + 0.2` are slightly imprecise.
  */
 
 console.log(0.1 + 0.2); // Output: 0.30000000000000004
@@ -41,10 +41,9 @@ console.log(0 / 0); // Output: NaN
 // ============================================================================
 
 /*
- * A BigInt is an arbitrary-precision integer written with an n suffix or
- * created with BigInt(). BigInt and Number cannot be mixed in arithmetic
- * without explicit conversion. Division truncates toward zero. JSON.stringify
- * throws on BigInt values.
+ * `BigInt` stores whole numbers of any size (add an `n` suffix or call
+ * `BigInt()`). You cannot mix `BigInt` and `Number` directly in math, division
+ * drops decimals toward zero, and `JSON.stringify()` throws on a `BigInt`.
  */
 
 const bigA = 9007199254740992n;
@@ -65,9 +64,9 @@ console.log(2n == 2); // Output: true (abstract equality)
 // ============================================================================
 
 /*
- * Number.isNaN and Number.isFinite do not coerce their arguments. The global
- * isNaN and isFinite coerce first and are therefore rarely appropriate.
- * Number.isInteger and Number.isSafeInteger check the value without coercion.
+ * Always prefer `Number.isNaN()` and `Number.isFinite()` over the global
+ * `isNaN()` and `isFinite()` — the `Number.*` versions never convert strings
+ * behind your back.
  */
 
 console.log(Number.isNaN(NaN)); // Output: true
@@ -114,8 +113,8 @@ console.log((255).toString(16)); // Output: ff
 // ============================================================================
 
 /*
- * Object.is implements the SameValue algorithm. It differs from === for NaN
- * (true for Object.is) and for signed zero (false for Object.is).
+ * `Object.is()` works like `===` with two fixes: `Object.is(NaN, NaN)` is
+ * `true`, and `Object.is(0, -0)` is `false`.
  */
 
 console.log(Object.is(NaN, NaN)); // Output: true
@@ -128,9 +127,9 @@ console.log(0 === -0); // Output: true
 // ============================================================================
 
 /*
- * Math is a namespace of static functions and constants. Rounding differences
- * matter for negative values: floor moves toward -Infinity, ceil toward
- * +Infinity, trunc toward zero, and round toward +Infinity on ties.
+ * `Math` provides built-in math helpers. Pay attention to negative numbers:
+ * `floor` goes down (`-4.9 -> -5`), `ceil` goes up, `trunc` chops off decimals
+ * (`-4.9 -> -4`), and `round` rounds half up toward `+Infinity`.
  */
 
 console.log(Math.round(4.5)); // Output: 5
@@ -155,9 +154,9 @@ console.log(Math.min(...scores)); // Output: 3
 // ============================================================================
 
 /*
- * Math.random returns a number greater than or equal to 0 and less than 1. It
- * is not cryptographically secure. Use crypto.getRandomValues or
- * crypto.randomUUID for tokens and secrets.
+ * `Math.random()` gives a decimal from `0` (inclusive) to `1` (exclusive). It
+ * is predictable, so never use it for tokens or passwords — use
+ * `crypto.getRandomValues()` or `crypto.randomUUID()` instead.
  */
 
 function randomInt(min, max) {
@@ -173,9 +172,9 @@ console.log(randomInt(1, 6)); // an integer from 1 to 6 inclusive
 // ============================================================================
 
 /*
- * A Date holds a timestamp: milliseconds since 1970-01-01T00:00:00Z. The
- * constructor interprets some string forms in local time and the ISO form with
- * an explicit zone in UTC.
+ * A `Date` stores milliseconds since January 1, 1970 UTC (the Unix epoch).
+ * Always prefer ISO strings with an explicit timezone (like `Z`) so dates mean
+ * the same instant everywhere.
  */
 
 // ---------------------------------------------------------
@@ -234,10 +233,9 @@ console.log(Number.isNaN(invalid.getTime())); // Output: true
 // ============================================================================
 
 /*
- * Temporal is a TC39 proposal that adds immutable date and time types with
- * explicit time zone handling: PlainDate, PlainTime, ZonedDateTime, Instant,
- * and Duration. Months are one-based. Temporal is not part of the ECMAScript
- * standard in every runtime yet; check support before using it.
+ * `Temporal` is the newer TC39 API that fixes `Date` quirks with immutable
+ * types (`PlainDate`, `ZonedDateTime`, `Duration`) and 1-based months. Check
+ * runtime support before relying on it everywhere.
  */
 
 console.log(typeof globalThis.Temporal !== "undefined"); // runtime support check
@@ -247,9 +245,9 @@ console.log(typeof globalThis.Temporal !== "undefined"); // runtime support chec
 // ============================================================================
 
 /*
- * The Intl namespace provides locale-aware formatting without external
- * libraries. Construct a formatter once and reuse it; construction is more
- * expensive than format.
+ * The built-in `Intl` API formats currencies, dates, lists, and plurals for
+ * any language with zero external libraries. Create a formatter once and reuse
+ * it instead of recreating it inside a loop.
  */
 
 // ---------------------------------------------------------

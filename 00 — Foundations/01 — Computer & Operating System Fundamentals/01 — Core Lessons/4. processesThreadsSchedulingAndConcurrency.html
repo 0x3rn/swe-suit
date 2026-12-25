@@ -23,7 +23,7 @@
     <section class="hero">
       <span class="hero-eyebrow">Lesson 04 · Core lesson</span>
       <h1>Processes, threads, scheduling, and concurrency</h1>
-      <p>Scope: what a process and a thread are, how processes are created and reaped, how the scheduler chooses what runs next, and why concurrent code needs synchronization. The lesson assumes the privilege and memory model from Lessons 2 and 3.</p>
+      <p>Understand the difference between a process and a thread, how the OS schedules them onto CPU cores, and why shared memory creates bugs like race conditions and deadlocks. You will also run a live round-robin scheduler and deadlock simulator.</p>
       <div class="hero-meta">
         <span class="hero-chip">Process lifecycle</span>
         <span class="hero-chip">Threads</span>
@@ -35,9 +35,9 @@
 
     <section class="section-card">
       <h2>1. Programs, processes, and address spaces</h2>
-      <p>A <strong>program</strong> is a file containing machine instructions and data, such as an executable on disk. A <strong>process</strong> is a running instance of a program. The process owns an <strong>address space</strong> (Lesson 2), a set of open file descriptors, a set of signal dispositions, credentials such as the user and group identifiers, and at least one thread of execution.</p>
-      <p>The kernel records each process in a data structure called the <strong>process control block (PCB)</strong>. Linux represents it with <code>task_struct</code>. The PCB holds the process identifier (<strong>PID</strong>), the process state, the page-table root, the list of open files, the signal handlers, the scheduling parameters, and the parent/child relationships. The PID is a small integer allocated by the kernel; PIDs are reused after a process is reaped, so a PID alone does not identify a process forever.</p>
-      <p>A process is <strong>isolated</strong> from other processes by its page table. It cannot read another process's memory unless the kernel maps a shared page into both address spaces. Isolation is the reason a crash in one process usually does not corrupt another.</p>
+      <p>A <strong>program</strong> is an idle file sitting on disk. A <strong>process</strong> is a running copy of that program — complete with its own memory space, open file descriptors, signal handlers, user credentials, and at least one thread.</p>
+      <p>The kernel tracks every process in a record called the <strong>process control block (PCB)</strong> — named <code>task_struct</code> in Linux. It stores the process ID (<strong>PID</strong>), current state, page-table root, open files, and parent/child links. PIDs get recycled after exit, so a PID alone never identifies a process forever.</p>
+      <p>Each process gets its own page table, keeping processes isolated. One process crashing will normally not corrupt another's memory.</p>
     </section>
 
     <section class="section-card">
@@ -58,7 +58,7 @@
           </tbody>
         </table>
       </div>
-      <p>On Linux, a new process is created with <code>fork()</code> or with the underlying <code>clone()</code> system call. <code>fork()</code> creates a child that is a copy of the parent: it has its own PCB and its own address space, but the pages are initially shared read-only using <strong>copy-on-write</strong> (Lesson 2). The child returns from <code>fork()</code> with value 0; the parent receives the child's PID. The <code>execve()</code> system call then replaces the calling process's program image with a new executable, keeping the same PID and file descriptors (Lesson 8).</p>
+      <p>On Linux, spawning a new program usually happens in two steps: <code>fork()</code> (built on <code>clone()</code>) copies the parent process lazily using <strong>copy-on-write</strong> (Lesson 2), returning 0 to the child and the child's PID to the parent. Then <code>execve()</code> swaps the child's memory with the new program while keeping the same PID and open file descriptors (Lesson 8).</p>
       <pre><code>pid_t pid = fork();
 if (pid == 0) {
     // Child: replace this image with the ls program.
@@ -68,7 +68,7 @@ if (pid == 0) {
     int status;
     waitpid(pid, &amp;status, 0);
 }</code></pre>
-      <p>When a process exits, it does not disappear immediately. The kernel keeps its exit status and resource-usage information in its PCB so that the parent can collect it with <code>wait()</code> or <code>waitpid()</code>. Until that happens, the process is a <strong>zombie</strong>: it consumes a PID and a PCB entry but no CPU or substantial memory. If the parent exits first, the child is <strong>reparented</strong> to the init process (PID 1) or to a subreaper, which reaps it.</p>
+      <p>An exited process lingers as a <strong>zombie</strong> until its parent reads its exit status with <code>wait()</code> or <code>waitpid()</code>. A zombie uses zero CPU and almost no RAM, just a PID slot and PCB entry. If the parent exits first, PID 1 (init) adopts and cleans up the child.</p>
     </section>
 
     <section class="section-card">
@@ -90,8 +90,12 @@ if (pid == 0) {
           </tbody>
         </table>
       </div>
-      <p>Linux does not have a separate process type and thread type at the kernel level. Both are <strong>tasks</strong> created with <code>clone()</code>; the flags passed to <code>clone()</code> decide which resources are shared. When the address space and file-descriptor table are shared, the result is what user space calls a thread. A <strong>kernel thread</strong> is a task that runs only in kernel mode and has no user address space; the kernel uses such threads for background work. A <strong>user-level thread</strong> is scheduled by a runtime inside one kernel task; the runtime multiplexes many user threads onto one or a few kernel threads. Go goroutines and Java virtual threads are examples of runtime-managed execution contexts built on top of kernel threads.</p>
-      <p>The distinction matters for blocking. If a user-level thread performs a blocking system call, the whole kernel thread blocks, and every user thread multiplexed onto it stops. Runtimes either avoid blocking calls or move blocking work to a separate thread pool.</p>
+      <p>Under the hood, Linux treats both processes and threads as <strong>tasks</strong> created with <code>clone()</code>. Passing flags that share the address space and file table produces what we call a thread.</p>
+      <ul>
+        <li><strong>Kernel threads:</strong> Run only in kernel mode with no user address space, handling background OS chores.</li>
+        <li><strong>User-level threads:</strong> Lightweight tasks scheduled inside a runtime (like Go goroutines or Java virtual threads) on top of a smaller pool of OS threads.</li>
+      </ul>
+      <p>Watch out for blocking calls: if one user-level thread makes a blocking syscall, it stalls the whole OS thread underneath it. Runtimes avoid this with non-blocking I/O or separate worker pools.</p>
     </section>
 
     <section class="section-card">
@@ -101,7 +105,8 @@ if (pid == 0) {
 
       <h3>4.1 Priority and fairness</h3>
       <p>A <strong>priority</strong> expresses how urgently a task should run. Linux exposes a <strong>nice</strong> value from -20 (highest priority) to 19 (lowest) for ordinary tasks; the name comes from the effect on other tasks. Privileged users can set negative nice values. Real-time policies (<code>SCHED_FIFO</code> and <code>SCHED_RR</code>) are separate classes with priority ranges and can preempt ordinary tasks; they can also starve the system if used carelessly.</p>
-      <p>For ordinary tasks, Linux has used the <strong>Completely Fair Scheduler (CFS)</strong> since 2007. CFS tracked a virtual runtime (<code>vruntime</code>) and preferred the task with the smallest value, approximating fair CPU share. Linux 6.6 (2023) replaced CFS with <strong>EEVDF</strong> (Earliest Eligible Virtual Deadline First), which adds a per-task deadline derived from its lag and slice, improving latency for tasks that have been waiting. Kernels older than 6.6 still use CFS. Describing Linux scheduling as "CFS" without a version is therefore incomplete.</p>
+      <p>From 2007 onward, Linux used the <strong>Completely Fair Scheduler (CFS)</strong>, tracking each task's virtual runtime (<code>vruntime</code>) and picking the task with the smallest value. Linux 6.6 (2023) replaced CFS with <strong>EEVDF</strong> (Earliest Eligible Virtual Deadline First), which adds a deadline per task to lower wait latency.</p>
+      <p>Older kernels (&lt; 6.6) still run CFS, so mention the kernel version whenever describing Linux scheduling.</p>
 
       <h3>4.2 The run queue and load</h3>
       <p>Runnable tasks wait in a per-CPU <strong>run queue</strong>. The scheduler picks from that queue according to policy, class, and priority. When the run queue is longer than the number of CPUs, tasks wait for CPU time; that waiting is what the load average measures (Lesson 10). On multiprocessor systems the scheduler also tries to keep tasks on the CPU where their data is cached, which is called <strong>affinity</strong>, while still balancing load across CPUs.</p>
@@ -112,9 +117,16 @@ if (pid == 0) {
 
     <section class="section-card">
       <h2>5. Synchronization and deadlock</h2>
-      <p>A <strong>race condition</strong> is a situation in which the result depends on the order in which concurrent tasks access shared state. A read-modify-write sequence such as incrementing a counter is not atomic: another task can interleave between the read and the write. A <strong>critical section</strong> is code that must not run concurrently for the same shared state.</p>
-      <p>A <strong>mutex</strong> (mutual exclusion lock) allows only one thread at a time to enter a critical section. A <strong>semaphore</strong> is a counter with atomic increment and decrement operations; it can allow a fixed number of concurrent holders or signal that an event occurred. A <strong>condition variable</strong> lets a thread wait until a predicate becomes true, which is usually combined with a mutex. <strong>Atomic</strong> operations (compare-and-swap, fetch-and-add) provide indivisible read-modify-write primitives used to build locks and lock-free structures.</p>
-      <p>A <strong>deadlock</strong> is a state in which each task in a set is waiting for a resource held by another task in the same set, so none can proceed. The four <strong>Coffman conditions</strong> are mutual exclusion, hold-and-wait, no preemption, and circular wait. Removing any one condition prevents the deadlock. Common techniques are to acquire locks in a global order (removing circular wait), to use timeouts or <code>try_lock</code>, and to avoid holding multiple locks when possible. A <strong>livelock</strong> is repeated retry without progress; <strong>starvation</strong> is indefinite postponement of one task while others proceed.</p>
+      <p>A <strong>race condition</strong> happens when the final answer depends on which thread wins the timing race. Even a simple <code>count++</code> takes three separate steps (read, add 1, write), so two threads running together can overwrite each other's update. Code that touches shared state like this is a <strong>critical section</strong>.</p>
+      <p>OS and language runtimes give you four core tools to coordinate threads:</p>
+      <ul>
+        <li><strong>Mutex:</strong> A lock letting only one thread enter a critical section at a time.</li>
+        <li><strong>Semaphore:</strong> An atomic counter allowing up to <em>N</em> threads in at once, or signaling an event.</li>
+        <li><strong>Condition variable:</strong> Lets a thread sleep until a condition becomes true, paired with a mutex.</li>
+        <li><strong>Atomic operations:</strong> Indivisible hardware instructions (like compare-and-swap) used to build locks and lock-free code.</li>
+      </ul>
+      <p>A <strong>deadlock</strong> freezes tasks forever when each waits for a lock held by another. Deadlock needs all four <strong>Coffman conditions</strong>: mutual exclusion, hold-and-wait, no preemption, and circular wait. Break any one — most commonly by always locking resources in the same global order — and deadlocks cannot happen.</p>
+      <p>Two related stalls also appear in concurrent systems: a <strong>livelock</strong> (tasks keep retrying and changing state without making progress) and <strong>starvation</strong> (one task keeps getting skipped while others proceed).</p>
       <div class="callout analogy">
         <span class="callout-title">Illustration</span>
         Two threads that each hold one lock and request the other are like two people who each hold one page of a two-page document and refuse to let go until they receive the other page.

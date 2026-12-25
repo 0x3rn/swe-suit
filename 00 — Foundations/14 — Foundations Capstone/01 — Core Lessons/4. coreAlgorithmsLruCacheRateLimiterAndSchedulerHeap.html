@@ -24,7 +24,7 @@
     <div class="hero-inner">
       <div class="lesson-eyebrow">Capstone lesson 4 &bull; Core algorithms</div>
       <h1>Core algorithms: min-heap, LRU cache, token bucket, and DAGs</h1>
-      <p>Scope: the four data structures that make the scheduler and the control plane efficient, with their complexity, invariants, and failure cases. The lesson assumes module 07 (data structures and algorithms) and module 12 (performance and complexity).</p>
+      <p>This lesson implements the four data structures that keep EdgePulse fast and predictable: a min-heap scheduler, an LRU cache, a token-bucket rate limiter, and a cycle-checking dependency graph.</p>
       <div class="hero-meta">
         <span class="meta-pill">Prerequisite: modules 07, 12</span>
         <span class="meta-pill">O(log n) scheduling</span>
@@ -37,8 +37,8 @@
   <main id="main" class="container">
     <article class="section-card">
       <h2>1. Scheduling with a binary min-heap</h2>
-      <p>A monitor is due when its next run time is at or before the current time. With 50,000 monitors, a scheduler must find the next due monitor without scanning the set on every tick. A <strong>binary min-heap</strong> is a complete binary tree stored in an array, with the property that each parent is less than or equal to its children; the minimum is therefore always at index 0.</p>
-      <p>The prerequisite is module <a href="../../07%20%E2%80%94%20Data%20Structures%20%26%20Algorithms/index.html">07 — Data Structures &amp; Algorithms</a>, which introduces heaps and their array representation. Complexity analysis is covered in module <a href="../../12%20%E2%80%94%20Performance%2C%20Complexity%20%26%20Capacity%20Reasoning/index.html">12 — Performance, Complexity &amp; Capacity Reasoning</a>.</p>
+      <p>With 50,000 monitors, scanning the entire list on every tick wastes CPU. A <strong>binary min-heap</strong> keeps the soonest due monitor right at index <code>0</code> inside a flat array, so each parent is always less than or equal to its children.</p>
+      <p>This builds on module <a href="../../07%20%E2%80%94%20Data%20Structures%20%26%20Algorithms/index.html">07 — Data Structures &amp; Algorithms</a> and complexity reasoning from module <a href="../../12%20%E2%80%94%20Performance%2C%20Complexity%20%26%20Capacity%20Reasoning/index.html">12 — Performance, Complexity &amp; Capacity Reasoning</a>.</p>
 
       <h3>1.1 Array representation and operations</h3>
       <div class="table-wrap">
@@ -57,7 +57,7 @@
       </div>
       <pre><code>// Children of index i are 2i + 1 and 2i + 2; the parent is floor((i - 1) / 2).
 function siftUp(heap, i) {
-  while (i > 0) {
+  while (i &gt; 0) {
     const parent = Math.floor((i - 1) / 2);
     if (heap[parent].nextRunAt &lt;= heap[i].nextRunAt) return;
     [heap[parent], heap[i]] = [heap[i], heap[parent]];
@@ -70,7 +70,8 @@ function siftUp(heap, i) {
       <p>Two monitors can become due at the same millisecond. If the comparator returns 0 for equal times, the pop order depends on insertion history and differs between runs. The capstone orders by <code>nextRunAt</code> and then by <code>monitorId</code>, a total order that makes tests reproducible and dispatch order explainable. Any time-based scheduler needs a documented tie-break.</p>
 
       <h3>1.3 Rescheduling without a decrease-key</h3>
-      <p>After a check completes, its next run time moves forward, which is a <em>decrease-key</em> (or increase-key) operation in the heap. A binary heap does not support arbitrary key changes in O(log n) without an index that maps a monitor to its position. The capstone avoids that index by using <strong>lazy invalidation</strong>: each schedule entry carries a strictly increasing sequence number, and a reschedule pushes a new entry. When an entry is popped, it is discarded if its sequence number is not the monitor's current sequence number. Each monitor has at most one valid entry; stale entries are removed when they reach the root.</p>
+      <p>Moving a finished monitor&rsquo;s next run time normally needs a <em>decrease-key</em> operation, which requires tracking every item&rsquo;s array index. Instead, EdgePulse uses <strong>lazy invalidation</strong>.</p>
+      <p>Each schedule entry gets a sequence number; rescheduling pushes a fresh entry, and popped entries with an outdated sequence number are skipped right away.</p>
       <div class="callout warn">
         <strong>Lazy invalidation trades memory for simplicity.</strong> The heap can grow with stale entries between compactions. The scheduler reports its size and compacts when the proportion of stale entries crosses a documented threshold. Without a bound, a fast-rescheduling monitor can make the heap grow without limit.
       </div>
@@ -126,7 +127,8 @@ function siftUp(heap, i) {
       <p>The order in a <code>Map</code> is insertion order, not access order. Without the delete-and-set in <code>get</code>, the cache would evict in insertion order and would not be an LRU cache. This is the detail most implementations get wrong.</p>
 
       <h3>2.3 TTL, negative caching, and stampedes</h3>
-      <p>A cache entry can become wrong while it is still recent. The capstone stores an expiry time with each entry and treats an expired entry as a miss. DNS records have a time-to-live (TTL) value supplied by the resolver; the cache entry must not outlive it. A lookup for a domain that does not exist (the DNS response NXDOMAIN) can be cached briefly as a negative entry to avoid repeating a failing query, but the negative TTL should be short because a record may be created soon after.</p>
+      <p>Even a recent cache entry can go stale, so EdgePulse stores an expiry time alongside each entry—never outliving the DNS record&rsquo;s own TTL.</p>
+      <p>Missing-domain responses (<code>NXDOMAIN</code>) can be cached briefly to cut repeat lookups, using a short TTL so newly created records show up promptly.</p>
       <p>A <strong>cache stampede</strong> occurs when many concurrent requests miss the same key and all perform the expensive operation. The capstone limits this with a single-flight map: the first request creates a promise for the lookup, and concurrent requests await the same promise. Entries also receive a small random jitter on their TTL so that a set of entries created together does not expire at the same instant.</p>
     </article>
 
@@ -200,7 +202,8 @@ function allow(bucket, nowMs) {
       <p>The algorithm runs in O(V + E) time and O(V + E) space for V monitors and E dependency edges. Sorting the initial ready set makes the output deterministic for a given input, which matters for tests. A production implementation would keep the ready set ordered with a heap or sort the final order when determinism is required at scale.</p>
 
       <h3>4.2 Scheduling semantics</h3>
-      <p>Validation and scheduling are separate concerns. Validation rejects a cycle at save time with a client error (HTTP 422) and stores the dependency edges. At run time, when a monitor is due, the scheduler checks whether its dependencies have succeeded in the current cycle. If a dependency failed or was skipped, the dependent check is recorded as <code>SKIPPED_DEPENDENCY_FAILED</code> rather than as a probe failure. This distinction matters: the dependent endpoint was not shown to be down, so reporting it as DOWN creates a false alert.</p>
+      <p>Validation and scheduling stay separate: save-time validation rejects cycles with HTTP 422 before storing edges.</p>
+      <p>At run time, if an upstream dependency failed or was skipped, record the dependent check as <code>SKIPPED_DEPENDENCY_FAILED</code> instead of <code>DOWN</code> so you avoid false alerts.</p>
       <ul>
         <li>A dependency edge is stored with the dependent monitor and versioned with it.</li>
         <li>A missing dependency is rejected at save time with a not-found error.</li>

@@ -1,8 +1,9 @@
 /* ============================================================================
    TYPESCRIPT LESSON 7: BUILT-IN UTILITY TYPES
 
-   Scope: the standard utility types for object shapes, unions, functions,
-   constructors, promises, inference control, and string manipulation.
+   TypeScript ships with ready-made helper types so you do not have to write
+   common transformations yourself. This lesson shows the everyday utilities
+   for objects, unions, functions, constructors, promises, and string literals.
    ============================================================================ */
 
 
@@ -16,9 +17,10 @@ export interface Todo {
   completed: boolean;
   secretInternalNote: string;
 }
-// Partial, Required, and Readonly map over properties. Record builds an object
-// type from a key union. Pick and Omit select a subset of property names. All of
-// these are shallow.
+// These helpers tweak an object's top-level properties (all of them are shallow):
+// `Partial` makes keys optional, `Required` makes them required, `Readonly`
+// blocks reassignment, `Record` maps keys to a value type, and `Pick`/`Omit`
+// keep or drop specific keys.
 
 // Partial<T> makes every property optional; it suits PATCH payloads.
 export type TodoPatch = Partial<Todo>;
@@ -55,8 +57,8 @@ export function toPublicTodo(todo: Todo): PublicTodo {
 // ============================================================================
 // 2. Union utilities
 // ============================================================================
-// Exclude and Extract operate on union members, not on object keys. NonNullable
-// removes null and undefined.
+// `Exclude` and `Extract` filter members of a union (unlike `Pick`/`Omit`,
+// which work on object keys). `NonNullable` strips `null` and `undefined`.
 
 export type AllStatuses = "draft" | "published" | "archived" | "deleted";
 export type VisibleStatuses = Exclude<AllStatuses, "deleted">;
@@ -68,8 +70,8 @@ export type DefiniteUsername = NonNullable<MaybeUsername>; // string
 // ============================================================================
 // 3. Function and constructor utilities
 // ============================================================================
-// Parameters and ConstructorParameters produce labeled tuples of argument
-// types. ReturnType and InstanceType extract the result types.
+// `Parameters` and `ConstructorParameters` pull argument types out as tuples;
+// `ReturnType` and `InstanceType` grab what a function or class produces.
 
 export function createInvoice(customerId: string, amountCents: number, currency = "USD") {
   return { customerId, amountCents, currency, issuedAt: new Date().toISOString() };
@@ -90,14 +92,14 @@ export class ApiClient {
 export type ApiClientArgs = ConstructorParameters<typeof ApiClient>;
 export type ApiClientInstance = InstanceType<typeof ApiClient>;
 
-// ThisParameterType extracts a declared this type; OmitThisParameter removes it.
+// `ThisParameterType` reads a declared `this` type; `OmitThisParameter` removes it.
 function toHex(this: number): string {
   return this.toString(16);
 }
 export type HexThis = ThisParameterType<typeof toHex>; // number
 export const fiveToHex: OmitThisParameter<typeof toHex> = toHex.bind(255);
 
-// ThisType sets the contextual this for methods in an object literal.
+// `ThisType` tells TypeScript what `this` points to inside an object's methods.
 export type MethodBundle<Data, Methods> = {
   data: Data;
   methods: Methods & ThisType<Data & Methods>;
@@ -106,8 +108,8 @@ export type MethodBundle<Data, Methods> = {
 // ============================================================================
 // 4. Awaited and NoInfer
 // ============================================================================
-// Awaited unwraps a thenable recursively. NoInfer removes a parameter from
-// inference so it is checked against an already inferred type.
+// `Awaited` unwraps nested promises down to the final value type. `NoInfer`
+// stops one argument from steering generic inference (see Lesson 5).
 
 export type UnwrappedValue = Awaited<Promise<Promise<string>>>; // string
 
@@ -118,8 +120,7 @@ export function chooseOption<T extends string>(options: readonly T[], fallback: 
 // ============================================================================
 // 5. String manipulation types
 // ============================================================================
-// Uppercase, Lowercase, Capitalize, and Uncapitalize are intrinsic to the
-// compiler and operate on string literal types.
+// These four built-in helpers change the casing of string literal types.
 
 export type Loud = Uppercase<"hello">; // "HELLO"
 export type Quiet = Lowercase<"HELLO">; // "hello"

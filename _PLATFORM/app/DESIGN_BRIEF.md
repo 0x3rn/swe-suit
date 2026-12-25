@@ -1,10 +1,11 @@
 # Software Engineering Suite — Design Brief
 
-- **Business / product:** Software Engineering Suite is an interactive, full-stack software engineering learning platform that unifies 15 structured curriculum tracks (from Computer Science Foundations through Frontend, Backend, Databases, Security, DevOps, Mobile, AI, and Systems), 440+ interactive lessons, 8,200+ interview flashcards, and live in-browser & containerized code labs under one calm workspace.
-- **Field:** Blended **Education / Learning Platform** (Avenpath's structured curriculum navigation, collapsible sidebar, bookmarks, streaks, and `Ctrl+K` global search) + **Editorial SaaS Workbench** (Collate's archival warm-paper reading craft, hairline ledgers, and calm status visibility).
-- **Audience:** Self-directed developers, CS students, and working engineers mastering production software engineering across mobile (375px) and laptop/desktop (1280px+) screens.
-- **Primary action:** Open the learning workspace (`/dashboard`) or launch an interactive code lab (`/labs`).
-- **Secondary action:** Browse the full 15-track curriculum catalog (`/curriculum`) or practice with the 8,200-question Interview & Quiz Studio (`/practice`).
-- **Brand assets:** Working title **Software Engineering Suite** (centralized in `src/config/site.ts` for instant rename) with a clean geometric SVG monogram (`SuiteMark`).
-- **Tone:** Calm, precise, deeply technical yet plain-English.
-- **Constraints:** Next.js App Router via `vinext` on Cloudflare Workers, Tailwind CSS v4, TypeScript strict mode, WCAG AA/AAA contrast, zero fake stats or testimonials (every single count is audited directly from `src/generated/content-index.json`), zero emoji icons (Lucide icons only).
+- **Business / product:** Software Engineering Suite is a study publication and coding workspace covering 15 curriculum tracks (4 populated: Foundations, Frontend, Backend, Databases & Data; 11 planned), 647 interactive lessons, 12,600 interview practice questions, 63 challenge arcades, and 13 runnable browser & container code labs.
+- **Field:** Blended **Technical Reference / Publication** (Stripe Docs, MDN, The Rust Book — open reading sheets, hairline rules, generous prose measure) + **Focused Workspace** (Linear's restraint — quiet navigation chrome, collapsible rail, `Ctrl+K` search, tabular progress counts).
+- **Audience:** Self-directed developers, CS students, and working engineers reading long technical lessons and writing code across mobile (375px) and desktop (1280px+) displays.
+- **Primary action:** Open the learning workspace (`/dashboard`) or start reading a ready track (`/curriculum`).
+- **Secondary action:** Run code in the browser playground (`/playground`), complete a code lab (`/labs`), or review flashcards (`/practice`).
+- **Brand assets:** **Software Engineering Suite** (centralized in `src/config/site.ts`) with geometric SVG monogram (`SuiteMark`).
+- **Tone:** Calm, exact, plain-English.
+- **Constraints:** Next.js App Router via `vinext` on Cloudflare Workers, Tailwind CSS v4, TypeScript strict mode, WCAG AA contrast (`>= 4.5:1`) across parent app and lesson iframes, real audited counts from `src/generated/content-index.json`, zero emoji icons (Lucide icons only).
+- **Unknowns:** Final public domain and product name before launch (`src/config/site.ts`).

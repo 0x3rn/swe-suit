@@ -23,28 +23,23 @@
       <span class="hero-eyebrow">Lesson 08 · Concurrency</span>
       <h1>Threads, the Java memory model, virtual threads and scoped values</h1>
       <p>
-        Scope: threads and the Java Memory Model (JMM), the visibility and atomicity rules of <code>volatile</code>,
-        <code>synchronized</code> and atomics, thread pools and <code>CompletableFuture</code>, virtual threads
-        (Project Loom) compared with platform threads, scoped values, and the preview structured concurrency API. The
-        lesson assumes lambdas, exceptions and the JVM memory areas from lesson 7.
+        Writing fast, bug-free concurrent services means knowing when threads see each other's changes and how to
+        scale blocking I/O cheaply. This lesson covers the Java Memory Model, locks and atomics, virtual threads
+        (Project Loom), <code>ScopedValue</code>, and preview structured concurrency.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Threads and the Java Memory Model</h2>
       <p>
-        A <strong>thread</strong> is a unit of execution with its own program counter, stack and local variables that
-        shares the heap and loaded classes with other threads in the same JVM. A <strong>platform thread</strong> is a
-        thread scheduled by the operating system, typically one-to-one with an OS thread. A <strong>virtual thread</strong>
-        is a lightweight thread scheduled by the JVM and mounted on a small number of carrier platform threads; it
-        unmounts from its carrier when it blocks on a supported blocking operation.
+        A <strong>platform thread</strong> maps 1-to-1 to a heavy OS thread. A <strong>virtual thread</strong> is a
+        lightweight JVM-managed thread that parks off its carrier OS thread whenever it waits on I/O, letting a few
+        OS threads run thousands of concurrent requests.
       </p>
       <p>
-        The <strong>Java Memory Model (JMM)</strong>, defined in chapter 17 of the Java Language Specification, specifies
-        when writes made by one thread are guaranteed to be visible to another. It defines a partial order called
-        <strong>happens-before</strong>: if action A happens-before action B, then A's effects are visible to B. Without
-        a happens-before relationship, the compiler, JIT and processor may reorder or cache accesses, so a program with
-        a <strong>data race</strong> can observe stale or inconsistent values.
+        Without synchronization, CPUs and compilers can reorder or cache reads. The <strong>Java Memory Model
+        (JMM)</strong> defines <strong>happens-before</strong> rules so you know exactly when one thread's write is
+        guaranteed visible to another.
       </p>
       <table>
         <thead>
@@ -77,11 +72,9 @@ System.out.println(counter.get()); // 1000 — join establishes visibility</code
 
       <h3>1.1 volatile, synchronized and atomics</h3>
       <p>
-        A <code>volatile</code> field makes reads and writes directly visible across threads and prevents certain
-        reorderings, but it does not make compound operations atomic. <code>count++</code> is a read, an add and a write;
-        two threads can interleave those steps and lose an update even when <code>count</code> is volatile.
-        <code>synchronized</code> provides mutual exclusion and happens-before through the monitor, and it is reentrant.
-        Atomic classes use compare-and-set instructions for lock-free updates of a single value.
+        <code>volatile</code> guarantees visibility—never atomicity. Compound operations like <code>count++</code>
+        (read, add, write) still lose updates across threads. Use <code>synchronized</code> for mutual exclusion or
+        <code>AtomicLong</code> for single-value lock-free updates.
       </p>
       <pre><code>class Flag {
     private volatile boolean running = true;
@@ -113,11 +106,9 @@ System.out.println(counter.get()); // 1</code></pre>
     <section class="card">
       <h2>2. ExecutorService, Future and CompletableFuture</h2>
       <p>
-        An <strong>ExecutorService</strong> manages a pool of worker threads and a task queue. Submitting a task returns a
-        <strong>Future</strong>, a handle whose <code>get()</code> blocks until the task completes and then returns its
-        result or throws <code>ExecutionException</code>. A <strong>CompletableFuture</strong> is a future that can be
-        completed explicitly and composed with dependent stages such as <code>thenApply</code>, <code>thenCompose</code>,
-        <code>exceptionally</code> and <code>allOf</code>.
+        An <strong>ExecutorService</strong> manages threads for submitted tasks and returns a
+        <strong>Future</strong>. <code>CompletableFuture</code> extends that with composable steps like
+        <code>thenApply</code>, <code>exceptionally</code>, and <code>orTimeout</code>.
       </p>
       <table>
         <thead>
@@ -145,22 +136,18 @@ try {
     pool.shutdown();
 }</code></pre>
       <p>
-        In Java 21 and later <code>ExecutorService</code> extends <code>AutoCloseable</code>, so try-with-resources can
-        close a pool and wait for its tasks to finish. <code>CompletableFuture.orTimeout</code> completes the future
-        exceptionally with <code>TimeoutException</code> but does not cancel the underlying computation; the task and
-        its I/O need their own timeout and cancellation handling. <code>Future.get()</code> without a timeout can block
-        indefinitely.
+        From Java 21 onward, <code>ExecutorService</code> implements <code>AutoCloseable</code>, so
+        try-with-resources shuts down the pool cleanly. Remember: <code>orTimeout</code> fails the future on timeout
+        but does <em>not</em> cancel the underlying task—add timeouts to HTTP and JDBC calls directly.
       </p>
     </section>
 
     <section class="card">
       <h2>3. Virtual threads and Project Loom</h2>
       <p>
-        <strong>Virtual threads</strong> were finalised in Java 21 (JEP 444) as part of Project Loom. A virtual thread is
-        represented by a small Java object, carries a stack stored on the heap, and runs on a carrier platform thread
-        from a scheduler pool. When the virtual thread performs a blocking operation that the JDK implements with
-        unmounting, such as socket I/O, file I/O, <code>Thread.sleep</code> or waiting on a lock, it is unmounted and the
-        carrier runs another virtual thread. This allows a large number of concurrent tasks that mostly wait on I/O.
+        <strong>Virtual threads</strong> (final in Java 21, JEP 444) store their call stack on the heap. Whenever
+        a virtual thread hits supported blocking I/O (sockets, files, <code>sleep</code>, locks), it unmounts so
+        its carrier OS thread can serve other requests immediately.
       </p>
       <table>
         <thead>
@@ -195,32 +182,28 @@ System.out.println("executor closed");
 // task-2
 // executor closed</code></pre>
       <p>
-        Virtual threads reduce the cost of waiting on I/O; they do not make CPU-bound computations faster. A service
-        that starts a virtual thread per request and performs a database query must still bound concurrent database
-        connections, because ten thousand virtual threads attempting to acquire one hundred connections will queue
-        inside the pool. A <code>Semaphore</code> or a connection pool with a bounded timeout provides that backpressure.
+        Virtual threads make <em>waiting</em> cheap—they do not speed up CPU math. If 10,000 virtual threads hit a
+        100-connection database pool, they still queue up; use a <code>Semaphore</code> or bounded pool to protect
+        downstream services.
       </p>
 
       <h3>3.1 Pinning and JEP 491</h3>
       <p>
-        A virtual thread is <strong>pinned</strong> to its carrier when it cannot unmount while blocked. Before JDK 24,
-        blocking inside a <code>synchronized</code> block or method pinned the carrier; JEP 491 removed that case.
-        Pinning can still occur when native code or the Foreign Function and Memory API calls back into Java, during
-        class loading or initialisation, and in some JDK-internal operations. JFR's
-        <code>jdk.VirtualThreadPinned</code> event records remaining pinning events. Replacing <code>synchronized</code>
-        with <code>ReentrantLock</code> is still useful for explicit try-lock timeouts and condition variables, but the
-        old rule that any <code>synchronized</code> block pins a virtual thread no longer applies on JDK 24 and later.
+        A virtual thread is <strong>pinned</strong> if it gets stuck blocking its carrier OS thread. Before JDK 24,
+        <code>synchronized</code> blocks caused pinning; <strong>JEP 491 fixed that</strong>.
+      </p>
+      <p>
+        Pinning can still happen during native calls or class loading—watch the
+        <code>jdk.VirtualThreadPinned</code> event in JFR if you suspect stalls.
       </p>
     </section>
 
     <section class="card">
       <h2>4. Scoped values and request context</h2>
       <p>
-        A <strong>scoped value</strong> is an immutable binding from a key to a value that is valid only while a piece
-        of code runs inside a bounded scope. <code>ScopedValue</code> was finalised in Java 25 (JEP 506) in package
-        <code>java.lang</code>. A scoped value replaces many uses of <code>ThreadLocal</code> for request metadata such
-        as trace identifiers and authenticated user IDs, because the binding is explicit, cannot be changed by the
-        callee and is removed automatically when the scope exits.
+        <code>ScopedValue</code> (final in Java 25, JEP 506) passes immutable request metadata—like a trace ID or
+        logged-in user—down a call tree and unbinds it automatically when the block exits. It eliminates the leak
+        risks of forgetting <code>ThreadLocal.remove()</code>.
       </p>
       <table>
         <thead>
@@ -291,11 +274,9 @@ public class HandleOrder {
     <section class="card">
       <h2>6. Demonstration: thread capacity model</h2>
       <p>
-        The panel below compares a platform-thread pool with a virtual-thread-per-task model using simple arithmetic
-        assumptions: a fixed stack size per platform thread, a fixed pool size and a fixed downstream wait. It is not a
-        measurement of a JVM or operating system, and the formulas ignore CPU, memory and downstream service limits.
-        The conclusion it illustrates is that queueing is governed by the downstream resource, not by the number of
-        threads alone.
+        This simplified model compares stack memory and concurrency across platform threads and virtual threads.
+        The key takeaway: virtual threads remove thread-stack limits, so your database or downstream API becomes
+        the real bottleneck.
       </p>
     </section>
 

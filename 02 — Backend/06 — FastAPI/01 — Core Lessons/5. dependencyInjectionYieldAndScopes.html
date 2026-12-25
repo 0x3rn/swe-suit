@@ -21,13 +21,14 @@
       <span class="hero-eyebrow">Lesson 05 · Dependency Injection</span>
       <h1>Dependency injection with Depends, yield and scopes</h1>
       <p>
-        Scope: how FastAPI's dependency injection system builds a per-request dependency graph, how <code>Depends</code> caches values within one request, how generator dependencies with <code>yield</code> clean up resources in the <code>request</code>, <code>function</code> and <code>lifespan</code> scopes, and how to attach dependencies at router, application and callable-class level. The lesson assumes the routing, validation and exception handling from lessons 1 to 4.
+        Endpoints rarely stand alone—they need database sessions, authenticated users, and shared checks without repeating setup code in every route. In this lesson, you will learn how FastAPI's <code>Depends</code> system builds a per-request graph, caches values, cleans up resources with <code>yield</code> scopes, and attaches reusable checks.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Dependency injection and the per-request graph</h2>
-      <p><strong>Dependency injection (DI)</strong> is a pattern in which a framework supplies the objects and values a function needs instead of the function constructing them itself. In FastAPI a <strong>dependency</strong> is any callable declared with <code>Depends(callable)</code> in a parameter annotation or in a route's dependency list. Before the path operation runs, FastAPI inspects the dependency's own parameters, resolves its sub-dependencies, and passes the returned value into the endpoint.</p>
+      <p>Instead of every endpoint opening its own database connection and parsing its own auth header, you let the framework hand those objects in. That pattern is <strong>dependency injection (DI)</strong>.</p>
+      <p>In FastAPI, a <strong>dependency</strong> is any callable wrapped in <code>Depends(...)</code>. Before your route runs, FastAPI calls the dependency (and anything it depends on) and passes the result straight into your function.</p>
 
       <h3>1.1 Why dependencies are used</h3>
       <table>
@@ -47,7 +48,8 @@
       </table>
 
       <h3>1.2 The graph is built for each request</h3>
-      <p>A dependency graph is a directed acyclic graph (DAG): each dependency can declare other dependencies, but the declarations must not form a cycle. The graph is resolved from the leaves upward for every request, and a dependency can receive path, query, header, cookie or body parameters exactly like an endpoint. The following example uses a small stand-in session class so that it runs without a database driver; the structure is the same as the SQLAlchemy version in lesson 7.</p>
+      <p>FastAPI builds a fresh dependency graph—a tree of calls with no circular loops (a directed acyclic graph, or DAG)—for every incoming request. A dependency can read path, query, header, cookie, or body inputs just like a route.</p>
+      <p>The example below uses a tiny stand-in <code>Session</code> class so you can run it without a database. The pattern matches real SQLAlchemy sessions in lesson 7.</p>
       <pre><code># di_basic.py — complete and runnable
 from typing import Annotated
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -98,7 +100,8 @@ client = TestClient(app)
 ok = client.get("/me/orders", headers={"Authorization": "Bearer demo-token"})
 print(ok.status_code, ok.json())            # 200 {'session_id': 1, 'user': '42'}
 print(client.get("/me/orders").status_code)  # 401</code></pre>
-      <p>Effect: <code>my_orders</code> declares <code>db</code> directly and also receives <code>user</code> from <code>get_current_user</code>, which itself declares <code>db</code>. <code>get_db</code> is called once for the request, and both consumers receive the same <code>Session</code> object with <code>session_id</code> 1. The second request fails in <code>get_current_user</code> with <code>401</code> before the endpoint runs. Type aliases such as <code>SessionDep</code> and <code>CurrentUser</code> keep the annotations short and can be imported by every router module (lesson 11).</p>
+      <p>Both <code>my_orders</code> and <code>get_current_user</code> ask for <code>SessionDep</code>, yet <code>get_db</code> runs only once for the request. Both receive the exact same object (<code>session_id: 1</code>).</p>
+      <p>Without a valid <code>Authorization</code> header, <code>get_current_user</code> returns <code>401</code> before the route ever runs. Saving aliases like <code>SessionDep</code> and <code>CurrentUser</code> keeps every router file short and readable (lesson 11).</p>
       <div class="tip">
         <strong>Prefer <code>Annotated</code> for new code.</strong> Older tutorials write <code>db: AsyncSession = Depends(get_db)</code>. That form still works, but <code>db: Annotated[AsyncSession, Depends(get_db)]</code> keeps the default value separate from the metadata, lets type checkers understand the parameter, and allows the alias to be reused. FastAPI 0.167.0 extended the same <code>Annotated</code> support to dependencies passed in the <code>dependencies=[...]</code> list.
       </div>
@@ -106,7 +109,8 @@ print(client.get("/me/orders").status_code)  # 401</code></pre>
 
     <section class="card">
       <h2>2. Per-request caching and <code>use_cache=False</code></h2>
-      <p>By default FastAPI caches each dependency's result for the duration of one request. The cache key is the dependency callable together with any OAuth2 security scopes; it is not the parameter list of the declaration. Every later declaration of the same callable in the same request receives the cached value instead of calling it again. Passing <code>use_cache=False</code> to <code>Depends()</code> makes that declaration call the dependency each time it is resolved rather than reusing the cached value.</p>
+      <p>Think back to the example above: why didn't FastAPI open two database sessions for one request? By default, it caches each dependency's return value for the duration of that single request.</p>
+      <p>The cache key is the callable (plus any OAuth2 scopes). If you explicitly want a fresh call every time a dependency appears, pass <code>use_cache=False</code>.</p>
       <table>
         <thead>
           <tr>
@@ -149,12 +153,14 @@ async def read_nonce(
 client = TestClient(app)
 print(client.get("/nonce").json())  # {'first': 'nonce-1', 'second': 'nonce-1', 'fresh': 'nonce-2'}
 print(client.get("/nonce").json())  # {'first': 'nonce-3', 'second': 'nonce-3', 'fresh': 'nonce-4'}</code></pre>
-      <p>Effect: <code>first</code> and <code>second</code> share the cached value from the single cached call, while <code>fresh</code> triggers another call because its declaration sets <code>use_cache=False</code>. The second request starts again at the next counter value; nothing carries over between requests. Use <code>use_cache=False</code> deliberately for values that must differ per consumer, such as independent transaction handles or one-time nonces, and not as a workaround for a dependency that should not have been shared.</p>
+      <p><code>first</code> and <code>second</code> both get <code>nonce-1</code> from the request cache, while <code>fresh</code> forces a second call and gets <code>nonce-2</code>. On the next request, the cache starts empty again.</p>
+      <p>Reserve <code>use_cache=False</code> for cases that truly need separate instances, like an isolated transaction or a one-time nonce.</p>
     </section>
 
     <section class="card">
       <h2>3. <code>yield</code> dependencies and execution scopes</h2>
-      <p>A <strong>generator dependency</strong> is a dependency function that yields a value and then continues with cleanup code after the <code>yield</code>. FastAPI runs the code before <code>yield</code> while resolving the request and always resumes the generator for cleanup when the scope ends, including when the endpoint raises an exception. A <strong>scope</strong> determines when that cleanup runs and how long the yielded value lives. FastAPI 0.168.3 supports three scopes for dependencies with <code>yield</code>.</p>
+      <p>Opening a database session or HTTP client creates a resource that must be closed—even if the endpoint crashes. A <strong>generator dependency</strong> uses <code>yield</code> to split setup (before <code>yield</code>) from cleanup (after <code>yield</code>).</p>
+      <p>FastAPI always runs the cleanup code when the chosen <strong>scope</strong> ends. FastAPI 0.168.3 gives you three scopes:</p>
 
       <h3>3.1 The three scopes</h3>
       <table>
@@ -187,7 +193,7 @@ print(client.get("/nonce").json())  # {'first': 'nonce-3', 'second': 'nonce-3', 
           </tr>
         </tbody>
       </table>
-      <p>A function-scoped dependency can depend on <code>lifespan</code>, <code>request</code> or <code>function</code> scoped dependencies. A request-scoped dependency can use <code>lifespan</code> or <code>request</code> scoped sub-dependencies. A lifespan-scoped dependency can only use other lifespan-scoped dependencies, so a short-lived resource never has to stay alive after a sub-dependency it relies on has been cleaned up.</p>
+      <p>Rule of thumb: a shorter-lived dependency can depend on a longer-lived one, never the reverse. A <code>lifespan</code> dependency can only rely on other <code>lifespan</code> dependencies so nothing it uses gets closed out from under it.</p>
 
       <h3>3.2 Observing request and function cleanup order</h3>
       <pre><code># scopes.py — complete and runnable
@@ -231,7 +237,8 @@ print(response.status_code)  # 200
 print(response.text, end="")  # chunk-1\nchunk-2\n (two lines)
 print(events)
 # ['request:enter', 'function:enter', 'function:cleanup', 'generator:start', 'request:cleanup']</code></pre>
-      <p>Effect: the function-scoped cleanup executes after the endpoint returns the response object but before the first body chunk is generated and sent. The request-scoped cleanup runs only after the entire body has been sent. This ordering matters when cleanup can fail: a transaction commit in a function-scoped dependency can still raise and produce an error response, whereas a failure in request-scoped cleanup happens after the client already has a successful response.</p>
+      <p>Look at the <code>events</code> list: <code>function:cleanup</code> runs right after the route returns, <em>before</em> the first streamed chunk is sent. <code>request:cleanup</code> waits until the entire stream finishes.</p>
+      <p>That timing matters for database commits. If a commit fails inside <code>scope="function"</code>, FastAPI can still return an error status; in <code>scope="request"</code>, the client already got a <code>200</code>.</p>
 
       <h3>3.3 Sharing a resource for the whole lifespan</h3>
       <pre><code># lifespan_scope.py — complete and runnable
@@ -261,7 +268,7 @@ with TestClient(app) as client:
     print(client.get("/items").json())  # {'pool': 'primary'}
     print(events)                       # ['pool:open'] — opened once, still open
 print(events)                           # ['pool:open', 'pool:close'] — closed at shutdown</code></pre>
-      <p>Effect: with <code>scope="lifespan"</code>, <code>get_pool</code> runs once when the application starts and the same object is shared by all requests. The cleanup runs during shutdown. The <code>with TestClient(app)</code> block is required because the test client runs lifespan events only when used as a context manager (lesson 11). Lifespan-scoped dependencies complement the <code>lifespan</code> context manager covered in lesson 9.</p>
+      <p>With <code>scope="lifespan"</code>, <code>get_pool</code> opens once at startup and every request shares that pool until shutdown. Notice the <code>with TestClient(app)</code> block—<code>TestClient</code> only fires lifespan events when used as a context manager (lesson 11).</p>
 
       <h3>3.4 Handling exceptions in cleanup</h3>
       <p>A generator dependency can use <code>try/except</code> around its <code>yield</code> to inspect exceptions raised by the endpoint and optionally translate them. With a function-scoped dependency the translated exception can still determine the HTTP status; with request scope the response may already have been sent.</p>
@@ -282,7 +289,8 @@ async def get_tx_session():
 
     <section class="card">
       <h2>4. Router-level, application-level and callable-class dependencies</h2>
-      <p>Not every dependency produces a value that an endpoint needs. A dependency that only validates, logs or enforces a rule can be attached in the <code>dependencies=[...]</code> list of a route, an <code>APIRouter</code>, or the <code>FastAPI</code> application. Such dependencies run for every matching route, and their return values are discarded. A <strong>callable-class dependency</strong> is an instance of a class that implements <code>__call__</code>; it lets a dependency be parameterized once and reused, such as a role checker configured with a set of allowed roles.</p>
+      <p>Some checks—like audit logging or verifying an admin role—do not return data your endpoint needs. Attach them via <code>dependencies=[...]</code> on a route, an <code>APIRouter</code>, or the main <code>FastAPI</code> app; their return values are ignored.</p>
+      <p>When a check needs configuration (like which roles are allowed), use a <strong>callable class</strong> implementing <code>__call__</code>. You configure it once—<code>RoleChecker(["admin", "billing"])</code>—and reuse the instance anywhere.</p>
       <table>
         <thead>
           <tr>
@@ -333,7 +341,8 @@ app.include_router(router)
 client = TestClient(app)
 print(client.get("/admin/billing").status_code)  # 403 (log line printed first)
 print(client.get("/admin/billing", headers={"X-Role": "billing"}).status_code)  # 200</code></pre>
-      <p>Effect: the router dependency runs for every route under <code>/admin</code>, and the route dependency runs only for <code>/admin/billing</code>. A request without the expected header value fails with <code>403</code> before the endpoint body runs. In a real application the role comes from a verified token (lesson 8), not from a client-supplied header such as <code>X-Role</code>.</p>
+      <p><code>log_admin_access</code> runs on every route under <code>/admin</code>, while <code>require_billing</code> guards only <code>/admin/billing</code>. A missing or wrong header returns <code>403</code> before the endpoint runs.</p>
+      <p>This example uses an <code>X-Role</code> header only to keep the snippet short; in real apps, read roles from a verified token (lesson 8).</p>
     </section>
 
     <section class="lab-panel">

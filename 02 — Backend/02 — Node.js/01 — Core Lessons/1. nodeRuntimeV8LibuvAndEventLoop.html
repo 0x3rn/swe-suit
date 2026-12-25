@@ -20,16 +20,16 @@
     <header class="lesson-header">
       <span class="lesson-badge">Lesson 1 &bull; Runtime model</span>
       <h1>The Node.js runtime, V8, libuv, and the event loop</h1>
-      <p>Scope: the components of the Node.js runtime, which work runs on the JavaScript thread, which work runs on the libuv thread pool, and the order in which the event loop and the microtask queues execute callbacks. The lesson assumes working knowledge of JavaScript functions, callbacks, and promises. Behaviour was checked on Node.js 26.13.1 with libuv 1.52.1.</p>
+      <p>Understand how V8, libuv, the thread pool, and the event loop work together inside Node.js. Knowing what runs where explains why blocking code stalls every user on a server—and how to keep APIs responsive.</p>
     </header>
 
     <section class="card">
       <h2>1. The components of the runtime</h2>
-      <p>Node.js is a JavaScript runtime, not a language and not a browser. It combines four parts: the V8 JavaScript engine, which executes JavaScript; libuv, the C library that provides the event loop and asynchronous I/O; a set of internal bindings that expose operating-system facilities; and the built-in modules that JavaScript code imports, such as <code>node:fs</code>, <code>node:net</code>, <code>node:crypto</code>, and <code>node:zlib</code>.</p>
-      <p>The distinction that matters for performance is between the JavaScript execution thread and the rest of the process. All JavaScript callbacks for one Node.js instance run on one thread, but the process uses additional threads for garbage collection, compilation, and some blocking system calls.</p>
+      <p>Node.js is a JavaScript runtime, not a language or browser. It combines four parts: the <strong>V8</strong> engine (runs JS), <strong>libuv</strong> (C library providing the event loop and async I/O), internal OS bindings, and built-in modules like <code>node:fs</code>, <code>node:net</code>, <code>node:crypto</code>, and <code>node:zlib</code>.</p>
+      <p>All your JavaScript callbacks share one thread per instance, while separate helper threads handle garbage collection, compilation, and certain blocking OS calls. Behaviour in this lesson was verified on Node.js 26.13.1 with libuv 1.52.1.</p>
 
       <h3>1.1 One JavaScript thread per isolate</h3>
-      <p>V8 executes JavaScript inside an <em>isolate</em>, which owns a heap and an execution context. A Node.js process starts with one isolate on one thread. Each <code>worker_threads</code> worker creates another isolate with its own event loop, and each process created by <code>node:cluster</code> or <code>child_process</code> has its own isolates. JavaScript objects are not shared between isolates unless they are explicitly transferred or placed in a <code>SharedArrayBuffer</code>.</p>
+      <p>V8 runs JavaScript inside an <em>isolate</em> with its own heap and event loop. Each Node.js process starts with one isolate, while <code>worker_threads</code>, <code>node:cluster</code>, and <code>child_process</code> spawn extra isolates. Objects stay isolated unless explicitly transferred or placed in a <code>SharedArrayBuffer</code>.</p>
 
       <h3>1.2 The threads that exist beside the JavaScript thread</h3>
       <table>
@@ -51,11 +51,11 @@
       <p>An asynchronous API returns control to the caller before its result exists. The work behind the API is performed by one of three mechanisms: the kernel poller, the libuv thread pool, or the JavaScript thread itself.</p>
 
       <h3>2.1 Network I/O and the kernel</h3>
-      <p>libuv performs network I/O on non-blocking sockets and waits for readiness with the platform mechanism: <code>epoll</code> on Linux, <code>kqueue</code> on macOS and the BSDs, event ports on Solaris, and I/O completion ports on Windows. A single loop thread can monitor thousands of sockets because the kernel holds the waiting state. The libuv design document states that network I/O is always performed on the loop's thread, not on the thread pool.</p>
+      <p>libuv handles network I/O using non-blocking sockets backed by the OS: <code>epoll</code> (Linux), <code>kqueue</code> (macOS/BSD), event ports (Solaris), and IOCP (Windows). Because the kernel tracks waiting sockets, one loop thread handles thousands of connections without touching the thread pool.</p>
 
       <h3>2.2 Blocking operations and the thread pool</h3>
-      <p>File-system operations have no portable asynchronous kernel interface, so libuv runs them on a global thread pool. The same pool serves <code>getaddrinfo</code> and <code>getnameinfo</code> requests, and Node.js also queues some zlib and crypto work on it. The pool defaults to four threads and can be sized with the <code>UV_THREADPOOL_SIZE</code> environment variable before startup; libuv documents a maximum of 1024. The pool is shared by every event loop in the process.</p>
-      <p>Because the pool is small and shared, four concurrent slow operations can occupy every worker. A fifth file read waits even though the JavaScript thread is idle. Increasing the pool size raises throughput for blocking work but also raises memory use and context switching; it does not help CPU-bound JavaScript, which runs on the JavaScript thread regardless.</p>
+      <p>Because file systems lack portable async OS APIs, libuv runs file calls, <code>getaddrinfo</code> DNS lookups, and select zlib/crypto tasks on a shared thread pool. It defaults to 4 threads (configurable up to 1024 via <code>UV_THREADPOOL_SIZE</code> before startup).</p>
+      <p>If four slow file reads or password hashes fill the pool, a fifth call waits—even while your JavaScript thread sits idle. Raising the pool size helps blocking work (at the cost of memory and context switching), not CPU-heavy JS.</p>
 
       <h3>2.3 CPU-bound JavaScript</h3>
       <p>A loop that runs for 300 milliseconds, a large <code>JSON.parse</code> call, a catastrophic regular expression, or a synchronous cryptographic function executes on the JavaScript thread. No asynchronous API can interleave with it. Such work must be reduced, chunked with yielding, or moved to a worker thread.</p>
@@ -95,15 +95,17 @@
       <p>Since libuv 1.45.0, which Node.js 20 uses, due timers also run after the poll phase in each iteration, with one timer pass before the loop starts. This change affects the relative timing of timers and immediates in some programs; the Node.js event-loop guide records it explicitly.</p>
 
       <h3>3.2 Microtasks and <code>process.nextTick</code></h3>
-      <p>After each callback and between phases, Node.js drains the <code>process.nextTick</code> queue and the promise microtask queue before continuing. Both queues can starve the loop: a callback that keeps scheduling microtasks prevents timers and I/O from running. In a CommonJS entry module and inside I/O callbacks, callbacks queued with <code>process.nextTick</code> run before promise reactions queued in the same turn. In an ES module entry module on Node.js 26, promise reactions queued during evaluation ran before <code>process.nextTick</code> callbacks; the ordering at that boundary is therefore not a rule that portable code should depend on.</p>
+      <p>After each callback and between event-loop phases, Node.js drains the <code>process.nextTick</code> queue and promise microtask queue before moving on. A function that keeps scheduling microtasks starves timers and network I/O.</p>
+      <p>In CommonJS and inside I/O callbacks, <code>nextTick</code> runs before promises queued in the same turn. In ES module entry files on Node.js 26, promises ran first—so never rely on that relative order for correctness.</p>
 
       <h3>3.3 <code>setTimeout</code> and <code>setImmediate</code></h3>
-      <p><code>setTimeout(fn, 0)</code> schedules <code>fn</code> for the timers phase after a minimum delay of one millisecond, not immediately. <code>setImmediate(fn)</code> schedules <code>fn</code> for the check phase, which follows the poll phase in the same iteration. In the main module the relative order of the two is not guaranteed and depends on process timing. Inside an I/O callback the check phase follows the current poll callback, so <code>setImmediate</code> runs before a zero-delay timer.</p>
+      <p><code>setTimeout(fn, 0)</code> waits at least 1 ms for the timers phase; <code>setImmediate(fn)</code> runs in the check phase right after poll. At top level, their order varies with process timing.</p>
+      <p>Inside an I/O callback, the check phase always comes next, so <code>setImmediate</code> fires before a zero-delay timer.</p>
     </section>
 
     <section class="card">
       <h2>4. Demonstration: execution-order trace</h2>
-      <p>The trace below is a model of the order observed on Node.js 26.13.1 for the snippet shown. It is not a live run: the button prints recorded orders and the caveats that apply to them. The order of <code>setImmediate</code> and a zero-delay timer at the top level is not guaranteed.</p>
+      <p>Click the button to compare recorded callback orders on Node.js 26.13.1 for the snippet below. At the top level, the order between <code>setImmediate</code> and <code>setTimeout(..., 0)</code> is not guaranteed.</p>
       <pre><code>console.log('sync start');
 setTimeout(() =&gt; console.log('timeout'), 0);
 setImmediate(() =&gt; console.log('immediate'));

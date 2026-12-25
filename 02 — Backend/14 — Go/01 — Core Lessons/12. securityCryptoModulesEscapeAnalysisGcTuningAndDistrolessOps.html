@@ -23,30 +23,19 @@
       <span class="hero-eyebrow">Lesson 12 · Hardening, memory, and deployment</span>
       <h1>Security, GC tuning and container deployment</h1>
       <p>
-        Scope: directory-limited file access with <code>os.Root</code>, cryptographic randomness and constant-time
-        comparison, the Go 1.27 <code>uuid</code> package, escape analysis, the garbage collection controls
-        <code>GOGC</code>, <code>GOMEMLIMIT</code>, and the Green Tea collector, supply-chain checks with
-        <code>govulncheck</code>, and building small non-root container images. The lesson assumes the deployment
-        environment introduced in lesson 1 and the profiling tools from lesson 11.
+        This lesson covers hardening and shipping Go services in production: preventing path traversal with
+        <code>os.Root</code>, generating safe tokens and UUIDs, understanding escape analysis and GC tuning
+        (<code>GOGC</code>, <code>GOMEMLIMIT</code>, Green Tea GC), scanning dependencies with
+        <code>govulncheck</code>, and packaging non-root distroless containers.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Path safety with os.Root</h2>
       <p>
-        A path traversal vulnerability occurs when untrusted input selects a file path and <code>..</code> segments or
-        symbolic links let the application read or write outside its intended directory. Cleaning a path with
-        <code>filepath.Clean</code> or joining with <code>filepath.Join</code> is not sufficient: a symbolic link inside
-        the allowed directory can point outside it, and a check followed by a separate open leaves a window in which the
-        path can change.
-      </p>
-      <p>
-        Go 1.24 added <code>os.Root</code>, a handle to a directory returned by <code>os.OpenRoot</code>. Methods on
-        <code>os.Root</code> such as <code>Open</code>, <code>Create</code>, <code>Mkdir</code>, and <code>Stat</code>
-        resolve names within the root directory and do not permit paths that refer to locations outside it, including
-        paths that follow symbolic links out of the directory. The <code>Root</code> should be closed when no longer
-        needed. Restricting names at the root is a containment measure; it does not replace authorization checks that
-        decide which caller may access which file inside the directory.
+        Plain <code>filepath.Clean</code> cannot stop symlinks pointing outside an upload folder or check-then-open
+        races. Go 1.24's <strong><code>os.Root</code></strong> (via <code>os.OpenRoot</code>) enforces directory
+        containment inside the OS call itself—blocking <code>..</code> escapes and escaping symlinks alike.
       </p>
       <pre><code>package main
 
@@ -113,31 +102,13 @@ blocked traversal: true</code></pre>
     <section class="card">
       <h2>2. Cryptographic randomness, comparison, and UUIDs</h2>
       <p>
-        The <code>crypto/rand</code> package provides cryptographically secure random bytes through <code>Read</code> and
-        the package variable <code>Reader</code>. Go 1.24 changed <code>Read</code> to be guaranteed not to fail: it
-        always returns a nil error, and if the underlying <code>Reader</code> encounters an error the program crashes
-        irrecoverably. The default <code>Reader</code> uses operating-system randomness (for example, <code>getrandom</code>
-        on Linux or <code>ProcessPrng</code> on Windows) and is safe for concurrent use. Code must not replace
-        <code>rand.Reader</code> with a weak source. The math/rand packages are not suitable for security-sensitive
-        randomness, even when seeded from the clock or a cryptographic source.
+        Always use <code>crypto/rand</code> (never <code>math/rand</code>) for secrets and tokens. Since Go 1.24,
+        <code>rand.Text()</code> returns a URL-safe base32 token with 128+ bits of randomness, and
+        <code>subtle.ConstantTimeCompare</code> compares secrets without leaking timing clues.
       </p>
       <p>
-        Go 1.24 added <code>crypto/rand.Text</code>, which returns a cryptographically random string using the RFC 4648
-        base32 alphabet, containing at least 128 bits of randomness. The documentation states that the length may grow
-        in future releases to maintain that property, so it is suitable for tokens, session identifiers, and
-        password-reset secrets where the format is not fixed. For comparing secrets, <code>crypto/subtle</code> provides
-        constant-time comparison functions such as <code>ConstantTimeCompare</code>, which avoid timing differences that
-        depend on where the first differing byte occurs. String equality <code>==</code> is not specified to run in
-        constant time.
-      </p>
-      <p>
-        Go 1.27 added the standard library <code>uuid</code> package. A <code>uuid.UUID</code> is a 16-byte array
-        (<code>[16]byte</code>) and is comparable with the <code>==</code> operator. <code>uuid.New()</code> returns a new
-        UUID; the package documentation states that at this time <code>New</code> is equivalent to <code>NewV4</code>.
-        <code>NewV7</code> returns a version 7 UUID with a timestamp in the most significant 48 bits and at least 62 bits
-        of random data, sorting increasingly except when the system clock moves backwards. <code>Parse</code> and
-        <code>MustParse</code> parse the standard string form. A UUID is an identifier, not an authorization token; use
-        <code>crypto/rand</code> for unguessable secrets.
+        Go 1.27 adds the standard <code>uuid</code> package (<code>New()</code>/<code>NewV4()</code> and
+        time-ordered <code>NewV7()</code>). Remember that UUIDs are identifiers, not secret auth tokens.
       </p>
       <pre><code>package main
 
@@ -176,19 +147,9 @@ func main() {
     <section class="card">
       <h2>3. Escape analysis and allocation-aware code</h2>
       <p>
-        <strong>Escape analysis</strong> is the compiler phase that decides whether a variable can be allocated on the
-        goroutine's stack or must be allocated on the heap because its address outlives the function call. Heap
-        allocations add work for the allocator and garbage collector; stack allocations are reclaimed when the function
-        returns and do not contribute to GC pressure. A value escapes when its address is returned, stored into a
-        heap-allocated object, captured by a closure that outlives the call, or passed through an interface or
-        reflection where the compiler cannot prove otherwise. The <code>open-coded defer</code>, compiler inlining, and
-        Go version affect the decision, so escape output can change between toolchain releases.
-      </p>
-      <p>
-        Build or test with <code>go build -gcflags=-m .</code> to print inlining and escape decisions, and with
-        <code>-gcflags='-m -m'</code> for more detail. Typical messages include <code>moved to heap: n</code> and
-        <code>&amp;n escapes to heap</code>. These lines describe a compiler decision for a particular build, not a
-        guarantee that every run allocates identically in every context.
+        <strong>Escape analysis</strong> decides whether a variable stays cheaply on the goroutine stack or moves
+        ("escapes") to the heap because it outlives the function. Run <code>go build -gcflags=-m .</code> to see
+        what escapes—and profile before optimizing.
       </p>
       <pre><code>package main
 
@@ -242,23 +203,14 @@ func main() {
     <section class="card">
       <h2>4. Garbage collection tuning: GOGC, GOMEMLIMIT, and Green Tea</h2>
       <p>
-        The Go garbage collector is a concurrent mark-and-sweep collector that runs alongside the application and
-        recovers heap memory that is no longer reachable. Two runtime knobs control its pacing. <code>GOGC</code> sets a
-        target percentage of heap growth relative to live data after the previous collection: the default is 100,
-        meaning a collection is triggered when the heap roughly doubles relative to live data, and <code>GOGC=off</code>
-        disables percentage-based triggering unless a memory limit is reached. <code>GOMEMLIMIT</code>, read at startup
-        or set with <code>debug.SetMemoryLimit</code>, sets a soft limit on the total memory managed by the Go runtime,
-        including heap, stacks, and runtime data structures. The official garbage collector guide describes it as a
-        soft limit: the runtime works to keep Go-managed memory below it, but it is not a hard process memory limit and
-        does not cover memory mapped outside the Go runtime, such as some C allocations or memory-mapped files.
+        Two env vars pace Go's concurrent garbage collector: <strong><code>GOGC</code></strong> (default
+        <code>100</code>, collect when heap roughly doubles) and <strong><code>GOMEMLIMIT</code></strong> (a soft
+        cap on Go-managed memory—set below your container limit with headroom for stacks and OS memory).
       </p>
       <p>
-        Go 1.25 offered the Green Tea garbage collector as an experiment behind <code>GOEXPERIMENT=greenteagc</code>,
-        and Go 1.26 enabled it by default. The Go 1.26 release notes state that benchmark results vary and expect a
-        10–40% reduction in garbage collection overhead in real-world programs that make heavy use of the garbage
-        collector, with further improvements expected on newer amd64 processors. These are vendor expectations from the
-        release notes, not guarantees for any specific program; measure with the application's own workload.
-        <code>GOEXPERIMENT=nogreenteagc</code> disables the new collector at build time if needed.
+        Go 1.26 enables the <strong>Green Tea GC</strong> by default (opt out with
+        <code>GOEXPERIMENT=nogreenteagc</code>). Release notes estimate 10–40% lower GC overhead on GC-heavy
+        programs, though real gains depend on your workload.
       </p>
       <table>
         <thead><tr><th>Control</th><th>Meaning</th><th>Risk of misuse</th></tr></thead>
@@ -288,45 +240,26 @@ func main() {
     fmt.Printf("previous limit was %d, previous percent was %d\n", previousLimit, previousPercent)
 }</code></pre>
       <p>
-        Effect when run without <code>GOMEMLIMIT</code> or <code>GOGC</code> in the environment: the first two lines
-        print <code>soft memory limit set to 536870912 bytes</code> and <code>GC percent target set to 100</code>;
-        the final line shows the previous values: the previous limit is
-        <code>math.MaxInt64</code> when <code>GOMEMLIMIT</code> was not set, and the previous percent is 100 when
-        <code>GOGC</code> was not set. In production, prefer setting
-        <code>GOMEMLIMIT</code> and <code>GOGC</code> as environment variables through the deployment configuration
-        rather than hardcoding them, so operators can tune them per environment without rebuilding.
+        With no env vars set, this prints the new 512 MiB soft limit, GC percent <code>100</code>, and previous
+        defaults (<code>math.MaxInt64</code> and <code>100</code>). In production, configure
+        <code>GOMEMLIMIT</code> and <code>GOGC</code> via environment variables instead of hardcoding them.
       </p>
       <p>
-        Tuning starts with measurement. Use <code>GODEBUG=gctrace=1</code> in a staging environment or inspect the
-        runtime metrics and heap profiles from lesson 11 to see GC frequency, pause behavior, and live heap size. Set
-        <code>GOMEMLIMIT</code> below the container memory limit with headroom for stacks, OS page cache, and non-Go
-        memory. Raising <code>GOGC</code> trades memory for fewer collections; lowering it trades CPU for memory. The
-        collector's own pacer already adapts when a memory limit is set, so avoid unnecessary manual overrides. Go 1.25
-        also made <code>GOMAXPROCS</code> container-aware on Linux by reading the cgroup CPU bandwidth limit, as covered
-        in lesson 1; that controls scheduler parallelism, not the heap limit.
+        Start tuning with measurement: inspect <code>GODEBUG=gctrace=1</code> and heap profiles (lesson 11) in
+        staging. Set <code>GOMEMLIMIT</code> below the container limit with room for stacks and OS memory.
+      </p>
+      <p>
+        Raising <code>GOGC</code> cuts GC CPU at the cost of RAM; lowering it saves RAM at the cost of CPU.
+        Remember that Go 1.25's container-aware <code>GOMAXPROCS</code> tunes CPU parallelism, not heap memory.
       </p>
     </section>
 
     <section class="card">
       <h2>5. Supply chain checks and container deployment</h2>
       <p>
-        A <strong>supply chain</strong> check inventories dependencies and known vulnerabilities in the module graph.
-        The third-party <code>golang.org/x/vuln</code> module provides <code>govulncheck</code>, which reports
-        vulnerabilities that are reachable from the program's called code, reducing noise from vulnerabilities in
-        unused packages. Run it in continuous integration and on a schedule, because vulnerability databases change
-        without the code changing. Keep <code>go.mod</code> and <code>go.sum</code> committed, run
-        <code>go mod verify</code> where module integrity matters, and review new direct dependencies for maintenance
-        status and license. The module proxy and checksum database described in lesson 1 verify downloaded content
-        against expected hashes, but they do not judge whether a dependency is trustworthy or free of defects.
-      </p>
-      <p>
-        For regulatory environments, Go 1.24 introduced the <code>GOFIPS140</code> environment variable to select a
-        Go Cryptographic Module version and the <code>fips140</code> <code>GODEBUG</code> setting to enable FIPS 140-3
-        mode at run time. Go 1.26 shipped module version v1.26.0 with updated validation functions. FIPS mode is a
-        configuration topic with compliance scope beyond this lesson; consult the official documentation and
-        cryptographic module validation details before claiming compliance. Go 1.26 also randomizes the heap base
-        address at startup on 64-bit platforms, a hardening measure that makes heap addresses harder to predict,
-        particularly relevant when cgo is used.
+        Run <code>govulncheck ./...</code> in CI to find known vulnerabilities actually <em>called</em> by your
+        code, commit <code>go.sum</code>, and enable <code>GOFIPS140</code> only when compliance requires FIPS
+        140-3 mode. Go 1.26 also randomizes heap base addresses on 64-bit platforms for extra hardening.
       </p>
       <pre><code># syntax=docker/dockerfile:1
 
@@ -355,14 +288,10 @@ $ docker run --rm -p 8080:8080 \
     -e GOMEMLIMIT=768MiB -e GOGC=100 \
     example/orders:2026.12</code></pre>
       <p>
-        The build stage compiles a Linux amd64 or arm64 executable depending on the build platform; pin the platform
-        with <code>--platform</code> when reproducibility requires it. <code>CGO_ENABLED=0</code> produces a pure-Go
-        binary without a C library dependency for packages that have pure-Go implementations.
-        <code>-trimpath</code> removes local source paths from the binary. <code>-ldflags="-s -w"</code> strips the
-        symbol table and debug information, reducing size; it is not an obfuscation or security boundary. The runtime
-        stage uses the distroless static image, which contains no package manager or shell, includes certificate
-        authorities and time-zone data, and runs as the non-root user <code>nonroot</code> by default when using the
-        <code>:nonroot</code> tag. Verify the tag by digest and update base image digests deliberately.
+        Notice the key flags: <code>CGO_ENABLED=0</code> builds a pure-Go binary, <code>-trimpath</code> drops
+        local build paths, and <code>-ldflags="-s -w"</code> shrinks binary size by stripping symbols (not a
+        security boundary). The <code>distroless/static:nonroot</code> image omits shells and package managers
+        while keeping CA certificates and timezone data.
       </p>
       <table>
         <thead><tr><th>Deployment concern</th><th>Go-specific approach</th><th>Verification</th></tr></thead>

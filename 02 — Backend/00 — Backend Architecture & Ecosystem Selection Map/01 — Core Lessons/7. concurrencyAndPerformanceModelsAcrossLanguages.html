@@ -20,13 +20,19 @@
     <header class="lesson-header">
       <span class="lesson-badge">Lesson 7 &bull; How each runtime schedules work</span>
       <h1>Concurrency models across seven backend languages</h1>
-      <p>Scope: how Node.js, Python, Go, Java, C#, PHP and Ruby schedule concurrent work, which operations run in parallel and which are serialized, and why latency must be measured before changing a runtime. The lesson assumes familiarity with HTTP (Hypertext Transfer Protocol) request handling, JSON (JavaScript Object Notation) payloads and at least one programming language; it does not teach the concurrency libraries in depth.</p>
+      <p>See how Node.js, Python, Go, Java, C#, PHP, and Ruby run concurrent work and which tasks still block. Understanding each runtime's scheduling model stops you from blaming the wrong layer for slow requests.</p>
     </header>
 
     <section class="card">
       <h2>1. How the seven ecosystems handle concurrent work</h2>
-      <p><strong>Concurrency</strong> means having several tasks in progress during overlapping time periods; <strong>parallelism</strong> means executing more than one task at the same instant on separate processors. A <strong>thread</strong> is a sequence of instructions scheduled by the operating system (OS), and a <strong>process</strong> is a running program with its own memory space. An <strong>event loop</strong> is a loop that waits for events, runs callbacks and schedules the next operations on a thread. An <strong>input/output (I/O)</strong> operation reads or writes a network socket, file or device and is usually much slower than arithmetic on data already in memory.</p>
-      <p>The table records the documented model for each runtime with the version notes stated on 2026-12-19. It is a map of scheduling behaviour, not a speed ranking.</p>
+      <p>Picture a coffee shop: one barista taking an order while espresso brews is handling tasks concurrently; two baristas making drinks at the exact same instant are working in parallel.</p>
+      <ul>
+        <li><strong>Concurrency vs. parallelism:</strong> Concurrency overlaps multiple tasks in progress; parallelism runs multiple tasks simultaneously on separate CPU cores.</li>
+        <li><strong>Process vs. thread:</strong> A process is a running program with its own memory; a thread is an OS-scheduled execution stream inside a process.</li>
+        <li><strong>Event loop:</strong> A loop on one thread that waits for events, fires callbacks, and schedules pending work.</li>
+        <li><strong>I/O (input/output):</strong> Reading or writing a network socket, disk file, or device—typically far slower than in-memory math.</li>
+      </ul>
+      <p>The table summarizes each runtime's documented scheduling model as of 2026-12-19, without ranking speeds.</p>
       <table>
         <thead>
           <tr><th>Language and runtime</th><th>Primary concurrency model</th><th>What runs in parallel and what is serialized</th><th>Documented caveat to plan for</th></tr>
@@ -78,10 +84,13 @@
       </table>
 
       <h3>1.1 What "single-threaded Node.js" omits</h3>
-      <p>The phrase describes one part of the runtime: application JavaScript runs on one event-loop thread unless the program creates <code>worker_threads</code> or child processes. It does not describe the whole process. Node.js delegates several blocking system operations to libuv's thread pool, so a file read or cryptographic hash can overlap with JavaScript execution on another thread. That pool is separate from the event loop and is sized by <code>UV_THREADPOOL_SIZE</code>; the CLI documentation lists the default. Node.js also provides <code>worker_threads</code> for JavaScript that needs to run off the event-loop thread and the <code>cluster</code> module for multiple processes sharing a listening port. A capacity plan that counts one thread per Node.js process therefore undercounts both concurrency and memory, and a defect report that assumes all work must block the event loop will misdiagnose CPU-heavy file or crypto operations.</p>
+      <p>Saying "Node.js is single-threaded" describes only one slice of the runtime: your JavaScript runs on one event-loop thread unless you spawn workers or child processes. It leaves out the rest of the process.</p>
+      <p>Node.js hands certain blocking system tasks—like file reads, DNS lookups, and crypto hashes—to libuv's thread pool (sized by <code>UV_THREADPOOL_SIZE</code>). For CPU-heavy JavaScript, <code>worker_threads</code> runs extra JS threads and <code>cluster</code> runs multiple processes sharing one port.</p>
+      <p>Capacity plans that assume one thread per Node.js process undercount both concurrency and memory use.</p>
 
       <h3>1.2 Measurement before changing the runtime</h3>
-      <p>End-to-end request latency includes time waiting for the database, remote services, the client network and the application runtime. Changing language or concurrency model does not remove an unindexed query or a sequential chain of remote calls. The table lists where latency evidence should come from before a runtime change is proposed.</p>
+      <p>A request spends most of its life waiting—on the database, remote APIs, or the network. Rewriting a Node.js endpoint in Go will not speed up a missing SQL index or five sequential API calls.</p>
+      <p>Always measure where time actually goes before proposing a language or runtime switch.</p>
       <table>
         <thead><tr><th>Observed symptom</th><th>Measure first</th><th>Change if the measurement supports it</th></tr></thead>
         <tbody>
@@ -96,7 +105,8 @@
 
     <section class="card">
       <h2>2. A complete ordering example for Node.js callbacks</h2>
-      <p>The script below records the order in which Node.js runs synchronous code, <code>process.nextTick</code> callbacks, promise reactions, <code>queueMicrotask</code> callbacks and a timer. Save it as <code>ordering.cjs</code>; the <code>.cjs</code> extension selects the CommonJS loader. Run <code>node ordering.cjs</code>. The stated output was observed on Node.js v26.13.1; ordering between the timer and microtasks can depend on the event-loop phase and should be re-tested on the target release.</p>
+      <p>When a Node.js handler schedules both a resolved promise and a <code>setTimeout(fn, 0)</code>, they do not run in source order. This short script demonstrates the exact execution queue order.</p>
+      <p>Save it as <code>ordering.cjs</code> (the <code>.cjs</code> extension uses CommonJS) and run <code>node ordering.cjs</code>. Output below was observed on Node.js v26.13.1; always re-test timer/microtask ordering on your target release.</p>
       <pre><code>// ordering.cjs
 console.log('sync 1');
 setTimeout(() =&gt; console.log('timeout'), 0);
@@ -111,7 +121,8 @@ nextTick
 promise
 queueMicrotask
 timeout</code></pre>
-      <p>The synchronous lines run first. When the main script finishes, Node.js drains its next-tick queue, then the promise microtask queue in which <code>queueMicrotask</code> adds work after the already-enqueued promise reaction, and finally the timer phase runs the <code>setTimeout</code> callback. The Node.js event-loop guide documents these queues. The example is about callback ordering, not throughput; it shows why a long synchronous calculation delays promise callbacks and timers on the same event loop.</p>
+      <p>Synchronous lines run first. When the main script ends, Node.js drains the <code>nextTick</code> queue, then the promise microtask queue (where <code>queueMicrotask</code> appends behind the promise callback), and finally the timer phase runs <code>setTimeout</code>.</p>
+      <p>This explains why one long synchronous calculation stalls promises, timers, and every other request sharing the same event loop.</p>
     </section>
 
     <section class="card">

@@ -20,18 +20,20 @@
       <span class="hero-eyebrow">Lesson 12 · Production deployment</span>
       <h1>Production settings, deployment checks and scaling</h1>
       <p>
-        Scope: the production configuration inspected by Django's deployment checks, the application server and static-file stack, container build and release steps, and the scaling and proxy trust boundaries that appear when more than one process serves traffic. The lesson assumes settings, views, static files and transactions from lessons 1 to 11; it does not assume prior container operations experience.
+        Shipping Django safely means turning off debug defaults, running a real WSGI/ASGI server, collecting static files, and trusting only your own proxy. In this lesson, you will learn how to pass <code>check --deploy</code>, build slim containers, run migrations once, and scale cleanly across replicas.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Production settings and deployment checks</h2>
-      <p>A <strong>production deployment</strong> is a release that serves real users over Hypertext Transfer Protocol (HTTP) secured by Transport Layer Security (TLS), a combination referred to as HTTPS (Hypertext Transfer Protocol Secure), with debugging disabled, a secret key supplied by the runtime environment, an explicit list of accepted host names and an application server instead of the development server. TLS is normally terminated by a reverse proxy, load balancer or platform ingress, which forwards requests to Django. Django's <strong>deployment checks</strong> are a subset of the system check framework that runs when <code>manage.py check --deploy</code> is invoked; they inspect settings and report warnings with identifiers such as <code>security.W018</code>.</p>
+      <p>In production, Django runs over HTTPS with <code>DEBUG = False</code>, environment-supplied secrets, explicit <code>ALLOWED_HOSTS</code>, and a real server like Gunicorn or Uvicorn behind a TLS-terminating proxy.</p>
+      <p><code>manage.py check --deploy</code> runs Django's deployment security checks and flags risky settings such as <code>security.W018</code>.</p>
       <p>The development server started by <code>runserver</code> is for local work only. It is not written or tested for production traffic and it serves static files only as a development convenience. Running it in production also leaves Django's development defaults active, so the release fails the operational and security requirements stated above.</p>
 
       <h3>1.1 <code>check --deploy</code> and the fail level</h3>
       <pre><code>python manage.py check --deploy --settings=config.settings.production --fail-level WARNING</code></pre>
-      <p>The effect is that Django imports the production settings module, runs the checks tagged for deployment, and exits with a non-zero status if any warning or more severe issue is reported. Without <code>--deploy</code>, the deployment-tagged checks do not run. Without <code>--fail-level WARNING</code>, the default threshold is <code>ERROR</code>, so warnings are printed but the command still exits successfully. The accepted values of <code>--fail-level</code> are <code>CRITICAL</code>, <code>ERROR</code>, <code>WARNING</code>, <code>INFO</code> and <code>DEBUG</code>. The command needs the same environment variables as the settings module; run it in a CI (continuous integration) job that has the production configuration or a production-like staging configuration available.</p>
+      <p>Running with <code>--deploy --fail-level WARNING</code> makes CI fail on any deployment warning (by default it only fails on <code>ERROR</code>). Pass your production settings module and its required environment variables.</p>
+      <p>Remember what it cannot check: valid TLS certificates, working backups, log shipping, or live queue workers.</p>
       <p>A clean result from <code>check --deploy</code> means only that the configured checks found nothing to report. It does not prove that TLS certificates are valid, that backups restore, that logs reach storage or that background workers are running.</p>
 
       <h3>1.2 Security check identifiers and their meaning</h3>
@@ -106,13 +108,15 @@ CSRF_COOKIE_SECURE = True
 SECURE_HSTS_SECONDS = int(os.environ.get("DJANGO_HSTS_SECONDS", "3600"))
 SECURE_HSTS_INCLUDE_SUBDOMAINS = False
 SECURE_HSTS_PRELOAD = False</code></pre>
-      <p>The effect is that the process refuses to start when a required environment variable is absent, when <code>ALLOWED_HOSTS</code> is empty or contains the wildcard <code>*</code>, or when a CSRF trusted origin lacks a scheme. <code>SECRET_KEY</code> is read from the environment and never stored in a file committed to version control. <code>SECRET_KEY_FALLBACKS</code> accepts comma-separated old keys: Django signs new data with <code>SECRET_KEY</code> and can still validate signatures made with fallback keys, which allows a rotation window before an old key is removed. The proxy header is trusted only when <code>DJANGO_TRUST_PROXY_HTTPS</code> is set, and HSTS starts at a short value of 3600 seconds; the operator raises it after confirming that every host and subdomain works over HTTPS.</p>
-      <p><code>SECURE_PROXY_SSL_HEADER</code> tells Django to treat a request as HTTPS when the named header has the given value. It is safe only when the reverse proxy strips or overwrites any client-supplied copy of that header. If the proxy appends to client-supplied headers or passes them through unchanged, a client can claim that a plain HTTP request arrived over HTTPS. <code>CSRF_TRUSTED_ORIGINS</code> entries require a scheme such as <code>https://</code>, because Django compares them against the full origin.</p>
+      <p>Startup now fails fast if a required env var is missing, if <code>ALLOWED_HOSTS</code> is empty or <code>*</code>, or if a CSRF origin lacks a scheme. <code>SECRET_KEY_FALLBACKS</code> lets you rotate signing keys smoothly while verifying old cookies.</p>
+      <p>Start <code>SECURE_HSTS_SECONDS</code> low (3600s) and raise it once every host serves HTTPS reliably.</p>
+      <p>Only enable <code>SECURE_PROXY_SSL_HEADER</code> if your reverse proxy <em>overwrites</em> client-sent <code>X-Forwarded-Proto</code> headers—otherwise attackers can spoof HTTPS over plain HTTP.</p>
+      <p>Include the full scheme (such as <code>https://app.example.com</code>) in every <code>CSRF_TRUSTED_ORIGINS</code> entry.</p>
     </section>
 
     <section class="card">
       <h2>2. Application servers, static files and process lifecycle</h2>
-      <p>A <strong>Web Server Gateway Interface (WSGI)</strong> server runs synchronous Python web applications, and an <strong>Asynchronous Server Gateway Interface (ASGI)</strong> server runs applications that may also use asynchronous views, background tasks in the request path or WebSocket connections. Django exposes a WSGI callable at <code>config.wsgi:application</code> and an ASGI callable at <code>config.asgi:application</code>. Both callables can be served by an application server process, which in turn sits behind a reverse proxy that terminates TLS and buffers slow clients.</p>
+      <p>Django exposes both <code>config.wsgi:application</code> (sync) and <code>config.asgi:application</code> (async/WebSockets). Run either behind a reverse proxy that handles TLS and buffers slow clients.</p>
 
       <h3>2.1 Application server commands</h3>
       <pre><code># WSGI with Gunicorn using threaded workers
@@ -123,7 +127,8 @@ python -m gunicorn config.wsgi:application --bind 0.0.0.0:8000 \
 # ASGI with Gunicorn and the uvicorn-worker package
 python -m gunicorn config.asgi:application -k uvicorn_worker.UvicornWorker \
   --bind 0.0.0.0:8000 --workers 2</code></pre>
-      <p>The effect is that Gunicorn starts the configured WSGI application with two worker processes, each using four threads, and recycles a worker after 1000 requests plus a random jitter of up to 100. <code>--max-requests-jitter</code> staggers restarts so workers do not recycle at the same moment. The ASGI variant replaces the worker class with <code>uvicorn_worker.UvicornWorker</code> and requires the <code>uvicorn-worker</code> package. Worker counts depend on the workload, memory per process and database connection capacity; no single number is correct for every project, so measure response time and memory under a representative load. A standalone Uvicorn process can also run ASGI applications, but when it runs multiple workers it rejects <code>--reload</code> because the reloader is a development feature.</p>
+      <p>Gunicorn runs 2 worker processes with 4 threads each, recycling workers after ~1,000 requests (staggered with jitter so they do not restart together). Swap in <code>uvicorn_worker.UvicornWorker</code> for ASGI.</p>
+      <p>Tune worker counts from real load tests and database connection limits—never leave <code>--reload</code> on in production.</p>
       <table>
         <thead><tr><th>Setting</th><th>Gunicorn behavior</th><th>Uvicorn behavior</th></tr></thead>
         <tbody>
@@ -153,15 +158,18 @@ STORAGES = {
 
 # Run during image build or release packaging.
 # python manage.py collectstatic --noinput</code></pre>
-      <p>The effect is that <code>collectstatic --noinput</code> copies project and admin static assets into <code>STATIC_ROOT</code> and records hashed file names in a manifest. WhiteNoise, placed directly after <code>SecurityMiddleware</code>, serves those collected files from the application process with long-lived cache headers and compressed variants. With <code>DEBUG = False</code>, Django's development static-file server is not active, so a release without collected assets returns missing files for CSS and scripts. User-uploaded media files are not part of <code>STATIC_ROOT</code>; store them in object storage or serve them through a dedicated proxy route with explicit access rules. For high traffic, a content delivery network (CDN) can cache static assets in front of the application.</p>
+      <p><code>collectstatic --noinput</code> gathers assets into <code>STATIC_ROOT</code> with content hashes. WhiteNoise (right after <code>SecurityMiddleware</code>) serves them compressed with long cache headers—without it, <code>DEBUG = False</code> breaks CSS and JS.</p>
+      <p>Keep user-uploaded media out of <code>STATIC_ROOT</code>; put uploads in object storage, and add a CDN for high static traffic.</p>
 
       <h3>2.3 Process lifecycle and release steps</h3>
-      <p>A web process should start quickly, serve requests until it receives a termination signal, finish in-flight requests within the proxy timeout, and exit. Database migrations and static collection do not belong in the web process command. Run <code>collectstatic</code> while building the image and run migrations once in a dedicated release job, as described in section 3. A rolling deployment requires migrations that are backward compatible with the previous application version, so old and new replicas can run against the same schema during the switch.</p>
+      <p>Keep web containers focused on serving traffic: run <code>collectstatic</code> during image build and <code>migrate</code> once as a separate release job.</p>
+      <p>Use backward-compatible migrations so old and new containers can share the database during a rolling deploy.</p>
     </section>
 
     <section class="card">
       <h2>3. Container images and release ordering</h2>
-      <p>A container image bundles the application, its Python virtual environment and its system dependencies into an immutable filesystem used by every replica. A <strong>multi-stage build</strong> uses one stage to install dependencies and a second, smaller stage to run the application, which keeps compilers and build caches out of the runtime image. The runtime image should run as a non-root user and read secrets from the runtime environment, never from build arguments or committed files.</p>
+      <p>A <strong>multi-stage container build</strong> installs dependencies in one temporary stage and copies only the virtual environment and app files into a slim runtime image—leaving compilers and caches behind.</p>
+      <p>Always run the container as a non-root user and pass secrets at runtime, never through build args or committed files.</p>
 
       <h3>3.1 Multi-stage image with uv and a non-root user</h3>
       <pre><code># Multi-stage image using uv. Pin the uv image and Python base image in production.
@@ -196,12 +204,14 @@ CMD ["python", "-m", "gunicorn", "config.wsgi:application", \
      "--bind", "0.0.0.0:8000", "--worker-class", "gthread", \
      "--workers", "2", "--threads", "4", "--max-requests", "1000", \
      "--max-requests-jitter", "100"]</code></pre>
-      <p>The effect is that dependency installation is cached in the builder stage, the runtime stage receives only the virtual environment and application files, and the final process runs as the unprivileged <code>django</code> user. <code>UV_COMPILE_BYTECODE=1</code> compiles Python files at install time and <code>UV_LINK_MODE=copy</code> avoids hard-link failures across filesystem layers. The <code>collectstatic</code> step runs at image build time with placeholder values, so no production secret is stored in an image layer. The code command <code>python -m gunicorn</code> resolves the binary from <code>/app/.venv/bin</code>. The <code>ghcr.io/astral-sh/uv:latest</code> and <code>python:3.13-slim</code> references should be pinned to reviewed tags or digests in a production pipeline; <code>latest</code> is shown because the uv Docker guide uses it and the exact tag changes over time.</p>
+      <p>The builder stage installs locked production packages into <code>.venv</code>; the runtime stage copies only what is needed, runs <code>collectstatic</code> with dummy env vars (no real secrets in image layers), and starts Gunicorn as non-root user <code>django</code>.</p>
+      <p>In CI/CD, pin the <code>uv</code> and Python base images to reviewed tags or digests rather than <code>latest</code>.</p>
 
       <h3>3.2 Migrations as a single release job</h3>
       <pre><code># Run once per release from the same image, before the new replicas receive traffic.
 python manage.py migrate --noinput</code></pre>
-      <p>The effect is that one process applies pending migrations against the production database. If every replica ran <code>migrate</code> in its container command, several processes would attempt schema changes at the same time and race on migration records. A release pipeline therefore builds the image, runs <code>check --deploy --fail-level WARNING</code>, starts a single migration job using the new image, waits for it to succeed, and then rolls out new web replicas. Back up the database before migrations when the migration is destructive. For zero-downtime releases, split schema and data changes across several releases: add nullable columns or new tables first, deploy code that writes both old and new shapes, backfill data, and remove old columns only after the previous version is no longer running.</p>
+      <p>Run <code>migrate</code> once per release before starting new replicas—running it in every container causes concurrent schema races.</p>
+      <p>Standard release sequence: build image, run <code>check --deploy --fail-level WARNING</code>, back up if destructive, run one migration job, then roll out web containers. Use expand-and-contract steps for breaking schema changes.</p>
     </section>
 
     <section class="card">
@@ -222,15 +232,21 @@ python manage.py migrate --noinput</code></pre>
       <p>Lessons 9 and 10 cover task queues, connection pooling and caching in detail. In a container deployment, persistent local files are lost when a replica is replaced, so nothing that another replica must read belongs only on the container filesystem.</p>
 
       <h3>4.2 Proxy trust and forwarded headers</h3>
-      <p>A reverse proxy accepts public connections, terminates TLS and forwards requests to the application server over a private network. It normally sets <code>X-Forwarded-Proto</code> and <code>X-Forwarded-For</code>, which tell Django the original scheme and client address. Django trusts these headers only under two conditions: <code>SECURE_PROXY_SSL_HEADER</code> is configured for the scheme header, and the application server trusts the proxy's address for forwarded headers. Both conditions must be restricted to the actual proxy. Widening Gunicorn's <code>--forwarded-allow-ips</code> or Uvicorn's trusted peers to all addresses lets any client that can reach the app server forge its scheme or client address in logs and rate limits. Configure the proxy to overwrite client-supplied forwarding headers rather than appending to them.</p>
+      <p>Your reverse proxy terminates TLS and sets <code>X-Forwarded-Proto</code> and <code>X-Forwarded-For</code>. Trust them only when <em>both</em> <code>SECURE_PROXY_SSL_HEADER</code> is set and Gunicorn/Uvicorn's <code>--forwarded-allow-ips</code> lists only the proxy's real IP.</p>
+      <p>Make sure the proxy overwrites any client-supplied copies of those headers instead of appending to them.</p>
 
       <h3>4.3 Logs, health checks and alerts</h3>
-      <p>Application logs should go to standard output and error so the container platform or process supervisor can collect them, and the proxy should log status codes, latency and request identifiers. A <strong>liveness check</strong> answers whether the process is running, and a <strong>readiness check</strong> answers whether it can serve requests, for example after its database connection works and migrations are applied. Readiness checks that hit the database on every probe add query load, so keep them simple and cache dependency status briefly when traffic is high. Alerts should cover error rate, latency, worker restarts, queue depth, database connections and failed migration jobs. None of these signals is verified by <code>check --deploy</code>, so they require their own checks before and after go-live.</p>
+      <p>Send logs to stdout/stderr so your platform collects them. Keep <strong>liveness</strong> checks lightweight (process alive) and <strong>readiness</strong> checks focused on whether traffic can be served (cache brief DB checks under heavy load).</p>
+      <p>Alert on error rate, latency, restarts, queue depth, DB connections, and failed migrations—none of these are checked by <code>check --deploy</code>.</p>
     </section>
 
     <section class="card">
       <h2>5. Demonstration: simulated deployment check</h2>
-      <p>The panel below is a fixed heuristic that reads four form controls and prints a simulated report. It does not load Django settings and does not execute the system check framework; its output is an illustration of how a security gate reads a small set of settings. The settings shown in sections 1 to 3 are authoritative. Two details in the panel differ from Django 6.1 and must not be read as the behavior of the real command: the panel reports <code>security.W020</code> for <code>ALLOWED_HOSTS = ["*"]</code>, while the real <code>security.W020</code> fires only when <code>ALLOWED_HOSTS</code> is empty and the wildcard passes the check; and the cookie warning is labelled <code>W012 / W016</code>, where the real check identifiers are <code>security.W012</code> for <code>SESSION_COOKIE_SECURE</code> and <code>security.W016</code> for <code>CSRF_COOKIE_SECURE</code>. A clean result from the panel, like a clean <code>check --deploy</code>, does not cover proxy configuration, backups, logs or worker health.</p>
+      <p>This interactive panel is a simple browser simulation—it does not run Django's real check framework. Two labels differ from Django 6.1:</p>
+      <ul>
+        <li>It flags <code>ALLOWED_HOSTS = ["*"]</code> as <code>security.W020</code>, whereas real <code>W020</code> fires only for an empty list (wildcards still disable host validation and remain unsafe).</li>
+        <li>It combines cookie checks as <code>W012 / W016</code>; in Django 6.1, <code>security.W012</code> covers <code>SESSION_COOKIE_SECURE</code> and <code>security.W016</code> covers <code>CSRF_COOKIE_SECURE</code>.</li>
+      </ul>
     </section>
 
     <section class="lab-panel">

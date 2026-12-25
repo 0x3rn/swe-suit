@@ -21,14 +21,14 @@ export const lessonsPart1: readonly NextLesson[] = [
     slug: "app-router-foundations",
     title: "Mental Model & App Router Foundations",
     subtitle:
-      "File-system routing in the app directory: segments, special files, layouts, templates, and the Pages Router boundary.",
+      "How folders inside `app/` turn into URLs, which special filenames add UI or API endpoints, and how layouts differ from templates.",
     mentalModel:
-      "Directories under app define URL segments, and special files define the behavior of each segment. A segment becomes publicly accessible when it contains a page file or a route file. Layouts persist across navigation, templates remount when their segment changes, and route groups and private folders organize code without adding URL segments.",
+      "Every folder inside `app/` represents a piece of a URL, and Next.js gives a few filenames special jobs (like `page.tsx` for a screen or `route.ts` for an API). A folder only becomes a real URL once it has one of those two files, so you can keep helpers and tests right next to your routes without exposing them.",
     sections: [
       {
         heading: "1. Route segments and special files",
         plainEnglish:
-          "Each directory under app maps to a URL segment. A directory is not routable until it contains a page file for UI or a route file for an HTTP endpoint. Other files in the directory are not exposed as routes, so components and tests can be colocated with the route. The root layout is required and renders the html and body elements. The structure below lists the conventions covered in this module.",
+          "Think of `app/` as a map of your website's URLs. A folder like `app/about/` is a route segment (one slice of a URL path), and it stays private until you put either `page.tsx` (a UI screen) or `route.ts` (an HTTP endpoint) inside it.\n\nBecause other files in the folder are ignored by the router, you can colocate components and tests right beside the pages that use them. The root `app/layout.tsx` file is mandatory and renders the outer `<html>` and `<body>` tags for your whole app.\n\nHere are the special filenames you will use most often:",
         code: `src/app/
   layout.tsx        // Root layout: contains <html> and <body>
   page.tsx          // Route for "/"
@@ -39,12 +39,12 @@ export const lessonsPart1: readonly NextLesson[] = [
     about/page.tsx  // Route for "/about"
   _components/      // Private folder: excluded from routing`,
         gotcha:
-          "A segment cannot contain both page.tsx and route.ts. The conventions conflict, and the build reports the conflict.",
+          "Do not put both `page.tsx` and `route.ts` in the same folder. One URL cannot return both a React page and a raw HTTP response at the same time, so the build rejects it.",
       },
       {
         heading: "2. Layouts and templates",
         plainEnglish:
-          "A layout is shared UI that wraps a segment and its children. During client-side navigation within its subtree, a layout remains mounted, keeps client state, and does not rerender. A template also wraps a segment, but it is keyed by the route segment; it remounts when that segment or its dynamic parameters change, and client state inside it resets. Navigations within deeper segments do not remount a higher-level template. A layout suits persistent navigation; a template suits state or effects that should reset on navigation.",
+          "A `layout.tsx` wraps a page and its child folders with shared UI, such as a sidebar or top navigation bar. When a user clicks between pages inside that folder, Next.js keeps the layout mounted: it does not rerender, and any React state inside it (like scroll position or a search box value) stays intact.\n\nA `template.tsx` wraps a segment in a similar way, except Next.js creates a fresh instance whenever its segment or dynamic URL parameter changes. That resets client state and re-runs effects on navigation—useful for per-page analytics or enter animations.\n\nNote that navigating inside deeper child folders does not remount a template higher up the tree.",
         code: `// src/app/dashboard/layout.tsx
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   return (
@@ -55,12 +55,12 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   );
 }`,
         gotcha:
-          "A layout does not rerender between child routes, so a check in the layout does not re-evaluate for every child page. Authorization belongs in the data access layer or in the page that reads the data.",
+          "Because a layout does not rerender between child pages, an auth check inside `layout.tsx` will not run again on every child navigation. Enforce authorization inside your data-fetching functions or inside each page that reads protected data.",
       },
       {
         heading: "3. App Router and Pages Router",
         plainEnglish:
-          "The App Router uses the app directory and provides React Server Components, nested layouts, streaming, and Server Actions. The Pages Router uses the pages directory and data-fetching functions such as getStaticProps, getServerSideProps, and getStaticPaths. Both routers can coexist during a migration, and the Pages Router remains supported for existing applications.",
+          "Next.js has two routing systems. The modern **App Router** lives in `app/` and supports React Server Components, nested layouts, streaming, and Server Actions.\n\nThe older **Pages Router** lives in `pages/` and uses functions like `getStaticProps`, `getServerSideProps`, and `getStaticPaths`. Both routers can live side by side in the same project while you migrate, and the Pages Router remains supported for existing apps.",
       },
       {
         heading: "References",
@@ -74,9 +74,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       },
     ],
     takeaways: [
-      "A directory is routable only when it contains a page file or a route file.",
-      "Layouts persist across navigation; templates remount and reset client state.",
-      "Route groups omit their folder from the URL, and private folders are excluded from routing.",
+      "A folder under `app/` only becomes a URL when it contains `page.tsx` or `route.ts`.",
+      "Layouts stay mounted and preserve state across child navigation; templates remount and reset state.",
+      "Parenthesized route groups `(name)` organize files without changing the URL, and `_folder` stays private.",
     ],
   },
   {
@@ -84,14 +84,14 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     slug: "dynamic-parallel-intercepting-routes",
     title: "Dynamic, Parallel & Intercepting Routes",
     subtitle:
-      "Dynamic segments, catch-all segments, build-time prerendering, parallel slots, and intercepting routes.",
+      "How to match variable URLs like `/lessons/routing`, pre-build known pages, and render multiple slots or URL-backed modals inside one layout.",
     mentalModel:
-      "Dynamic segments capture URL path values into the params prop. In Next.js 15 and later, params and searchParams are promises that are read with await in Server Components or with React's use API in Client Components. Parallel routes render named slots inside one layout, and intercepting routes render another route in the current layout while the URL remains the real route.",
+      "When you do not know every URL name ahead of time, wrap a folder name in square brackets so Next.js captures that URL piece into `params`. In Next.js 15+, both `params` and `searchParams` are Promises—`await` them in Server Components, or unwrap them with React's `use()` in Client Components.",
     sections: [
       {
         heading: "1. Dynamic and catch-all segments",
         plainEnglish:
-          "Dynamic segments use square brackets in the directory name.\n- [slug] matches one segment. The URL /lessons/routing passes { slug: 'routing' }.\n- [...slug] matches one or more segments. The URL /docs/a/b passes { slug: ['a', 'b'] }.\n- [[...slug]] also matches the parent path. The URL /docs passes { slug: undefined }.\nThe params prop is a promise in Next.js 15 and later. A Server Component awaits it; a Client Component page can unwrap it with React's use API or read it with useParams.",
+          "Instead of creating a folder for every blog post or product, put brackets around a folder name to match variable path segments:\n- `[slug]` matches one segment. `/lessons/routing` passes `{ slug: 'routing' }`.\n- `[...slug]` (catch-all) matches one or more segments. `/docs/a/b` passes `{ slug: ['a', 'b'] }`.\n- `[[...slug]]` (optional catch-all) also matches the parent path itself. `/docs` passes `{ slug: undefined }`.\n\nIn Next.js 15 and later, `params` and `searchParams` (the `?key=value` query string) are Promises. A Server Component reads them with `await`. A Client Component page can unwrap them with React's `use()` API or call `useParams()`.",
         code: `// src/app/lessons/[slug]/page.tsx
 export default async function LessonPage({
   params,
@@ -105,24 +105,24 @@ export default async function LessonPage({
   return <h1>Lesson: {slug} (tab: {tab ?? "guide"})</h1>;
 }`,
         gotcha:
-          "Accessing params synchronously is deprecated. Type params as a promise and await it.",
+          "Reading `params.slug` synchronously without `await` is deprecated. Always type `params` and `searchParams` as Promises and await them.",
       },
       {
         heading: "2. Prerendering with generateStaticParams",
         plainEnglish:
-          "generateStaticParams returns the parameter combinations that are prerendered at build time. Each returned object produces one static page. Parameters that are not returned are rendered on demand by default. With Cache Components enabled, the function is required to return at least one parameter, and an empty array is a build error.",
+          "Prerendering means generating HTML ahead of time during `next build` instead of waiting for a visitor's request. Export `generateStaticParams()` to tell Next.js which parameter values you already know.\n\nEach object you return builds one static HTML page. Values you do not return are still allowed—by default, Next.js renders them on demand when someone visits them. If Cache Components is enabled, `generateStaticParams` must return at least one item; an empty array causes a build error.",
         code: `export function generateStaticParams() {
   return [{ slug: "app-router-foundations" }, { slug: "caching-and-revalidation" }];
 }`,
         gotcha:
-          "A prerendered page runs during the build, so every data source it reads is reachable from the build environment.",
+          "Code inside `generateStaticParams` and prerendered pages runs during the build, so any database or API it reads must be reachable from your build environment.",
       },
       {
         heading: "3. Parallel and intercepting routes",
         plainEnglish:
-          "A parallel route is a named slot written as @folder. The slot is passed to the parent layout as a prop and does not affect the URL. Each slot can define its own loading and error UI. A named slot that can be unmatched requires a default file; the build fails when one is missing. An intercepting route renders another route inside the current layout, which is the mechanism used for URL-backed modals. The (.) convention matches the same level, (..) one level above, and (...) the app root. On a direct visit or refresh, the full route renders instead of the intercepted version.",
+          "A **parallel route** lets one layout display two or more independent pages at the same time (for example, a dashboard feed alongside a notifications panel). Name a folder with an `@` prefix, such as `@analytics`; Next.js passes it to the parent layout as an `analytics` prop without changing the URL.\n\nEach parallel slot can have its own `loading.tsx` and `error.tsx`. If a slot might not match the current URL, add a `default.tsx` fallback file—otherwise the build fails.\n\nAn **intercepting route** lets you show another route inside your current layout while keeping the real destination URL in the address bar. This is how photo galleries open a modal at `/photos/42` on click, yet render the full standalone page on a direct visit or refresh. Use `(.)` for the same folder level, `(..)` for one level up, and `(...)` for the `app/` root.",
         gotcha:
-          "A parallel slot renders on the server even when the layout does not render it. A conditional layout that selects one slot does not prevent the other slot from running its data access, so each slot enforces its own authorization.",
+          "Even if a layout conditionally hides a parallel slot in JSX, the server can still render that slot and run its data fetches. Every parallel slot must check its own authorization.",
       },
       {
         heading: "References",
@@ -136,10 +136,10 @@ export default async function LessonPage({
       },
     ],
     takeaways: [
-      "params and searchParams are promises in Next.js 15 and later.",
-      "generateStaticParams lists the parameter values prerendered at build time.",
-      "A named parallel slot that can be unmatched requires a default file.",
-      "An intercepting route renders a route in the current layout while the URL remains that route.",
+      "In Next.js 15+, `params` and `searchParams` are Promises—await them in Server Components.",
+      "`generateStaticParams` lists the dynamic parameter combinations to pre-render during `next build`.",
+      "Named parallel slots (`@slot`) need a `default.tsx` file when they can be unmatched.",
+      "Intercepting routes render a route inside the current layout on soft navigation, and show the full page on refresh.",
     ],
   },
   {
@@ -147,35 +147,35 @@ export default async function LessonPage({
     slug: "navigation-and-routing-hooks",
     title: "Navigation, Prefetching & Routing Hooks",
     subtitle:
-      "Client-side navigation with Link, App Router hooks, and server redirects.",
+      "Moving users between pages quickly with `<Link>`, reading URL info inside Client Components, and redirecting from the server.",
     mentalModel:
-      "The Link component renders an anchor element and enables client-side navigation. In production, it prefetches destinations as they enter the viewport. Navigation hooks are imported from next/navigation and are available in Client Components. Server rendering produces redirects and not-found responses with redirect, permanentRedirect, and notFound.",
+      "Next.js `<Link>` swaps pages without a full browser reload and quietly downloads upcoming pages in production when a link scrolls into view. Client Components inspect or change the URL with hooks from `next/navigation`, while server code stops rendering and redirects using `redirect()`, `permanentRedirect()`, or `notFound()`.",
     sections: [
       {
         heading: "1. Link and prefetching",
         plainEnglish:
-          "Link renders an anchor element and performs client-side navigation for internal routes. Prefetching is enabled only in production and begins when a link enters the viewport. The default behavior depends on the destination: a static route is prefetched in full, while a dynamic route is prefetched down to the nearest loading boundary. prefetch={true} requests the full route for both static and dynamic destinations.",
+          "Always use `<Link>` from `next/link` for internal pages instead of a plain `<a>` tag. It renders a normal anchor element for accessibility and SEO, but intercepts clicks to navigate smoothly on the client.\n\nIn production builds, `<Link>` prefetches (downloads in the background) the target page as soon as the link enters the viewport:\n- **Static routes** are prefetched in full.\n- **Dynamic routes** are prefetched down to the nearest `loading.tsx` boundary.\n- Pass `prefetch={true}` if you want to prefetch the entire route either way.",
         code: `import Link from "next/link";
 
 <Link href="/lessons/server-vs-client-components" prefetch={true}>
   Read Server vs Client Components
 </Link>`,
         gotcha:
-          "Prefetching can request a link destination before a click, so a Link should not point to a Route Handler or a download with side effects. Use a plain anchor element for those targets.",
+          "Because prefetching runs before the user clicks, never point `<Link>` at a Route Handler or download URL that triggers a side effect (like logging out or deleting a record). Use a plain `<a>` tag or a button calling an action instead.",
       },
       {
         heading: "2. Navigation hooks",
         plainEnglish:
-          "Client Components import navigation hooks from next/navigation. useRouter returns push, replace, refresh, and back. refresh re-fetches the current route's server payload and merges the result without discarding unaffected client state. usePathname returns the current pathname. useSearchParams returns a read-only URLSearchParams. useParams returns the dynamic parameters for the current route.",
+          "Inside Client Components, import routing hooks from `next/navigation` (not the older `next/router`):\n- `useRouter()` gives you `push`, `replace`, `refresh`, and `back`. Calling `router.refresh()` re-fetches fresh server data for the current page without throwing away unrelated client state like open modals or form inputs.\n- `usePathname()` returns the current path, such as `/lessons/routing`.\n- `useSearchParams()` returns a read-only `URLSearchParams` object for query strings like `?tab=quiz`.\n- `useParams()` returns the current dynamic route params.",
         gotcha:
-          "On a statically rendered route, a Client Component that calls useSearchParams is client-rendered up to the nearest Suspense boundary. Without that boundary, a production build fails. The development server renders routes on demand, so the same code can appear to work during development.",
+          "On a static route, any Client Component calling `useSearchParams()` must sit inside a `<Suspense>` boundary, or `next build` will fail. `next dev` renders on demand, so you might miss this bug until you build for production.",
       },
       {
         heading: "3. redirect, permanentRedirect, and notFound",
         plainEnglish:
-          "redirect sends a temporary redirect. It responds with 307 in Server Components and Route Handlers, and with 303 for progressive-enhancement form submissions in Server Actions; when JavaScript is available, a Server Action performs a client-side navigation instead. permanentRedirect responds with 308. notFound renders the closest not-found file and responds with 404. All three are control-flow calls that do not return a value.",
+          "When server code needs to send the visitor somewhere else or show a 404 screen, call one of three helper functions:\n- `redirect('/login')` sends a temporary redirect (HTTP `307` in Server Components and Route Handlers, or `303` for non-JS form submissions in Server Actions). When JavaScript is enabled, a Server Action redirects smoothly on the client.\n- `permanentRedirect('/new-url')` sends a permanent HTTP `308` redirect.\n- `notFound()` stops rendering, returns HTTP `404`, and shows the closest `not-found.tsx` file.\n\nNone of these helpers return a value—they halt execution right where you call them.",
         gotcha:
-          "redirect and notFound signal by throwing. A catch block that swallows the throw prevents the redirect or not-found response, so both calls are placed outside such blocks.",
+          "Under the hood, `redirect()` and `notFound()` work by throwing a special internal error. If you wrap them in a `try/catch` block, your `catch` swallows the redirect and breaks it. Keep them outside `try/catch`.",
       },
       {
         heading: "References",
@@ -189,10 +189,10 @@ export default async function LessonPage({
       },
     ],
     takeaways: [
-      "Prefetching runs in production and begins when a link enters the viewport.",
-      "App Router navigation hooks are imported from next/navigation.",
-      "redirect uses 307, or 303 for progressive-enhancement form submissions; permanentRedirect uses 308.",
-      "redirect and notFound are called outside try/catch blocks.",
+      "`<Link>` prefetches internal routes in production as soon as they scroll into view.",
+      "Import App Router navigation hooks from `next/navigation` in Client Components.",
+      "`redirect` returns 307 (or 303 for progressive-enhancement forms); `permanentRedirect` returns 308.",
+      "Call `redirect()` and `notFound()` outside `try/catch` blocks so they are not accidentally swallowed.",
     ],
   },
   {
@@ -200,14 +200,14 @@ export default async function LessonPage({
     slug: "server-vs-client-components",
     title: "Server Components vs Client Components (RSC)",
     subtitle:
-      "Server Components and Client Components: defaults, the use client boundary, composition, and serialization.",
+      "Deciding what runs only on the server versus what ships to the browser, and passing data safely between the two.",
     mentalModel:
-      "Layouts and pages are Server Components by default. The use client directive marks a boundary between the server and client module graphs. Server Components render into an RSC payload, which is used with Client Components to prerender HTML on the initial request; Client Components are then hydrated in the browser.",
+      "Every layout and page in `app/` is a Server Component by default—it runs on the server and sends zero JavaScript for itself to the browser. Add `\"use client\"` at the top of a file only when you need interactivity (clicks, state, effects, or browser APIs); that directive draws the boundary between server-only code and the browser bundle.",
     sections: [
       {
         heading: "1. Choosing a component type",
         plainEnglish:
-          "Server Components read data from databases and APIs, use secrets, and keep dependencies out of the client bundle. Client Components provide state, event handlers, effects, browser APIs, and custom hooks. The use client directive marks an entry point; the file and the modules it imports are included in the client bundle. Marking interactive leaf components keeps the client bundle small.",
+          "Server Components run strictly on the server, so they can talk straight to databases, read private API keys, and use large libraries without adding bytes to the browser download.\n\nClient Components handle anything interactive: `useState`, `useEffect`, click handlers, browser APIs like `localStorage`, and custom hooks. Adding `\"use client\"` at the top of a file marks it as an entry point—both that file and everything it imports get bundled for the browser.\n\nTo keep pages fast, push `\"use client\"` as far down the component tree as possible (for example, around a like button rather than the whole article page).",
         code: `// Server Component (no directive required)
 import "server-only"; // Build-time guard against client imports
 import { InteractiveLikeButton } from "./InteractiveLikeButton";
@@ -223,12 +223,12 @@ export default async function ArticlePage() {
   );
 }`,
         gotcha:
-          "A Client Component is prerendered to HTML on the initial request and hydrated in the browser. The use client directive does not prevent a component from running on the server.",
+          "Client Components do not skip the server completely. On the first page load, Next.js still pre-renders them to HTML on the server and then hydrates them in the browser (attaching event listeners so buttons become interactive).",
       },
       {
         heading: "2. Composition across the boundary",
         plainEnglish:
-          "A Client Component cannot import a Server Component, because the import would add the server module to the client module graph. A Server Component can pass another Server Component as a prop, commonly children, to a Client Component. The passed component renders on the server, and its result is carried in the RSC payload.",
+          "A Client Component cannot `import` a Server Component directly, because that import would pull server-only code into the browser bundle.\n\nInstead, pass a Server Component into a Client Component as a prop—most often `children`. The Server Component renders on the server first, and Next.js hands the finished UI result (inside the RSC payload, React's compact format for describing rendered UI) to the Client Component.",
         code: `// ParentServer.tsx (Server Component)
 <ClientModal>
   <HeavyServerReport /> {/* Rendered on the server inside ClientModal. */}
@@ -237,9 +237,9 @@ export default async function ArticlePage() {
       {
         heading: "3. Serialization and server-only modules",
         plainEnglish:
-          "Props passed from a Server Component to a Client Component are serialized into the RSC payload, which is part of the initial HTML and is fetched during client navigation. React requires serializable values. Functions are not serializable except Server Actions. A module that imports the server-only package cannot be imported into a Client Component; the build reports an error when it is.",
+          "Every prop passed from a Server Component to a Client Component must be serializable—meaning React can convert it into plain text data (strings, numbers, arrays, plain objects, Dates) to send over the network.\n\nRegular functions cannot cross this boundary because code cannot be turned into JSON; the one exception is a Server Action (`\"use server\"`).\n\nIf you have a helper file that reads secrets or touches the database, add `import \"server-only\"` at the top. If a Client Component accidentally imports it, the build fails immediately instead of leaking server code.",
         gotcha:
-          "Props are serialized into the page payload and are readable in the browser. Pass only the fields the Client Component renders instead of a complete database record.",
+          "Props passed to a Client Component appear in the page payload and are readable by anyone inspecting the browser. Pass only the fields the UI needs (like `{ id, title }`), never a full database user row with password hashes or private tokens.",
       },
       {
         heading: "References",
@@ -253,10 +253,10 @@ export default async function ArticlePage() {
       },
     ],
     takeaways: [
-      "Layouts and pages are Server Components by default.",
-      "The use client directive marks the boundary between server and client module graphs.",
-      "A Server Component can be passed as a prop to a Client Component and still renders on the server.",
-      "Props crossing the boundary are serializable values; functions are not serializable except Server Actions.",
+      "Layouts and pages are Server Components by default; keep them on the server whenever possible.",
+      "Add `\"use client\"` only to interactive leaf components to keep the browser bundle small.",
+      "Pass Server Components as `children` into Client Components instead of importing them there.",
+      "Only serializable data crosses from server to client, and never pass sensitive database fields as props.",
     ],
   },
   {
@@ -264,14 +264,14 @@ export default async function ArticlePage() {
     slug: "data-fetching-and-streaming",
     title: "Data Fetching, Streaming & Suspense",
     subtitle:
-      "Data fetching in Server Components, request waterfalls, and streaming with Suspense.",
+      "How to fetch data directly in Server Components without slow waterfalls, and how to stream slow sections as they finish.",
     mentalModel:
-      "A Server Component can await data directly. A component that awaits blocks its own subtree until the read resolves, while the rest of the page can stream. fetch requests are not cached by default, but identical requests in one render pass are memoized.",
+      "Server Components can be `async` and `await` data directly. Any `await` pauses that component until the data arrives, so wrapping slow parts in `<Suspense>` lets the fast shell render immediately and stream the slow bits in when they are ready.",
     sections: [
       {
         heading: "1. Sequential and parallel fetching",
         plainEnglish:
-          "Awaiting independent requests in sequence makes the total time the sum of the requests. Starting the requests before awaiting them allows them to run in parallel. Promise.all resolves when all requests succeed; if one request rejects, the combined promise rejects. Promise.allSettled returns the outcome of each request, which is useful when one failure should not discard the others.",
+          "A request waterfall happens when you wait for one request to finish before starting the next unrelated one. Two 300 ms queries awaited in a row take 600 ms total.\n\nIf the queries do not depend on each other, start them at the same time so they run in parallel:\n- `Promise.all` finishes when all requests succeed (300 ms total here). If one rejects, the whole `Promise.all` rejects.\n- `Promise.allSettled` waits for every request and tells you which succeeded and which failed—helpful when one broken widget should not take down the whole page.",
         code: `// Sequential: 300 ms + 300 ms = 600 ms
 // const user = await getUser(id);
 // const orders = await getOrders(id);
@@ -279,12 +279,12 @@ export default async function ArticlePage() {
 // Parallel: max(300 ms, 300 ms) = 300 ms
 const [user, orders] = await Promise.all([getUser(id), getOrders(id)]);`,
         gotcha:
-          "Layouts and pages render in parallel, but sequential awaits inside one component still serialize. Start independent requests before the first blocking await, or split them into separate components.",
+          "Layouts and pages fetch in parallel with each other, but two sequential `await` lines inside the same component still wait in line. Kick off independent promises before awaiting them, or split them into sibling components.",
       },
       {
         heading: "2. Streaming with loading and Suspense",
         plainEnglish:
-          "A loading file in a segment wraps the page and its children in a Suspense boundary and supplies the fallback. An explicit Suspense boundary streams only the subtree that reads slow data, so the rest of the page renders first. A layout that reads uncached or request data does not fall back to a loading file in the same segment; wrap that access in its own boundary or move it into the page.",
+          "Streaming means sending finished HTML parts to the browser right away instead of making the user stare at a blank screen until the slowest query finishes.\n\nAdding a `loading.tsx` file automatically wraps that folder's `page.tsx` and child segments in a React `<Suspense>` boundary, showing your loading UI immediately. For finer control, wrap a single slow component in your own `<Suspense fallback={...}>` so the page header and fast content appear right away.\n\nIf a `layout.tsx` fetches uncached or request-specific data, `loading.tsx` in the same folder will not catch it—wrap that slow work in its own `<Suspense>` or move it into the page.",
         code: `import { Suspense } from "react";
 
 export default function DashboardPage() {
@@ -298,14 +298,14 @@ export default function DashboardPage() {
   );
 }`,
         gotcha:
-          "A Suspense boundary does not opt a component into dynamic rendering. Synchronous work completes during prerendering whether or not the component is wrapped in a boundary.",
+          "Wrapping a component in `<Suspense>` does not automatically make a static route dynamic. Synchronous work still runs during prerendering regardless of whether `<Suspense>` wraps it.",
       },
       {
         heading: "3. Request memoization and after",
         plainEnglish:
-          "React cache memoizes a function for the duration of one request, so a database read used by a layout and a page executes once. fetch requests with identical inputs are memoized automatically within a render pass. The after function schedules work after the response is sent, such as logging or analytics. after is best effort: it is not retried and stops when the request reaches its duration limit.",
+          "Memoization means remembering a function's result so you do not run the same work twice. Next.js automatically memoizes identical `fetch` calls within a single render pass. For direct database queries or non-`fetch` helpers, wrap them in React's `cache()` so a layout and a page asking for the same user only hit the database once per request.\n\nThe `after()` function schedules lightweight cleanup work (like logging or analytics) to run after the HTTP response has already been sent to the user. It is best-effort: Next.js does not retry it, and it stops if the request hits its maximum runtime limit.",
         gotcha:
-          "after is not a durable job queue. Work that cannot be dropped, such as sending email or recording a payment, belongs in a background job or a queue.",
+          "`after()` is not a reliable job queue. Tasks that must never be lost—like sending receipts or recording payments—belong in a durable background queue.",
       },
       {
         heading: "References",
@@ -319,10 +319,10 @@ export default function DashboardPage() {
       },
     ],
     takeaways: [
-      "Sequential awaits add their durations; parallel requests overlap.",
-      "A loading file wraps the page in a Suspense boundary; explicit boundaries stream smaller subtrees.",
-      "React cache deduplicates non-fetch reads within one request.",
-      "after schedules post-response work but is not durable.",
+      "Sequential awaits add their wait times together; run independent fetches in parallel with `Promise.all`.",
+      "`loading.tsx` wraps a whole page segment in `<Suspense>`; use explicit `<Suspense>` for smaller slow widgets.",
+      "Wrap non-`fetch` database helpers in React's `cache()` to avoid duplicate queries inside one request.",
+      "Use `after()` only for best-effort logging or analytics, never for critical work that cannot fail.",
     ],
   },
   {
@@ -330,21 +330,21 @@ export default function DashboardPage() {
     slug: "caching-and-revalidation",
     title: "Caching, `'use cache'` & Revalidation",
     subtitle:
-      "Rendering models, the use cache directive, cache lifetimes, and on-demand revalidation in Next.js 16.",
+      "How Next.js 16 decides whether a page is pre-built or rendered per request, how `'use cache'` works, and how to refresh stale data.",
     mentalModel:
-      "Next.js 16 has two caching models. Without Cache Components, fetch requests are uncached by default and caching is an explicit option. With cacheComponents enabled, the use cache directive caches async functions and components, and Partial Prerendering serves a static shell with streamed request-time content. In both models, per-user data is excluded from shared cache entries.",
+      "Next.js 16 supports two caching models. By default (without Cache Components), `fetch` is uncached and you opt into caching explicitly. When you turn on `cacheComponents: true`, you mark async functions or components with `'use cache'`, and Next.js serves a fast static shell while streaming live per-request parts inside `<Suspense>`.",
     sections: [
       {
         heading: "1. Static, dynamic, and Cache Components",
         plainEnglish:
-          "A static route is rendered at build time or revalidated on a schedule and served from a cache. A dynamic route is rendered per request. Without Cache Components, reading cookies, headers, connection, or searchParams makes a route dynamic. With Cache Components enabled, a route produces a static shell and streams request-dependent subtrees from Suspense boundaries; a request-dependent read outside a boundary prevents the route from prerendering. This rendering model is Partial Prerendering.",
+          "A **static route** is rendered ahead of time (at build time or on a refresh schedule) and served straight from cache. A **dynamic route** runs fresh on every request.\n\nWithout Cache Components enabled, reading request-specific data—like `cookies()`, `headers()`, `connection()`, or `searchParams`—automatically switches the whole route to dynamic.\n\nWith `cacheComponents: true`, Next.js uses **Partial Prerendering**: it builds a static shell for the shared UI and streams request-specific parts inside `<Suspense>` boundaries. Any request-specific read left outside `<Suspense>` will stop the route from prerendering.",
         gotcha:
-          "Cache Components is enabled with cacheComponents: true in next.config.ts. The use cache directive has no effect until the feature is enabled.",
+          "The `'use cache'` directive does nothing until you add `cacheComponents: true` in `next.config.ts`.",
       },
       {
         heading: "2. The use cache directive",
         plainEnglish:
-          "use cache marks a function, component, or file as cacheable and requires the marked function or component to be async. The arguments and captured values form the cache key. cacheLife sets the revalidation profile, such as seconds, minutes, hours, days, or max. cacheTag assigns tags for on-demand invalidation. Cached results are serialized as an RSC payload and stored in a per-instance in-memory store by default, which is ephemeral on serverless platforms.",
+          "Putting `\"use cache\"` at the top of an `async` function, component, or file tells Next.js to store and reuse its result. The function's arguments (plus any variables it closes over) form the cache key—different arguments produce separate cached entries.\n\nTwo helpers control that cache entry:\n- `cacheLife('hours')` picks how long the data stays fresh (built-in profiles include `seconds`, `minutes`, `hours`, `days`, and `max`).\n- `cacheTag('products')` labels the entry so you can invalidate it later by name.\n\nBy default, results are stored as an RSC payload in memory inside each server instance, so serverless cold starts clear the cache.",
         code: `import { cacheLife, cacheTag } from "next/cache";
 
 export async function getFeaturedProducts() {
@@ -354,14 +354,14 @@ export async function getFeaturedProducts() {
   return db.product.findMany({ where: { featured: true } });
 }`,
         gotcha:
-          "Per-user data does not belong in a shared cache entry. Read cookies or headers outside the cached scope and pass the values as arguments, or use use cache: private for request-scoped results.",
+          "Never cache user-specific data in a shared cache entry, or one user could see another user's data. Read cookies or headers outside the cached function and pass only the non-sensitive lookup value (like a `teamId`) as an argument—or use `\"use cache: private\"` for request-scoped caching.",
       },
       {
         heading: "3. Revalidation",
         plainEnglish:
-          "revalidatePath invalidates cached data for a route path. revalidateTag marks tagged data stale; the second argument sets how long stale content may be served, and max is the recommended value for stale-while-revalidate. updateTag expires tagged data immediately and is available only in Server Actions, so a user sees their own write immediately after a mutation. The single-argument form of revalidateTag is deprecated.",
+          "Revalidation is how you clear old cached data after something changes:\n- `revalidatePath('/products')` marks cached data for a specific URL path as stale.\n- `revalidateTag('products', 'max')` marks every entry with that tag stale. The second argument controls how long stale content can still be served while fresh data regenerates in the background (known as stale-while-revalidate; `'max'` is recommended). The old one-argument version is deprecated.\n- `updateTag('products')` expires the tag immediately so the user sees their own change right away. It only works inside Server Actions.",
         gotcha:
-          "A revalidation runs when a request reads the tagged data, not when the invalidation function is called. Pages using the tag revalidate as they are visited rather than all at once.",
+          "Calling `revalidateTag` does not rebuild every page at that instant. Next.js waits and refreshes each page lazily on the next visit that reads that tag.",
       },
       {
         heading: "References",
@@ -375,10 +375,10 @@ export async function getFeaturedProducts() {
       },
     ],
     takeaways: [
-      "Without Cache Components, fetch is uncached by default; caching is opt-in.",
-      "use cache requires cacheComponents and marks async functions, components, or files as cacheable.",
-      "cacheLife controls lifetime and cacheTag enables on-demand invalidation.",
-      "updateTag is limited to Server Actions; revalidateTag and revalidatePath work in Server Actions and Route Handlers.",
+      "Without Cache Components, `fetch` is uncached by default and caching is opt-in.",
+      "`\"use cache\"` requires `cacheComponents: true` and only works on async functions, components, or files.",
+      "`cacheLife` sets how long cached data stays fresh; `cacheTag` labels it for targeted invalidation.",
+      "`updateTag` expires immediately (Server Actions only); `revalidateTag` and `revalidatePath` also work in Route Handlers.",
     ],
   },
 ];

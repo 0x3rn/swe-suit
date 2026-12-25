@@ -1,9 +1,9 @@
 /**
  * JAVASCRIPT LESSON 6: OBJECTS
  *
- * Scope: object literals, property access, mutability and integrity, methods
- * and `this`, nested access and optional chaining, iteration, destructuring,
- * spread, and class instances.
+ * This lesson teaches how to group related data and behavior as key-value
+ * pairs inside objects. You will learn property access, shallow freezing, how
+ * `this` behaves in methods, optional chaining, destructuring, and classes.
  */
 
 // ============================================================================
@@ -11,9 +11,9 @@
 // ============================================================================
 
 /*
- * An object is a collection of properties. A property has a name (a string or
- * a symbol) and a value. Object literals, Object.create, and class
- * constructors are the common ways to create objects.
+ * An object groups related values under named keys (properties). Keys are
+ * strings or symbols. You will usually create objects with `{ }` literals,
+ * `Object.create()`, or `class` constructors.
  */
 
 // ---------------------------------------------------------
@@ -30,9 +30,8 @@ let smartphone = {
 // ---------------------------------------------------------
 // 1.2 Dot and bracket notation
 // ---------------------------------------------------------
-// Dot notation requires a valid identifier. Bracket notation accepts any
-// expression that evaluates to a property key, including dynamically
-// computed keys.
+// Dot notation (`obj.brand`) works for plain fixed key names. Bracket
+// notation (`obj[key]`) accepts variables or any expression that gives a key.
 
 console.log(smartphone.brand); // Output: Apple
 
@@ -47,8 +46,8 @@ console.log(smartphone[field]); // Output: iPhone 15
 // ---------------------------------------------------------
 // 1.3 Property value shorthand
 // ---------------------------------------------------------
-// When a variable name matches the intended property name, the value may be
-// omitted. Keys may also be computed.
+// If the variable name matches the property name, you can write it once.
+// Wrap a variable in `[ ]` to use its value as the key name.
 
 const username = "coderDude99";
 const role = "Admin";
@@ -65,10 +64,9 @@ console.log(userWithDynamicKey); // Output: { country: 'Nigeria' }
 // ============================================================================
 
 /*
- * Objects are mutable by default: properties can be added, changed, and
- * deleted. Object.freeze and Object.seal restrict these operations. In strict
- * mode, a disallowed write throws a TypeError; in sloppy mode it fails
- * silently.
+ * By default, you can add, change, or delete any object property.
+ * `Object.freeze()` and `Object.seal()` lock down those edits. Blocked edits
+ * throw a TypeError in strict mode and fail silently in sloppy mode.
  */
 
 let account = { score: 100 };
@@ -81,8 +79,8 @@ console.log(account); // Output: { score: 90 }
 // ---------------------------------------------------------
 // 2.1 Object.freeze
 // ---------------------------------------------------------
-// A frozen object cannot gain, lose, or change properties. The freeze is
-// shallow: nested objects remain mutable.
+// `Object.freeze()` blocks adding, removing, and editing top-level keys.
+// It is shallow, so objects nested inside can still be modified.
 
 const config = Object.freeze({ theme: "dark", version: "1.0" });
 config.theme = "light"; // ignored in sloppy mode; TypeError in strict mode
@@ -95,8 +93,8 @@ console.log(nested.settings.mode); // Output: light
 // ---------------------------------------------------------
 // 2.2 Object.seal and Object.preventExtensions
 // ---------------------------------------------------------
-// A sealed object allows changing existing properties but prevents adding and
-// deleting. A non-extensible object prevents adding properties only.
+// `Object.seal()` lets you edit existing keys but blocks adding or deleting.
+// `Object.preventExtensions()` only blocks adding new keys.
 
 const profile = Object.seal({ age: 25 });
 profile.age = 26;
@@ -111,9 +109,9 @@ console.log(profile); // Output: { age: 26 }
 // ============================================================================
 
 /*
- * A method is a function stored as a property. When called as obj.method(),
- * `this` is the object before the dot. The binding is determined by the call
- * site, not by where the function was defined.
+ * A method is a function saved on an object property. When called as
+ * `obj.method()`, `this` points to the object before the dot. What `this`
+ * refers to depends on how the function is called, not where it was written.
  */
 
 // ---------------------------------------------------------
@@ -136,9 +134,8 @@ const detachedBark = dog.bark;
 // ---------------------------------------------------------
 // 3.2 Arrow functions and this
 // ---------------------------------------------------------
-// Arrow functions do not have their own `this`. They capture `this` from the
-// enclosing lexical scope. In an object literal, an arrow function's `this` is
-// the surrounding scope, not the object.
+// Arrow functions do not create their own `this`; they inherit it from the
+// enclosing scope. Avoid using an arrow function as an object method.
 
 const counter = {
     value: 0,
@@ -156,8 +153,9 @@ console.log(counter.value); // Output: 1
 // ---------------------------------------------------------
 // 3.3 Explicit binding
 // ---------------------------------------------------------
-// call, apply, and bind set `this` explicitly. call and apply invoke the
-// function; bind returns a new function with the binding fixed.
+// `call`, `apply`, and `bind` let you choose `this` manually. `call` and
+// `apply` run the function right away; `bind` returns a new function locked
+// to that `this` value.
 
 function describe() {
     return `${this.name} is ${this.role}`;
@@ -175,9 +173,9 @@ console.log(describeAda()); // Output: Ada is engineer
 // ============================================================================
 
 /*
- * Reading a property of undefined throws a TypeError. Optional chaining
- * short-circuits to undefined when the value before `?.` is null or undefined.
- * It does not suppress errors in function calls or assignments.
+ * Reading a property on `null` or `undefined` crashes with a TypeError.
+ * Optional chaining (`?.`) safely stops and returns `undefined` if the left
+ * side is `null` or `undefined`.
  */
 
 let employee = {
@@ -203,9 +201,9 @@ console.log(maybeFn); // Output: undefined
 // ============================================================================
 
 /*
- * for...in enumerates enumerable string-keyed properties, including inherited
- * ones. Object.keys, values, and entries return own enumerable string-keyed
- * properties. Symbol-keyed properties require Object.getOwnPropertySymbols.
+ * `for...in` walks an object's enumerable string keys, including inherited
+ * ones. `Object.keys()`, `Object.values()`, and `Object.entries()` return only
+ * the object's own string keys. Use `Object.getOwnPropertySymbols()` for symbols.
  */
 
 let stats = { strength: 90, agility: 80, magic: 50 };
@@ -232,9 +230,9 @@ console.log(Object.entries(stats)); // Output: [ [ 'strength', 90 ], [ 'agility'
 // ============================================================================
 
 /*
- * Destructuring assigns properties to bindings. Renaming uses `key: binding`;
- * a default applies only when the property is undefined. Spread copies own
- * enumerable properties into a new object. The copy is shallow.
+ * Destructuring pulls properties into variables (use `key: newName` to rename).
+ * Defaults only trigger when the value is `undefined`. Spread (`...`) copies
+ * top-level own properties into a new object — nested objects remain shared.
  */
 
 // ---------------------------------------------------------
@@ -265,17 +263,17 @@ let completeCharacter = { ...baseStats, ...gearStats, name: "Arthur" };
 console.log(completeCharacter);
 // Output: { hp: 100, mana: 50, armor: 20, attack: 15, name: 'Arthur' }
 
-// Later properties overwrite earlier ones with the same key. Nested objects are
-// shared references, not copies.
+// Later keys overwrite earlier ones with the same name. Nested objects still
+// point to the same object in memory.
 
 // ============================================================================
 // 7. Classes
 // ============================================================================
 
 /*
- * A class defines a constructor and prototype methods. Calling a class with
- * `new` creates an instance and initializes it in the constructor. Class
- * declarations are not callable without `new`.
+ * A class is a blueprint for creating objects that share the same structure
+ * and methods. Calling it with `new` creates an instance and runs its
+ * `constructor`. Calling a class without `new` throws a TypeError.
  */
 
 class User {
@@ -303,9 +301,8 @@ console.log(user2.isActive); // Output: true
 // ============================================================================
 
 /*
- * Collections are commonly represented as arrays of objects. Access a single
- * object by index first, then its properties. map, filter, and reduce are the
- * standard ways to derive values from the collection.
+ * Real-world data often arrives as an array of objects (like products or
+ * users). Use `map`, `filter`, and `reduce` to extract or total their fields.
  */
 
 const wishlist = [

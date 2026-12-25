@@ -1,19 +1,18 @@
 /* ============================================================================
    TYPESCRIPT LESSON 8: CLASSES, ACCESS MODIFIERS, AND ENUMS
 
-   Scope: fields and visibility, compile-time versus runtime privacy, interface
-   implementation, inheritance and override, abstract classes, static blocks,
-   generic classes, and the choice between enum and const objects.
+   This lesson covers typing classes, choosing between compile-time `private`
+   and real JavaScript `#private` fields, marking overrides, abstract classes,
+   and why plain `as const` objects are usually safer than TypeScript `enum`.
    ============================================================================ */
 
 // ============================================================================
 // 1. Fields, visibility, and runtime privacy
 // ============================================================================
-// public, protected, and private are compile-time checks. JavaScript # fields
-// are enforced by the runtime and are inaccessible outside the class body.
-// Parameter properties (constructor(private x: number)) are TypeScript syntax
-// that is not erasable; they are rejected by erasableSyntaxOnly and by Node's
-// built-in type stripping.
+// `public`, `protected`, and `private` only exist during type checking—they
+// vanish at runtime. For real runtime privacy, use JavaScript `#field` syntax.
+// Also skip parameter properties (`constructor(private x: number)`): they emit
+// extra code and fail under `erasableSyntaxOnly` and Node's type stripping.
 
 export interface Printable {
   summary(): string;
@@ -61,9 +60,8 @@ export class BankAccount implements Printable {
 // ============================================================================
 // 2. Inheritance and override
 // ============================================================================
-// extends inherits fields and methods; super calls the parent constructor or
-// method. With noImplicitOverride, a method that replaces a parent method must
-// be marked override, so a renamed parent method becomes a compile error.
+// With `noImplicitOverride` enabled, replacing a parent method requires the
+// `override` keyword—so renaming the parent method catches broken subclasses.
 
 export class SavingsAccount extends BankAccount {
   readonly interestRate: number;
@@ -89,9 +87,9 @@ export class SavingsAccount extends BankAccount {
 // ============================================================================
 // 3. Abstract classes and static blocks
 // ============================================================================
-// An abstract class cannot be instantiated. It supplies shared implementation
-// and requires subclasses to implement abstract members. A static
-// initialization block runs once when the class is evaluated.
+// An `abstract` class acts as a blueprint you cannot `new` directly—subclasses
+// must fill in its `abstract` members. A `static { ... }` block runs once when
+// the class itself is first loaded.
 
 export abstract class NotificationChannel {
   static defaultRetries: number;
@@ -119,7 +117,7 @@ export class EmailChannel extends NotificationChannel {
 // ============================================================================
 // 4. Generic classes
 // ============================================================================
-// A class may declare type parameters used by its fields and methods.
+// Classes can take generic type parameters just like functions and interfaces.
 
 export class Stack<T> {
   #items: T[] = [];
@@ -144,11 +142,10 @@ export class Stack<T> {
 // ============================================================================
 // 5. Enums and const objects
 // ============================================================================
-// A TypeScript enum emits runtime code. Numeric enums accept numbers outside
-// their declared members, and const enums can break under isolatedModules or
-// when consumed by libraries. Enums are not standard JavaScript syntax, so
-// Node's type stripping cannot erase them. A const object plus a derived union
-// type has the same checking and completion with standard runtime semantics.
+// Unlike most TypeScript syntax, `enum` generates extra JavaScript code at
+// runtime (so Node's type stripping rejects it), and numeric enums allow random
+// invalid numbers. Prefer a plain `as const` object plus a derived union type:
+// same autocomplete, zero custom syntax, standard JavaScript at runtime.
 
 export const HttpStatus = {
   OK: 200,

@@ -1,9 +1,9 @@
 /**
  * JAVASCRIPT LESSON 2: OPERATORS AND EXPRESSIONS
  *
- * Scope: arithmetic, assignment, comparison, logical and nullish operators,
- * string concatenation, the conditional operator, property operators,
- * precedence, and bitwise operations. Every example lists its evaluated result.
+ * This lesson covers the symbols JavaScript uses to compute, compare, and
+ * combine values — from arithmetic and equality checks to logical defaults.
+ * Knowing how they convert types and evaluate in order prevents subtle bugs.
  */
 
 // ============================================================================
@@ -11,9 +11,9 @@
 // ============================================================================
 
 /*
- * Arithmetic operators convert their operands to numbers using the abstract
- * ToNumber operation. Strings that contain a valid numeric literal are
- * converted; anything else becomes NaN for arithmetic operations.
+ * Arithmetic operators do math on numbers. If you pass a string containing a
+ * valid number (like "4"), JavaScript converts it first; non-numeric strings
+ * usually produce NaN ("Not a Number").
  */
 
 // ---------------------------------------------------------
@@ -32,8 +32,8 @@ console.log(a ** b); // Output: 1000 (10 raised to the power of 3)
 // ---------------------------------------------------------
 // 1.2 Remainder operator
 // ---------------------------------------------------------
-// The remainder operator (%) returns the remainder after integer division.
-// It is not the same operation as a mathematical modulo for negative numbers.
+// The remainder operator (`%`) gives what is left over after division.
+// For negative numbers, the result keeps the sign of the first number.
 
 console.log(10 % 3); // Output: 1 (3 * 3 = 9, remainder 1)
 console.log(10 % 2); // Output: 0
@@ -44,8 +44,8 @@ console.log(-10 % 3); // Output: -1 (the sign follows the dividend)
 // ---------------------------------------------------------
 // 1.3 Increment and decrement
 // ---------------------------------------------------------
-// Postfix operators return the old value and then modify the operand. Prefix
-// operators modify the operand first and return the new value.
+// Postfix (`x++`) gives you the old value first, then adds 1.
+// Prefix (`++y`) adds 1 first, then gives you the new value.
 
 let x = 5;
 console.log(x++); // Output: 5 (returns 5, then increments x to 6)
@@ -59,9 +59,8 @@ console.log(++y); // Output: 6 (increments y to 6, then returns it)
 // ============================================================================
 
 /*
- * Assignment evaluates the right-hand side and stores the result in the
- * binding on the left. Compound assignment operators combine an arithmetic
- * or bitwise operation with assignment.
+ * Assignment evaluates the right side and stores it in the variable on the
+ * left. Compound operators like `+=` combine math and assignment in one step.
  */
 
 let score = 50;
@@ -100,9 +99,9 @@ console.log(quantity); // Output: 0
 // ============================================================================
 
 /*
- * Relational operators return a Boolean. `==` applies the abstract equality
- * algorithm and may convert operands. `===` compares type and value without
- * conversion. Prefer `===` in new code.
+ * Comparison operators check relationships and return `true` or `false`.
+ * Always prefer strict equality (`===`), which checks both type and value.
+ * Loose equality (`==`) converts types behind the scenes and causes surprises.
  */
 
 let age = 18;
@@ -126,8 +125,8 @@ console.log(10 !== 20); // Output: true
 // ---------------------------------------------------------
 // 3.2 NaN and equality
 // ---------------------------------------------------------
-// NaN is not equal to any value, including itself, under either equality
-// algorithm. Test for it with Number.isNaN(), which does not coerce.
+// `NaN` is never equal to anything, not even itself. Use `Number.isNaN()`
+// to check for it safely without converting non-numbers first.
 
 console.log(NaN === NaN); // Output: false
 console.log(Number.isNaN(NaN)); // Output: true
@@ -137,8 +136,8 @@ console.log(isNaN("text")); // Output: true (coerces the argument to a number)
 // ---------------------------------------------------------
 // 3.3 Object comparison
 // ---------------------------------------------------------
-// Objects are compared by reference. Two object literals with identical
-// properties are not equal because they are different objects.
+// Objects are compared by memory reference, not by matching contents.
+// Two separate object literals with the same keys are still not equal.
 
 const first = { id: 1 };
 const second = { id: 1 };
@@ -152,9 +151,12 @@ console.log(first === same); // Output: true
 // ============================================================================
 
 /*
- * `&&` returns its first falsy operand, or the last operand. `||` returns its
- * first truthy operand, or the last operand. Neither operator necessarily
- * returns a Boolean; the unary `!` operator performs the boolean conversion.
+ * Logical operators (`&&` and `||`) do not always return `true` or `false`.
+ * Instead, they return one of the original operands:
+ *
+ * - `&&` returns the first falsy value, or the last value if all are truthy.
+ * - `||` returns the first truthy value, or the last value if all are falsy.
+ * - `!` always converts the value to a boolean and flips it.
  */
 
 console.log(true && false); // Output: false
@@ -174,14 +176,14 @@ console.log(activeUser); // Output: Batman
 let isLoggedIn = true;
 isLoggedIn && console.log("Session is active"); // Output: Session is active
 
-// The right operand is not evaluated when the left operand determines the
-// result. This property is used for conditional execution and default values.
+// JavaScript skips the right side once the left side decides the answer.
+// This short-circuit behavior lets you write quick fallbacks and guards.
 
 // ---------------------------------------------------------
 // 4.2 Nullish coalescing
 // ---------------------------------------------------------
-// `??` falls back only when the left operand is null or undefined. Unlike
-// `||`, it preserves 0, "", and false.
+// `??` (nullish coalescing) falls back only on `null` or `undefined`.
+// Unlike `||`, it keeps valid falsy values such as `0`, `""`, and `false`.
 
 let userScore = 0;
 console.log(userScore || 100); // Output: 100
@@ -192,9 +194,9 @@ console.log(userScore ?? 100); // Output: 0
 // ============================================================================
 
 /*
- * The `+` operator concatenates when either operand is a string. The other
- * operand is converted with ToPrimitive and then ToString. This conversion
- * runs left to right, so the position of the string changes the result.
+ * `+` joins values as text whenever either side is a string. JavaScript reads
+ * expressions from left to right, so where the string appears changes whether
+ * numbers get added together or glued into text.
  */
 
 let firstName = "Harry";
@@ -208,18 +210,17 @@ console.log("5" - 3); // Output: 2
 console.log(1 + 2 + "3"); // Output: 33 (addition first, then concatenation)
 console.log("1" + (2 + 3)); // Output: 15
 
-// Symbols cannot be converted to strings implicitly; template literals and
-// String() are required. Object conversion uses the object's toString or
-// valueOf methods.
+// Symbols throw if you join them with `+`; use `String()` or template
+// literals instead. Objects convert using their `toString` or `valueOf` method.
 
 // ============================================================================
 // 6. Conditional operator
 // ============================================================================
 
 /*
- * The conditional operator takes three operands: condition ? whenTrue :
- * whenFalse. Only one branch is evaluated. It is an expression, so it can be
- * used where a value is required. Prefer if/else when the branches are large.
+ * The ternary operator (`condition ? whenTrue : whenFalse`) picks one of two
+ * expressions and only evaluates the chosen branch. Use it for short inline
+ * choices, and use `if/else` when branches grow long or complex.
  */
 
 let userAgeStatus = 20;
@@ -235,9 +236,12 @@ console.log(speedCheck); // Output: In range
 // ============================================================================
 
 /*
- * `typeof` returns a string describing the type of a value. `in` tests whether
- * a property exists in an object or its prototype chain. `delete` removes an
- * own configurable property. `instanceof` tests the prototype chain.
+ * These operators inspect or modify objects and values:
+ *
+ * - `typeof` returns a string naming the value's type.
+ * - `in` checks if a property exists on an object (including inherited keys).
+ * - `delete` removes a removable property from an object.
+ * - `instanceof` checks if an object was created from a given constructor.
  */
 
 console.log(typeof 42); // Output: number
@@ -259,9 +263,9 @@ console.log(myDate instanceof Date); // Output: true
 // ============================================================================
 
 /*
- * Precedence determines the order in which operators are evaluated. The full
- * table is in the ECMAScript specification and on MDN. Parentheses override
- * precedence and should be used whenever the intent is not obvious.
+ * Operator precedence sets the order in which parts of an expression run
+ * (for example, `*` runs before `+`). Add parentheses whenever grouping
+ * makes the math or logic easier for a reader to verify.
  */
 
 console.log(2 + 3 * 4); // Output: 14
@@ -271,8 +275,7 @@ console.log((2 + 3) * 4); // Output: 20
 console.log(true || false && false); // Output: true
 console.log((true || false) && false); // Output: false
 
-// Assignment has lower precedence than comparison, so the comparison runs
-// first and its Boolean result is assigned.
+// Comparison runs before assignment, so `age >= 18` produces a boolean first.
 let isAdult = age >= 18;
 console.log(isAdult); // Output: true
 
@@ -281,9 +284,9 @@ console.log(isAdult); // Output: true
 // ============================================================================
 
 /*
- * Bitwise operators convert their operands to 32-bit signed integers with
- * ToInt32, apply the operation, and return a 32-bit signed integer. They are
- * used for flags, masks, and low-level data handling, not general arithmetic.
+ * Bitwise operators treat numbers as 32-bit binary integers and flip or shift
+ * individual bits. You will mostly see them in permission flags, bitmasks,
+ * and low-level binary code rather than everyday math.
  */
 
 // 5 is 0b0101; 1 is 0b0001.
@@ -295,7 +298,7 @@ console.log(5 << 1); // Output: 10
 console.log(5 >> 1); // Output: 2
 console.log(-5 >> 1); // Output: -3 (sign-propagating)
 
-// Unsigned right shift converts the left operand to an unsigned 32-bit value.
+// Unsigned right shift (`>>>`) treats the left value as a non-negative 32-bit integer.
 console.log(-5 >>> 31); // Output: 1
 
 // ============================================================================

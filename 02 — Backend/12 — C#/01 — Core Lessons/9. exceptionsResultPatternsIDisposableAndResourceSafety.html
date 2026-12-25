@@ -23,31 +23,32 @@
       <span class="hero-eyebrow">Lesson 09 · Failure handling and deterministic cleanup</span>
       <h1>Exceptions, exception filters, <code>IAsyncDisposable</code> and union results</h1>
       <p>
-        Scope: exception propagation, stack traces and filters; deterministic cleanup with <code>IDisposable</code>,
-        <code>IAsyncDisposable</code> and <code>using</code>; the difference between finalizers and disposal; and
-        modeling expected domain failures with result types, including C# 15 union results. The lesson assumes
-        <code>async</code>/<code>await</code> from lesson 7 and unions from lesson 4.
+        This lesson explains how exceptions unwind the call stack, why <code>throw;</code> beats
+        <code>throw ex;</code>, and how <code>using</code> and <code>await using</code> release files and database
+        connections predictably. You will also learn when to return explicit result types—including C# 15 unions—instead
+        of throwing exceptions for routine business rejections.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Exceptions, propagation and filters</h2>
       <p>
-        An <strong>exception</strong> is an object that represents an error or unusual condition. Throwing an exception
-        transfers control out of the current method until a matching <code>catch</code> block is found in the call stack.
-        The <strong>stack trace</strong> is the record of method calls attached to the exception when it is thrown.
-        <strong>Stack unwinding</strong> is the process of leaving frames between the throw site and the handler; every
-        <code>finally</code> block in those frames runs during unwinding.
+        An <strong>exception</strong> signals an unexpected error—like a dropped socket or missing file—and jumps
+        up the call stack until a matching <code>catch</code> handles it.
+      </p>
+      <p>
+        Along the way, the runtime records the <strong>stack trace</strong> (where the failure happened) and runs
+        every <code>finally</code> block as it leaves each frame (<strong>stack unwinding</strong>).
       </p>
       <h3>1.1 <code>try</code>, <code>catch</code>, <code>finally</code> and <code>when</code></h3>
       <p>
-        A <code>try</code> block can have one or more <code>catch</code> clauses and at most one <code>finally</code>
-        clause. Catch clauses are tested in order, so a more specific exception type must appear before a base type. An
-        <strong>exception filter</strong> is the <code>when (condition)</code> clause on a <code>catch</code>. The
-        filter is evaluated while the runtime searches for a handler and before the stack is unwound for that frame. A
-        filter returns a Boolean; when it returns <code>false</code>, the runtime continues searching for another
-        handler without entering the catch block. A filter that throws has the effect of returning <code>false</code>
-        and loses its own exception, so filters should be simple, side-effect-free checks.
+        <code>catch</code> clauses are checked from top to bottom, so put specific types before base types. An
+        <strong>exception filter</strong> adds a <code>when (condition)</code> check that runs <em>before</em> the
+        stack unwinds—useful for inspecting a status code or message without disturbing the original frame.
+      </p>
+      <p>
+        If a filter returns <code>false</code> (or throws an exception itself), the runtime keeps searching for
+        another handler. Keep filter expressions simple and side-effect free.
       </p>
       <pre><code>using System;
 
@@ -90,12 +91,13 @@ caught: write failed</code></pre>
 
       <h3>1.2 Rethrowing: <code>throw;</code> versus <code>throw ex;</code></h3>
       <p>
-        Inside a <code>catch</code> block, <code>throw;</code> rethrows the current exception and preserves its original
-        stack trace. <code>throw ex;</code> treats <code>ex</code> as a new throw at the current line and replaces the
-        recorded origin with the <code>catch</code> location, which hides where the failure began. When an exception
-        must be rethrown from a different method, for example after storing it in a task, use
-        <code>System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw()</code>, which preserves the
-        original trace through the dispatch.
+        Use bare <code>throw;</code> to rethrow an exception with its original stack trace intact. Writing
+        <code>throw ex;</code> resets the origin to the <code>catch</code> line, erasing where the bug actually
+        started.
+      </p>
+      <p>
+        If you need to rethrow a captured exception later or from a different method, call
+        <code>ExceptionDispatchInfo.Capture(ex).Throw()</code> to keep the full stack trace.
       </p>
       <pre><code>using System;
 using System.Runtime.ExceptionServices;
@@ -132,12 +134,14 @@ catch (Exception ex)
     <section class="card">
       <h2>2. Deterministic cleanup with <code>using</code> and <code>await using</code></h2>
       <p>
-        The garbage collector (GC) reclaims managed memory, but it does not know when to close an operating-system file
-        handle, a socket or a database connection. <strong><code>IDisposable</code></strong> defines a synchronous
-        <code>Dispose</code> method for deterministic release of resources. <strong><code>IAsyncDisposable</code></strong>
-        defines <code>DisposeAsync</code>, which returns a <code>ValueTask</code> and allows asynchronous flushing or
-        closing without blocking a thread. A type can implement both interfaces; the caller chooses
-        <code>using</code> or <code>await using</code>.
+        The garbage collector frees RAM, but it does not know when to close OS handles like files, sockets, or
+        database connections. <strong><code>IDisposable</code></strong> adds a synchronous <code>Dispose()</code>
+        method so your code releases them the instant a scope exits.
+      </p>
+      <p>
+        <strong><code>IAsyncDisposable</code></strong> adds <code>DisposeAsync()</code> (returning a
+        <code>ValueTask</code>) so resources like database connections can flush asynchronously without blocking a
+        thread. Pair them with <code>using</code> or <code>await using</code>.
       </p>
       <table>
         <thead><tr><th>Construct</th><th>Interface</th><th>When cleanup runs</th></tr></thead>
@@ -163,23 +167,24 @@ Console.WriteLine(buffer.Length); // output: 5
 // Disposal order: writer first, then buffer. Both run when the
 // enclosing scope exits, including when an exception is thrown.</code></pre>
       <p>
-        Multiple <code>using</code> declarations dispose in reverse order of declaration, which matches the order in
-        which dependent resources should be released. The <code>using</code> statement is equivalent to a
-        <code>try/finally</code> that calls <code>Dispose</code>; <code>await using</code> calls
-        <code>DisposeAsync</code> and awaits the returned task. <code>Dispose</code> should be idempotent: calling it
-        more than once should be harmless. An exception thrown by <code>Dispose</code> propagates from the end of the
-        scope and can replace an exception already in flight, so disposal methods should avoid throwing unless the
-        failure cannot be handled.
+        Multiple <code>using</code> declarations clean up in reverse order—like unwrapping nested boxes. Under the
+        hood, <code>using</code> compiles to a <code>try/finally</code> that calls <code>Dispose()</code> (or
+        <code>await DisposeAsync()</code>).
+      </p>
+      <p>
+        Make <code>Dispose()</code> safe to call twice (idempotent), and avoid throwing inside it because a new
+        exception can hide an earlier failure already unwinding the stack.
       </p>
 
       <h3>2.1 Finalizers and why disposal is preferable</h3>
       <p>
-        A <strong>finalizer</strong> is a method declared with a destructor syntax on a reference type; the garbage
-        collector calls it before reclaiming the object's memory. Finalization is non-deterministic: the object remains
-        in memory until a finalizer pass and is promoted to an older generation, and the finalizer runs on a dedicated
-        finalizer thread. A finalizer that blocks, throws or resurrects the object can destabilize the process. A type
-        that owns an unmanaged handle directly should wrap it in a <code>SafeHandle</code> and implement the dispose
-        pattern, suppressing finalization with <code>GC.SuppressFinalize(this)</code> after deterministic cleanup.
+        A <strong>finalizer</strong> (<code>~ClassName()</code>) runs on a dedicated GC thread at an unpredictable
+        time before memory is reclaimed. That delays cleanup and keeps objects alive longer—so avoid finalizers on
+        ordinary classes.
+      </p>
+      <p>
+        When a type owns a raw unmanaged handle, wrap it in a <code>SafeHandle</code> and call
+        <code>GC.SuppressFinalize(this)</code> inside <code>Dispose()</code> after deterministic cleanup.
       </p>
       <pre><code>using System;
 
@@ -221,12 +226,12 @@ public sealed class ResourceOwner : IDisposable
     <section class="card">
       <h2>3. Result types and C# 15 union results</h2>
       <p>
-        Exceptions are appropriate for conditions the caller did not anticipate: a network failure, a broken
-        invariant, a bug or an exhausted resource. They are a poor fit for routine outcomes that the caller must handle
-        as part of normal flow, such as a declined payment, a validation failure or a business rule rejection. A
-        <strong>result type</strong> represents success or failure as a value, makes the outcomes visible in the method
-        signature, and avoids using exception throw and catch for ordinary branching. A <strong>result pattern</strong>
-        is the convention of returning such a value and matching it at the call site.
+        Exceptions fit unexpected failures—network drops, corrupt state, or bugs. They are a poor fit for everyday
+        business rejections like "insufficient funds" or "invalid email."
+      </p>
+      <p>
+        A <strong>result type</strong> returns success or failure as a plain value right in the method signature,
+        avoiding throw/catch overhead and reminding callers to handle every outcome.
       </p>
       <p>
         C# 15 union types give a result a compact declaration. Each outcome is a record and the union lists the

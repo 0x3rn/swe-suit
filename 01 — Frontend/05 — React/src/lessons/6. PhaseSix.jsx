@@ -33,10 +33,10 @@ export default function PhaseSixNotes() {
         Phase 6: React Frameworks (Next.js)
       </h1>
       <p>
-        A client-only React application ships a JavaScript bundle and renders the
-        interface in the browser. Server rendering and static generation send usable
-        HTML earlier and can reduce the client bundle. Meta-frameworks such as
-        Next.js provide these modes together with routing and data conventions.
+        Plain client-side React sends an empty page plus a JavaScript bundle and builds
+        the UI in the browser. Meta-frameworks like <strong>Next.js</strong> add
+        server rendering, static generation, file-based routing, and built-in data
+        fetching so pages appear faster and ship less JS.
       </p>
 
       {/* =====================================================================
@@ -45,9 +45,10 @@ export default function PhaseSixNotes() {
       <section style={sectionStyle}>
         <h2>1. File-based routing</h2>
         <p>
-          The App Router derives routes from the file tree under app/. A page.tsx file
-          exports the component for its route, and a bracketed folder name is a
-          dynamic segment.
+          With the App Router, your folder structure inside <code>app/</code> defines
+          your URLs. Adding a <code>page.tsx</code> file makes that folder a live page,
+          and wrapping a folder name in brackets (<code>[id]</code>) captures a
+          variable piece of the URL.
         </p>
 
         <h3>1.1 Route files</h3>
@@ -78,25 +79,26 @@ export default function AboutPage() {
       <section style={sectionStyle}>
         <h2>2. Server and client components</h2>
         <p>
-          In the App Router, components are server components unless a file opts in
-          to client rendering. The distinction determines where a component runs and
-          what it can use.
+          In Next.js App Router, every component is a <strong>Server Component</strong>{" "}
+          by default. Choosing Server vs. Client decides where the component runs and
+          which features it can use.
         </p>
 
         <h3>2.1 Server components</h3>
         <p>
-          A server component runs on the server and produces a serialized description
-          of the UI; its code is not included in the client bundle. It can read data
-          directly, but it cannot use state, effects, event handlers, or browser APIs.
+          A Server Component runs strictly on the server and ships zero component code
+          to the browser. It can query databases or read secrets directly, but cannot
+          use <code>useState</code>, <code>useEffect</code>, click handlers, or browser
+          APIs like <code>window</code>.
         </p>
 
         <h3>2.2 Client components</h3>
         <p>
-          A file with the "use client" directive and its imported children are client
-          components: they are bundled and run in the browser, so hooks and event
-          handlers work. A server component may render a client component, but a
-          client component cannot import a server component directly; it can accept
-          one through props as a serializable element.
+          Add <code>"use client"</code> at the top of a file to run it (and everything
+          it imports) in the browser so state, effects, and event handlers work. A
+          Server Component can render a Client Component; a Client Component cannot
+          import a Server Component directly, though it can receive one as a prop (like{" "}
+          <code>children</code>).
         </p>
 
         <pre style={codeStyle}>
@@ -135,10 +137,11 @@ export default function InteractiveButton() {
       <section style={sectionStyle}>
         <h2>3. Data fetching in server components</h2>
         <p>
-          A server component can be an async function and await data before returning
-          JSX. No effect is required for initial data. Caching is explicit: pass the
-          cache option that matches the freshness requirement, and authenticate and
-          authorize before reading user data.
+          Server Components can be marked <code>async</code> and <code>await</code>{" "}
+          data right inside the component body—no <code>useEffect</code> loading dance
+          needed for initial data. Always choose the caching option that fits how fresh
+          the data must be, and check authentication and permissions before returning
+          private data.
         </p>
 
         <pre style={codeStyle}>
@@ -170,11 +173,11 @@ export default async function UsersPage() {
       <section style={sectionStyle}>
         <h2>4. Server actions</h2>
         <p>
-          A server action is a function marked with "use server" that runs on the
-          server and can be passed to a form action or called from a client
-          component. It replaces some dedicated API endpoints, but it is still a
-          public request handler: validate input, authenticate the caller, and
-          authorize the operation inside the action.
+          A <strong>Server Action</strong> is an async function marked with{" "}
+          <code>"use server"</code> that runs on the server when a form submits or a
+          client button calls it. It saves you from writing boilerplate API routes, but
+          remember it is still a public HTTP endpoint—always check who is calling,
+          verify they are allowed to make the change, and validate the input.
         </p>
 
         <pre style={codeStyle}>
@@ -211,9 +214,10 @@ export default function NewPostPage() {
       <section style={sectionStyle}>
         <h2>5. Metadata</h2>
         <p>
-          Server rendering makes document metadata available in the initial HTML.
-          The App Router reads a static metadata export or an async
-          generateMetadata function for each route.
+          Because the server builds HTML before sending it, search engines and link
+          previews see your page's title and description right away. Export a static{" "}
+          <code>metadata</code> object or an async <code>generateMetadata()</code>{" "}
+          function from your route file.
         </p>
 
         <pre style={codeStyle}>
@@ -245,9 +249,9 @@ export default function BlogPost({ params }) {
       <section style={sectionStyle}>
         <h2>6. Project: blog dashboard simulation</h2>
         <p>
-          Real Next.js server code cannot run inside this lesson. The project below
-          simulates the architecture: a server-rendered list of posts and a client
-          form that submits through a simulated server action.
+          Because real Next.js server code cannot run inside this static browser lesson,
+          this widget simulates the architecture: a Server-style post list paired with
+          a Client form that triggers a delayed mock Server Action.
         </p>
         
         <div style={{ border: "2px solid #ccc", padding: "20px", borderRadius: "10px", backgroundColor: "#f9f9f9" }}>

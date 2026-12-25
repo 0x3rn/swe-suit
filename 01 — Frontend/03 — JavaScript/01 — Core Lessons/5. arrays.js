@@ -1,9 +1,10 @@
 /**
  * JAVASCRIPT LESSON 5: ARRAYS
  *
- * Scope: creation and indexing, mutating and non-mutating methods, search,
- * iteration, higher-order methods, spread and destructuring, the ES2023+
- * non-mutating methods, and shallow-copy behavior.
+ * This lesson teaches how to store, change, search, and transform ordered
+ * lists of data. You will learn which methods change the original array, which
+ * return a fresh copy, and how to combine arrays cleanly with spread and
+ * destructuring.
  */
 
 // ============================================================================
@@ -11,9 +12,9 @@
 // ============================================================================
 
 /*
- * An array is an ordered list of values. Arrays are objects: they have an
- * integer-keyed index and a length property. Elements may be of any type, and
- * an array may be sparse (indices without values).
+ * An array stores an ordered list of values under numbered positions starting
+ * at 0. Under the hood, arrays are objects with a `length` property. They can
+ * mix any data types and even have empty gaps (sparse arrays).
  */
 
 // ---------------------------------------------------------
@@ -23,8 +24,8 @@
 let fruits = ["Apple", "Banana", "Orange", "Mango"];
 let mixedBag = ["Hello", 99, true, null, undefined];
 
-// The Array constructor is equivalent when called with values. Called with a
-// single number, it creates a sparse array of that length.
+// Passing multiple values to `new Array()` creates that list. Passing a
+// single number creates empty slots of that length instead of a 1-item array.
 let years = new Array(2020, 2021, 2022);
 let emptySlots = new Array(3);
 console.log(emptySlots.length); // Output: 3
@@ -33,8 +34,8 @@ console.log(emptySlots[0]); // Output: undefined
 // ---------------------------------------------------------
 // 1.2 Indexing and length
 // ---------------------------------------------------------
-// Indexing is zero-based. reading an index beyond length returns undefined.
-// Assigning beyond length extends the array and leaves gaps.
+// Array indexes start at 0. Reading past the end returns `undefined`, and
+// assigning past the end stretches the array with empty holes.
 
 console.log(fruits[0]); // Output: Apple
 console.log(fruits[2]); // Output: Orange
@@ -49,9 +50,9 @@ console.log(fruits.at(-1)); // Output: Mango (ES2022)
 // ============================================================================
 
 /*
- * Mutating methods change the array in place. They are convenient in local
- * code but cause defects when shared state is mutated without notice. The
- * non-mutating equivalents are covered in section 8.
+ * Mutating methods edit the original array directly. That is fine for local
+ * scratch data, but it can cause subtle bugs if other code shares that array.
+ * See section 8 for non-mutating alternatives that return a fresh copy.
  */
 
 // ---------------------------------------------------------
@@ -74,8 +75,8 @@ console.log(guests.shift()); // Output: Zack (removes and returns the first)
 // ---------------------------------------------------------
 // 2.2 splice
 // ---------------------------------------------------------
-// splice(start, deleteCount, ...items) removes elements and optionally inserts
-// new ones. It returns an array of removed elements and mutates the original.
+// `splice(start, deleteCount, ...items)` removes items, inserts optional new
+// ones, and returns what was removed. It modifies the original array.
 
 let months = ["Jan", "March", "April", "June"];
 
@@ -92,8 +93,8 @@ console.log(months); // Output: [ 'March', 'April', 'May' ]
 // ---------------------------------------------------------
 // 2.3 sort and reverse
 // ---------------------------------------------------------
-// Both mutate the array. sort() converts elements to strings and compares
-// their UTF-16 code units by default, which does not produce numeric order.
+// Both `sort()` and `reverse()` modify the array in place. By default,
+// `sort()` compares items as text strings, which puts 200 before 40.
 
 let names = ["Zane", "Alice", "Charlie"];
 names.sort();
@@ -103,8 +104,8 @@ let numbers = [40, 1, 5, 200];
 numbers.sort();
 console.log(numbers); // Output: [ 1, 200, 40, 5 ] (string comparison)
 
-// Provide a comparator for numeric order. The comparator returns a negative
-// number, zero, or a positive number to indicate relative order.
+// Pass a compare function for numeric order. Returning a negative number
+// puts `a` first; positive puts `b` first; 0 leaves them as-is.
 numbers.sort((a, b) => a - b);
 console.log(numbers); // Output: [ 1, 5, 40, 200 ]
 
@@ -116,8 +117,8 @@ console.log(names); // Output: [ 'Zane', 'Charlie', 'Alice' ]
 // ============================================================================
 
 /*
- * These methods return a new array or a derived value and leave the original
- * array unchanged.
+ * Non-mutating methods leave the original array untouched and return a new
+ * array or a summary value instead.
  */
 
 let letters = ["A", "B", "C", "D", "E"];
@@ -125,8 +126,8 @@ let letters = ["A", "B", "C", "D", "E"];
 // ---------------------------------------------------------
 // 3.1 slice
 // ---------------------------------------------------------
-// slice(start, end) copies from start up to, but excluding, end. Negative
-// indices count from the end.
+// `slice(start, end)` copies items from `start` up to (not including) `end`.
+// Negative indexes count backward from the end of the array.
 
 const middleLetters = letters.slice(1, 4);
 console.log(middleLetters); // Output: [ 'B', 'C', 'D' ]
@@ -148,9 +149,9 @@ console.log(words.join(" ")); // Output: JavaScript arrays are ordered
 // ============================================================================
 
 /*
- * indexOf() and includes() use strict equality and SameValueZero respectively.
- * includes() therefore finds NaN, while indexOf() does not. find() and
- * findIndex() accept a predicate.
+ * `indexOf()` finds a position using strict equality (`===`), so it cannot
+ * locate `NaN`. `includes()` returns true/false and uses SameValueZero, so it
+ * can find `NaN`. `find()` and `findIndex()` take a test function (predicate).
  */
 
 let tools = ["Hammer", "Drill", "Wrench", "Saw", "Drill"];
@@ -173,16 +174,16 @@ console.log(prices.findIndex((price) => price > 25)); // Output: 2
 console.log(prices.some((price) => price < 15)); // Output: true
 console.log(prices.every((price) => price > 0)); // Output: true
 
-// some() stops at the first true result; every() stops at the first false.
+// `some()` stops at the first `true`; `every()` stops at the first `false`.
 
 // ============================================================================
 // 5. Iteration
 // ============================================================================
 
 /*
- * A for loop, for...of, and forEach all visit elements. forEach cannot be
- * stopped with break; use for...of when early exit is required. for...of reads
- * the iterator protocol; forEach skips holes in sparse arrays.
+ * You can loop with a `for` loop, `for...of`, or `forEach()`. Use `for...of`
+ * when you need `break` or `continue` to stop early. `forEach()` cannot stop
+ * early and automatically skips empty holes in sparse arrays.
  */
 
 let animals = ["Dog", "Cat", "Bird"];
@@ -200,23 +201,23 @@ animals.forEach((animal, index) => {
 });
 // Output: 0: Dog, 1: Cat, 2: Bird
 
-// forEach returns undefined. It is used for side effects, not for building a
-// result; use map for that.
+// `forEach()` always returns `undefined`. Use it for actions like logging,
+// and use `map()` when you want to build a new array.
 
 // ============================================================================
 // 6. Higher-order array methods
 // ============================================================================
 
 /*
- * map, filter, reduce, and reduceRight do not mutate the original array. Each
- * callback receives (element, index, array), and reduce receives the
- * accumulator first.
+ * `map`, `filter`, `reduce`, and `reduceRight` transform data without changing
+ * the original array. Each callback receives `(element, index, array)` — and
+ * `reduce` puts the running result (accumulator) first.
  */
 
 // ---------------------------------------------------------
 // 6.1 map
 // ---------------------------------------------------------
-// map creates a new array with the result of the callback for each element.
+// `map()` builds a new array by transforming every element with your function.
 
 let basePrices = [10, 20, 30, 40, 50];
 const pricesWithTax = basePrices.map((price) => price * 1.1);
@@ -225,8 +226,7 @@ console.log(pricesWithTax); // Output: [ 11, 22, 33, 44, 55 ]
 // ---------------------------------------------------------
 // 6.2 filter
 // ---------------------------------------------------------
-// filter creates a new array containing the elements for which the predicate
-// returns true.
+// `filter()` builds a new array with only the elements that pass your test.
 
 const expensiveItems = basePrices.filter((price) => price >= 30);
 console.log(expensiveItems); // Output: [ 30, 40, 50 ]
@@ -234,9 +234,8 @@ console.log(expensiveItems); // Output: [ 30, 40, 50 ]
 // ---------------------------------------------------------
 // 6.3 reduce and reduceRight
 // ---------------------------------------------------------
-// reduce combines elements into a single value. The second argument is the
-// initial accumulator. Without an initial value, the first element is used and
-// an empty array throws TypeError.
+// `reduce()` folds an array down to one value. Always pass a starting value
+// as the second argument; without it, an empty array throws a TypeError.
 
 const totalCost = basePrices.reduce((total, price) => total + price, 0);
 console.log(totalCost); // Output: 150
@@ -249,9 +248,9 @@ console.log(backwards); // Output: cba
 // ============================================================================
 
 /*
- * Spread expands an iterable into individual elements. Used in an array
- * literal, it creates a shallow copy of the top level; nested objects and
- * arrays remain shared.
+ * Spread (`...`) unpacks an array's items into a new array or function call.
+ * It only copies one level deep (shallow copy), so nested objects and arrays
+ * stay shared with the original.
  */
 
 const arr1 = [1, 2, 3];
@@ -265,8 +264,8 @@ shallowCopy.push(99);
 console.log(arr1); // Output: [ 1, 2, 3 ]
 console.log(shallowCopy); // Output: [ 1, 2, 3, 99 ]
 
-// Destructuring assigns elements to bindings by position. A rest element
-// collects the remaining values.
+// Destructuring pulls values into named variables by position. A rest element
+// (`...theRest`) collects everything left over into a new array.
 
 const podium = ["Gold", "Silver", "Bronze"];
 const [firstPlace, secondPlace, thirdPlace] = podium;
@@ -282,10 +281,10 @@ console.log(theRest); // Output: [ 'Sarah', 'Emily', 'Dave' ]
 // ============================================================================
 
 /*
- * ES2023 added toSorted, toReversed, toSpliced, and with, which return new
- * arrays instead of mutating. at() provides negative indexing. Object.groupBy
- * (ES2024) groups values by a derived key. Array.fromAsync is a recent
- * addition for async iterables.
+ * Modern JavaScript adds non-mutating versions of older array methods:
+ * `toSorted`, `toReversed`, `toSpliced`, and `with`. It also adds `at(-1)`
+ * for reading from the end, `Object.groupBy()` (ES2024) for grouping items,
+ * and `Array.fromAsync()` for collecting async values.
  */
 
 const rawScores = [30, 10, 50, 20];
@@ -319,8 +318,8 @@ async function loadValues() {
 // ============================================================================
 
 /*
- * An array may contain arrays. Access uses successive indices. Copying with
- * spread or slice copies only the outer array; the inner arrays are shared.
+ * Arrays can contain other arrays (for grids or tables). Copying with spread
+ * or `slice()` copies only the outer array, leaving inner arrays shared.
  */
 
 const grid = [
@@ -336,7 +335,7 @@ const shallowGrid = [...grid];
 shallowGrid[0][0] = 99;
 console.log(grid[0][0]); // Output: 99 (the inner array is shared)
 
-// structuredClone() creates a deep copy of supported values.
+// `structuredClone()` makes a deep copy, duplicating nested arrays and objects.
 const deepGrid = structuredClone(grid);
 deepGrid[0][0] = 1;
 console.log(grid[0][0]); // Output: 99 (unchanged)

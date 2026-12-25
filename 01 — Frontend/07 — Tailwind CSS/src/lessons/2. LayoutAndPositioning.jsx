@@ -20,8 +20,9 @@ export default function LessonTwo() {
           2. Layout, display, positioning, z-index, and overflow
         </h1>
         <p className="mt-2 text-slate-600">
-          Scope: how elements enter the normal flow, how they are taken out of it, how
-          they stack, and how a fixed-size box handles content that does not fit.
+          These utilities control whether elements sit side by side or stack vertically,
+          how badges and overlays pin to corners, and which layer paints on top. You will
+          also test how a fixed-height box handles overflowing text.
         </p>
       </header>
 
@@ -30,29 +31,28 @@ export default function LessonTwo() {
 
         <h3 className="font-semibold text-slate-900">1.1 Display utilities</h3>
         <p className="text-slate-700">
-          The <code>display</code> property determines whether an element generates a block
-          box, an inline box, or a formatting context. Each display utility sets that
-          property directly.
+          <code>display</code> decides how an element takes up space—whether it claims a
+          full row, flows inside a sentence, or arranges its children in rows or columns.
         </p>
         <ul className="list-disc space-y-1 pl-6 text-slate-700">
-          <li><code>block</code> generates a block-level box that fills the available inline size and starts on a new line.</li>
-          <li><code>inline</code> generates an inline box that participates in text flow; width and height do not apply to non-replaced inline boxes.</li>
-          <li><code>inline-block</code> generates an inline-level box that also accepts width and height.</li>
-          <li><code>flex</code> and <code>inline-flex</code> establish a flex formatting context on a block-level or inline-level box.</li>
-          <li><code>grid</code> and <code>inline-grid</code> establish a grid formatting context on a block-level or inline-level box.</li>
-          <li><code>hidden</code> sets <code>display: none</code>; the element generates no box and is removed from the accessibility tree.</li>
+          <li><code>block</code> starts on a new line and stretches to fill the available width (like a <code>&lt;div&gt;</code> or <code>&lt;p&gt;</code>).</li>
+          <li><code>inline</code> flows inside a line of text and ignores <code>width</code> and <code>height</code> (like a <code>&lt;span&gt;</code>).</li>
+          <li><code>inline-block</code> sits inside a text line while still accepting <code>width</code> and <code>height</code>.</li>
+          <li><code>flex</code> and <code>inline-flex</code> turn the element into a flex container for aligning children.</li>
+          <li><code>grid</code> and <code>inline-grid</code> turn the element into a CSS Grid container.</li>
+          <li><code>hidden</code> sets <code>display: none</code>, removing the element from both the layout and screen readers.</li>
         </ul>
 
         <h3 className="font-semibold text-slate-900">1.2 Hidden, invisible, transparent, and screen-reader-only</h3>
         <p className="text-slate-700">
-          These four utilities remove an element from view in different ways, and they
-          differ in layout and accessibility behavior.
+          All four of these hide an element from sight, but each one behaves differently
+          for spacing, clicks, and screen readers:
         </p>
         <ul className="list-disc space-y-1 pl-6 text-slate-700">
-          <li><code>hidden</code> generates no box, takes no space, and exposes no content to assistive technology.</li>
-          <li><code>invisible</code> sets <code>visibility: hidden</code>. The box keeps its size and position, but the element is not painted and is removed from the accessibility tree.</li>
-          <li><code>opacity-0</code> paints the element fully transparent. It keeps its box, remains hit-testable, and remains in the accessibility tree unless made inert.</li>
-          <li><code>sr-only</code> clips the element to a one-pixel area so it is visually hidden while remaining available to assistive technology. <code>not-sr-only</code> reverses the effect, which is useful for skip links that appear on focus.</li>
+          <li><code>hidden</code> removes the element completely—no blank space left behind, and hidden from screen readers.</li>
+          <li><code>invisible</code> sets <code>visibility: hidden</code>. It keeps its blank space on screen, but disappears visually and from screen readers.</li>
+          <li><code>opacity-0</code> makes the element see-through, but it stays in place, can still be clicked, and is still read by screen readers unless you add <code>inert</code>.</li>
+          <li><code>sr-only</code> shrinks the element visually to 1px so sighted users do not see it, while screen readers still announce it. <code>not-sr-only</code> brings it back (great for skip links when focused).</li>
         </ul>
       </section>
 
@@ -61,25 +61,24 @@ export default function LessonTwo() {
 
         <h3 className="font-semibold text-slate-900">2.1 Position values</h3>
         <p className="text-slate-700">
-          The <code>position</code> property selects the containing block against which
-          offset properties are resolved.
+          Normally elements sit politely in document order. <code>position</code> lets
+          you nudge an element, pin a badge to a card corner, or lock a navbar to the top
+          of the screen.
         </p>
         <ul className="list-disc space-y-1 pl-6 text-slate-700">
-          <li><code>static</code> is the initial value. Offsets do not apply, and the element stays in normal flow.</li>
-          <li><code>relative</code> keeps the element in normal flow and offsets it visually from its normal position. It also establishes a containing block for absolutely positioned descendants.</li>
-          <li><code>absolute</code> removes the element from normal flow and resolves offsets against the nearest ancestor whose position is not <code>static</code>, or against the initial containing block when no such ancestor exists.</li>
-          <li><code>fixed</code> removes the element from normal flow and resolves offsets against the viewport, unless an ancestor establishes a containing block through <code>transform</code>, <code>filter</code>, <code>perspective</code>, or containment.</li>
-          <li><code>sticky</code> keeps the element in normal flow and applies relative offsets while its containing block remains in view.</li>
+          <li><code>static</code> is the default. Top/left/right/bottom offsets do nothing here.</li>
+          <li><code>relative</code> stays in normal flow, can nudge visually, and acts as an anchor box for <code>absolute</code> children inside it.</li>
+          <li><code>absolute</code> lifts the element out of normal flow and positions it against the nearest non-<code>static</code> parent (or the page itself if none exists).</li>
+          <li><code>fixed</code> pins the element to the browser window—unless an ancestor has <code>transform</code>, <code>filter</code>, <code>perspective</code>, or containment, which traps it inside that ancestor.</li>
+          <li><code>sticky</code> scrolls normally until it reaches an offset (like <code>top-0</code>), then sticks while its parent section is still in view.</li>
         </ul>
 
         <h3 className="font-semibold text-slate-900">2.2 Inset utilities</h3>
         <p className="text-slate-700">
-          The <code>inset-*</code>, <code>top-*</code>, <code>right-*</code>,{" "}
-          <code>bottom-*</code>, and <code>left-*</code> utilities set the four offset
-          properties. <code>inset-0</code> sets all four to zero; negative values such as{" "}
-          <code>-top-3</code> move the element outside its containing block. The demo below
-          places a badge with <code>absolute -top-3 -right-3</code> inside a{" "}
-          <code>relative</code> parent.
+          Use <code>top-*</code>, <code>right-*</code>, <code>bottom-*</code>,{" "}
+          <code>left-*</code>, or <code>inset-*</code> to set offsets.{" "}
+          <code>inset-0</code> pins all four edges to zero, and negative values like{" "}
+          <code>-top-3</code> pull a badge slightly outside its parent border.
         </p>
         <pre className="overflow-x-auto rounded-lg bg-slate-900 p-4 text-sm text-slate-100">
 {`<div class="relative rounded-xl bg-white p-6 ring-1 ring-slate-200">
@@ -108,33 +107,31 @@ export default function LessonTwo() {
 
         <h3 className="font-semibold text-slate-900">3.1 Stacking contexts and z-index</h3>
         <p className="text-slate-700">
-          <code>z-index</code> orders positioned elements and flex or grid items within the
-          same stacking context. A stacking context is created by positioned elements with
-          a non-auto <code>z-index</code>, by <code>isolation: isolate</code> (the{" "}
-          <code>isolate</code> utility), by <code>opacity</code> below 1, by{" "}
-          <code>transform</code>, and by other properties. An element&apos;s{" "}
-          <code>z-index</code> is not compared with elements outside its stacking context.
+          When elements overlap, <code>z-index</code> decides which one paints in front.
+          A stacking context is like a sealed folder of layers: properties such as{" "}
+          <code>opacity</code> below 1, <code>transform</code>, <code>isolate</code>, or
+          a positioned element with a <code>z-index</code> create one.
         </p>
         <p className="text-sm text-slate-600">
-          Applying <code>isolate</code> to a card or header confines the stacking order of
-          its descendants, so an internal <code>z-50</code> cannot compete with content
-          outside the card.
+          An element&apos;s <code>z-index</code> only competes with siblings inside the
+          same folder. Adding <code>isolate</code> to a card keeps its internal{" "}
+          <code>z-50</code> badge from accidentally floating over a page-level modal.
         </p>
 
         <h3 className="font-semibold text-slate-900">3.2 Aspect ratio, object fit, and columns</h3>
         <ul className="list-disc space-y-1 pl-6 text-sm text-slate-700">
-          <li><code>aspect-video</code> sets <code>aspect-ratio: 16 / 9</code>; <code>aspect-square</code> sets <code>1 / 1</code>; <code>aspect-[4/3]</code> sets an arbitrary ratio.</li>
-          <li><code>object-cover</code> fills the box and crops overflow; <code>object-contain</code> fits the whole image inside the box; <code>object-center</code> sets the focal position.</li>
-          <li><code>columns-2</code> and <code>columns-3</code> create a multi-column flow. Content is balanced across columns; <code>break-inside-avoid</code> keeps an item from splitting across columns.</li>
+          <li><code>aspect-video</code> locks a 16:9 shape; <code>aspect-square</code> locks 1:1; <code>aspect-[4/3]</code> sets any custom ratio.</li>
+          <li><code>object-cover</code> fills the frame and crops excess edges (great for avatars); <code>object-contain</code> shows the whole image; <code>object-center</code> keeps the middle visible.</li>
+          <li><code>columns-2</code> and <code>columns-3</code> flow content like a newspaper. Add <code>break-inside-avoid</code> to keep a card from splitting across two columns.</li>
         </ul>
       </section>
 
       <section className="space-y-3">
         <h2 className="text-xl font-bold text-slate-900">4. Interactive demo: overflow</h2>
         <p className="text-slate-700">
-          The container below has a fixed height of <code>h-20</code> and content taller
-          than that box. The selected <code>overflow-*</code> utility decides whether the
-          excess is clipped, scrollable, or painted outside the box.
+          This box is locked at <code>h-20</code>, shorter than the lines inside it.
+          Click each button to see whether extra text scrolls, gets clipped, or spills
+          outside the border.
         </p>
         <div className="flex flex-wrap gap-2">
           {["overflow-auto", "overflow-hidden", "overflow-visible"].map((mode) => (
@@ -163,41 +160,37 @@ export default function LessonTwo() {
         <h2 className="text-xl font-bold text-slate-900">5. Failure modes and edge cases</h2>
         <ul className="list-disc space-y-1 pl-6 text-slate-700">
           <li>
-            <strong>Absolute positioning without a positioned ancestor.</strong> The element
-            resolves against the initial containing block, which is usually the viewport-sized
-            document box, not the intended card.
+            <strong>Forgetting <code>relative</code> on the parent.</strong> An{" "}
+            <code>absolute</code> badge jumps to the page corner instead of the card
+            corner when no parent is positioned.
           </li>
           <li>
-            <strong>z-index without a stacking context.</strong> <code>z-index</code> has no
-            effect on <code>static</code> elements that are not flex or grid items. Creating
-            many unrelated stacking contexts also makes the final order harder to predict.
+            <strong><code>z-index</code> doing nothing on static elements.</strong> It
+            only applies to positioned elements or flex/grid children.
           </li>
           <li>
-            <strong>The HTML hidden attribute wins.</strong> Preflight applies{" "}
-            <code>display: none !important</code> to <code>[hidden]</code>, so{" "}
-            <code>block</code> or <code>flex</code> cannot override the attribute. Remove
-            the attribute instead of adding a display utility.
+            <strong>The HTML <code>hidden</code> attribute wins.</strong> Preflight sets{" "}
+            <code>display: none !important</code> on <code>[hidden]</code>, so adding{" "}
+            <code>flex</code> or <code>block</code> will not show it—remove the attribute
+            instead.
           </li>
           <li>
-            <strong>Sticky inside a clipping ancestor.</strong> An ancestor with{" "}
-            <code>overflow: hidden</code>, <code>overflow: auto</code>, or a transform can
-            become the sticky element&apos;s scroll container and prevent it from sticking to
-            the viewport.
+            <strong>Sticky breaks inside <code>overflow: hidden</code>.</strong> A parent
+            with <code>overflow: hidden</code>, <code>overflow: auto</code>, or{" "}
+            <code>transform</code> captures scrolling, stopping <code>sticky</code> from
+            sticking to the window.
           </li>
           <li>
-            <strong>Overflow on one axis.</strong> In CSS, if one axis is <code>visible</code>{" "}
-            and the other is not, the <code>visible</code> value computes to{" "}
-            <code>auto</code>. Setting only <code>overflow-x</code> or{" "}
-            <code>overflow-y</code> can therefore affect both axes.
+            <strong>Setting overflow on just one axis.</strong> If you set{" "}
+            <code>overflow-x-auto</code> while leaving vertical as <code>visible</code>,
+            CSS turns the vertical axis into <code>auto</code> too.
           </li>
           <li>
-            <strong>Transparent content can still be interactive.</strong> An{" "}
-            <code>opacity-0</code> element remains focusable and hit-testable, so a fully
-            transparent control can still receive focus or a click. Use <code>hidden</code>,{" "}
-            conditional rendering, or <code>inert</code> when the element must leave the
-            interaction order. <code>visibility: hidden</code> removes the element from the
-            accessibility tree and tab order, but a descendant that sets{" "}
-            <code>visibility: visible</code> can still be revealed.
+            <strong>Invisible <code>opacity-0</code> buttons stay clickable.</strong> A
+            transparent button still catches clicks and Tab focus. Use{" "}
+            <code>hidden</code>, conditional rendering, or <code>inert</code> to disable
+            interaction too. (Note that with <code>visibility: hidden</code>, a child
+            setting <code>visibility: visible</code> can still appear.)
           </li>
         </ul>
       </section>

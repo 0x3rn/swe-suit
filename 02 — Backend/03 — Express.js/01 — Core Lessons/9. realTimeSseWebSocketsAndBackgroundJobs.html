@@ -20,13 +20,13 @@
     <header class="lesson-header">
       <span class="lesson-badge">Lesson 9 &bull; Beyond Request/Response</span>
       <h1>Server-sent events, WebSockets and background job queues with Express</h1>
-      <p>Scope: three ways an Express application communicates outside a single request-response exchange — Server-Sent Events (SSE) for one-way streams over HTTP, WebSockets for two-way messages over one connection, and BullMQ job queues for work moved off the request path. The lesson assumes the middleware ordering from lesson 3, the error handling from lesson 4 and the Redis concepts from lesson 8; it does not cover WebSocket scaling infrastructure or SSE event-bus design in depth.</p>
+      <p>Not every backend interaction fits a single quick request and reply. You will learn when to stream one-way updates with Server-Sent Events (SSE), open two-way channels with WebSockets, and move slow work like emailing receipts onto a BullMQ background queue.</p>
     </header>
 
     <section class="card">
       <h2>1. Server-Sent Events over an HTTP response</h2>
-      <p><strong>Server-Sent Events</strong> (SSE) is a browser interface, specified in the WHATWG HTML standard, for receiving a stream of text events from a server over a long-lived HTTP (Hypertext Transfer Protocol) response. The response keeps the connection open and uses the media type <code>text/event-stream</code>. Data flows in one direction only, from server to client; the client cannot send messages after the request. This fits notifications, progress updates and streaming model output, where only the server produces messages.</p>
-      <p>An SSE response is still an ordinary response object. Once the handler returns, Express considers its work done, so the handler must set the event-stream headers, flush them, and write event frames as data becomes available. It must also remove timers and subscriptions when the client disconnects. Writing to the response after the client has gone raises nothing visible in the route; the resources attached to the stream leak until the timer or listener is cleaned up.</p>
+      <p><strong>Server-Sent Events</strong> (SSE) let your server push live text updates to a browser over a single open HTTP GET response with <code>Content-Type: text/event-stream</code>. Data flows one way—server to client—making it ideal for notifications, progress bars, and AI token streams.</p>
+      <p>Set the headers, call <code>res.flushHeaders()</code>, and write event frames as updates arrive. Always clear intervals and unsubscribe listeners inside <code>res.on('close')</code> so disconnected clients do not leak resources.</p>
       <pre><code>// modules/orders/orders.events.mjs — an SSE route tied to the authenticated user
 ordersRouter.get('/:id/events', requireAuth, async (req, res) =&gt; {
   // Authorize before any stream bytes are written, so a 404/403 is still possible.
@@ -63,12 +63,12 @@ ordersRouter.get('/:id/events', requireAuth, async (req, res) =&gt; {
     unsubscribe();
   });
 });</code></pre>
-      <p>The handler ends the response only when the stream is finished or the client leaves. Reaching the end of the handler does not close the response: calling <code>res.end()</code> is what completes the stream. Because the route stays pending for the lifetime of the connection, nothing expensive should be held per stream beyond the subscription and the heartbeat timer; each open stream consumes a socket and one listener registration on the event source.</p>
+      <p>Returning from the handler does not close an SSE stream—calling <code>res.end()</code> or losing the client socket does. Keep per-stream memory tiny because every open tab holds a socket and a listener.</p>
     </section>
 
     <section class="card">
       <h2>2. The event-stream format and connection lifecycle</h2>
-      <p>An SSE stream is a sequence of UTF-8 (Unicode Transformation Format, 8-bit) text frames separated by a blank line. Each frame contains one or more fields in <code>field: value</code> form. The WHATWG specification defines the fields below; a browser's <code>EventSource</code> interface parses them and delivers each completed frame as a message.</p>
+      <p>An SSE stream is plain UTF-8 text grouped into frames separated by a blank line. The browser's built-in <code>EventSource</code> API parses each <code>field: value</code> line automatically (defined in the WHATWG HTML standard).</p>
       <table>
         <thead><tr><th>Field</th><th>Meaning</th><th>Behaviour in the browser</th></tr></thead>
         <tbody>
@@ -80,7 +80,8 @@ ordersRouter.get('/:id/events', requireAuth, async (req, res) =&gt; {
           <tr><td>A blank line</td><td>End of frame</td><td>Dispatches the event built by the preceding lines.</td></tr>
         </tbody>
       </table>
-      <p>The browser reconnects automatically when the connection drops, and sends the last received identifier in the <code>Last-Event-ID</code> request header. A server that wants gapless delivery records or replays events after that identifier; without that replay, the client reconnects and receives only new events. If the server responds to a reconnect with a non-200 status or the wrong content type, the browser stops reconnecting and retries according to its normal fetch rules, so errors before the stream starts must use ordinary status codes.</p>
+      <p>If a connection drops, browsers reconnect automatically and send the last received ID in <code>Last-Event-ID</code>. Replay missed events after that ID if you need gapless delivery—otherwise the client receives only new events.</p>
+      <p>Return normal HTTP errors (401/404) <em>before</em> starting the stream; non-200 responses tell the browser to stop reconnecting.</p>
 
       <h3>2.1 Buffer points between the server and the browser</h3>
       <p>An event can be written by the handler and still sit unsent in one of several buffers. Each buffer has a different remedy.</p>
@@ -94,12 +95,13 @@ ordersRouter.get('/:id/events', requireAuth, async (req, res) =&gt; {
           <tr><td><code>X-Accel-Buffering: no</code></td><td>nginx buffers proxied responses by default</td><td>Only nginx recognizes this header; other proxies need their own configuration.</td></tr>
         </tbody>
       </table>
-      <p>The 15-second heartbeat in section 1 is an example value chosen to sit below common 30 to 60 second proxy idle timeouts. It should be set from the deployment's actual proxy timeouts, not copied blindly. The heartbeat also gives the server a periodic write attempt, which is where a dead peer is eventually noticed.</p>
+      <p>Set your heartbeat shorter than your proxy's actual idle timeout (15 seconds works well for 30–60 second proxy limits). Each heartbeat also forces a write, helping Node.js detect silently dropped clients.</p>
     </section>
 
     <section class="card">
       <h2>3. WebSockets on the same HTTP server</h2>
-      <p>A <strong>WebSocket</strong> is a protocol, defined by RFC 6455, that starts as an HTTP request with an <code>Upgrade: websocket</code> header and then switches the underlying TCP (Transmission Control Protocol) connection to a message-based, two-way channel. Unlike SSE, messages flow in both directions after the handshake. The browser <code>WebSocket</code> interface and the server <code>ws</code> npm package are the common pair in Express applications. The handshake is visible to Express only as an <code>upgrade</code> event on the Node.js HTTP server, not as a normal route, so WebSocket authentication is written on that event or in a <code>connection</code> handler.</p>
+      <p>A <strong>WebSocket</strong> (RFC 6455) upgrades an HTTP request into a persistent, two-way TCP connection so both client and server can send messages anytime—ideal for chat, multiplayer apps, or live editors.</p>
+      <p>Because WebSocket handshakes arrive as a Node.js <code>upgrade</code> event rather than a normal Express route, Express route middleware does not run on them. Authenticate inside the <code>upgrade</code> handler using the <code>ws</code> package.</p>
       <pre><code>// server.mjs — one server, one port, HTTP routes and WebSocket upgrades
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
@@ -139,7 +141,8 @@ wss.on('connection', (ws, _request, session) =&gt; {
 });
 
 server.listen(3000); // app.listen() must not be called as well</code></pre>
-      <p>The <code>ws</code> package's <code>new WebSocketServer({ server })</code> form attaches its own upgrade listener and accepts every upgrade request; it is shorter, but authorization then happens after the handshake, inside the <code>connection</code> listener, by immediately closing unauthorized sockets with code <code>1008</code>. The <code>noServer</code> form above keeps the authorization step before the protocol switch, which is why it is shown here. Either way there is a single listening server. Calling <code>app.listen()</code> and also passing a separately created server to the WebSocket library produces two ports that must both be proxied and shut down.</p>
+      <p>Using <code>noServer: true</code> lets you reject unauthorized clients <em>before</em> completing the WebSocket handshake (whereas <code>{ server }</code> accepts first and closes with code <code>1008</code> afterward).</p>
+      <p>Share one <code>http.createServer(app)</code> listener for both HTTP and WebSockets—never call <code>app.listen()</code> separately or you will open two ports.</p>
       <table>
         <thead><tr><th>Property</th><th>Server-Sent Events</th><th>WebSocket</th></tr></thead>
         <tbody>
@@ -155,7 +158,8 @@ server.listen(3000); // app.listen() must not be called as well</code></pre>
 
     <section class="card">
       <h2>4. Moving work off the request with BullMQ</h2>
-      <p>A <strong>job queue</strong> is a system that stores units of work as data so that a separate process can execute them later. <strong>BullMQ</strong> is a Node.js job queue library that stores jobs in Redis. The Express handler that creates work is the <strong>producer</strong>: it adds a job and responds without waiting for the work. A <strong>worker</strong> is a separate process that takes jobs from the queue and executes them, retrying failures according to the job's options. The producer must record the order in the database before enqueueing the job; the job data carries the identifier of an already-persisted record, not the only copy of it.</p>
+      <p>Sending emails, resizing images, or generating PDFs should not block an HTTP response. A <strong>job queue</strong> stores tasks in Redis so a separate worker process can run and retry them safely.</p>
+      <p>With <strong>BullMQ</strong>, your Express route is the <strong>producer</strong> (save the record to PostgreSQL first, enqueue the ID, return quickly), and a standalone <strong>worker</strong> process consumes the job.</p>
       <pre><code>// modules/orders/receipts.queue.mjs
 import { Queue } from 'bullmq';
 
@@ -180,7 +184,7 @@ ordersRouter.post('/:id/receipt', requireAuth, async (req, res) =&gt; {
   );
   res.status(202).json({ orderId: order.id, status: 'receipt_queued' });
 });</code></pre>
-      <p>The status <code>202 Accepted</code> means the server has accepted the request for processing but processing is not complete, which is the accurate status for this pattern. The worker runs in its own process so that a crash, restart or slow task does not affect HTTP handling, and so that workers can be scaled separately from web instances.</p>
+      <p><code>202 Accepted</code> tells the client the request is queued, not finished. Running the worker as a separate process lets you scale background throughput independently and keeps slow jobs from slowing HTTP routes.</p>
       <pre><code>// workers/receipts.worker.mjs — run with: node workers/receipts.worker.mjs
 import { Worker } from 'bullmq';
 
@@ -210,12 +214,13 @@ async function close() {
 }
 process.on('SIGTERM', close);
 process.on('SIGINT', close);</code></pre>
-      <p>BullMQ provides at-least-once processing: a job can run more than once when a worker crashes after doing part of the work, when the lock expires, or when a retry follows a failure that happened after the side effect. The consumer therefore must be idempotent; the receipt example records a sent marker keyed by the order identifier so a second run skips the send. Once the attempts are exhausted, the job stays in the failed set (a dead-letter queue by another name) because <code>removeOnFail</code> is <code>false</code>; an operator or a scheduled replay can inspect or retry it. A job that fails deliberately with an unrecoverable error should throw an error marked as unrecoverable so BullMQ does not retry it.</p>
+      <p>BullMQ guarantees <strong>at-least-once</strong> delivery: if a worker crashes mid-job or retries after a partial side effect, the same job can run twice. Make workers <strong>idempotent</strong>—for instance, check and record a "receipt sent" marker per order ID.</p>
+      <p>Setting <code>removeOnFail: false</code> keeps exhausted jobs for inspection or replay (acting as a dead-letter queue). Throw an unrecoverable error for permanent failures like invalid payloads so BullMQ skips useless retries.</p>
     </section>
 
     <section class="card">
       <h2>5. Demonstration: SSE frame simulator</h2>
-      <p>The simulator appends one SSE frame per click to a fixed stream preview: an <code>id</code>, an <code>event</code> named <code>token</code>, a JSON data line and the blank line that ends the frame. The preview begins with the status line and three response headers shown in section 1. The text is assembled from a fixed token list and is a wire-format illustration, not a running server.</p>
+      <p>Click <strong>Emit SSE Chunk</strong> to append a wire-format <code>token</code> frame with an incrementing <code>id</code>, JSON <code>data</code>, and the trailing blank line.</p>
       <div class="demo-box">
         <div class="controls">
           <button class="btn" id="sseEmitBtn" type="button">Emit SSE Chunk</button>
@@ -223,7 +228,7 @@ process.on('SIGINT', close);</code></pre>
         </div>
         <div id="sseOut" class="output-panel"></div>
       </div>
-      <p>Each click increments the identifier and appends the next token. The blank line visible after every <code>data</code> line is the frame terminator; a browser would dispatch each frame as a <code>token</code> event as soon as that line arrives.</p>
+      <p>That blank line after every <code>data:</code> line tells the browser the frame is complete and ready to dispatch.</p>
     </section>
 
     <section class="card">

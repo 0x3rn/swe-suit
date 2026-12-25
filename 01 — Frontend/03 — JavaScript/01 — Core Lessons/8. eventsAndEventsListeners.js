@@ -1,9 +1,9 @@
 /**
  * JAVASCRIPT LESSON 8: EVENTS AND EVENT LISTENERS
  *
- * Scope: registering and removing listeners, the Event object, common event
- * types, default actions, propagation phases, event delegation, and script
- * timing. Examples guard against missing elements so they can run in isolation.
+ * This lesson teaches how web pages respond to clicks, typing, form submits,
+ * and other user actions. You will learn how to attach and remove listeners,
+ * stop default browser actions, and handle dynamic lists with event delegation.
  */
 
 // ============================================================================
@@ -11,9 +11,9 @@
 // ============================================================================
 
 /*
- * element.addEventListener(type, listener, options) registers a callback for
- * an event type. The same function reference may be registered once per type
- * and options combination; registering it twice does not add a second call.
+ * `addEventListener(type, listener, options)` tells the browser to run a
+ * function whenever an event happens on an element. Adding the exact same
+ * function with the same options twice does not make it run twice.
  */
 
 // Assume <button id="my-btn">Click</button>.
@@ -26,8 +26,8 @@ myButton?.addEventListener("click", function () {
 // ---------------------------------------------------------
 // 1.1 Function reference versus function call
 // ---------------------------------------------------------
-// Pass the function itself. Adding parentheses calls the function immediately
-// and passes its return value (usually undefined) as the listener.
+// Pass the function name without parentheses. Adding `()` runs it right away
+// and hands its return value (usually `undefined`) to `addEventListener`.
 
 function makeTextRed() {
     console.log("Handler executed");
@@ -38,8 +38,9 @@ myButton?.addEventListener("mouseenter", makeTextRed);
 // ---------------------------------------------------------
 // 1.2 Options
 // ---------------------------------------------------------
-// The third argument is a boolean (capture) or an options object:
-// capture, once, passive, and signal.
+// The optional third argument controls how the listener behaves:
+// `capture` (run on the way down), `once` (auto-remove after one run),
+// `passive` (never calls preventDefault), and `signal` (AbortController cleanup).
 
 myButton?.addEventListener(
     "click",
@@ -59,9 +60,8 @@ document.addEventListener(
 // ---------------------------------------------------------
 // 1.3 Removing listeners
 // ---------------------------------------------------------
-// removeEventListener requires the same function reference, event type, and
-// capture flag. A function stored in a variable can be removed even if it was
-// defined inline.
+// `removeEventListener` only works if you pass the exact same function
+// reference, event name, and capture setting used when adding it.
 
 function trackMouse(event) {
     console.log(event.clientX, event.clientY);
@@ -76,8 +76,9 @@ tracker?.removeEventListener("mousemove", trackMouse);
 // ============================================================================
 
 /*
- * The listener receives an Event object. Its properties describe the event and
- * the nodes involved. Event subclasses expose additional properties.
+ * Whenever an event fires, the browser passes an `Event` object to your
+ * listener. It tells you what happened, which element triggered it, and where
+ * the mouse or keys were.
  */
 
 const box = document.querySelector(".box");
@@ -115,9 +116,9 @@ document.addEventListener("keydown", (event) => {
 // ---------------------------------------------------------
 // 3.2 Input and change
 // ---------------------------------------------------------
-// input fires after every value change. change fires when the value is
-// committed: for text inputs, on blur or Enter after a change; for checkboxes
-// and selects, immediately.
+// `input` fires on every keystroke or edit. `change` waits until the user
+// finishes editing (leaving a text box or hitting Enter), though checkboxes
+// and dropdowns fire `change` right away.
 
 const searchInput = document.querySelector("#username");
 
@@ -134,9 +135,9 @@ searchInput?.addEventListener("change", (event) => {
 // ============================================================================
 
 /*
- * Some events trigger a default action: links navigate, forms submit and
- * reload the page, checkboxes toggle. preventDefault() cancels the default
- * action when the event is cancelable. It does not stop propagation.
+ * Some HTML elements have built-in behaviors: links navigate, and forms reload
+ * the page when submitted. Call `event.preventDefault()` to cancel that
+ * built-in action without stopping the event from reaching parent listeners.
  */
 
 const loginForm = document.querySelector("#login-form");
@@ -153,10 +154,13 @@ loginForm?.addEventListener("submit", function (event) {
 // ============================================================================
 
 /*
- * Event propagation has three phases: capture (from the root to the target),
- * target, and bubble (from the target back to the root). addEventListener
- * listens during bubbling by default; pass true or { capture: true } to listen
- * during capture.
+ * Events travel through the DOM tree in three steps:
+ *
+ * 1. Capture — down from the root (`document`) to the clicked element.
+ * 2. Target — on the clicked element itself.
+ * 3. Bubble — back up from the element to the root (the default for listeners).
+ *
+ * Pass `true` or `{ capture: true }` to listen during step 1 instead.
  */
 
 const outer = document.querySelector("#outer");
@@ -180,10 +184,9 @@ inner?.addEventListener("click", (event) => {
 // ============================================================================
 
 /*
- * Delegation attaches one listener to a common ancestor and uses the event
- * target to decide what was activated. It handles elements added later and
- * avoids one listener per child. Use closest() to find the matching ancestor
- * because the direct target may be a child of the intended element.
+ * Instead of attaching a listener to every list item, event delegation puts
+ * one listener on the parent and checks `event.target.closest("li")`. That
+ * uses less memory and automatically works for items added later.
  */
 
 const list = document.querySelector("#shopping-list");
@@ -202,14 +205,13 @@ list?.addEventListener("click", (event) => {
 // ============================================================================
 
 /*
- * A classic script in <head> runs before the body is parsed, so element
- * queries return null. Solutions:
- * 1. Place the script at the end of <body>.
- * 2. Add `defer` to the script tag (executes after parsing, before
- *    DOMContentLoaded).
- * 3. Wrap initialization in a DOMContentLoaded listener.
+ * A classic `<script>` inside `<head>` runs before the HTML body exists, so
+ * element queries return `null`. Fix this in one of three ways:
+ * 1. Put the `<script>` right before `</body>`.
+ * 2. Add `defer` so it runs after HTML parsing, before `DOMContentLoaded`.
+ * 3. Wait for the `DOMContentLoaded` event.
  *
- * Module scripts are deferred by default.
+ * `<script type="module">` is deferred automatically.
  */
 
 document.addEventListener("DOMContentLoaded", () => {

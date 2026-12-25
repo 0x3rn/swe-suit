@@ -16,9 +16,9 @@ export default function LessonFive() {
           5. Colors, backgrounds, borders, and rings
         </h1>
         <p className="mt-2 text-slate-600">
-          Scope: the color model used by the default palette, opacity modifiers,
-          gradient utilities and interpolation, and the v4 defaults for borders,
-          dividers, outlines, and rings.
+          Tailwind v4 upgrades its color palette to modern OKLCH colors, renames gradient
+          helpers, and changes default border and ring colors. This lesson walks through
+          each one with live swatches and gradient samples.
         </p>
       </header>
 
@@ -27,26 +27,26 @@ export default function LessonFive() {
 
         <h3 className="font-semibold text-slate-900">1.1 OKLCH values</h3>
         <p className="text-slate-700">
-          The default palette defines every color with the <code>oklch()</code> function.
-          OKLCH specifies lightness, chroma, and hue, and can express colors outside the
-          sRGB gamut. On a display that supports the wider P3 gamut, those colors render
-          more saturated than the equivalent sRGB value; on an sRGB display they are
-          mapped into the available gamut.
+          Every color in v4 uses <code>oklch()</code>, a color format built around
+          lightness, chroma (saturation), and hue. Unlike older hex colors, it can reach
+          richer shades on modern wide-gamut (P3) screens while gracefully mapping down
+          on standard sRGB monitors.
         </p>
         <p className="text-slate-700">
-          Every color is also emitted as a CSS custom property in the{" "}
-          <code>--color-*</code> namespace, so <code>var(--color-sky-500)</code> can be
-          used in custom CSS and inline styles.
+          Each color is also saved as a CSS variable under <code>--color-*</code>, so{" "}
+          <code>var(--color-sky-500)</code> works inside custom CSS and inline styles.
         </p>
 
         <h3 className="font-semibold text-slate-900">1.2 The 50–950 scale and opacity modifiers</h3>
         <p className="text-sm text-slate-700">
-          Each color family provides eleven steps, from <code>50</code> (lightest) to{" "}
-          <code>950</code> (darkest). A slash suffix sets the alpha channel of the color:{" "}
-          <code>bg-sky-500/20</code>, <code>border-slate-900/10</code>, and{" "}
-          <code>text-white/80</code>. The generated declaration uses{" "}
-          <code>color-mix()</code>; it does not set the element&apos;s{" "}
-          <code>opacity</code> property, so child elements are not made transparent.
+          Each palette runs from <code>50</code> (very light) to <code>950</code> (very
+          dark). Add a slash number to adjust transparency on just that color:{" "}
+          <code>bg-sky-500/20</code> or <code>text-white/80</code>.
+        </p>
+        <p className="text-sm text-slate-700">
+          Because Tailwind uses <code>color-mix()</code> instead of the element&apos;s{" "}
+          <code>opacity</code> property, child text inside a translucent box stays crisp
+          and solid.
         </p>
         <div className="grid grid-cols-5 gap-2 sm:grid-cols-11 text-center text-[11px] font-mono">
           {[
@@ -72,17 +72,17 @@ export default function LessonFive() {
 
         <h3 className="font-semibold text-slate-900">2.1 Linear, radial, and conic gradients</h3>
         <p className="text-slate-700">
-          In v4, the former <code>bg-gradient-to-*</code> utilities are named{" "}
-          <code>bg-linear-to-*</code>. Linear gradients also accept an angle, as in{" "}
-          <code>bg-linear-45</code>. <code>bg-radial</code> and <code>bg-conic</code>{" "}
-          provide the other gradient shapes. The <code>from-*</code>, <code>via-*</code>,
-          and <code>to-*</code> utilities set the color stops.
+          In v4, <code>bg-gradient-to-*</code> is renamed to{" "}
+          <code>bg-linear-to-*</code>, and you can also pass degree angles like{" "}
+          <code>bg-linear-45</code>. Use <code>bg-radial</code> and{" "}
+          <code>bg-conic</code> for circular or pie-sweep gradients, with{" "}
+          <code>from-*</code>, <code>via-*</code>, and <code>to-*</code> for color stops.
         </p>
         <p className="text-slate-700">
-          Gradients interpolate in the <code>oklab</code> color space by default. An
-          interpolation modifier selects another space or method, for example{" "}
-          <code>bg-linear-to-r/srgb</code>, <code>bg-linear-to-r/oklch</code>, or{" "}
-          <code>bg-linear-to-r/longer</code>.
+          Gradients blend colors in <code>oklab</code> by default to avoid muddy gray
+          middles. Add a slash modifier like <code>bg-linear-to-r/srgb</code>,{" "}
+          <code>/oklch</code>, or <code>/longer</code> if you want a different color
+          blend.
         </p>
         <pre className="overflow-x-auto rounded-lg bg-slate-900 p-4 text-sm text-slate-100">
 {`<div class="rounded-xl bg-linear-to-r from-indigo-500 via-purple-500 to-pink-500 p-5 text-white">
@@ -110,10 +110,9 @@ export default function LessonFive() {
 
         <h3 className="font-semibold text-slate-900">2.2 Gradient text</h3>
         <p className="text-slate-700">
-          <code>bg-clip-text</code> clips the background to the glyphs, and{" "}
-          <code>text-transparent</code> removes the fill color so the background shows
-          through. The technique depends on a background and on the text color being
-          transparent.
+          Combine <code>bg-clip-text</code> (cuts the gradient into the shape of each
+          letter) with <code>text-transparent</code> (makes the normal letter fill
+          invisible so the gradient shows through).
         </p>
         <div className="rounded-xl border border-slate-200 bg-white p-5 text-center">
           <span className="bg-linear-to-r from-sky-500 to-fuchsia-600 bg-clip-text text-3xl font-extrabold text-transparent">
@@ -127,30 +126,28 @@ export default function LessonFive() {
 
         <h3 className="font-semibold text-slate-900">3.1 Border defaults in v4</h3>
         <p className="text-slate-700">
-          Preflight resets borders to zero width and a solid style. The <code>border</code>{" "}
-          utility sets <code>border-width: 1px</code>, and the default border color in v4
-          is <code>currentColor</code>, which inherits from the element&apos;s text color.
-          A color utility must be supplied when the border should not match the text:{" "}
-          <code>border border-slate-200</code>.
+          In v4, adding <code>border</code> alone draws a 1px line using{" "}
+          <code>currentColor</code> (the element&apos;s text color), not light gray. Always
+          pair it with a color class like <code>border border-slate-200</code> when you
+          want a subtle border.
         </p>
         <p className="text-slate-700">
-          <code>divide-y divide-slate-200</code> applies borders between direct children
-          rather than around the container. In v4 the selector adds a bottom border to
-          every child except the last.
+          <code>divide-y divide-slate-200</code> draws clean horizontal lines between
+          list items automatically—adding a bottom border to every child except the last.
         </p>
 
         <h3 className="font-semibold text-slate-900">3.2 Rings and outlines</h3>
         <p className="text-slate-700">
-          A ring is a box shadow, not a border, so it does not affect layout. In v4 the{" "}
-          <code>ring</code> utility uses a 1px width, down from 3px in v3, and the default
-          ring color is <code>currentColor</code>. Use <code>ring-3</code> to reproduce the
-          v3 width and an explicit ring color such as <code>ring-sky-500</code>.
+          A ring works like a border drawn with <code>box-shadow</code>, so toggling it
+          on focus never shifts your layout. In v4, plain <code>ring</code> is 1px wide
+          and uses <code>currentColor</code> (down from 3px blue in v3); use{" "}
+          <code>ring-3 ring-sky-500</code> to match the old thickness.
         </p>
         <ul className="list-disc space-y-1 pl-6 text-sm text-slate-700">
-          <li><code>divide-y divide-slate-200</code> adds separators between list children.</li>
-          <li><code>rounded-xs</code>, <code>rounded-sm</code>, <code>rounded-xl</code>, and <code>rounded-full</code> select values from the radius scale.</li>
-          <li><code>outline-hidden</code> sets a transparent outline that remains visible in forced-colors mode, which is why it replaced the old <code>outline-none</code> behavior.</li>
-          <li><code>accent-indigo-600</code> colors native checkboxes, radio buttons, and range inputs; <code>caret-pink-500</code> colors the text insertion caret.</li>
+          <li><code>divide-y divide-slate-200</code> puts separators between list rows without extra markup.</li>
+          <li><code>rounded-xs</code>, <code>rounded-sm</code>, <code>rounded-xl</code>, and <code>rounded-full</code> round corners (use <code>rounded-full</code> for pills and circles).</li>
+          <li><code>outline-hidden</code> hides the outline visually while keeping it visible in Windows High Contrast (forced-colors) mode.</li>
+          <li><code>accent-indigo-600</code> tints native checkboxes, radios, and sliders; <code>caret-pink-500</code> tints the blinking text cursor.</li>
         </ul>
       </section>
 
@@ -158,42 +155,36 @@ export default function LessonFive() {
         <h2 className="text-xl font-bold text-slate-900">4. Failure modes and edge cases</h2>
         <ul className="list-disc space-y-1 pl-6 text-slate-700">
           <li>
-            <strong>Borders inherit the text color.</strong> Because the v4 default is{" "}
-            <code>currentColor</code>, changing <code>text-*</code> also changes any border
-            that has no explicit color. Specify the border color whenever the two should
-            differ.
+            <strong>Borders secretly match your text color.</strong> Without an explicit{" "}
+            <code>border-*</code> color class, changing <code>text-red-600</code> turns
+            the border red too.
           </li>
           <li>
-            <strong>Gradient interpolation changes the midpoint.</strong> Interpolating in{" "}
-            <code>oklab</code> by default can produce different intermediate colors than
-            the sRGB behavior expected from other tools. Add an interpolation modifier when
-            a specific transition is required.
+            <strong>Midpoint colors look different in <code>oklab</code>.</strong> If a
+            gradient needs to match an older sRGB design tool exactly, add{" "}
+            <code>/srgb</code>.
           </li>
           <li>
-            <strong>Transparent gradient stops can desaturate.</strong> Interpolating
-            toward <code>transparent</code> in a polar space can pass through a gray or
-            lighter midpoint. Use a fully transparent version of the same color, such as{" "}
-            <code>to-sky-500/0</code>, when the hue must be preserved.
+            <strong>Fading to <code>transparent</code> can look washed out.</strong>{" "}
+            Instead of <code>from-sky-500 to-transparent</code>, fade to the same color
+            at zero alpha (<code>to-sky-500/0</code>) to keep the hue clean.
           </li>
           <li>
-            <strong>Gradient text can become invisible.</strong> If the background fails to
-            render, <code>text-transparent</code> leaves no visible text. Provide a
-            fallback color for print, forced-colors mode, or unsupported browsers.
+            <strong>Gradient text disappears if the background fails.</strong> Keep a
+            readable fallback for print stylesheets and high-contrast mode.
           </li>
           <li>
-            <strong>Opacity modifiers are not the opacity property.</strong> They adjust the
-            color alpha with <code>color-mix()</code>; child elements keep their own
-            opacity.
+            <strong>Rings can overlap nearby elements.</strong> Because rings are box
+            shadows, they do not push neighboring cards away—leave padding around them.
           </li>
           <li>
-            <strong>Rings do not reserve space.</strong> A ring is painted outside the
-            border box and can overlap adjacent content. Use padding or margin when the
-            ring must not overlap.
+            <strong>Color modifiers do not dim children.</strong>{" "}
+            <code>bg-black/50</code> only tints the background; use <code>opacity-50</code>{" "}
+            when you actually want text and icons inside to fade too.
           </li>
           <li>
-            <strong>OKLCH requires a modern browser.</strong> Tailwind v4 targets Safari
-            16.4+, Chrome 111+, and Firefox 128+. Older browsers do not receive a fallback
-            palette from the framework.
+            <strong>Older browsers lack OKLCH support.</strong> v4 targets Safari 16.4+,
+            Chrome 111+, and Firefox 128+ without generating legacy hex fallbacks.
           </li>
         </ul>
       </section>

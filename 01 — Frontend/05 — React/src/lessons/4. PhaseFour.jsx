@@ -34,9 +34,9 @@ export default function PhaseFourNotes() {
         Phase 4: The Modern React Ecosystem
       </h1>
       <p>
-        React provides components and rendering. Routing, global client state, and
-        server-state caching are separate concerns, usually supplied by libraries.
-        This lesson covers the common choices and the trade-offs behind them.
+        React focuses on components and rendering, leaving routing, global state, and
+        data caching up to libraries you pick. This lesson walks through the most
+        common tools in each category and when you actually need them.
       </p>
 
       {/* =====================================================================
@@ -45,10 +45,11 @@ export default function PhaseFourNotes() {
       <section style={sectionStyle}>
         <h2>1. Client-side routing</h2>
         <p>
-          In a single-page application, the browser loads one document and the client
-          updates the view when the URL changes. React Router maps URL paths to
-          components, including dynamic segments and nested layouts. The server must
-          still return the application shell for direct requests to client routes.
+          In a single-page app, the browser loads one HTML file and swaps components
+          when the URL changes—no full page reload. <strong>React Router</strong> maps
+          URL paths (including dynamic ones like <code>/user/123</code>) and shared
+          layout wrappers to React components. Your web server still needs to serve the
+          main HTML shell for direct visits to any of those URLs.
         </p>
         <p><em>Requires <code>npm install react-router-dom</code>.</em></p>
 
@@ -108,16 +109,18 @@ export default function App() {
       <section style={sectionStyle}>
         <h2>2. Styling</h2>
         <p>
-          Styling approaches differ in where styles live and how they are scoped. Plain
-          CSS and CSS Modules keep rules in stylesheets; utility frameworks apply small
-          classes directly in markup; component libraries ship styled components.
+          Different styling tools mostly differ in where you write CSS and how you keep
+          names from colliding. Plain CSS and CSS Modules live in stylesheets, utility
+          frameworks put small classes right in your JSX, and component libraries ship
+          ready-made UI pieces.
         </p>
 
         <h3>2.1 Utility classes</h3>
         <p>
-          A utility-first framework such as Tailwind CSS composes styles from small
-          single-purpose classes. It avoids inventing class names and removes unused
-          classes at build time, at the cost of verbose markup.
+          Utility-first frameworks like <strong>Tailwind CSS</strong> style elements
+          with small single-purpose classes (<code>px-4</code>, <code>rounded-md</code>).
+          You skip inventing class names and only the classes you actually use get
+          shipped, though your JSX <code>className</code> strings can get long.
         </p>
         <pre style={codeStyle}>
 {`// Tailwind Example: Flexbox, centered, blue background, white text, rounded corners
@@ -132,11 +135,12 @@ export function TailwindButton() {
 
         <h3>2.2 Component libraries</h3>
         <p>
-          Component libraries provide accessible primitives for dialogs, menus, and
-          tables. Some are installed as packages and upgraded as dependencies.
-          shadcn/ui takes a different approach: components are copied into the
-          project, so the project owns and maintains the source. That trades upgrade
-          convenience for direct control.
+          Component libraries give you accessible building blocks for tricky widgets
+          like dialogs, dropdowns, and tables. Most install into{" "}
+          <code>node_modules</code> as packages you upgrade over time.{" "}
+          <strong>shadcn/ui</strong> takes a different approach: it copies the component
+          source right into your repo so you own and edit it directly—trading automatic
+          upgrades for full control.
         </p>
       </section>
 
@@ -146,14 +150,16 @@ export function TailwindButton() {
       <section style={sectionStyle}>
         <h2>3. Client state with Zustand</h2>
         <p>
-          Context with a reducer is sufficient for many applications. It re-renders
-          every consumer of the context value when the value changes, which can be
-          expensive in a large tree, and it requires provider plumbing.
+          Context plus <code>useReducer</code> works well for low-frequency values like
+          theme or auth status. Its downside is that every consumer re-renders whenever
+          any field inside the context object changes, and you have to wrap your app in
+          providers.
         </p>
         <p>
-          Zustand stores state outside the component tree. Components subscribe to
-          selected slices, so a component re-renders only when its selected value
-          changes. The store is created once and imported where needed.
+          <strong>Zustand</strong> keeps global client state outside the React tree.
+          Each component subscribes to just the slice it reads (like{" "}
+          <code>state =&gt; state.bears</code>), so it only re-renders when that slice
+          changes—with no provider wrapper needed.
         </p>
         <p><em>Requires <code>npm install zustand</code>.</em></p>
 
@@ -191,15 +197,15 @@ function BearCounter() {
       <section style={sectionStyle}>
         <h2>4. Server state with TanStack Query</h2>
         <p>
-          Data fetched from a server has different requirements from client state: it
-          is shared, can be stale, and must be revalidated. A manual useEffect fetch
-          must reimplement caching, retries, request cancellation, and ordering.
+          Data fetched from a backend behaves differently than UI state like "is this
+          modal open?"—it can be shared across screens, go out of date, and fail on the
+          network. Fetching it inside raw <code>useEffect</code> means rebuilding
+          caching, retries, cancellation, and race-condition handling by hand.
         </p>
         <p>
-          TanStack Query manages server state: it caches responses by query key,
-          deduplicates concurrent requests, retries transient failures, and exposes
-          loading, error, and stale states. Client state such as an open dialog
-          remains in the component or a client store.
+          <strong>TanStack Query</strong> handles that server state automatically: it
+          caches results under a <code>queryKey</code>, merges duplicate requests,
+          retries temporary errors, and tracks loading/error/stale states for you.
         </p>
         <p><em>Requires <code>npm install @tanstack/react-query</code>.</em></p>
 
@@ -242,9 +248,8 @@ function UserProfile() {
       <section style={sectionStyle}>
         <h2>5. Project: store</h2>
         <p>
-          The project below combines a route switch, a shared cart, and derived totals.
-          Because it is a single file, routing and the cart are simulated with component
-          state; the structure mirrors what a router and a client store provide.
+          This demo combines page switching, a shared cart, and calculated totals in
+          one file using React state to simulate a router and global store.
         </p>
         
         {/* ACTUAL WORKING COMPONENT RENDERED BELOW */}

@@ -23,23 +23,19 @@
       <span class="hero-eyebrow">Lesson 06 · Production Persistence Wiring in ASP.NET Core</span>
       <h1>Data access with Entity Framework Core, Dapper, migrations and the outbox pattern</h1>
       <p>
-        Scope: how to register Entity Framework Core (EF Core) and a PostgreSQL data source in the ASP.NET Core
-        dependency injection container, when to pool database contexts, how to combine EF Core writes with
-        Dapper reads, how to apply schema migrations safely across replicas, and how a transactional outbox makes
-        message publishing atomic with database changes. The lesson assumes dependency injection lifetimes from
-        lesson 2 and targets EF Core 10 with .NET 10 LTS or EF Core 11 with .NET 11 (EF Core 11 requires .NET 11).
+        This lesson shows how to wire PostgreSQL with EF Core and Dapper in ASP.NET Core, reuse contexts safely with
+        <code>AddDbContextPool</code>, and roll out schema migrations cleanly across multiple replicas. You will
+        also learn how the transactional outbox pattern keeps database writes and published events atomic.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Registering a data source and pooled contexts</h2>
       <p>
-        <strong>Entity Framework Core (EF Core)</strong> is the object-relational mapper (ORM) in the .NET
-        platform: it maps .NET classes to tables and translates Language Integrated Query (LINQ) expressions into
-        Structured Query Language (SQL). <strong>Npgsql</strong> is the PostgreSQL provider for .NET; its
-        <code>NpgsqlDataSource</code> owns the physical connection pool and is registered as a singleton. A
-        request-scoped <code>DbContext</code> borrows connections from that pool only for the duration of a query
-        or transaction.
+        <strong>EF Core</strong> maps C# classes to SQL tables and translates LINQ into SQL, while
+        <strong>Npgsql</strong> connects it to PostgreSQL. Register <code>NpgsqlDataSource</code> once as a
+        singleton so it owns the shared connection pool, and let each request-scoped <code>DbContext</code> borrow
+        connections only while running a query.
       </p>
       <pre><code>using Microsoft.EntityFrameworkCore;
 
@@ -78,24 +74,22 @@ app.Run();</code></pre>
 
       <h3>1.1 Pool reset rules</h3>
       <p>
-        Returning a pooled context clears the change tracker and resets the internal state manager, but fields
-        assigned by the context's constructor are not recomputed. A context that receives a scoped tenant
-        identifier in its constructor and also has a global query filter using that identifier will keep the
-        first tenant's filter when the instance is reused for another request. Options for multi-tenant contexts
-        are: do not pool and use <code>AddDbContext</code>; create contexts through a factory with explicit
-        parameters; or pass the tenant identifier to each query and add the database server's row-level security
-        (RLS) as a backstop.
+        When a pooled <code>DbContext</code> returns to the pool, EF Core clears its change tracker—but it does
+        <em>not</em> re-run the constructor.
+      </p>
+      <p>
+        Never inject a per-request tenant ID into a pooled context's constructor, or the next customer can inherit
+        the previous customer's query filter. Use <code>AddDbContext</code>, a factory, or pass the tenant ID per
+        query backed by PostgreSQL row-level security (RLS).
       </p>
     </section>
 
     <section class="card">
       <h2>2. A connection pool and query strategy</h2>
       <p>
-        A <strong>connection pool</strong> is a set of open physical connections reused across requests so that
-        each request does not repeat the transport and authentication handshake, which is costly relative to an
-        in-memory lookup. <code>NpgsqlDataSource</code> maintains that pool; EF Core contexts and Dapper share it
-        when both are configured from the same data source. Exhausting the pool makes requests wait for a free
-        connection or fail at the configured timeout.
+        A <strong>connection pool</strong> keeps open database connections ready for reuse so requests skip TCP
+        and login handshakes. Point both EF Core and Dapper at the same <code>NpgsqlDataSource</code> so they share
+        one bounded pool.
       </p>
       <table>
         <thead><tr><th>Path</th><th>Recommended tool</th><th>Reason</th></tr></thead>
@@ -181,23 +175,19 @@ await transaction.CommitAsync(ct);</code></pre>
 
       <h3>2.2 N+1 queries and projections</h3>
       <p>
-        A common query defect is the <strong>N+1 query</strong>: one query loads N parent rows, then a loop
-        issues one query per parent for its children. With EF Core, avoid client-side loops over navigation
-        properties that trigger lazy loading, use <code>Include</code> or eager projections for known graph
-        shapes, and project only the columns a read model needs. <code>AsSplitQuery</code> can avoid joining
-        large collections in one statement, at the cost of multiple round trips and snapshot inconsistency
-        without serializable isolation; choose it per query after measuring the generated SQL.
+        An <strong>N+1 query</strong> loads N rows and then runs N follow-up queries in a loop for their children.
+        Use <code>Include</code> or DTO projections instead. Consider <code>AsSplitQuery</code> for multiple child
+        collections, weighing extra round trips against avoiding duplicated join rows.
       </p>
     </section>
 
     <section class="card">
       <h2>3. Migrations and concurrent replicas</h2>
       <p>
-        An EF Core <strong>migration</strong> is a generated code artifact that describes a schema change in a
-        provider-specific way. Migrations are applied with the <code>dotnet ef</code> tooling, a migration
-        bundle executable, or an idempotent SQL script. Calling <code>Database.Migrate()</code> inside
-        application startup is workable for a single local instance; on a fleet of replicas that start
-        simultaneously, it turns deployment into a race over schema locks.
+        An EF Core <strong>migration</strong> turns model changes into repeatable SQL steps. Calling
+        <code>Database.Migrate()</code> at startup works for one local instance, but across ten replicas booting
+        together it causes lock races and requires giving web pods dangerous DDL permissions. Run a bundle or SQL
+        script as a separate deploy step instead.
       </p>
       <table>
         <thead><tr><th>Deployment method</th><th>How it runs</th><th>Use for</th></tr></thead>
@@ -221,11 +211,11 @@ dotnet ef migrations bundle --self-contained -r linux-x64 -o ./efbundle
 # Or generate an idempotent script for review:
 dotnet ef migrations script --idempotent -o migrate.sql</code></pre>
       <p>
-        Schema changes must also be compatible with the old application version that keeps serving traffic during
-        a rolling deployment. Expand-and-contract covers that requirement: add nullable columns or new tables
-        first (expand), deploy code that writes both shapes or reads the new one, then remove the old column in a
-        later release (contract). A migration that drops a column in the same release as the code that stops
-        using it breaks instances running the previous version.
+        Schema changes must stay compatible with the older app version serving traffic during a rolling deploy.
+      </p>
+      <p>
+        Use <strong>expand-and-contract</strong>: add nullable columns or new tables first (expand), deploy code
+        that uses them, then drop the old column in a later release (contract).
       </p>
     </section>
 
@@ -276,13 +266,12 @@ dotnet ef migrations script --idempotent -o migrate.sql</code></pre>
     }
 }</code></pre>
       <p>
-        This model gives at-least-once delivery: if the process fails after the broker accepts a message but
-        before <code>SaveChangesAsync</code> records <code>PublishedAt</code>, the same message is published
-        again on the next tick. Consumers must therefore be idempotent, either by a business key or by recording
-        processed message identifiers in the same transaction as their side effect. Exactly-once end-to-end
-        delivery requires consumer-side deduplication or idempotent operations; the broker retry alone provides
-        at-least-once. Ordering is guaranteed only per aggregate in this simple model, because parallel relays
-        could reorder messages for the same entity.
+        The outbox pattern guarantees <strong>at-least-once delivery</strong>: if the worker crashes after sending
+        to the broker but before marking <code>PublishedAt</code>, the next tick sends that message again.
+      </p>
+      <p>
+        Always make consumers <strong>idempotent</strong> by tracking processed message IDs or deduplicating on a
+        business key. Remember that parallel relay workers can also reorder messages for the same entity.
       </p>
       <table>
         <thead><tr><th>Concern</th><th>Mechanism</th></tr></thead>

@@ -23,7 +23,7 @@ export default async function ModuleDetailPage({
   if (!found) notFound();
 
   return (
-    <WorkspaceShell fullWidth initialUser={user}>
+    <WorkspaceShell fullWidth defaultCollapsed initialUser={user}>
       <ModuleReader track={found.track} mod={found.mod} initialLessonSlug={lesson} />
     </WorkspaceShell>
   );

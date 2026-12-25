@@ -20,13 +20,13 @@
     <header class="lesson-header">
       <span class="lesson-badge">Lesson 8 &bull; Persistence and health checks</span>
       <h1>Databases, transactions and <code>@nestjs/terminus</code> health checks</h1>
-      <p>Scope: how to expose Prisma, Drizzle or TypeORM through NestJS providers and lifecycle hooks, why schema changes belong in migrations rather than automatic synchronization, how the three stacks run transactions, and how <code>@nestjs/terminus</code> separates liveness from readiness checks. The lesson assumes the provider, module and lifecycle concepts from lessons 1, 3 and 6.</p>
+      <p>Database clients belong inside NestJS providers so they connect once at startup and close cleanly on shutdown. You will learn how to wire Prisma, TypeORM, and Drizzle, run safe multi-step transactions, and expose liveness vs. readiness checks with <code>@nestjs/terminus</code>.</p>
     </header>
 
     <section class="card">
       <h2>1. Database clients as providers and the connection lifecycle</h2>
-      <p>An <strong>object-relational mapper (ORM)</strong> is a library that maps tables and rows to application objects and generates queries from that mapping; Prisma, Drizzle and TypeORM are the three stacks documented for NestJS. A <strong>connection pool</strong> is a set of reusable database connections shared by requests, because opening a new connection for each query is slow and databases limit concurrent connections. A <strong>lifecycle hook</strong> is a method NestJS calls on a provider at a known point, such as <code>onModuleInit()</code> when the module is initialized or <code>onModuleDestroy()</code> when the application shuts down.</p>
-      <p><strong>Prisma</strong> is an ORM whose client is generated from a schema file and whose queries go through <code>PrismaClient</code>. In Prisma ORM 7, creating a client requires a driver adapter, or an Accelerate connection URL; the adapter opens the underlying pool. The recommended NestJS pattern wraps the client in an injectable service that connects during bootstrap and disconnects during shutdown.</p>
+      <p>An <strong>ORM</strong> (object-relational mapper—like Prisma, Drizzle, or TypeORM) maps database tables to TypeScript objects and manages a shared <strong>connection pool</strong>. NestJS <strong>lifecycle hooks</strong> like <code>onModuleInit()</code> and <code>onModuleDestroy()</code> let you open connections once at boot and close them on shutdown.</p>
+      <p>In <strong>Prisma ORM 7</strong>, pass a driver adapter (such as <code>PrismaPg</code>) or an Accelerate URL when constructing <code>PrismaClient</code>, and wrap it in an injectable <code>PrismaService</code>.</p>
       <pre><code>// prisma.service.ts
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -65,7 +65,8 @@ export class PrismaModule {}</code></pre>
 const app = await NestFactory.create(AppModule);
 app.enableShutdownHooks();
 await app.listen(process.env.PORT ?? 3000);</code></pre>
-      <p>Effect: with a valid <code>DATABASE_URL</code>, the client connects once when the application starts, so a wrong host or credential fails at bootstrap rather than on the first request. A missing <code>DATABASE_URL</code> makes <code>getOrThrow()</code> throw while the service is constructed and stops startup. <code>app.close()</code> calls <code>onModuleDestroy()</code>, which runs <code>$disconnect()</code> and releases the pool. To run shutdown hooks when the process receives a termination signal such as <code>SIGTERM</code>, <code>app.enableShutdownHooks()</code> must be called; without it, <code>onModuleDestroy()</code> runs only on an explicit <code>app.close()</code>. On Windows, <code>SIGTERM</code> cannot be delivered and <code>SIGINT</code> and <code>SIGBREAK</code> behave differently, so build shutdown logic around <code>app.close()</code> where possible.</p>
+      <p>Effect: a bad or missing <code>DATABASE_URL</code> fails fast at startup instead of on the first request. Calling <code>app.enableShutdownHooks()</code> makes termination signals run <code>onModuleDestroy()</code> and call <code>$disconnect()</code>.</p>
+      <p>On Windows, <code>SIGTERM</code> is never delivered to Node.js processes, so scripts and tests should close the app explicitly with <code>await app.close()</code>.</p>
       <table>
         <thead>
           <tr><th>Provider state</th><th>What calls it</th><th>When it runs</th></tr>
@@ -78,13 +79,14 @@ await app.listen(process.env.PORT ?? 3000);</code></pre>
         </tbody>
       </table>
       <div class="warn">
-        <strong>Shutdown hooks do not close the process.</strong> <code>app.close()</code> runs the destroy hooks and stops the server; the Node.js process still exits only when no handles remain or when application code exits. Terminus relies on the same shutdown signal to report <code>'shutting_down'</code>, so enable shutdown hooks in every deployment that uses readiness probes.
+        <strong>Shutdown hooks do not exit the process.</strong> <code>app.close()</code> runs destroy hooks and stops listening; Node.js exits once no handles remain. Always enable shutdown hooks if you use Terminus readiness checks, so probes report <code>'shutting_down'</code> during deploys.
       </div>
     </section>
 
     <section class="card">
       <h2>2. TypeORM integration and schema migrations</h2>
-      <p><strong>TypeORM</strong> is an ORM in which each table is represented by a decorated <strong>entity</strong> class and database access happens through a <strong>repository</strong>, a per-entity object that exposes query methods. <code>@nestjs/typeorm</code> provides <code>TypeOrmModule.forRoot()</code> or <code>forRootAsync()</code> to create the data source, and <code>TypeOrmModule.forFeature([Entity])</code> in a feature module to register the repositories it needs. The <code>@InjectRepository(Entity)</code> decorator injects that repository. A <strong>migration</strong> is a versioned script that changes the database schema in one direction and can be reverted, applied in order by a migration tool.</p>
+      <p><strong>TypeORM</strong> maps tables to decorated <strong>entity</strong> classes and queries them through per-entity <strong>repositories</strong> (<code>@InjectRepository(Entity)</code>). Register the connection once via <code>TypeOrmModule.forRootAsync()</code> and register feature entities via <code>forFeature([Entity])</code>.</p>
+      <p>Manage schema changes with versioned <strong>migrations</strong>—reviewable scripts that evolve tables step by step—rather than auto-syncing entities.</p>
       <pre><code>// app.module.ts
 @Module({
   imports: [
@@ -122,7 +124,7 @@ export class OrdersService {
     return this.orders.find({ where: { customerId } });
   }
 }</code></pre>
-      <p>Effect: the application connects using the URL from <code>ConfigService</code> and registers repositories for every entity passed to <code>forFeature()</code> in imported feature modules, because <code>autoLoadEntities: true</code> collects them. Because <code>synchronize</code> is <code>false</code>, TypeORM never alters tables at startup; the schema must already exist, created by migrations. <code>autoLoadEntities</code> does not include entities that are only referenced through a relation and never passed to <code>forFeature()</code>; register those explicitly or list them in the data-source options.</p>
+      <p>Effect: <code>autoLoadEntities: true</code> collects entities registered via <code>forFeature()</code>, and <code>synchronize: false</code> keeps startup from altering tables automatically. Entities referenced only via relations still need to be registered explicitly.</p>
       <table>
         <thead>
           <tr><th>Schema option</th><th>What it does</th><th>When to use it</th></tr>
@@ -134,13 +136,14 @@ export class OrdersService {
         </tbody>
       </table>
       <div class="warn">
-        <strong>Why <code>synchronize: true</code> is unsafe in production.</strong> With synchronization enabled, renaming or removing a property on an entity can make TypeORM drop the corresponding column or table, deleting live data without a backup step. Changes also happen during a deploy, with no review and no rollback path. Turning synchronization off only in production is not sufficient by itself: the production schema then has no tables unless migrations create them. Run migrations as an explicit release step, back up before destructive changes, and review generated migrations before applying them.
+        <strong>Why <code>synchronize: true</code> is unsafe in production.</strong> Renaming an entity property can make TypeORM drop the column and wipe live data on deploy with no rollback. Turn it off, review generated migrations, and run them as an explicit release step.
       </div>
     </section>
 
     <section class="card">
       <h2>3. Drizzle integration and the shared database module</h2>
-      <p><strong>Drizzle</strong> is an ORM in which tables are declared with TypeScript functions rather than decorated classes, and queries are built with a SQL-like builder whose result types are inferred from the schema. NestJS v12 documents an official integration package, <code>@nestjs/drizzle</code>, with <code>DrizzleModule.forRoot()</code> and the <code>@InjectDrizzle()</code> parameter decorator. The package creates one database per application instance and closes the client when that application shuts down, which also gives each end-to-end test its own pool. At the time of the v12 documentation, Drizzle ORM v1 was published under the <code>rc</code> tag; <code>@nestjs/drizzle</code> also supports Drizzle v0.35 and later.</p>
+      <p><strong>Drizzle</strong> defines tables with TypeScript functions and writes SQL-like queries with inferred types. NestJS v12 ships <code>@nestjs/drizzle</code> (<code>DrizzleModule.forRoot()</code> and <code>@InjectDrizzle()</code>), which creates one pool per app and closes it automatically on shutdown.</p>
+      <p>As of the v12 docs, Drizzle ORM v1 was under the <code>rc</code> tag; <code>@nestjs/drizzle</code> also supports v0.35 and later.</p>
       <pre><code>// app.module.ts
 import { DrizzleModule } from '@nestjs/drizzle';
 import { drizzle } from 'drizzle-orm/node-postgres';
@@ -173,12 +176,12 @@ export class OrdersService {
     return this.db.select().from(orders).where(eq(orders.customerId, customerId));
   }
 }</code></pre>
-      <p>Effect: <code>DrizzleModule</code> calls the supplied <code>drizzle()</code> function once per application with the connection settings and closes the resulting client on <code>app.close()</code> or on a termination signal when shutdown hooks are enabled. The <code>autoCloseConnection</code> option defaults to <code>true</code>; pool-based clients are closed with <code>end()</code>. A manually created provider is still valid: a module can register <code>{ provide: DRIZZLE_TOKEN, inject: [ConfigService], useFactory: (config) =&gt; drizzle(new Pool({ connectionString: config.getOrThrow('DATABASE_URL') })) }</code>, but then the same module must implement <code>OnModuleDestroy</code> and call <code>pool.end()</code> itself. The official module removes that boilerplate and keeps the lifecycle consistent across tests.</p>
+      <p>Effect: <code>DrizzleModule</code> manages the pool lifecycle automatically (<code>autoCloseConnection</code> defaults to <code>true</code>). If you instead build a manual <code>useFactory</code> provider with <code>new Pool()</code>, implement <code>OnModuleDestroy</code> to call <code>pool.end()</code> yourself.</p>
     </section>
 
     <section class="card">
       <h2>4. Transactions across Prisma, Drizzle and TypeORM</h2>
-      <p>A <strong>database transaction</strong> groups several statements into one unit that the database either commits entirely or rolls back entirely. Transactions are required when one business operation changes more than one row or table and a partial result would be invalid, such as debiting one account and crediting another. Queries issued inside a transaction must go through the transaction handle the library supplies; a query sent through the regular client or pool may run on another connection and outside the transaction.</p>
+      <p>A <strong>transaction</strong> runs several statements as one all-or-nothing unit—for example, marking an order paid and reserving stock together. Always pass the transaction handle (<code>tx</code> or <code>manager</code>) to every query inside the block; calling the regular client escapes the transaction.</p>
       <table>
         <thead>
           <tr><th>Stack</th><th>How to start a transaction</th><th>Key rule</th></tr>
@@ -211,12 +214,16 @@ async checkout(orderId: string): Promise&lt;void&gt; {
     await manager.decrement(Stock, { sku: order.sku }, 'reserved', order.quantity);
   });
 }</code></pre>
-      <p>Effect: if the stock update fails, the order update is rolled back and the order remains unpaid. Both statements run on the same connection inside one transaction. When a method that accepts a transaction handle is called from outside a transaction, it should receive the regular client or manager; when it is called inside one, it must receive <code>tx</code> or <code>manager</code> so that it joins the same unit of work.</p>
+      <p>Effect: if decrementing stock fails, the order update rolls back too. When helper methods run inside a transaction, accept <code>tx</code> or <code>manager</code> so they stay on the same connection.</p>
     </section>
 
     <section class="card">
       <h2>5. Liveness and readiness with <code>@nestjs/terminus</code></h2>
-      <p><strong>@nestjs/terminus</strong> is the official health-check package. A <strong>health indicator</strong> checks one dependency or resource, such as a database ping or free memory, and reports <code>'up'</code>, <code>'degraded'</code> or <code>'down'</code>. A <strong>health check</strong> combines indicators into one result. The two standard endpoints have different purposes: a <strong>liveness</strong> check answers whether the process is working and should be restarted otherwise, so it must not call external dependencies; a <strong>readiness</strong> check answers whether the instance can serve requests now, so it checks the dependencies the application cannot work without. Orchestrators such as Kubernetes use liveness failures to restart a container and readiness failures to stop routing traffic to it.</p>
+      <p><code>@nestjs/terminus</code> exposes two health endpoints for orchestrators like Kubernetes:</p>
+      <ul>
+        <li><strong>Liveness</strong> (<code>/health/live</code>): checks only if the process itself is responsive (never ping PostgreSQL here, or a DB blip causes restart loops).</li>
+        <li><strong>Readiness</strong> (<code>/health/ready</code>): checks required dependencies like the database and heap memory so traffic stops routing to unhealthy pods.</li>
+      </ul>
       <pre><code>// health.module.ts
 import { TerminusModule } from '@nestjs/terminus';
 
@@ -263,7 +270,8 @@ export class HealthController {
     ]);
   }
 }</code></pre>
-      <p>Effect: <code>GET /health/live</code> runs no indicators and returns <code>200</code> with <code>{"status":"ok",...}</code> as long as the process can answer, so a database outage does not cause restart loops. <code>GET /health/ready</code> pings the database and checks the heap limit: it returns <code>200</code> when both are <code>'up'</code>, <code>200</code> with status <code>'degraded'</code> when an indicator is degraded but none is down, and <code>503</code> with status <code>'error'</code> when at least one indicator is <code>'down'</code>. The <code>.withTimeout('1s')</code> marks the database indicator down after one second instead of hanging the probe, and <code>.cacheFor('5s')</code> reuses the result for five seconds when orchestrators poll frequently. The global authentication guard from lesson 7 would reject probe requests unless the health controller or its routes are marked <code>@Public()</code>.</p>
+      <p>Effect: <code>/health/live</code> returns <code>200</code> even if the database is down. <code>/health/ready</code> returns <code>200</code> for <code>'ok'</code> or <code>'degraded'</code>, and <code>503</code> when an indicator is <code>'down'</code> (timing out after 1s and caching for 5s).</p>
+      <p>Mark health routes <code>@Public()</code> if a global auth guard is enabled (lesson 7).</p>
       <table>
         <thead>
           <tr><th>v12 API or rule</th><th>Behavior</th></tr>
@@ -281,7 +289,7 @@ export class HealthController {
 
     <section class="card">
       <h2>6. Demonstration: database provider wiring picker</h2>
-      <p>The panel is a browser model, not a running NestJS application. It shows the wiring each stack needs in NestJS. The Prisma entry shows the global module and interactive transaction call. The TypeORM entry shows <code>forRootAsync</code> with <code>synchronize: false</code> and <code>autoLoadEntities: true</code>, plus <code>forFeature()</code> and <code>@InjectRepository()</code>. The Drizzle entry shows the manual provider style with a custom <code>DRIZZLE_TOKEN</code> and a <code>Pool</code> closed in <code>onModuleDestroy()</code>; section 3 shows the official <code>@nestjs/drizzle</code> module, which creates and closes the client for you. In all three cases, the panel is a summary of the configuration; it does not execute database calls and does not show migrations.</p>
+      <p>Select a stack to compare its NestJS module wiring, transaction handle, and shutdown hook (Drizzle shows the manual factory; section 3 covers the official <code>@nestjs/drizzle</code> module).</p>
       <div class="demo-box">
         <div class="controls">
           <select id="nestDb">

@@ -23,29 +23,21 @@
       <span class="hero-eyebrow">Lesson 08 · Outbound HTTP, retry safety, and RPC</span>
       <h1>HTTP clients, pooling, retries and gRPC</h1>
       <p>
-        Scope: configuring and reusing <code>http.Client</code> and <code>http.Transport</code>, response body draining
-        and connection reuse, timeouts and context cancellation, retry rules for idempotent requests, server-side
-        request forgery (SSRF) controls, and the role of gRPC as a separate HTTP/2-based remote procedure call (RPC)
-        framework. The lesson assumes the HTTP server concepts from lesson 7 and concurrency from lessons 5 and 6.
+        This lesson shows how to reuse Go's <code>http.Client</code> cleanly, drain response bodies for keep-alive
+        pooling, retry only safe requests, and block SSRF attacks in <code>Dialer.Control</code>. It also compares
+        JSON over HTTP with gRPC for internal service-to-service calls.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Reusing http.Client and configuring Transport</h2>
       <p>
-        An <code>http.Client</code> sends requests and returns responses. Its documentation states that clients are safe
-        for concurrent use by multiple goroutines and are intended to be created once and reused. Each client holds a
-        <code>Transport</code>, the component that actually dials connections, negotiates Transport Layer Security (TLS),
-        and pools idle connections for reuse. The zero-value client uses <code>http.DefaultTransport</code> and has a
-        zero <code>Timeout</code>, which means no overall timeout for the request.
+        Always create one <code>http.Client</code> at startup and share it across goroutines—it is concurrency-safe
+        and owns a pooled <code>http.Transport</code>.
       </p>
       <p>
-        <code>http.Get</code> and <code>http.Post</code> are convenience functions that use <code>http.DefaultClient</code>.
-        The default client follows redirects and uses the default transport, whose documented settings include a
-        two-connection idle limit per host (<code>DefaultMaxIdleConnsPerHost = 2</code>), a 90-second idle connection
-        timeout, and a 30-second dial timeout. The transport also honours proxy environment variables such as
-        <code>HTTP_PROXY</code>. For a service making many calls to one upstream, a dedicated client with a tuned
-        transport allows far more idle connections per host and explicit overall timeouts.
+        Avoid <code>http.Get</code> in production: it uses <code>http.DefaultClient</code>, which has no overall
+        timeout and caps idle connections per host at just <strong>2</strong>.
       </p>
       <table>
         <thead><tr><th>Setting</th><th>Where it lives</th><th>Effect</th></tr></thead>
@@ -119,13 +111,9 @@ func main() {
     <section class="card">
       <h2>2. Response bodies, draining, and keep-alive reuse</h2>
       <p>
-        The caller is responsible for closing <code>resp.Body</code> on every response when the request returns an
-        error-free response. For HTTP/1.x keep-alive reuse, the transport must be able to read the response body to its
-        end before returning the connection to the idle pool; closing a body without reading it causes the transport to
-        close the connection instead of reusing it. The <code>http.Transport</code> documentation notes that closing a
-        body without reading may begin an asynchronous read to completion, but there is no guarantee of reuse until the
-        body reaches end of file. HTTP/2 permits multiplexing, so several requests can share a connection, but the body
-        must still be closed.
+        Always call <code>defer resp.Body.Close()</code> right after checking <code>err</code>. For HTTP/1.x
+        keep-alive reuse, the body must also be read to EOF before closing—otherwise the transport throws away the
+        socket and dials a new one next time.
       </p>
       <pre><code>package main
 
@@ -185,22 +173,14 @@ func main() {
     <section class="card">
       <h2>3. Timeouts, cancellation, and retries</h2>
       <p>
-        There are several independent timeout layers. <code>http.Client.Timeout</code> covers the entire exchange,
-        including redirects and body reading. A context passed to <code>http.NewRequestWithContext</code> can cancel an
-        individual request earlier, and the context's deadline overrides a longer client timeout for that request.
-        The transport's <code>DialContext</code> timeout bounds connection establishment, <code>TLSHandshakeTimeout</code>
-        bounds the TLS handshake, and <code>ResponseHeaderTimeout</code> bounds the wait for response headers after the
-        request is written. For streaming response bodies, a client <code>Timeout</code> also cuts off the read, so
-        choose between an overall timeout and per-request context deadlines according to the endpoint.
+        Timeouts work in layers: <code>http.Client.Timeout</code> caps the entire call, per-request contexts can
+        cancel sooner, and transport settings cap dialing, TLS, and response headers.
       </p>
       <p>
-        A <strong>retry</strong> repeats a request after a transient failure. Retrying is safe only when the request is
-        <strong>idempotent</strong> (repeating it has the same effect as performing it once), or when the server
-        implements idempotency keys that make duplicates harmless. GET, HEAD, PUT, and DELETE are idempotent by
-        HTTP semantics; POST is not, so automatic retries of POST can create duplicate orders or charges. Retry only on
-        transient conditions: transport errors before a response, 429 Too Many Requests, 502, 503, and 504. Do not
-        retry on other 4xx responses, and bound the number of attempts and the total elapsed time with a context and an
-        attempt budget.
+        Only retry transient failures (network errors, <code>429</code>, <code>502</code>, <code>503</code>,
+        <code>504</code>) on <strong>idempotent</strong> methods (<code>GET</code>, <code>HEAD</code>,
+        <code>PUT</code>, <code>DELETE</code>)—retrying a <code>POST</code> without an idempotency key can double-charge
+        a customer.
       </p>
       <pre><code>package main
 
@@ -265,31 +245,22 @@ attempt 2: 503 Service Unavailable body="try later\n"
 attempt 3: 200 OK body="ready\n"
 final status: 200 total attempts: 3</code></pre>
       <p>
-        Production retry code adds <strong>jitter</strong> (random variation in the delay) so that many clients do not
-        retry in lockstep, and often uses a retry library or a helper with a documented policy instead of an inline
-        loop. It also distinguishes errors where the request definitely did not reach the server from timeouts where the
-        server may already have processed the request; the latter still require an idempotent operation or an
-        idempotency key. For non-idempotent requests, return the error to the caller or reconcile state before retrying.
+        In production, add random <strong>jitter</strong> to backoff delays so retrying clients do not stampede
+        together. Never auto-retry a timed-out non-idempotent request without checking whether the server already
+        applied it or supplying an idempotency key.
       </p>
     </section>
 
     <section class="card">
       <h2>4. SSRF and egress controls</h2>
       <p>
-        <strong>Server-side request forgery</strong> (SSRF) is an attack in which an attacker makes the server send a
-        request to a destination of the attacker's choosing, such as the cloud instance metadata service at
-        <code>169.254.169.254</code>, an internal administrative endpoint, or a loopback service. Any feature that
-        fetches a user-supplied URL, such as webhooks, image importers, preview generators, and callback verification,
-        is a potential SSRF path. Blocking only by hostname string is insufficient because DNS can resolve a public name
-        to a private address, and the name can resolve differently between validation and connection
-        (<strong>DNS rebinding</strong>).
+        <strong>SSRF (Server-Side Request Forgery)</strong> happens when a user-supplied URL tricks your server
+        into calling private targets like cloud metadata (<code>169.254.169.254</code>) or internal admin ports.
       </p>
       <p>
-        The robust place to enforce the address policy is in the dialer's <code>Control</code> function, which runs after
-        DNS resolution and before the connection is made, with the actual IP address and port. The policy should
-        allowlist or denylist address ranges, and the client should restrict redirects so an allowed URL cannot
-        redirect to a forbidden host. Proxy settings should be cleared or controlled, because a proxy receives the
-        target hostname and performs the connection itself.
+        Checking hostname strings alone fails against DNS rebinding. Instead, block private/loopback IPs right inside
+        <code>net.Dialer.Control</code> (after DNS resolves, before connecting), restrict redirects, and disable
+        untrusted proxies.
       </p>
       <table>
         <thead><tr><th>Control</th><th>Where to apply it</th><th>What it prevents or limits</th></tr></thead>
@@ -382,22 +353,18 @@ public allowed: true
 metadata blocked: true
 </code></pre>
       <p>
-        The <code>Control</code> hook is called by the operating system's dialer with the resolved socket address, after
-        the connection is created but before it is connected, so checking the parsed IP there covers IPv4, IPv6, IPv4-mapped
-        IPv6 addresses, and DNS results. The example disables proxy use for this client; a client that must use a proxy
-        needs the proxy itself to enforce the equivalent policy. Responses from allowed hosts should still be size-limited
-        and read with a timeout, and redirects should be limited or validated.
+        <code>Dialer.Control</code> runs right before TCP connects using the resolved IP address—stopping IPv4,
+        IPv6, IPv4-mapped IPv6, and DNS-rebinding bypasses. Remember to cap response sizes and enforce equivalent
+        rules on any required proxy.
       </p>
     </section>
 
     <section class="card">
       <h2>5. gRPC and protocol choice</h2>
       <p>
-        <strong>gRPC</strong> is a remote procedure call framework that runs over HTTP/2 and uses Protocol Buffers by
-        convention for message serialization. In Go it is provided by the third-party module
-        <code>google.golang.org/grpc</code>, with message types generated from <code>.proto</code> files by
-        <code>protoc</code> and its Go plugin. It is not part of the standard library; the standard library offers
-        JSON over HTTP and, in Go 1.27, the <code>encoding/json/v2</code> package, but no RPC framework.
+        <strong>gRPC</strong> runs over HTTP/2 with binary Protobuf messages via the third-party
+        <code>google.golang.org/grpc</code> module (not in Go's standard library). Generate typed client and server
+        stubs from <code>.proto</code> files using <code>protoc</code>.
       </p>
       <table>
         <thead><tr><th>Concern</th><th>net/http JSON</th><th>gRPC</th></tr></thead>
@@ -412,11 +379,9 @@ metadata blocked: true
         </tbody>
       </table>
       <p>
-        Choose public and browser-facing interfaces as HTTP with JSON because every client can call them. Choose gRPC
-        for internal service-to-service contracts when generated stubs, streaming, and binary framing are useful and the
-        deployment supports HTTP/2 end to end. A Go client should always set a context deadline on each RPC and close
-        the connection when the process shuts down. Load balancers and proxies must support HTTP/2 for gRPC traffic;
-        many generic layer-7 proxies do not forward HTTP/2 trailers correctly.
+        Use HTTP/JSON for public and browser-facing APIs. Use gRPC for internal service-to-service contracts
+        where HTTP/2 is supported end to end. Always pass a context deadline on RPC calls and close client
+        connections on shutdown.
       </p>
     </section>
 

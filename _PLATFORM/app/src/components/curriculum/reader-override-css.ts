@@ -1,12 +1,12 @@
 export const READER_OVERRIDE_CSS = `
-/* Shared Editorial Reader Override — Collate Warm Paper & Oxford Slate (Avenpath Reading Flow) */
+/* Shared Editorial Reader Override — Warm Archival Paper & Oxford Slate Handbook */
 :root {
   --bg: #faf9f7 !important;
   --surface: #ffffff !important;
-  --surface-muted: #f3f1ec !important;
-  --surface-alt: #faf9f7 !important;
-  --border: #e6e2da !important;
-  --border-strong: #d2ccc0 !important;
+  --surface-muted: #f4f2ed !important;
+  --surface-alt: #faf9f6 !important;
+  --border: #ece8e0 !important;
+  --border-strong: #d6d0c4 !important;
   --ink: #171614 !important;
   --ink-body: #26231f !important;
   --ink-muted: #575249 !important;
@@ -22,13 +22,15 @@ export const READER_OVERRIDE_CSS = `
 html.in-suite-reader,
 html.in-suite-reader body {
   background: #ffffff !important;
-  color: #171614 !important;
-  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
-  font-size: 16px !important;
-  line-height: 1.7 !important;
+  color: #26231f !important;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+  font-size: 16.5px !important;
+  line-height: 1.72 !important;
   margin: 0 !important;
   padding: 0 !important;
   overflow-x: hidden !important;
+  text-rendering: optimizeLegibility !important;
+  -webkit-font-smoothing: antialiased !important;
 }
 
 /* Remove duplicate navigation chrome inside reader */
@@ -42,11 +44,14 @@ html.in-suite-reader footer.lesson-nav {
 }
 
 html.in-suite-reader main.container,
-html.in-suite-reader .container {
-  max-width: 820px !important;
+html.in-suite-reader .container,
+html.in-suite-reader main.page-shell,
+html.in-suite-reader .page-shell {
+  max-width: 780px !important;
   width: 100% !important;
   margin: 0 auto !important;
-  padding: 28px 24px 44px !important;
+  padding: 36px 28px 64px !important;
+  box-sizing: border-box !important;
 }
 
 /* Calm editorial article header */
@@ -58,11 +63,11 @@ html.in-suite-reader header.hub-header {
   background-image: none !important;
   color: #171614 !important;
   border: none !important;
-  border-bottom: 1px solid #e6e2da !important;
+  border-bottom: 1px solid #ece8e0 !important;
   border-radius: 0 !important;
   box-shadow: none !important;
-  padding: 4px 0 24px 0 !important;
-  margin: 0 0 28px 0 !important;
+  padding: 0 0 28px 0 !important;
+  margin: 0 0 8px 0 !important;
 }
 
 html.in-suite-reader .hero-eyebrow,
@@ -79,11 +84,12 @@ html.in-suite-reader .topbar-badge {
   border: none !important;
   padding: 0 !important;
   border-radius: 0 !important;
-  font-size: 0.75rem !important;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+  font-size: 0.72rem !important;
   font-weight: 700 !important;
   letter-spacing: 0.08em !important;
   text-transform: uppercase !important;
-  margin-bottom: 10px !important;
+  margin-bottom: 12px !important;
   display: inline-block !important;
 }
 
@@ -92,11 +98,11 @@ html.in-suite-reader header.lesson-header h1,
 html.in-suite-reader h1 {
   font-family: "Newsreader", Georgia, "Times New Roman", serif !important;
   color: #171614 !important;
-  font-size: clamp(1.75rem, 3.2vw, 2.45rem) !important;
+  font-size: clamp(2rem, 3.6vw, 2.5rem) !important;
   font-weight: 600 !important;
-  letter-spacing: -0.02em !important;
-  line-height: 1.18 !important;
-  margin: 0 0 12px 0 !important;
+  letter-spacing: -0.025em !important;
+  line-height: 1.15 !important;
+  margin: 0 0 14px 0 !important;
 }
 
 html.in-suite-reader .hero p,
@@ -105,29 +111,29 @@ html.in-suite-reader .hub-header p,
 html.in-suite-reader header.hub-header p {
   color: #575249 !important;
   font-size: 1.05rem !important;
-  line-height: 1.6 !important;
-  max-width: 68ch !important;
-  margin: 0 0 12px 0 !important;
+  line-height: 1.65 !important;
+  max-width: 64ch !important;
+  margin: 0 0 14px 0 !important;
 }
 
-html.in-suite-reader .hero code,
-html.in-suite-reader header.lesson-header code {
-  background: #f3f1ec !important;
-  color: #171614 !important;
-  border: 1px solid #e6e2da !important;
+html.in-suite-reader .hero-meta {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+  margin-top: 14px !important;
 }
 
 html.in-suite-reader .hero-chip,
 html.in-suite-reader .meta-chip,
 html.in-suite-reader .meta-pill,
 html.in-suite-reader .nav-pill {
-  background: #f3f1ec !important;
+  background: #f4f2ed !important;
   color: #3d3932 !important;
-  border: 1px solid #e6e2da !important;
-  border-radius: 6px !important;
+  border: none !important;
+  border-radius: 5px !important;
   font-size: 0.78rem !important;
-  font-weight: 600 !important;
-  padding: 3px 9px !important;
+  font-weight: 500 !important;
+  padding: 4px 10px !important;
   text-decoration: none !important;
 }
 
@@ -136,50 +142,171 @@ html.in-suite-reader .nav-pill:hover {
   color: #171614 !important;
 }
 
-/* Calm editorial sections */
-html.in-suite-reader .card,
-html.in-suite-reader .section-card {
-  background: #ffffff !important;
+/* Continuous handbook sections — zero nested card boxes */
+html.in-suite-reader section.card,
+html.in-suite-reader section.section-card,
+html.in-suite-reader article.card,
+html.in-suite-reader main > .card,
+html.in-suite-reader main > .section-card,
+html.in-suite-reader .container > .card,
+html.in-suite-reader .container > .section-card,
+html.in-suite-reader .page-shell > .card,
+html.in-suite-reader .page-shell > .section-card,
+html.in-suite-reader .wrap > .card,
+html.in-suite-reader .wrap > .section-card {
+  background: transparent !important;
   background-image: none !important;
   color: #26231f !important;
-  border: 1px solid #e6e2da !important;
-  border-radius: 10px !important;
+  border: none !important;
+  border-top: 1px solid #ece8e0 !important;
+  border-radius: 0 !important;
   box-shadow: none !important;
-  padding: 24px 26px !important;
-  margin: 0 0 24px 0 !important;
+  padding: 32px 0 4px 0 !important;
+  margin: 28px 0 0 0 !important;
 }
 
+/* Avoid double hairline directly under the lesson hero header or as the very first child */
+html.in-suite-reader .hero + section.card,
+html.in-suite-reader .hero + section.section-card,
+html.in-suite-reader .hero + .card,
+html.in-suite-reader .hero + .section-card,
+html.in-suite-reader header.lesson-header + section.card,
+html.in-suite-reader header.lesson-header + section.section-card,
+html.in-suite-reader .hub-header + section.card,
+html.in-suite-reader .hub-header + section.section-card,
+html.in-suite-reader header.hub-header + section.card,
+html.in-suite-reader header.hub-header + section.section-card,
+html.in-suite-reader main > section.card:first-child,
+html.in-suite-reader main > section.section-card:first-child,
+html.in-suite-reader .container > section.card:first-child,
+html.in-suite-reader .container > section.section-card:first-child,
+html.in-suite-reader .page-shell > section.card:first-child,
+html.in-suite-reader .page-shell > section.section-card:first-child {
+  border-top: none !important;
+  margin-top: 0 !important;
+  padding-top: 24px !important;
+}
+
+/* Preserve clean restrained borders for smaller nested grid cards (not full prose sections) */
+html.in-suite-reader .grid > .card,
+html.in-suite-reader .cards > .card,
+html.in-suite-reader .cards-grid > .card,
+html.in-suite-reader .mini-grid > .card,
+html.in-suite-reader .two-col > .card,
+html.in-suite-reader .compare > .card,
+html.in-suite-reader .mini-card {
+  background: #faf9f6 !important;
+  background-image: none !important;
+  border: 1px solid #ece8e0 !important;
+  border-radius: 8px !important;
+  box-shadow: none !important;
+  padding: 18px 20px !important;
+  margin: 0 !important;
+}
+
+html.in-suite-reader .mini-card h4 {
+  color: #171614 !important;
+  margin: 0 0 6px 0 !important;
+}
+
+html.in-suite-reader .mini-card p {
+  color: #575249 !important;
+  font-size: 0.94rem !important;
+  line-height: 1.55 !important;
+}
+
+/* Clear typographic hierarchy — serif section titles, crisp sans subheads */
 html.in-suite-reader h2 {
   font-family: "Newsreader", Georgia, "Times New Roman", serif !important;
   color: #171614 !important;
-  font-size: 1.45rem !important;
+  font-size: 1.55rem !important;
   font-weight: 600 !important;
-  border-bottom: 1px solid #e6e2da !important;
-  padding-bottom: 8px !important;
+  letter-spacing: -0.018em !important;
+  line-height: 1.24 !important;
+  border-bottom: none !important;
+  padding-bottom: 0 !important;
   margin: 0 0 14px 0 !important;
 }
 
-html.in-suite-reader h3,
-html.in-suite-reader h4 {
+html.in-suite-reader h3 {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
   color: #171614 !important;
+  font-size: 1.125rem !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.01em !important;
+  line-height: 1.35 !important;
+  margin: 26px 0 10px 0 !important;
+}
+
+html.in-suite-reader h4 {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+  color: #171614 !important;
+  font-size: 0.98rem !important;
+  font-weight: 600 !important;
+  line-height: 1.4 !important;
+  margin: 18px 0 8px 0 !important;
+}
+
+html.in-suite-reader p {
+  color: #26231f !important;
+  margin: 0 0 14px 0 !important;
+}
+
+html.in-suite-reader main > section > p,
+html.in-suite-reader .container > section > p,
+html.in-suite-reader section.card > p,
+html.in-suite-reader section.section-card > p,
+html.in-suite-reader section.card > ul,
+html.in-suite-reader section.section-card > ul,
+html.in-suite-reader section.card > ol,
+html.in-suite-reader section.section-card > ol {
+  max-width: 68ch !important;
+}
+
+html.in-suite-reader li {
+  color: #26231f !important;
+  margin-bottom: 6px !important;
+}
+
+html.in-suite-reader ul,
+html.in-suite-reader ol {
+  padding-left: 1.35rem !important;
+  margin: 0 0 16px 0 !important;
+}
+
+html.in-suite-reader strong {
   font-weight: 600 !important;
 }
 
-html.in-suite-reader p,
-html.in-suite-reader li {
-  color: #26231f !important;
+html.in-suite-reader p > strong,
+html.in-suite-reader li > strong,
+html.in-suite-reader td > strong,
+html.in-suite-reader dd > strong {
+  color: #171614 !important;
 }
 
 html.in-suite-reader a:not(.btn):not(.lab-btn):not(.tab-btn):not(.footer-btn):not(.nav-pill):not(.cta-link) {
   color: #1e3a5f !important;
+  text-decoration-color: rgba(30, 58, 95, 0.35) !important;
+  text-underline-offset: 2px !important;
+}
+
+html.in-suite-reader a:not(.btn):not(.lab-btn):not(.tab-btn):not(.footer-btn):not(.nav-pill):not(.cta-link):hover {
+  text-decoration-color: #1e3a5f !important;
 }
 
 html.in-suite-reader a.cta-link {
   background: #1e3a5f !important;
   color: #ffffff !important;
+  border-radius: 6px !important;
+  text-decoration: none !important;
 }
 
-/* Uniform 1px bordered callout boxes in Collate palette */
+html.in-suite-reader a.cta-link:hover {
+  background: #162c49 !important;
+}
+
+/* Calm left-accented callout boxes (no heavy 4-sided borders) */
 html.in-suite-reader .analogy,
 html.in-suite-reader .mental-model,
 html.in-suite-reader .callout,
@@ -187,13 +314,31 @@ html.in-suite-reader .callout.analogy,
 html.in-suite-reader .callout.tip,
 html.in-suite-reader .tip,
 html.in-suite-reader .info-box {
-  background: #faf9f7 !important;
+  background: #faf9f6 !important;
   background-image: none !important;
-  border: 1px solid #d2ccc0 !important;
-  border-radius: 8px !important;
+  border: none !important;
+  border-left: 3px solid #1e3a5f !important;
+  border-radius: 0 6px 6px 0 !important;
   box-shadow: none !important;
-  padding: 16px 18px !important;
+  padding: 14px 18px !important;
+  margin: 20px 0 !important;
   color: #26231f !important;
+  max-width: 68ch !important;
+}
+
+html.in-suite-reader .analogy p:last-child,
+html.in-suite-reader .mental-model p:last-child,
+html.in-suite-reader .callout p:last-child,
+html.in-suite-reader .tip p:last-child,
+html.in-suite-reader .info-box p:last-child,
+html.in-suite-reader .warn p:last-child,
+html.in-suite-reader .warn-box p:last-child,
+html.in-suite-reader .warning-box p:last-child,
+html.in-suite-reader .gotcha p:last-child,
+html.in-suite-reader .danger-box p:last-child,
+html.in-suite-reader .bad-box p:last-child,
+html.in-suite-reader .success-box p:last-child {
+  margin-bottom: 0 !important;
 }
 
 html.in-suite-reader .warn,
@@ -203,18 +348,24 @@ html.in-suite-reader .callout.warning,
 html.in-suite-reader .gotcha {
   background: #fffbeb !important;
   background-image: none !important;
-  border: 1px solid #fde68a !important;
-  border-radius: 8px !important;
+  border: none !important;
+  border-left: 3px solid #b45309 !important;
+  border-radius: 0 6px 6px 0 !important;
   box-shadow: none !important;
-  padding: 16px 18px !important;
+  padding: 14px 18px !important;
+  margin: 20px 0 !important;
   color: #78350f !important;
+  max-width: 68ch !important;
 }
 
 html.in-suite-reader .warn p,
 html.in-suite-reader .warn-box p,
 html.in-suite-reader .warning-box p,
 html.in-suite-reader .callout.warning p,
-html.in-suite-reader .gotcha p {
+html.in-suite-reader .gotcha p,
+html.in-suite-reader .warn strong,
+html.in-suite-reader .warning-box strong,
+html.in-suite-reader .gotcha strong {
   color: #78350f !important;
 }
 
@@ -223,102 +374,177 @@ html.in-suite-reader .bad-box,
 html.in-suite-reader .callout.danger {
   background: #fef2f2 !important;
   background-image: none !important;
-  border: 1px solid #fecaca !important;
-  border-radius: 8px !important;
+  border: none !important;
+  border-left: 3px solid #b91c1c !important;
+  border-radius: 0 6px 6px 0 !important;
   box-shadow: none !important;
-  padding: 16px 18px !important;
+  padding: 14px 18px !important;
+  margin: 20px 0 !important;
   color: #7f1d1d !important;
+  max-width: 68ch !important;
 }
 
 html.in-suite-reader .danger-box p,
 html.in-suite-reader .bad-box p,
-html.in-suite-reader .callout.danger p {
+html.in-suite-reader .callout.danger p,
+html.in-suite-reader .danger-box strong,
+html.in-suite-reader .bad-box strong {
   color: #7f1d1d !important;
 }
 
 html.in-suite-reader .success-box {
   background: #ecfdf3 !important;
   background-image: none !important;
-  border: 1px solid #bbf7d0 !important;
-  border-radius: 8px !important;
+  border: none !important;
+  border-left: 3px solid #15803d !important;
+  border-radius: 0 6px 6px 0 !important;
   box-shadow: none !important;
-  padding: 16px 18px !important;
+  padding: 14px 18px !important;
+  margin: 20px 0 !important;
+  color: #14532d !important;
+  max-width: 68ch !important;
+}
+
+html.in-suite-reader .success-box p,
+html.in-suite-reader .success-box strong {
   color: #14532d !important;
 }
 
-html.in-suite-reader .success-box p {
-  color: #14532d !important;
-}
-
+/* Refined inline code pills — clean flat warm-paper tint, no heavy border */
 html.in-suite-reader code {
-  font-family: ui-monospace, "Cascadia Code", Consolas, monospace !important;
-  background: #f3f1ec !important;
-  color: #171614 !important;
-  border: 1px solid #e6e2da !important;
-  border-radius: 5px !important;
-  padding: 1px 5px !important;
-  font-size: 0.88em !important;
+  font-family: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace !important;
+  background: #f4f2ed !important;
+  color: #1e293b !important;
+  border: none !important;
+  border-radius: 4px !important;
+  padding: 1.5px 5.5px !important;
+  font-size: 0.86em !important;
+  font-weight: 500 !important;
 }
 
+html.in-suite-reader .hero code,
+html.in-suite-reader header.lesson-header code {
+  background: #f4f2ed !important;
+  color: #1e293b !important;
+  border: none !important;
+}
+
+/* Sleek dark code blocks */
 html.in-suite-reader pre {
-  background: #171614 !important;
-  color: #f3f1ec !important;
-  border: 1px solid #26231f !important;
+  font-family: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace !important;
+  background: #16171a !important;
+  color: #f1f0ec !important;
+  border: 1px solid #26282e !important;
   border-radius: 8px !important;
-  padding: 16px 18px !important;
+  padding: 18px 20px !important;
+  font-size: 13.5px !important;
+  line-height: 1.62 !important;
   max-width: 100% !important;
   overflow-x: auto !important;
   box-shadow: none !important;
+  margin: 18px 0 22px 0 !important;
 }
 
 html.in-suite-reader pre *,
 html.in-suite-reader pre code {
+  font-family: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace !important;
   background: transparent !important;
   color: inherit !important;
   border: none !important;
   padding: 0 !important;
+  font-size: inherit !important;
+  font-weight: 400 !important;
 }
 
-html.in-suite-reader .mini-card {
-  background: #faf9f7 !important;
-  background-image: none !important;
-  border: 1px solid #e6e2da !important;
-  border-radius: 8px !important;
-  box-shadow: none !important;
+/* Open editorial tables — bottom hairline dividers only, zero spreadsheet grid boxes */
+html.in-suite-reader .table-wrap {
+  max-width: 100% !important;
+  overflow-x: auto !important;
+  margin: 18px 0 22px 0 !important;
+  border: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
 }
 
-html.in-suite-reader .mini-card h4 {
-  color: #171614 !important;
+html.in-suite-reader table {
+  width: 100% !important;
+  border-collapse: collapse !important;
+  border: none !important;
+  margin: 0 !important;
+  font-size: 0.92rem !important;
+  line-height: 1.55 !important;
+  background: transparent !important;
 }
 
-html.in-suite-reader .mini-card p {
+html.in-suite-reader thead,
+html.in-suite-reader thead tr {
+  background: #faf9f6 !important;
+  border: none !important;
+}
+
+html.in-suite-reader thead th,
+html.in-suite-reader th {
+  background: #faf9f6 !important;
   color: #575249 !important;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.04em !important;
+  text-transform: uppercase !important;
+  text-align: left !important;
+  padding: 10px 14px !important;
+  border: none !important;
+  border-bottom: 1px solid #d6d0c4 !important;
+  vertical-align: bottom !important;
 }
 
-/* Interactive Exercise / Lab Panels & Controls — Strict High-Contrast Collate */
+html.in-suite-reader td {
+  padding: 10px 14px !important;
+  border: none !important;
+  border-bottom: 1px solid #ece8e0 !important;
+  color: #26231f !important;
+  vertical-align: top !important;
+}
+
+html.in-suite-reader tbody tr:nth-child(even) {
+  background: transparent !important;
+}
+
+html.in-suite-reader tbody tr:hover {
+  background: #faf9f6 !important;
+}
+
+html.in-suite-reader tbody tr:last-child td {
+  border-bottom: 1px solid #ece8e0 !important;
+}
+
+/* Interactive Exercise / Lab Panels & Controls — High-Contrast Warm Paper */
 html.in-suite-reader .lab-box,
 html.in-suite-reader .lab-panel,
 html.in-suite-reader .demo-box,
 html.in-suite-reader .demo {
-  background: #faf9f7 !important;
+  background: #faf9f6 !important;
   background-image: none !important;
   color: #171614 !important;
-  border: 1px solid #d2ccc0 !important;
-  border-radius: 10px !important;
+  border: 1px solid #e2ddd3 !important;
+  border-radius: 8px !important;
   box-shadow: none !important;
-  padding: 20px 22px !important;
+  padding: 22px 24px !important;
+  margin: 22px 0 !important;
 }
 
 html.in-suite-reader .lab-header {
   border-bottom: 1px solid #e6e2da !important;
   padding-bottom: 10px !important;
-  margin-bottom: 12px !important;
+  margin-bottom: 14px !important;
 }
 
 html.in-suite-reader .lab-header h2,
 html.in-suite-reader .lab-header h3,
 html.in-suite-reader .lab-title {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
   color: #171614 !important;
+  font-size: 1rem !important;
   border-bottom: none !important;
   padding-bottom: 0 !important;
   margin: 0 !important;
@@ -327,6 +553,7 @@ html.in-suite-reader .lab-title {
 
 html.in-suite-reader .lab-panel p,
 html.in-suite-reader .lab-box p,
+html.in-suite-reader .demo p,
 html.in-suite-reader .lab-desc {
   color: #3d3932 !important;
 }
@@ -347,10 +574,13 @@ html.in-suite-reader .lab-badge,
 html.in-suite-reader .lab-tag {
   background: #eaf0f6 !important;
   color: #1e3a5f !important;
-  border: 1px solid #bfdbfe !important;
-  border-radius: 6px !important;
-  padding: 3px 9px !important;
+  border: none !important;
+  border-radius: 4px !important;
+  padding: 3px 8px !important;
+  font-size: 11px !important;
   font-weight: 600 !important;
+  letter-spacing: 0.04em !important;
+  text-transform: uppercase !important;
 }
 
 html.in-suite-reader button.lab-btn,
@@ -380,8 +610,11 @@ html.in-suite-reader button[type="reset"] {
   color: #171614 !important;
   border: 1px solid #d2ccc0 !important;
   border-radius: 6px !important;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
   font-weight: 600 !important;
+  font-size: 0.875rem !important;
   min-height: 36px !important;
+  cursor: pointer !important;
   transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease !important;
 }
 
@@ -431,7 +664,9 @@ html.in-suite-reader .btn:not(.secondary):not(.sec):not(.btn-sec):not(.btn-ghost
   color: #ffffff !important;
   border: 1px solid #1e3a5f !important;
   border-radius: 6px !important;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
   min-height: 36px !important;
+  cursor: pointer !important;
 }
 
 html.in-suite-reader button.lab-btn.active:hover,
@@ -492,6 +727,7 @@ html.in-suite-reader .lab-textarea,
 html.in-suite-reader .controls input,
 html.in-suite-reader .controls select,
 html.in-suite-reader .controls textarea {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
   background: #ffffff !important;
   color: #171614 !important;
   border: 1px solid #d2ccc0 !important;
@@ -503,8 +739,8 @@ html.in-suite-reader .controls textarea {
 html.in-suite-reader .lab-output {
   background: #ffffff !important;
   color: #171614 !important;
-  border: 1px solid #e6e2da !important;
-  border-radius: 8px !important;
+  border: 1px solid #ece8e0 !important;
+  border-radius: 6px !important;
   padding: 16px !important;
 }
 
@@ -515,10 +751,10 @@ html.in-suite-reader .lab-output strong {
 }
 
 html.in-suite-reader .lab-step {
-  background: #faf9f7 !important;
+  background: #ffffff !important;
   color: #26231f !important;
-  border: 1px solid #e6e2da !important;
-  border-radius: 8px !important;
+  border: 1px solid #ece8e0 !important;
+  border-radius: 6px !important;
   padding: 12px 14px !important;
 }
 
@@ -565,23 +801,25 @@ html.in-suite-reader .viz-cell.highlight {
 }
 
 html.in-suite-reader .wrap {
-  max-width: 820px !important;
-  padding: 20px 20px 44px !important;
+  max-width: 780px !important;
+  margin: 0 auto !important;
+  padding: 28px 28px 56px !important;
 }
 
 html.in-suite-reader .wrap > header {
-  border-bottom: 1px solid #e6e2da !important;
+  border-bottom: 1px solid #ece8e0 !important;
   color: #171614 !important;
 }
 
 html.in-suite-reader .badge {
   background: #eaf0f6 !important;
   color: #1e3a5f !important;
-  border: 1px solid #bfdbfe !important;
+  border: none !important;
+  border-radius: 4px !important;
 }
 
 html.in-suite-reader .pill {
-  background: #f3f1ec !important;
+  background: #f4f2ed !important;
   color: #3d3932 !important;
   border: 1px solid #e6e2da !important;
 }
@@ -603,14 +841,14 @@ html.in-suite-reader .opt-btn {
   background-color: #ffffff !important;
   color: #171614 !important;
   border: 1px solid #d2ccc0 !important;
-  border-radius: 8px !important;
+  border-radius: 6px !important;
   transition: border-color 0.14s ease, background-color 0.14s ease !important;
 }
 
 html.in-suite-reader button.opt-btn:hover:not(:disabled),
 html.in-suite-reader .opt-btn:hover:not(:disabled) {
-  background: #f3f1ec !important;
-  background-color: #f3f1ec !important;
+  background: #f4f2ed !important;
+  background-color: #f4f2ed !important;
   color: #171614 !important;
   border-color: #1e3a5f !important;
 }
@@ -632,19 +870,20 @@ html.in-suite-reader .opt-btn.wrong {
 }
 
 html.in-suite-reader .fb {
-  border: 1px solid #d2ccc0 !important;
-  border-radius: 8px !important;
+  border: none !important;
+  border-left: 3px solid #d2ccc0 !important;
+  border-radius: 0 6px 6px 0 !important;
 }
 
 html.in-suite-reader .fb.good {
   background: #ecfdf3 !important;
-  border-color: #bbf7d0 !important;
+  border-left-color: #15803d !important;
   color: #166534 !important;
 }
 
 html.in-suite-reader .fb.bad {
   background: #fef2f2 !important;
-  border-color: #fecaca !important;
+  border-left-color: #b91c1c !important;
   color: #991b1b !important;
 }
 
@@ -666,10 +905,11 @@ html.in-suite-reader .code-box,
 html.in-suite-reader .terminal-screen,
 html.in-suite-reader .diagram-box,
 html.in-suite-reader .term-info {
-  background: #171614 !important;
-  color: #f3f1ec !important;
+  background: #16171a !important;
+  color: #f1f0ec !important;
   border-radius: 8px !important;
-  border: 1px solid #26231f !important;
+  border: 1px solid #26282e !important;
+  font-family: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace !important;
 }
 
 html.in-suite-reader .output-box p,
@@ -690,83 +930,71 @@ html.in-suite-reader .diagram-box p,
 html.in-suite-reader .diagram-box span,
 html.in-suite-reader .term-info p,
 html.in-suite-reader .term-info span {
-  color: #f3f1ec !important;
+  color: #f1f0ec !important;
 }
 
-/* Semantic Tags & Pills in Collate Palette */
+/* Semantic Tags & Pills — restrained flat tints */
 html.in-suite-reader .tag,
 html.in-suite-reader .tag-slate {
-  background: #f3f1ec !important;
+  background: #f4f2ed !important;
   color: #3d3932 !important;
-  border: 1px solid #e6e2da !important;
-  border-radius: 6px !important;
+  border: none !important;
+  border-radius: 4px !important;
+  padding: 2px 7px !important;
+  font-size: 0.78rem !important;
+  font-weight: 600 !important;
 }
 
 html.in-suite-reader .tag-blue,
 html.in-suite-reader .tag-violet {
   background: #eaf0f6 !important;
   color: #1e3a5f !important;
-  border: 1px solid #bfdbfe !important;
-  border-radius: 6px !important;
+  border: none !important;
+  border-radius: 4px !important;
+  padding: 2px 7px !important;
+  font-size: 0.78rem !important;
+  font-weight: 600 !important;
 }
 
 html.in-suite-reader .tag-green,
 html.in-suite-reader .tag-good {
   background: #ecfdf3 !important;
   color: #166534 !important;
-  border: 1px solid #bbf7d0 !important;
-  border-radius: 6px !important;
+  border: none !important;
+  border-radius: 4px !important;
+  padding: 2px 7px !important;
+  font-size: 0.78rem !important;
+  font-weight: 600 !important;
 }
 
 html.in-suite-reader .tag-amber {
   background: #fffbeb !important;
   color: #92400e !important;
-  border: 1px solid #fde68a !important;
-  border-radius: 6px !important;
+  border: none !important;
+  border-radius: 4px !important;
+  padding: 2px 7px !important;
+  font-size: 0.78rem !important;
+  font-weight: 600 !important;
 }
 
 html.in-suite-reader .tag-rose,
 html.in-suite-reader .tag-bad {
   background: #fef2f2 !important;
   color: #991b1b !important;
-  border: 1px solid #fecaca !important;
-  border-radius: 6px !important;
-}
-
-/* Tables */
-html.in-suite-reader .table-wrap {
-  max-width: 100% !important;
-  overflow-x: auto !important;
-}
-
-html.in-suite-reader thead,
-html.in-suite-reader thead th,
-html.in-suite-reader th {
-  background: #f3f1ec !important;
-  color: #171614 !important;
-  border-bottom: 1px solid #d2ccc0 !important;
-}
-
-html.in-suite-reader td {
-  border-bottom: 1px solid #e6e2da !important;
-  color: #26231f !important;
-}
-
-html.in-suite-reader tbody tr:nth-child(even) {
-  background: #faf9f7 !important;
-}
-
-html.in-suite-reader tbody tr:hover {
-  background: #f3f1ec !important;
+  border: none !important;
+  border-radius: 4px !important;
+  padding: 2px 7px !important;
+  font-size: 0.78rem !important;
+  font-weight: 600 !important;
 }
 
 /* Inline Runnable Lesson Snippet Bar & Output Panel */
 html.in-suite-reader .se-snippet-wrap {
-  border: 1px solid #26231f !important;
+  border: 1px solid #26282e !important;
   border-radius: 8px !important;
   overflow: hidden !important;
-  margin: 14px 0 18px 0 !important;
-  background: #171614 !important;
+  margin: 18px 0 22px 0 !important;
+  background: #16171a !important;
 }
 
 html.in-suite-reader .se-snippet-bar {
@@ -774,18 +1002,18 @@ html.in-suite-reader .se-snippet-bar {
   align-items: center !important;
   justify-content: space-between !important;
   gap: 8px !important;
-  padding: 7px 12px !important;
-  background: #26231f !important;
-  border-bottom: 1px solid #3d3932 !important;
+  padding: 7px 14px !important;
+  background: #1f2126 !important;
+  border-bottom: 1px solid #2e3138 !important;
 }
 
 html.in-suite-reader .se-snippet-badge {
-  font-family: ui-monospace, "Cascadia Code", Consolas, monospace !important;
+  font-family: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace !important;
   font-size: 11px !important;
   font-weight: 600 !important;
-  color: #d2ccc0 !important;
+  color: #c9c4ba !important;
   text-transform: uppercase !important;
-  letter-spacing: 0.04em !important;
+  letter-spacing: 0.05em !important;
 }
 
 html.in-suite-reader .se-snippet-actions {
@@ -798,17 +1026,18 @@ html.in-suite-reader .se-snippet-btn {
   min-height: 28px !important;
   padding: 3px 10px !important;
   border-radius: 5px !important;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
   font-size: 12px !important;
   font-weight: 600 !important;
   cursor: pointer !important;
   line-height: 1.2 !important;
-  border: 1px solid #4f4b43 !important;
-  background: #171614 !important;
-  color: #f3f1ec !important;
+  border: 1px solid #454952 !important;
+  background: #16171a !important;
+  color: #f1f0ec !important;
 }
 
 html.in-suite-reader .se-snippet-btn:hover {
-  background: #3d3932 !important;
+  background: #2e3138 !important;
 }
 
 html.in-suite-reader .se-snippet-btn.se-snippet-run {
@@ -818,7 +1047,7 @@ html.in-suite-reader .se-snippet-btn.se-snippet-run {
 }
 
 html.in-suite-reader .se-snippet-btn.se-snippet-run:hover {
-  background: #162c49 !important;
+  background: #254875 !important;
 }
 
 html.in-suite-reader .se-snippet-btn:disabled {
@@ -833,8 +1062,8 @@ html.in-suite-reader .se-snippet-wrap > pre {
 }
 
 html.in-suite-reader .se-snippet-output {
-  background: #faf9f7 !important;
-  border-top: 1px solid #d2ccc0 !important;
+  background: #faf9f6 !important;
+  border-top: 1px solid #e2ddd3 !important;
   padding: 12px 14px !important;
   color: #171614 !important;
 }
@@ -846,9 +1075,9 @@ html.in-suite-reader .se-snippet-output pre.se-snippet-log {
   border-radius: 6px !important;
   padding: 10px 12px !important;
   margin: 0 !important;
-  font-family: ui-monospace, "Cascadia Code", Consolas, monospace !important;
+  font-family: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace !important;
   font-size: 12.5px !important;
-  line-height: 1.5 !important;
+  line-height: 1.55 !important;
   white-space: pre-wrap !important;
   max-height: 260px !important;
   overflow-y: auto !important;
@@ -880,7 +1109,7 @@ html.in-suite-reader .se-snippet-output iframe.se-snippet-frame {
   display: block !important;
 }
 
-/* Ensure standalone Tailwind dark-slate arcade panels match readable Collate contrast */
+/* Ensure standalone Tailwind dark-slate arcade panels match readable warm-paper contrast */
 html.in-suite-reader body.bg-slate-950 {
   background: #ffffff !important;
   color: #171614 !important;
@@ -889,7 +1118,7 @@ html.in-suite-reader body.bg-slate-950 {
 html.in-suite-reader section.bg-slate-900,
 html.in-suite-reader div.rounded-xl.bg-slate-900,
 html.in-suite-reader div.rounded-2xl.bg-slate-900 {
-  background: #faf9f7 !important;
+  background: #faf9f6 !important;
   border: 1px solid #d2ccc0 !important;
   color: #171614 !important;
 }
@@ -908,7 +1137,7 @@ html.in-suite-reader body.bg-slate-950 input.bg-slate-950 {
 }
 
 html.in-suite-reader body.bg-slate-950 button.bg-slate-800 {
-  background: #f3f1ec !important;
+  background: #f4f2ed !important;
   color: #171614 !important;
   border: 1px solid #d2ccc0 !important;
 }
@@ -928,7 +1157,7 @@ html.in-suite-reader .cq-card {
 }
 
 html.in-suite-reader .sg-foot {
-  border-top: 1px solid #e6e2da !important;
+  border-top: 1px solid #ece8e0 !important;
   color: #1e3a5f !important;
   font-weight: 600 !important;
 }
@@ -978,18 +1207,31 @@ html.in-suite-reader .text-slate-800,
 html.in-suite-reader .text-slate-900 { color: #171614 !important; }
 html.in-suite-reader .text-slate-600,
 html.in-suite-reader .text-slate-700 { color: #3d3932 !important; }
-html.in-suite-reader .border-slate-200 { border-color: #e6e2da !important; }
+html.in-suite-reader .border-slate-200 { border-color: #ece8e0 !important; }
 html.in-suite-reader .border-indigo-400 { border-color: #1e3a5f !important; }
 html.in-suite-reader .text-white { color: #ffffff !important; }
 
 @media (max-width: 680px) {
   html.in-suite-reader main.container,
-  html.in-suite-reader .container {
-    padding: 18px 14px 32px !important;
+  html.in-suite-reader .container,
+  html.in-suite-reader main.page-shell,
+  html.in-suite-reader .page-shell,
+  html.in-suite-reader .wrap {
+    padding: 20px 16px 40px !important;
   }
-  html.in-suite-reader .card,
-  html.in-suite-reader .section-card {
-    padding: 18px 16px !important;
+  html.in-suite-reader section.card,
+  html.in-suite-reader section.section-card,
+  html.in-suite-reader article.card,
+  html.in-suite-reader main > .card,
+  html.in-suite-reader main > .section-card {
+    padding: 24px 0 4px 0 !important;
+    margin-top: 20px !important;
+  }
+  html.in-suite-reader .lab-box,
+  html.in-suite-reader .lab-panel,
+  html.in-suite-reader .demo-box,
+  html.in-suite-reader .demo {
+    padding: 16px !important;
   }
   html.in-suite-reader table {
     display: block !important;

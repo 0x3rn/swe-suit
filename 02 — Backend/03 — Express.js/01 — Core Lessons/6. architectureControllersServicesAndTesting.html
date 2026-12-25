@@ -20,12 +20,13 @@
     <header class="lesson-header">
       <span class="lesson-badge">Lesson 6 &bull; Structure and tests</span>
       <h1>Layered Express architecture, application factories and HTTP integration tests</h1>
-      <p>Scope: how to divide an Express application into routes, controllers, services and repositories, why the function that creates the application is separated from the file that starts the HTTP server, and how to test the assembled application with Supertest. The lesson assumes the middleware and error handling from lessons 3 and 4; it does not assume prior experience with dependency injection or test frameworks.</p>
+      <p>Splitting an Express codebase into clear layers keeps business rules reusable outside HTTP and makes automated tests fast. You will learn how to separate <code>createApp()</code> from <code>server.mjs</code>, organize routes, controllers, services, and repositories, and test the full HTTP stack with Supertest.</p>
     </header>
 
     <section class="card">
       <h2>1. Separating the application from the server entry point</h2>
-      <p>An Express <strong>application</strong> is the object returned by <code>express()</code>: a configured stack of middleware and routes with no network socket attached. A <strong>server</strong> is the socket-bound process created when <code>app.listen()</code> or <code>http.createServer(app)</code> is called. In a well-structured project the application is built by a factory function, conventionally <code>createApp(dependencies)</code>, in <code>app.mjs</code>; only a separate entry point, <code>server.mjs</code>, reads configuration, constructs production dependencies, binds a port and installs signal handlers. This is an application of the <strong>composition root</strong> pattern: the single place where concrete implementations are chosen and passed to the objects that need them.</p>
+      <p>Your Express <strong>app</strong> (returned by <code>express()</code>) is just a configured middleware and route pipeline—it does not open a port. Your <strong>server</strong> starts listening on a network socket only when <code>app.listen()</code> or <code>http.createServer(app)</code> runs.</p>
+      <p>Build the app inside a factory function (<code>createApp(deps)</code> in <code>app.mjs</code>) and keep port binding, env loading, and shutdown inside <code>server.mjs</code>. That entry point is your <strong>composition root</strong>: the one place that wires real dependencies together.</p>
       <table>
         <thead><tr><th>Concern</th><th>Belongs in <code>app.mjs</code></th><th>Belongs in <code>server.mjs</code></th></tr></thead>
         <tbody>
@@ -38,12 +39,19 @@
           <tr><td>Imported by tests</td><td>Yes</td><td>No</td></tr>
         </tbody>
       </table>
-      <p>Calling <code>app.listen()</code> at module import time creates two problems. First, every test file that imports the application binds a port, and parallel test processes fail with <code>EADDRINUSE</code> or hang because the server keeps the process alive. Second, tests cannot swap the database or mailer for a fake without changing environment variables and module state. A factory that accepts its dependencies avoids both problems: a test calls <code>createApp({ orderService: fakeOrderService })</code> and exercises the real middleware, routes and error handler without a socket at a fixed port.</p>
+      <p>Calling <code>app.listen()</code> on import causes two headaches: parallel tests collide on the same port (<code>EADDRINUSE</code>) or hang open, and tests cannot easily swap out the database or mailer.</p>
+      <p>With a factory, tests call <code>createApp({ orderService: fakeOrderService })</code> and run real routes and error handling without binding a fixed port.</p>
     </section>
 
     <section class="card">
       <h2>2. Layers and what each layer may know</h2>
-      <p>A <strong>layer</strong> is a group of modules with the same responsibility and the same allowed dependencies. The layout used here has four application layers plus cross-cutting middleware. A <strong>controller</strong> is the adapter between HTTP and the application: it reads validated input, calls one service method and chooses the response status and body. A <strong>service</strong> contains business rules and authorization decisions and knows nothing about HTTP. A <strong>repository</strong> is the only layer that speaks to the database through SQL (Structured Query Language) or an object-relational mapping (ORM) library, which maps objects to relational rows. The <strong>dependency rule</strong> is that outer layers may import inner layers, but a service never imports Express or a controller, and a repository never imports a controller or a request object.</p>
+      <p>Think of a layered API like a kitchen: the waiter translates orders, the chef applies the recipe, and the pantry fetches ingredients. Each layer has one job and only talks inward:</p>
+      <ul>
+        <li><strong>Controller</strong>: translates HTTP (<code>req</code>/<code>res</code>) into a service call and picks a status code.</li>
+        <li><strong>Service</strong>: enforces business rules and ownership checks—with zero Express imports.</li>
+        <li><strong>Repository</strong>: runs SQL (Structured Query Language) or ORM (object-relational mapping) queries against the database.</li>
+      </ul>
+      <p>The <strong>dependency rule</strong> flows one way: outer layers call inner layers, never the reverse. A service never imports <code>req</code> or <code>res</code>.</p>
       <table>
         <thead><tr><th>Layer</th><th>Owns</th><th>Must not contain</th><th>Example</th></tr></thead>
         <tbody>
@@ -71,7 +79,7 @@
         ├── orders.service.mjs      business rules; no Express imports
         ├── orders.repo.mjs         SQL or ORM queries only
         └── orders.test.mjs         service unit tests and Supertest HTTP tests</code></pre>
-      <p>A controller that contains a pricing rule hides that rule from every other caller: a queue worker, a command-line script or a second route cannot reuse it, and the rule can only be tested by making HTTP requests. Moving the rule into a service makes it callable from any entry point and testable with plain JavaScript values. The controller keeps only the translation work shown below.</p>
+      <p>Putting a pricing rule inside a controller locks it inside HTTP: a background worker or CLI script cannot reuse it, and testing it requires fake HTTP requests. Moving it into a service lets any caller run it directly with plain objects.</p>
       <pre><code>// orders.controller.mjs
 export function makeOrdersController(orderService) {
   return {
@@ -102,12 +110,12 @@ export function makeOrderService({ ordersRepo, catalogRepo }) {
     },
   };
 }</code></pre>
-      <p>The service is constructed from its repository dependencies, and the controller from the service. This explicit wiring is <strong>dependency injection</strong>: dependencies arrive as arguments instead of being imported as module singletons. Tests pass fake repositories to <code>makeOrderService()</code> and fake services to <code>createApp()</code>; production code passes the real implementations in <code>server.mjs</code>.</p>
+      <p>Passing repositories into the service and the service into the controller is <strong>dependency injection</strong>—dependencies arrive as arguments instead of global imports. Production passes real database pools in <code>server.mjs</code>; tests pass tiny in-memory fakes.</p>
     </section>
 
     <section class="card">
       <h2>3. Composing the application in <code>createApp()</code></h2>
-      <p>The application factory receives the services it needs and returns a fully assembled Express application. The error handler is registered inside the factory, so the application under test has the same error behaviour as production. Nothing in the factory reads <code>process.env</code> directly; configuration is passed in the dependency object so tests can supply their own values.</p>
+      <p><code>createApp()</code> takes ready-made services and mounts every middleware, route, and error handler in one place, so tests match production behavior. It never reads <code>process.env</code> directly; config arrives through its arguments.</p>
       <pre><code>// app.mjs
 import express from 'express';
 import helmet from 'helmet';
@@ -148,12 +156,13 @@ const server = app.listen(config.port, (error) =&gt; {
   if (error) { console.error(error.code); process.exitCode = 1; }
 });
 // shutdown handling is covered in lesson 10</code></pre>
-      <p>Environment variables are strings; a value such as <code>PORT=abc</code> or a missing database URL should stop the process at startup with a clear message rather than fail later during the first request. The configuration module parses each variable once, validates it, applies defaults and freezes the result, so every other module receives values of the expected type.</p>
+      <p>Because environment variables are always strings, validate them once at boot (catching mistakes like <code>PORT=abc</code> immediately) and export a frozen config object.</p>
     </section>
 
     <section class="card">
       <h2>4. Testing the HTTP layer with Supertest</h2>
-      <p><strong>Supertest</strong> is an npm library for testing HTTP servers. When it is given an Express application, it starts the application on an ephemeral port, sends real HTTP requests through the full middleware stack, and exposes the response for assertions. Because the application was created by a factory and accepts fake dependencies, the test below runs the real routers, middleware, validation and error handler while replacing the database-backed service with an in-memory stub. The tests use the built-in <code>node:test</code> runner and <code>node:assert/strict</code>, which require no additional test framework.</p>
+      <p><strong>Supertest</strong> spins up your Express app on an ephemeral port, sends real HTTP requests through your entire middleware pipeline, and lets you assert on status codes, headers, and JSON bodies.</p>
+      <p>The suite below runs with Node.js's built-in <code>node:test</code> and <code>node:assert/strict</code>—no extra test runner needed. It keeps real routing, validation, and error handling while swapping the database service for a fake.</p>
       <pre><code>// modules/orders/orders.test.mjs — run with: node --test
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -220,12 +229,12 @@ test('an unknown path returns the same JSON error shape as other errors', async 
           <tr><td>Repository test</td><td>Real queries against a real database engine</td><td>Nothing in the query path; uses a dedicated test database</td><td>SQL errors, constraint violations, wrong joins or filters (lesson 8)</td></tr>
         </tbody>
       </table>
-      <p>Supertest does not require <code>app.listen()</code> in the application module; passing <code>app</code> is sufficient. Tests should await every request so that a failure rejects the test rather than surfacing as an unhandled rejection. Tests that share one database must isolate their rows or run in a transaction to avoid order-dependent results.</p>
+      <p>Pass <code>app</code> straight to Supertest without calling <code>app.listen()</code>. Always <code>await</code> every request so failures fail the test instead of becoming unhandled rejections, and isolate rows if tests share a database.</p>
     </section>
 
     <section class="card">
       <h2>5. Demonstration: file responsibility classifier</h2>
-      <p>The classifier lists five pieces of code and names the file that should own each one under the layout in section 2. It is a fixed lookup table, not an analysis of source text; the reasoning shown for each answer is the dependency rule from that section.</p>
+      <p>Pick a piece of code to see which file owns it under the layered layout and why.</p>
       <div class="demo-box">
         <div class="controls">
           <select id="orgPick">
@@ -239,7 +248,7 @@ test('an unknown path returns the same JSON error shape as other errors', async 
         </div>
         <div id="orgOut" class="output-panel"></div>
       </div>
-      <p>Each answer is a heuristic for the example layout, not a universal rule. Smaller services sometimes merge the controller and route file; the invariant that remains is that business rules do not depend on Express objects and data access is isolated behind a module the service receives as an argument.</p>
+      <p>Small services sometimes combine routes and controllers into one file. What matters most is keeping business rules free of Express objects and passing data access in as a dependency.</p>
     </section>
 
     <section class="card">

@@ -23,40 +23,36 @@
       <span class="hero-eyebrow">Lesson 08 · Thread safety and coordination</span>
       <h1>Concurrency: <code>Lock</code>, <code>SemaphoreSlim</code>, channels and <code>PeriodicTimer</code></h1>
       <p>
-        Scope: threads, the thread pool and shared mutable state; mutual exclusion with
-        <code>System.Threading.Lock</code>; asynchronous throttling with <code>SemaphoreSlim</code>; producer-consumer
-        queues with <code>System.Threading.Channels</code>; atomic counters; thread-safe collections; and periodic
-        background work with <code>PeriodicTimer</code>. The lesson assumes <code>async</code>/<code>await</code> from
-        lesson 7.
+        This lesson shows how to protect shared memory and coordinate concurrent work safely using C# 13's
+        <code>Lock</code> type, <code>Interlocked</code>, <code>SemaphoreSlim</code>,
+        <code>ConcurrentDictionary</code>, bounded <code>Channel&lt;T&gt;</code> queues, and
+        <code>PeriodicTimer</code>. Choosing the right primitive prevents corrupted state, deadlocks, and unbounded
+        memory growth under traffic spikes.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Threads, shared state and mutual exclusion</h2>
       <p>
-        A <strong>thread</strong> is an operating-system scheduling unit that executes instructions. A
-        <strong>race condition</strong> occurs when two threads access shared mutable state without coordination and the
-        result depends on timing. A <strong>critical section</strong> is a region of code that must not run in more than
-        one thread at a time; <strong>mutual exclusion</strong> is the guarantee that provides. The .NET
-        <strong>thread pool</strong> is a set of worker threads managed by the runtime; <code>Task</code> work and
-        <code>async</code> continuations usually run on pool threads.
+        When two incoming requests update the same in-memory counter or dictionary at the same time, they can step
+        on each other's writes—a <strong>race condition</strong>. A <strong>lock</strong> enforces <em>mutual
+        exclusion</em> so only one thread enters that <em>critical section</em> at a time.
       </p>
       <p>
-        Reading or writing a single 32-bit field is atomic on most platforms, but a compound operation such as
-        <code>_value++</code> is a read, an increment and a write, and another thread can interleave between those
-        steps. Guarding the whole operation with a lock makes it atomic with respect to other callers that take the same
-        lock. A lock only excludes code that also takes the same lock; it does not make arbitrary shared collections
-        safe if some callers access them without locking.
+        Even a tiny expression like <code>_value++</code> is three separate steps (read, add, write). Without a lock
+        or atomic helper, two threads reading <code>5</code> can both write back <code>6</code>, silently losing one
+        increment. Keep in mind that a lock protects data only if every caller acquires the exact same lock.
       </p>
 
       <h3>1.1 <code>System.Threading.Lock</code></h3>
       <p>
-        <strong><code>System.Threading.Lock</code></strong> is a type introduced with C# 13 and .NET 9. Declaring a
-        private field of type <code>Lock</code> and using it in a <code>lock</code> statement lets the compiler emit a
-        dedicated <code>EnterScope</code> call instead of the older <code>Monitor.Enter</code>/<code>Exit</code>
-        pattern used for arbitrary objects. The lock object must be private so no external code can take the same lock.
-        A <code>lock</code> statement is synchronous: an <code>await</code> is not allowed inside it, because a thread
-        that suspends while holding a mutual-exclusion lock can block every other caller.
+        C# 13 and .NET 9 add a dedicated <strong><code>System.Threading.Lock</code></strong> type. Using it in a
+        <code>lock (_gate)</code> block emits a faster, cleaner <code>EnterScope</code> call instead of the legacy
+        <code>Monitor.Enter</code>/<code>Exit</code> pattern on a plain <code>object</code>.
+      </p>
+      <p>
+        Always keep <code>_gate</code> private so unrelated code cannot accidentally lock on it. Because
+        <code>lock</code> is synchronous, the compiler forbids <code>await</code> inside the block.
       </p>
       <pre><code>using System;
 using System.Threading;
@@ -99,12 +95,14 @@ public sealed class Counter
 
       <h3>1.2 <code>SemaphoreSlim</code> for asynchronous exclusion and throttling</h3>
       <p>
-        <strong><code>SemaphoreSlim</code></strong> limits the number of callers that can enter a region at the same
-        time. With an initial count of 1 it acts as an asynchronous mutex; with a larger count it throttles concurrency,
-        for example limiting outbound HTTP calls or database queries. A caller awaits <code>WaitAsync</code>, performs
-        the work in a <code>try</code> block, and calls <code>Release</code> in <code>finally</code>. Releasing in
-        <code>finally</code> is required: an exception or cancellation between <code>WaitAsync</code> and
-        <code>Release</code> otherwise permanently reduces the semaphore's count.
+        Think of <strong><code>SemaphoreSlim</code></strong> as a bouncer controlling how many async tasks can enter
+        a section at once—for example, capping outbound API calls at 16. With a limit of 1, it behaves like an
+        async-friendly lock.
+      </p>
+      <p>
+        Wait using <code>await semaphore.WaitAsync(ct)</code>, do the work inside <code>try</code>, and always call
+        <code>Release()</code> in <code>finally</code>. Missing <code>Release</code> on an exception permanently
+        shrinks your concurrency limit.
       </p>
       <pre><code>using System;
 using System.Linq;
@@ -136,12 +134,13 @@ await Task.WhenAll(Enumerable.Range(1, 4).Select(id =&gt; WorkAsync(id, Cancella
       <h2>2. Thread-safe collections and channels</h2>
       <h3>2.1 <code>ConcurrentDictionary</code></h3>
       <p>
-        <strong><code>ConcurrentDictionary&lt;TKey, TValue&gt;</code></strong> coordinates individual dictionary
-        operations across threads. It does not make the values stored in the dictionary thread-safe, and it does not make
-        a sequence of operations atomic. The value factory passed to <code>GetOrAdd</code> runs outside the dictionary's
-        internal lock, so two threads that request the same missing key can both execute the factory; one result is
-        discarded. When the factory has side effects or is expensive, store a <code>Lazy&lt;T&gt;</code> and read its
-        <code>Value</code> once, or use <code>AddOrUpdate</code> or a <code>TryUpdate</code> loop.
+        <strong><code>ConcurrentDictionary&lt;TKey, TValue&gt;</code></strong> makes individual dictionary reads
+        and writes thread-safe, though it does not synchronize the objects stored inside it.
+      </p>
+      <p>
+        Watch out for <code>GetOrAdd</code>: its factory lambda runs outside the internal lock, so two threads
+        requesting the same missing key can run it twice. Wrap expensive or side-effecting construction in
+        <code>Lazy&lt;T&gt;</code> (with <code>ExecutionAndPublication</code>) to guarantee it runs once.
       </p>
       <pre><code>using System;
 using System.Collections.Concurrent;
@@ -170,14 +169,14 @@ Console.WriteLine(built);  // output: 1</code></pre>
 
       <h3>2.2 Producer-consumer with <code>Channel&lt;T&gt;</code></h3>
       <p>
-        <strong><code>System.Threading.Channels.Channel&lt;T&gt;</code></strong> is an asynchronous producer-consumer
-        queue. A producer writes with <code>WriteAsync</code> and completes the writer with <code>Complete</code>; a
-        consumer reads with <code>ReadAllAsync</code> or <code>ReadAsync</code>. A bounded channel applies
-        <strong>backpressure</strong>: when the buffer is full, <code>WriteAsync</code> waits until a consumer frees
-        space, which limits memory growth when producers are faster than consumers. Options such as
-        <code>SingleReader</code> and <code>SingleWriter</code> are promises about usage; setting them to
-        <code>true</code> while multiple tasks access that side is a programming error. Channels are in-process queues;
-        they do not provide durability or delivery across processes.
+        A <strong><code>Channel&lt;T&gt;</code></strong> is an in-process async queue that hands items from fast
+        producers (like an HTTP endpoint) to background workers. Writers call <code>WriteAsync</code> and finish with
+        <code>Complete()</code>; readers consume via <code>ReadAllAsync()</code>.
+      </p>
+      <p>
+        Prefer a <em>bounded</em> channel so producers pause once the buffer is full—that
+        <strong>backpressure</strong> prevents memory exhaustion during spikes. Channels live in RAM only, so they
+        are not durable across process crashes.
       </p>
       <pre><code>using System;
 using System.Threading.Channels;
@@ -214,12 +213,12 @@ await producer;</code></pre>
     <section class="card">
       <h2>3. Periodic background work and threads</h2>
       <p>
-        <strong><code>PeriodicTimer</code></strong> is an asynchronous timer introduced in .NET 6. A loop awaits
-        <code>WaitForNextTickAsync</code> and then performs one iteration. Only one wait can be active at a time, and
-        the loop does not start a new iteration before the previous one finishes, so iterations do not overlap. The
-        timer does not create a dedicated thread; the continuation runs on the caller's context or the thread pool. A
-        slow iteration delays the next wait, so long work should be moved to a separate queue when strict cadence
-        matters.
+        <strong><code>PeriodicTimer</code></strong> runs a loop on a fixed schedule using
+        <code>await timer.WaitForNextTickAsync()</code>—ideal for a cleanup job that runs every 60 seconds.
+      </p>
+      <p>
+        Because the next wait does not start until the current iteration finishes, two runs never overlap, and no
+        dedicated thread is tied up between ticks. If work can take longer than the interval, hand it off to a queue.
       </p>
       <pre><code>using System;
 using System.Threading.Tasks;
@@ -236,12 +235,12 @@ while (ticks &lt; 3 &amp;&amp; await timer.WaitForNextTickAsync())
 // Effect: prints tick 1, tick 2 and tick 3 about 50 ms apart.
 // The timer is disposed when Main exits the using scope.</code></pre>
       <p>
-        A dedicated <strong><code>Thread</code></strong> is appropriate for long-running blocking work, a loop that
-        must never return to the thread pool, or a component that requires thread-affine behavior; set
-        <code>IsBackground</code> appropriately so the thread does not keep the process alive unintentionally.
-        <code>Task.Run</code> queues CPU-bound work to the thread pool and should not wrap a synchronous blocking call
-        that runs for the lifetime of a service. Blocking a pool thread with <code>Thread.Sleep</code> or
-        <code>Task.Wait</code> removes it from service and can starve asynchronous continuations.
+        Reserve a dedicated <strong><code>Thread</code></strong> (with <code>IsBackground</code> set properly) for
+        genuinely blocking, long-lived work that must never sit on the thread pool.
+      </p>
+      <p>
+        Use <code>Task.Run</code> only for finite CPU-bound jobs—never to wrap <code>Thread.Sleep</code> or
+        <code>Task.Wait</code>, which starves the thread pool for other async requests.
       </p>
     </section>
 

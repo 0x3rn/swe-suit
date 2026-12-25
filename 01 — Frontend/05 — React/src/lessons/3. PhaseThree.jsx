@@ -33,10 +33,10 @@ export default function PhaseThreeNotes() {
         Phase 3: Advanced React & State Management
       </h1>
       <p>
-        As an application grows, state must be shared across branches of the component
-        tree and updated through complex transitions. This lesson covers context,
-        reducers, memoization, and the React features that isolate rendering
-        concerns: portals, Suspense, and error boundaries.
+        Once an app grows past a few components, passing state down through props and
+        juggling complex updates gets messy. This lesson shows how to share data with
+        Context, manage structured updates with <code>useReducer</code>, memoize slow
+        work safely, and isolate rendering with portals, Suspense, and error boundaries.
       </p>
 
       {/* =====================================================================
@@ -47,17 +47,20 @@ export default function PhaseThreeNotes() {
 
         <h3>1.1 Prop drilling</h3>
         <p>
-          Prop drilling is passing a value through intermediate components that do
-          not use it themselves, only to reach a descendant. Deep trees make this
-          repetitive and couple unrelated components to the data.
+          <strong>Prop drilling</strong> means passing a prop through middle components
+          that never actually use it, just so a deeply nested child can read it. For
+          example, passing <code>theme</code> through <code>App → Layout → Sidebar → Button</code>{" "}
+          couples all of those middle components to data they do not care about.
         </p>
 
         <h3>1.2 Providing context</h3>
         <p>
-          Context makes a value available to a subtree without an explicit prop at
-          every level. A provider supplies the value, and consumers read it with
-          useContext. The provider must wrap every consumer, and a missing provider
-          returns the context's default value.
+          <strong>Context</strong> lets a parent broadcast a value to its entire subtree
+          without threading props through every layer. Wrap the subtree in a{" "}
+          <code>Provider</code>, and any descendant can read the value directly with{" "}
+          <code>useContext</code>. If a component reads context without a matching
+          Provider above it, it receives the default value passed to{" "}
+          <code>createContext</code>.
         </p>
 
         <pre style={codeStyle}>
@@ -101,15 +104,16 @@ function DeeplyNestedButton() {
       <section style={sectionStyle}>
         <h2>2. Reducers with <code>useReducer</code></h2>
         <p>
-          useState is sufficient for independent values. When state is a structured
-          object with related fields and transitions depend on the current state, a
-          reducer centralizes the transition rules: a reducer receives the current
-          state and an action and returns the next state. useReducer returns the
-          state and a dispatch function.
+          <code>useState</code> works great for single values like a toggle or text
+          input. When several related values change together (for example, cart items,
+          totals, and validation errors), <code>useReducer</code> puts every state
+          transition in one clean function. You call <code>dispatch(action)</code> to
+          describe <em>what happened</em>, and the reducer computes the next state.
         </p>
         <p>
-          A reducer must be pure. It must not mutate its arguments or perform side
-          effects, so every transition is reproducible and testable.
+          Keep reducer functions <strong>pure</strong>: never mutate the existing{" "}
+          <code>state</code> object or trigger API calls inside them. Return a fresh
+          object every time so transitions stay predictable and easy to test.
         </p>
 
         <pre style={codeStyle}>
@@ -158,29 +162,31 @@ export function CounterApp() {
       <section style={sectionStyle}>
         <h2>3. Memoization</h2>
         <p>
-          A state update re-renders the component and, by default, its children.
-          Rendering is usually fast enough; optimize only after measuring. The three
-          tools below trade memory and complexity for skipped work.
+          When a component's state updates, React re-renders it and all of its children
+          by default. That is usually very fast, so measure before optimizing. When you
+          do find a real bottleneck, React gives you three caching (memoization) tools:
         </p>
 
         <h3>3.1 React.memo</h3>
         <p>
-          memo wraps a component and skips its re-render when its props are shallowly
-          equal to the previous props. It does not prevent renders caused by context
-          or by its own state.
+          Wrapping a child in <code>React.memo</code> tells React: "skip re-rendering
+          this child if its props are the same as last time." It still re-renders if
+          its own state or a context it reads changes.
         </p>
 
         <h3>3.2 useMemo</h3>
         <p>
-          useMemo caches the result of a calculation and recomputes only when a
-          dependency changes. It is for expensive computations, not for every value.
+          <code>useMemo</code> caches the return value of a slow calculation and only
+          re-runs it when one of its dependencies changes. Save it for genuinely heavy
+          work—not simple math or tiny arrays.
         </p>
 
         <h3>3.3 useCallback</h3>
         <p>
-          useCallback returns the same function reference while its dependencies are
-          unchanged. This matters when a function prop would defeat memo on a child.
-          An inline arrow function creates a new reference on every render.
+          In JavaScript, defining a function inside a component creates a brand-new
+          function reference on every render, which breaks <code>React.memo</code> on
+          children receiving that function as a prop. <code>useCallback</code> keeps
+          the exact same function reference until a dependency changes.
         </p>
 
         <pre style={codeStyle}>
@@ -221,8 +227,9 @@ export function ParentComponent() {
 }`}
         </pre>
         <p>
-          Memoization has a cost: retained memory, dependency arrays to maintain,
-          and extra comparisons. Apply it to measured bottlenecks, not by default.
+          Memoization isn't free—it uses extra memory, adds dependency arrays to keep
+          in sync, and forces comparison checks on every render. Add it only after
+          confirming a component is actually slow.
         </p>
       </section>
 
@@ -234,17 +241,20 @@ export function ParentComponent() {
 
         <h3>4.1 Portals</h3>
         <p>
-          A portal renders children into a different DOM node while keeping the React
-          tree relationship. It is used for modals, tooltips, and toasts that must
-          escape an ancestor's overflow or stacking context. Events still propagate
-          through the React tree, not the DOM tree.
+          A <strong>portal</strong> (<code>createPortal</code>) lets a component render
+          its HTML into a completely different DOM spot (such as{" "}
+          <code>document.body</code>) while still belonging to its normal place in the
+          React tree. That keeps modals, tooltips, and toasts from getting clipped by a
+          parent's <code>overflow: hidden</code> or <code>z-index</code>. React events
+          still bubble up through the React tree as expected.
         </p>
 
         <h3>4.2 Lazy loading and Suspense</h3>
         <p>
-          React.lazy loads a component's module on demand, which splits the bundle.
-          Suspense displays a fallback while the module or a suspended read is
-          pending. Lazy components must be rendered inside a Suspense boundary.
+          <code>React.lazy</code> delays downloading a heavy component (like a charting
+          library) until the user actually needs it, shrinking the initial bundle. Wrap
+          lazy components in <code>&lt;Suspense fallback=&#123;...&#125;&gt;</code> so
+          React can show a loading state while the code downloads.
         </p>
         <pre style={codeStyle}>
 {`import { lazy, Suspense } from 'react';
@@ -267,12 +277,15 @@ export function Dashboard() {
 
         <h3>4.3 Error boundaries</h3>
         <p>
-          An error boundary catches errors thrown during rendering, in lifecycle
-          methods, and in constructors of its descendants, then renders a fallback.
-          Boundaries are implemented with a class component that defines
-          getDerivedStateFromError or componentDidCatch. The react-error-boundary
-          package provides a wrapper around that class. Error boundaries do not catch
-          errors in event handlers, asynchronous callbacks, or server rendering.
+          An <strong>error boundary</strong> acts like a <code>try/catch</code> for
+          rendering: if a child component crashes during render, the boundary catches
+          it and displays a fallback screen instead of blanking the whole app.
+        </p>
+        <p>
+          Boundaries must be written as a class component with{" "}
+          <code>getDerivedStateFromError</code> or <code>componentDidCatch</code> (most
+          teams use the <code>react-error-boundary</code> package). Note that they do
+          not catch errors inside event handlers, async callbacks, or server rendering.
         </p>
       </section>
 
@@ -282,9 +295,9 @@ export function Dashboard() {
       <section style={sectionStyle}>
         <h2>5. Project: shopping cart</h2>
         <p>
-          The project combines context with a reducer. The cart state and dispatch
-          function are provided at the top; the product list and the cart display are
-          independent components that share the same state.
+          This live demo pairs Context with <code>useReducer</code>. Even though{" "}
+          <code>ProductList</code> and <code>CartDisplay</code> are separate sibling
+          components, they share and update the exact same cart state.
         </p>
         
         {/* ACTUAL WORKING COMPONENT RENDERED BELOW */}

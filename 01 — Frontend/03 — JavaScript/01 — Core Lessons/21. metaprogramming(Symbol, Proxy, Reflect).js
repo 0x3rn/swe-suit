@@ -1,9 +1,9 @@
 /**
  * JAVASCRIPT LESSON 21: METAPROGRAMMING
  *
- * Scope: Symbols and the global symbol registry, well-known symbols, Proxy
- * handlers and invariants, revocable proxies, and Reflect as the functional
- * form of the object internal methods.
+ * This lesson covers JavaScript's metaprogramming tools—ways to customize
+ * how objects behave: unique `Symbol` keys, `Proxy` wrappers that intercept
+ * reads and writes, and `Reflect` helpers for forwarding object operations.
  */
 
 // ============================================================================
@@ -11,10 +11,11 @@
 // ============================================================================
 
 /*
- * A symbol is a primitive value that is unique for each call to Symbol(). It is
- * usable as a property key, is skipped by Object.keys and JSON.stringify, and
- * can be inspected with Object.getOwnPropertySymbols or Reflect.ownKeys.
- * Property keys are strings or symbols; other values are converted to strings.
+ * Every call to `Symbol("label")` creates a guaranteed-unique primitive key,
+ * even if two symbols share the same label. Symbol keys never collide with
+ * normal string keys, and they are skipped by `Object.keys()` and
+ * `JSON.stringify()`. Inspect them with `Object.getOwnPropertySymbols()` or
+ * `Reflect.ownKeys()`.
  */
 
 const firstId = Symbol("id");
@@ -30,9 +31,9 @@ console.log(JSON.stringify(user)); // Output: {"name":"Ada"}
 // ---------------------------------------------------------
 // 1.1 The global symbol registry
 // ---------------------------------------------------------
-// Symbol.for keys a symbol in a global registry shared by all realms of the
-// same agent. Symbol.keyFor returns the key for registered symbols and
-// undefined for unregistered ones.
+// `Symbol.for(key)` looks up (or creates) a shared symbol in a global registry
+// across realms. `Symbol.keyFor(sym)` reads back its key, or returns
+// `undefined` for ordinary symbols created with `Symbol()`.
 
 const sharedA = Symbol.for("app.session");
 const sharedB = Symbol.for("app.session");
@@ -45,10 +46,11 @@ console.log(Symbol.keyFor(firstId)); // Output: undefined
 // ============================================================================
 
 /*
- * The language uses a set of built-in symbols to look up hooks: Symbol.iterator
- * for iteration, Symbol.asyncIterator for async iteration, Symbol.toPrimitive
- * for conversion, Symbol.toStringTag for the default toString tag,
- * Symbol.hasInstance for instanceof, and others for species and string methods.
+ * JavaScript reserves special built-in symbols so your objects can hook into
+ * language features: `Symbol.iterator` (`for...of`), `Symbol.asyncIterator`
+ * (`for await...of`), `Symbol.toPrimitive` (type conversion),
+ * `Symbol.toStringTag` (`Object.prototype.toString`), and `Symbol.hasInstance`
+ * (`instanceof`).
  */
 
 // ---------------------------------------------------------
@@ -73,13 +75,12 @@ console.log(+money); // Output: 50
 console.log(`Total: ${money}`); // Output: Total: USD 50
 console.log(Object.prototype.toString.call(money)); // Output: [object Money]
 
-// The hint argument is "number", "string", or "default". The default hint is
-// used by the + operator and by ==.
+// `hint` is `"number"`, `"string"`, or `"default"` (used by `+` and `==`).
 
 // ---------------------------------------------------------
 // 2.2 Symbol.hasInstance
 // ---------------------------------------------------------
-// instanceof consults Symbol.hasInstance on the constructor.
+// `a instanceof B` calls `B[Symbol.hasInstance](a)` if it exists.
 
 class EvenNumber {
     static [Symbol.hasInstance](value) {
@@ -90,20 +91,20 @@ class EvenNumber {
 console.log(4 instanceof EvenNumber); // Output: true
 console.log(5 instanceof EvenNumber); // Output: false
 
-// Defining Symbol.hasInstance on a function changes the meaning of instanceof
-// for every value tested against it; use this deliberately.
+// Customizing `Symbol.hasInstance` changes how `instanceof` behaves for every
+// value tested against that class, so only use it when the rule is clear.
 
 // ============================================================================
 // 3. Proxy
 // ============================================================================
 
 /*
- * new Proxy(target, handler) creates a proxy that forwards operations to the
- * target while the handler intercepts selected internal methods. Each trap
- * receives the target and operation-specific arguments. Traps must obey the
- * proxy invariants: for example, a get trap cannot report a different value for
- * a non-writable, non-configurable property, and a deleteProperty trap cannot
- * claim success for a non-configurable property.
+ * A `Proxy` wraps an object so you can intercept operations on it—like reading,
+ * writing, or deleting properties—using handler functions called traps.
+ *
+ * Traps still have to respect basic safety rules (called invariants): for
+ * example, a `get` trap cannot lie about a non-writable, non-configurable
+ * property, and a `deleteProperty` trap cannot claim it deleted one.
  */
 
 // ---------------------------------------------------------
@@ -140,8 +141,8 @@ try {
 // ---------------------------------------------------------
 // 3.2 Reactivity
 // ---------------------------------------------------------
-// A set trap can notify subscribers after a successful write. Frameworks build
-// richer versions that also proxy nested objects and track reads.
+// A `set` trap can fire a callback whenever a property changes. UI frameworks
+// use a fuller version of this idea to re-render when state updates.
 
 function reactive(target, onChange) {
     return new Proxy(target, {
@@ -169,8 +170,8 @@ state.count = 2;
 // ---------------------------------------------------------
 // 3.3 Revocable proxies
 // ---------------------------------------------------------
-// Proxy.revocable returns a proxy and a revoke function. After revoke, every
-// operation on the proxy throws a TypeError.
+// `Proxy.revocable()` creates a proxy with an off switch (`revoke()`). Once
+// revoked, every read or write through that proxy throws a `TypeError`.
 
 const { proxy, revoke } = Proxy.revocable({ apiKey: "abc123" }, {});
 console.log(proxy.apiKey); // Output: abc123
@@ -187,11 +188,10 @@ try {
 // ============================================================================
 
 /*
- * Reflect provides the internal object operations as functions: get, set, has,
- * deleteProperty, ownKeys, defineProperty, getOwnPropertyDescriptor,
- * getPrototypeOf, setPrototypeOf, isExtensible, preventExtensions,
- * apply, and construct. The operations return their results instead of
- * throwing in cases where the language operator throws.
+ * `Reflect` mirrors JavaScript's built-in object operations (`get`, `set`,
+ * `has`, `deleteProperty`, `ownKeys`, `apply`, `construct`, and more) as plain
+ * functions. Unlike operators or `Object.defineProperty()`, methods like
+ * `Reflect.set()` return `true`/`false` instead of throwing on failure.
  */
 
 const sample = { a: 1, [Symbol("secret")]: 2 };
@@ -202,21 +202,19 @@ console.log(Reflect.ownKeys(sample)); // Output: [ 'a', Symbol(secret) ]
 console.log(Reflect.get(sample, "a")); // Output: 1
 console.log(Reflect.set(sample, "b", 2)); // Output: true
 
-// The receiver argument controls the this value used by getters and by
-// inherited accessors. Forwarding the receiver from a proxy trap preserves the
-// proxy as this inside methods and getters.
+// The `receiver` argument sets `this` when running a getter or setter. Passing
+// `receiver` through inside a Proxy trap ensures `this` stays the proxy.
 
 // ============================================================================
 // 5. Performance and invariants
 // ============================================================================
 
 /*
- * Proxy operations are slower than direct property access and can inhibit
- * engine optimizations. Keep proxies out of hot loops and data structures
- * traversed in bulk. A proxy must honor the invariants defined by the
- * specification; a trap that violates them makes the operation throw a
- * TypeError. Use Reflect within traps for the default behavior and correct
- * receiver handling.
+ * Accessing properties through a `Proxy` is slower than touching a plain
+ * object directly, so avoid wrapping data inside tight loops or huge arrays.
+ * Inside traps, delegate the default work to `Reflect` so `this` (`receiver`)
+ * and safety rules (invariants) behave properly—breaking an invariant throws a
+ * `TypeError`.
  */
 
 // ============================================================================
@@ -224,21 +222,15 @@ console.log(Reflect.set(sample, "b", 2)); // Output: true
 // ============================================================================
 
 /*
- * 1. Expecting JSON.stringify to serialize symbol-keyed properties; it skips
- *    them.
- * 2. Using Symbol() when a shared identity is required; use Symbol.for.
- * 3. Relying on Object.keys to find symbol keys; use Reflect.ownKeys or
- *    Object.getOwnPropertySymbols.
- * 4. Forgetting that proxy traps must return the correct types and respect
- *    invariants.
- * 5. Spreading a proxy produces a plain object snapshot; the copy no longer
- *    intercepts operations, even though reads during the spread go through the
- *    proxy traps.
- * 6. Assuming a revoked proxy can be used again; every operation throws.
- * 7. Using Proxy in performance-critical paths without measurement.
- * 8. Forgetting to forward receiver in Reflect.get and Reflect.set inside
- *    traps.
- * 9. Defining Symbol.hasInstance without considering the effect on every value.
+ * 1. Expecting `JSON.stringify()` to include symbol-keyed properties; it skips them.
+ * 2. Calling `Symbol()` when you want a shared key across modules; use `Symbol.for()`.
+ * 3. Using `Object.keys()` to find symbols; use `Reflect.ownKeys()` or `Object.getOwnPropertySymbols()`.
+ * 4. Returning the wrong type from a Proxy trap or breaking an invariant (`TypeError`).
+ * 5. Spreading a proxy (`{ ...proxy }`), which creates a plain object copy without the traps.
+ * 6. Trying to use a proxy after calling `revoke()`; every operation throws.
+ * 7. Wrapping hot-path objects in a `Proxy` without measuring the slowdown.
+ * 8. Forgetting to pass `receiver` to `Reflect.get()` / `Reflect.set()` inside a trap.
+ * 9. Overriding `Symbol.hasInstance` casually and surprising callers using `instanceof`.
  */
 
 // ============================================================================

@@ -33,24 +33,27 @@ export default function PhaseNineNotes() {
         Phase 9: React Mental Model, Purity &amp; Effects Mastery
       </h1>
       <p>
-        Most React defects come from incorrect expectations about rendering, state, and
-        effects. This lesson covers the rules that explain why React behaves as it does,
-        following the react.dev Learn material.
+        Most surprising React bugs happen when our mental model does not match how
+        React actually schedules updates. This lesson walks through rendering, state
+        snapshots, immutable updates, keys, and when you can skip <code>useEffect</code>.
       </p>
 
       {/* SECTION 1: RENDER -> COMMIT -> PAINT */}
       <section style={sectionStyle}>
         <h2>1. Render and commit</h2>
-        <p>An update proceeds in three stages:</p>
+        <p>
+          Every screen update happens in three steps, like sketching a change on paper
+          before painting it onto the wall:
+        </p>
         <ol>
-          <li><strong>Trigger:</strong> the initial mount, or a state update scheduled by a setter.</li>
-          <li><strong>Render:</strong> React calls the component and computes the next element tree. Nothing has been applied to the DOM yet.</li>
-          <li><strong>Commit:</strong> React applies the minimal differences to the DOM; the browser then paints.</li>
+          <li><strong>Trigger:</strong> the component mounts for the first time, or a state setter schedules an update.</li>
+          <li><strong>Render:</strong> React calls your component function to figure out what the next UI should look like. The DOM has not changed yet.</li>
+          <li><strong>Commit:</strong> React applies only the needed changes to the real DOM, and then the browser paints the pixels.</li>
         </ol>
         <p>
-          Rendering must be pure: given the same props and state, a component returns the
-          same output and does not modify values created before rendering. Effects and
-          mutations belong after commit, not during render.
+          Rendering must stay pure: given the same props and state, a component should
+          return the same JSX without changing variables created outside it. Save side
+          effects (like timers or DOM edits) for event handlers or effects after commit.
         </p>
       </section>
 
@@ -58,81 +61,107 @@ export default function PhaseNineNotes() {
       <section style={sectionStyle}>
         <h2>2. State snapshots and batching</h2>
         <p>
-          Calling setCount(count + 1) does not change count in the current render. The
-          value of count for that render is fixed; the update schedules a new render with
-          a new value. Multiple updates in one event handler are batched into a single
-          re-render.
+          Calling <code>setCount(count + 1)</code> does not mutate <code>count</code>{" "}
+          inside the function that is currently running. Instead, <code>count</code> stays
+          frozen like a photograph for that render, and the setter schedules the next
+          render with the new value.
+        </p>
+        <p>
+          React also uses batching: it waits until your event handler finishes, then
+          runs a single re-render for all the state updates inside it.
         </p>
         <pre style={codeStyle}>
 {`function CounterTrap() {
   const [count, setCount] = useState(0);
 
   function brokenAddThree() {
-    // All 3 lines read the SAME snapshot (count === 0)!
+    // All 3 lines read the same snapshot (count === 0)
     setCount(count + 1); // schedules 0 + 1 = 1
     setCount(count + 1); // schedules 0 + 1 = 1
-    setCount(count + 1); // schedules 0 + 1 = 1 -> Result is 1, NOT 3!
+    setCount(count + 1); // schedules 0 + 1 = 1 -> result is 1, not 3
   }
 
   function fixedAddThree() {
-    // Updater functions (prev => prev + 1) queue on top of each other!
+    // Updater functions (prev => prev + 1) run in sequence
     setCount(prev => prev + 1); // 0 -> 1
     setCount(prev => prev + 1); // 1 -> 2
-    setCount(prev => prev + 1); // 2 -> 3 -> Result is 3!
+    setCount(prev => prev + 1); // 2 -> 3 -> result is 3
   }
 }`}
         </pre>
+        <p>
+          Whenever the next state depends on the previous state multiple times in one
+          handler, pass an updater function (<code>prev =&gt; prev + 1</code>) so each
+          step receives the latest queued value.
+        </p>
       </section>
 
       {/* SECTION 3: IMMUTABLE UPDATES */}
       <section style={sectionStyle}>
         <h2>3. Immutable state updates</h2>
         <p>
-          React compares the previous and next state with Object.is before deciding to
-          re-render. Mutating an object or array in place keeps the same reference, so
-          the update is skipped. Create a new object or array at every level that
-          changes and copy the rest.
+          Before re-rendering, React compares the old state to the new state with{" "}
+          <code>Object.is</code>, which checks whether both point to the exact same object
+          in memory. If you mutate an array or object in place, the reference stays the
+          same and React skips the update.
+        </p>
+        <p>
+          Instead, create a new object or array for every level you change and copy the
+          unchanged fields over with the spread operator (<code>...</code>).
         </p>
         <pre style={codeStyle}>
-{`// Updating a NESTED object safely (copy every level you touch):
+{`// Updating a nested object (copy every level you touch)
 setUser(prev => ({
   ...prev,
   address: { ...prev.address, city: "Lagos" }
 }));
 
-// Updating Arrays safely (NEVER use push, pop, splice, sort, reverse directly!):
+// Updating arrays without mutating (avoid push, pop, splice, sort, reverse)
 // Add:     setItems(prev => [...prev, newItem]);
 // Remove:  setItems(prev => prev.filter(item => item.id !== id));
 // Replace: setItems(prev => prev.map(item => item.id === id ? { ...item, done: true } : item));
 // Sort:    setItems(prev => prev.toSorted((a, b) => a.price - b.price));`}
         </pre>
+        <p>
+          In the nested example, both <code>user</code> and <code>user.address</code> get
+          new references, so React immediately knows something changed.
+        </p>
       </section>
 
       {/* SECTION 4: PRESERVING & RESETTING STATE */}
       <section style={sectionStyle}>
         <h2>4. Preserving and resetting state</h2>
-        <p>React associates state with a component's position in the UI tree, not with its variable name.</p>
+        <p>
+          React ties state to a component&apos;s position in the UI tree, not to its
+          variable name. Switching what renders in the same spot changes whether state
+          survives:
+        </p>
         <ul>
-          <li><strong>Same component type at the same position:</strong> state is preserved.</li>
-          <li><strong>Different component type, or a different key:</strong> state is discarded and initialized again.</li>
-          <li><strong>A component declared inside another component</strong> becomes a new type on every parent render, so its state is reset and focus is lost.</li>
+          <li><strong>Same component type, same spot:</strong> state stays intact.</li>
+          <li><strong>Different component type, or a different <code>key</code>:</strong> React throws away the old state and starts fresh.</li>
+          <li><strong>Component defined inside another component:</strong> React sees a brand-new component type on every parent render, so state resets and inputs lose focus.</li>
         </ul>
         <pre style={codeStyle}>
-{`// Switching between two chat recipients? Pass key={recipient.id}!
-// When the user clicks a different friend, React resets the draft message automatically
-// WITHOUT needing a single useEffect!
+{`// Switching chat recipients? Pass key={selectedFriend.id}
+// Clicking a different friend resets the draft without a useEffect
 <ChatBox key={selectedFriend.id} friend={selectedFriend} />`}
         </pre>
+        <p>
+          When <code>selectedFriend.id</code> changes from <code>&quot;alice&quot;</code>{" "}
+          to <code>&quot;bob&quot;</code>, React treats it as a new <code>ChatBox</code>{" "}
+          and clears the draft message automatically.
+        </p>
       </section>
 
       {/* SECTION 5: RULES OF REACT & HOOKS */}
       <section style={sectionStyle}>
         <h2>5. Rules of React and hooks</h2>
+        <p>These rules keep React&apos;s internal tracking predictable across renders:</p>
         <ol>
-          <li><strong>Call hooks at the top level only:</strong> not inside conditions, loops, or nested functions. React matches hooks by call order; the documented exception is the use() API for reading resources.</li>
-          <li><strong>Call hooks from React functions only:</strong> function components or custom hooks whose names start with use.</li>
-          <li><strong>Keep components and hooks pure:</strong> do not mutate props, state, or values passed to hooks.</li>
-          <li><strong>Render components as elements:</strong> write &lt;MyCard /&gt;, not MyCard(), so React controls its lifecycle.</li>
+          <li><strong>Call hooks at the top level only:</strong> never inside <code>if</code> blocks, loops, or nested functions. React matches hooks by the order they are called each render. (The <code>use()</code> API is the documented exception.)</li>
+          <li><strong>Call hooks from React functions only:</strong> only inside components or custom hooks whose names start with <code>use</code>.</li>
+          <li><strong>Keep components and hooks pure:</strong> do not mutate props, state, or values passed into hooks.</li>
+          <li><strong>Render components as JSX elements:</strong> write <code>&lt;MyCard /&gt;</code> instead of <code>MyCard()</code> so React can manage its state and lifecycle.</li>
         </ol>
       </section>
 
@@ -140,22 +169,27 @@ setUser(prev => ({
       <section style={sectionStyle}>
         <h2>6. Synthetic events</h2>
         <p>
-          React normalizes native events into SyntheticEvent objects. Most events bubble
-          to ancestors; scroll does not. Appending Capture to an event name listens during
-          the capture phase.
+          React wraps native browser events in a <code>SyntheticEvent</code> object so
+          event behavior stays consistent across browsers. Most events bubble (travel
+          upward from the clicked element to its parents); <code>scroll</code> is a
+          notable exception.
+        </p>
+        <p>
+          Add <code>Capture</code> to an event prop name to listen during the capture
+          phase—on the way down from parent to child before the normal handler fires.
         </p>
         <pre style={codeStyle}>
-{`<div onClick={() => console.log("Parent clicked!")}>
+{`<div onClick={() => console.log("Parent clicked")}>
   <button onClick={(e) => {
-    e.stopPropagation(); // Stops the click from bubbling up to the parent <div>!
-    console.log("Only button clicked!");
+    e.stopPropagation(); // Stops the click from bubbling up to the parent <div>
+    console.log("Only button clicked");
   }}>
     Click me
   </button>
 </div>
 
-{/* Need to intercept on the way DOWN (capture phase)? Add "Capture" to any event: */}
-<div onClickCapture={() => console.log("Fires BEFORE child onClick!")}>...</div>`}
+{/* Intercept on the way down (capture phase) by adding "Capture" */}
+<div onClickCapture={() => console.log("Fires before child onClick")}>...</div>`}
         </pre>
       </section>
 
@@ -163,24 +197,28 @@ setUser(prev => ({
       <section style={sectionStyle}>
         <h2>7. When an effect is not needed</h2>
         <p>
-          useEffect synchronizes a component with an external system: timers, WebSocket
-          connections, third-party DOM widgets, or browser APIs. It is not a general
-          data-flow tool.
+          <code>useEffect</code> exists to keep React in sync with an outside system—like
+          a timer, WebSocket, third-party widget, or browser API. It is not meant for
+          calculating values or reacting to button clicks.
         </p>
         <ul>
-          <li><strong>Derived values:</strong> compute during render instead of storing them in state and synchronizing with an effect.</li>
-          <li><strong>User actions:</strong> run them in the event handler, not in an effect triggered by state.</li>
-          <li><strong>Resetting state on a prop change:</strong> give the component a different key instead of calling a setter in an effect.</li>
-          <li><strong>Fetching in an effect:</strong> ignore stale responses with an ignore flag or cancel the request with AbortController.</li>
+          <li><strong>Derived values:</strong> compute them directly during render instead of saving a copy in state and syncing it with an effect.</li>
+          <li><strong>User actions:</strong> put the logic in the event handler, not in an effect watching a state flag.</li>
+          <li><strong>Resetting state when a prop changes:</strong> pass a new <code>key</code> instead of calling a setter inside an effect.</li>
+          <li><strong>Fetching inside an effect:</strong> use an <code>ignore</code> flag or an <code>AbortController</code> (a browser object that cancels in-flight requests) so an older, slower response cannot overwrite a newer one.</li>
         </ul>
         <pre style={codeStyle}>
-{`// BAD: Redundant state + unnecessary Effect (causes an extra render!)
+{`// Avoid: extra state + effect causes a wasted second render
 const [fullName, setFullName] = useState("");
 useEffect(() => { setFullName(firstName + " " + lastName); }, [firstName, lastName]);
 
-// GOOD: Derive it directly during render! (Zero extra renders, zero bugs!)
+// Prefer: compute it right during render (one pass, always in sync)
 const fullName = firstName + " " + lastName;`}
         </pre>
+        <p>
+          Computing <code>fullName</code> directly avoids an extra render with the stale
+          value and removes a whole class of sync bugs.
+        </p>
       </section>
 
       {/* LIVE INTERACTIVE DEMO */}
@@ -253,7 +291,7 @@ function MentalModelPlayground() {
             }}
             style={{ padding: "8px 12px", background: "#ef4444", color: "white", border: "none", borderRadius: "6px", cursor: "pointer" }}
           >
-            Broken +3 (Snapshot: adds +1!)
+            Broken +3 (Snapshot: adds +1)
           </button>
           <button
             onClick={() => {
@@ -263,7 +301,7 @@ function MentalModelPlayground() {
             }}
             style={{ padding: "8px 12px", background: "#16a34a", color: "white", border: "none", borderRadius: "6px", cursor: "pointer" }}
           >
-            Fixed +3 (Updater: adds +3!)
+            Fixed +3 (Updater: adds +3)
           </button>
           <button
             onClick={() => setCount(0)}
@@ -286,7 +324,7 @@ function MentalModelPlayground() {
               onChange={(e) => setUseKeyReset(e.target.checked)}
               style={{ marginRight: "6px" }}
             />
-            Pass <code>key={`{activeFriend}`}</code> (uncheck to see draft leak between friends!)
+            Pass <code>key={`{activeFriend}`}</code> (uncheck to see the draft carry over between friends)
           </label>
         </div>
         <DraftBox key={useKeyReset ? activeFriend : "shared"} personName={activeFriend} />

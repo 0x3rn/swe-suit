@@ -1,10 +1,9 @@
 /**
  * JAVASCRIPT LESSON 14: STRINGS AND TEXT PROCESSING
  *
- * Scope: immutability and indexing, searching, slicing, casing and padding,
- * replacement and splitting, locale comparison, Unicode handling, and tagged
- * templates. Methods are described with their string and regular expression
- * forms where they differ.
+ * This lesson covers how to search, slice, clean, replace, and sort text in
+ * JavaScript. You will also learn why `str.length` can mislead you on emojis
+ * and how to escape untrusted text safely.
  */
 
 // ============================================================================
@@ -12,9 +11,9 @@
 // ============================================================================
 
 /*
- * A string is an immutable sequence of UTF-16 code units. Methods return new
- * strings; they never modify the original. Indexing uses bracket notation or
- * at(), which accepts negative indices.
+ * Strings in JavaScript cannot be edited in place (they are immutable) — every
+ * method returns a brand-new string. Under the hood, strings store UTF-16 code
+ * units, and `at(-1)` reads from the end.
  */
 
 const word = "JavaScript";
@@ -43,9 +42,9 @@ console.log(String.fromCodePoint(128640)); // Output: 🚀
 // ============================================================================
 
 /*
- * includes, startsWith, and endsWith return booleans. indexOf and lastIndexOf
- * return a position or -1. All string searches are case-sensitive unless the
- * string is normalized or case is folded explicitly.
+ * `includes`, `startsWith`, and `endsWith` return `true` or `false`.
+ * `indexOf` and `lastIndexOf` return the matching index or `-1`. All of them
+ * are case-sensitive.
  */
 
 const bio = "JavaScript runs in browsers and on servers with Node.js.";
@@ -68,9 +67,9 @@ console.log(sentence.indexOf("dragon")); // Output: -1
 // ============================================================================
 
 /*
- * slice(start, end) copies from start up to, but excluding, end. Negative
- * indices count from the end. substring(start, end) treats negative values as
- * 0 and swaps the arguments when start > end. substr is deprecated.
+ * `slice(start, end)` grabs text from `start` up to (not including) `end` and
+ * accepts negative indexes. `substring()` treats negatives as `0` and swaps
+ * reversed arguments — prefer `slice()`. Avoid deprecated `substr()`.
  */
 
 const fileName = "vacation_photo.png";
@@ -89,9 +88,9 @@ console.log(fileName.substring(-4)); // Output: vacation_photo.png (negative bec
 // ============================================================================
 
 /*
- * toLowerCase and toUpperCase are locale-independent. Use toLocaleLowerCase
- * and toLocaleUpperCase when language rules matter. trim removes whitespace
- * from both ends; trimStart and trimEnd remove one side.
+ * `toLowerCase()` and `toUpperCase()` ignore language rules; use the
+ * `toLocale*` versions when locale matters (like Turkish dotted/dotless i).
+ * `trim()`, `trimStart()`, and `trimEnd()` remove outer whitespace.
  */
 
 const messyEmail = "   Somto@Example.COM  \n";
@@ -115,10 +114,9 @@ console.log("-".repeat(20)); // Output: --------------------
 // ============================================================================
 
 /*
- * replace(pattern, replacement) replaces the first match of a string pattern;
- * with a global regular expression it replaces all matches. replaceAll replaces
- * every match of a string pattern or of a global regular expression and throws
- * a TypeError for a non-global regular expression.
+ * `replace()` swaps only the first string match (unless given a `/g` regex).
+ * `replaceAll()` swaps every match — pass a string or a `/g` regex, because a
+ * non-global regex throws a TypeError.
  */
 
 const post = "I love cats. My cats are the best cats!";
@@ -146,10 +144,9 @@ console.log("HTML,CSS,JavaScript".split(",", 2)); // Output: [ 'HTML', 'CSS' ]
 // ============================================================================
 
 /*
- * Relational operators compare UTF-16 code units, so uppercase letters sort
- * before lowercase and accented characters sort poorly. localeCompare compares
- * strings according to a locale's collation rules. Intl.Collator constructs a
- * reusable comparator.
+ * Using `<` or `>` compares raw character codes, so `"apple"` sorts after
+ * `"Zebra"`. Use `localeCompare()` or a reusable `Intl.Collator` for natural
+ * alphabetical sorting across languages.
  */
 
 const words = ["éclair", "apple", "Banana", "zebra"];
@@ -164,11 +161,9 @@ console.log(["b", "A", "c"].sort(collator.compare)); // Output: [ 'A', 'b', 'c' 
 // ============================================================================
 
 /*
- * String length and indexing operate on UTF-16 code units. Characters outside
- * the Basic Multilingual Plane (including most emoji) occupy two code units, so
- * length and index positions do not match user-perceived characters. User
- * perceived characters are grapheme clusters, which may combine several code
- * points.
+ * `length` counts 16-bit code units, not visible characters. Many emojis take
+ * two code units, so `"🚀".length` is `2`. Use `Intl.Segmenter` when you need
+ * true visible characters (grapheme clusters), like family emoji or flags.
  */
 
 console.log("🚀".length); // Output: 2
@@ -195,9 +190,9 @@ console.log([...segmenter.segment("a👨‍👩‍👧b")].map((part) => part.se
 // ============================================================================
 
 /*
- * A tagged template calls a function with the literal parts and the evaluated
- * expressions. The function controls how the parts are combined. String.raw is
- * a built-in tag that preserves backslashes.
+ * A tagged template puts a function name right before a backtick string. That
+ * function receives the raw text pieces and interpolated values separately —
+ * great for escaping HTML safely. `String.raw` keeps backslashes untouched.
  */
 
 function escapeHtml(value) {

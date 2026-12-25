@@ -23,17 +23,20 @@
     <section class="hero">
       <span class="hero-eyebrow">Lesson 04 · Active Record associations and query performance</span>
       <h1>Active Record associations, N+1 queries, and query loading</h1>
-      <p>Scope: This lesson defines Active Record associations and the N+1 query problem, compares <code>preload</code>, <code>includes</code>, <code>eager_load</code>, and <code>joins</code>, and covers <code>strict_loading</code>, batch iteration, aggregates, parameterized queries, and composite primary keys.</p>
+      <p>Learn how Active Record models relationships, how to eliminate N+1 query storms with the right eager-loading method, and how to bound memory with batches and strict loading. You will also cover SQL injection safety and composite primary keys.</p>
     </section>
 
     <section class="card">
       <h2>1. Associations declare relationships between models</h2>
       <p>
-        <strong>Definition.</strong> An <strong>association</strong> is an Active Record declaration such as
-        <code>has_many</code>, <code>belongs_to</code>, or <code>has_many :through</code> that describes how rows in one
-        table relate to rows in another. A <strong>foreign key</strong> is the database column holding the referenced
-        row's primary key. A <strong>polymorphic association</strong> stores a type column and an id column so one
-        association can point to different model classes.
+        Instead of writing manual joins every time you look up a user's invoices, Active Record
+        <strong>associations</strong> (<code>has_many</code>, <code>belongs_to</code>, <code>has_many :through</code>)
+        wire table relationships directly onto your models.
+      </p>
+      <p>
+        Tables link via a <strong>foreign key</strong> column holding the referenced row's ID. A
+        <strong>polymorphic association</strong> stores both a type and an ID so one model (like <code>Comment</code>)
+        can attach to multiple parent classes.
       </p>
       <pre><code>class Organization &lt; ApplicationRecord
   has_many :memberships, dependent: :destroy
@@ -56,12 +59,10 @@ class Comment &lt; ApplicationRecord
   belongs_to :commentable, polymorphic: true
 end</code></pre>
       <p>
-        <strong>Output or effect:</strong> <code>Organization#invoices</code> returns the associated invoices. Destroying
-        an organization with invoices raises <code>ActiveRecord::RecordNotDestroyed</code> because of
-        <code>dependent: :restrict_with_exception</code>. With <code>dependent: :destroy</code>, Rails loads and
-        destroys each membership and runs its callbacks. <code>dependent: :delete_all</code> issues direct SQL deletes
-        without loading children or running their callbacks, so it is unsuitable when child callbacks or attached files
-        must be cleaned up. A database foreign key provides the final guarantee against orphaned child rows.
+        With <code>dependent: :restrict_with_exception</code>, deleting an organization that still has invoices raises
+        <code>ActiveRecord::RecordNotDestroyed</code>. <code>:destroy</code> loads each child and runs its callbacks,
+        whereas <code>:delete_all</code> runs one SQL delete and skips callbacks. Back these rules up with real
+        database foreign keys to prevent orphaned rows.
       </p>
       <table>
         <thead>
@@ -80,14 +81,12 @@ end</code></pre>
     <section class="card">
       <h2>2. N+1 queries happen when each row triggers another query</h2>
       <p>
-        <strong>Definition.</strong> An <strong>N+1 query</strong> is one initial query that returns N records followed by
-        N additional queries, usually one per record to load an association. <strong>Eager loading</strong> loads
-        associations in advance so rendering does not trigger per-row queries.
+        Rendering 10 books and calling <code>book.author.name</code> inside the loop silently fires 11 SQL queries:
+        1 for the books, plus 1 per author. That pattern is an <strong>N+1 query</strong>.
       </p>
       <p>
-        Consider 10 books rendered with <code>book.author.name</code>. Without eager loading, Rails executes one query
-        for the books and one query for each author, for 11 queries total. The official query guide documents this
-        pattern and the three main loading methods.
+        <strong>Eager loading</strong> fetches the related records upfront so the loop hits memory instead of the
+        database.
       </p>
       <table>
         <thead>
@@ -126,20 +125,21 @@ active_books = Book.eager_load(:author).where(authors: { active: true })
 # joins filters rows but does not hydrate authors; do not access book.author after this.
 book_ids = Book.joins(:author).where(authors: { active: true }).pluck(:id)</code></pre>
       <p>
-        <strong>Output or effect:</strong> the first query loads books and the second loads all authors for those books;
-        the <code>each</code> loop performs no additional author queries. The <code>eager_load</code> example produces a
-        single joined query. The <code>joins</code> example returns only IDs through <code>pluck</code>, so no author
-        objects are needed. If the page only needs IDs or scalar values, <code>pluck</code> avoids instantiating Active
-        Record objects.
+        <code>includes</code> issues two queries (books, then authors) with zero queries inside the loop.
+        <code>eager_load</code> runs one joined query so you can filter on author columns.
+        When you only need scalar values like IDs, use <code>pluck</code> to skip building model objects altogether.
       </p>
     </section>
 
     <section class="card">
       <h2>3. Strict loading and batch iteration make query problems visible and bounded</h2>
       <p>
-        <strong>Definition.</strong> <strong>Strict loading</strong> is an Active Record mode that raises
-        <code>ActiveRecord::StrictLoadingViolationError</code> when an unloaded association is accessed lazily.
-        <strong>Batch iteration</strong> processes a relation in chunks instead of loading every row into memory at once.
+        Two quiet bugs hurt large Rails apps: accidentally triggering lazy N+1 queries in a template, and calling
+        <code>User.all.each</code> on a million-row table until memory runs out.
+      </p>
+      <p>
+        <strong>Strict loading</strong> raises <code>ActiveRecord::StrictLoadingViolationError</code> on any lazy
+        association load, while <strong>batch iteration</strong> fetches rows in fixed-size chunks.
       </p>
       <pre><code># Per-relation strict loading: raises if author was not eager loaded.
 posts = Post.strict_loading.includes(:author).limit(50)
@@ -163,11 +163,9 @@ User.where(active: true).find_in_batches(batch_size: 500) do |batch|
   puts batch.size
 end</code></pre>
       <p>
-        <strong>Output or effect:</strong> with strict loading, accessing an association that was not preloaded raises
-        <code>ActiveRecord::StrictLoadingViolationError</code> instead of silently issuing a query. With
-        <code>action_on_strict_loading_violation = :log</code> the violation is logged instead. <code>find_each</code>
-        fetches batches ordered by primary key and yields one record at a time; the default batch size is 1000.
-        <code>find_in_batches</code> yields each batch as an array.
+        Set <code>action_on_strict_loading_violation = :log</code> if you prefer warnings over exceptions.
+        <code>find_each</code> yields one record at a time ordered by primary key (default batch size: 1000), while
+        <code>find_in_batches</code> yields each chunk as an array.
       </p>
       <table>
         <thead>
@@ -185,9 +183,13 @@ end</code></pre>
     <section class="card">
       <h2>4. Safe queries use placeholders, and composite keys use array values</h2>
       <p>
-        <strong>Definition.</strong> <strong>SQL injection</strong> occurs when untrusted input changes the structure of a
-        SQL statement. A <strong>binder placeholder</strong> passes input as a separate value so the database does not
-        parse it as SQL. A <strong>composite primary key</strong> is a primary key made of two or more columns.
+        Interpolating user input straight into a SQL string invites <strong>SQL injection</strong>, letting attackers
+        rewrite your query. Always pass input as a separate <strong>bind placeholder</strong> (<code>?</code> or hash
+        syntax) so the database treats it strictly as data.
+      </p>
+      <p>
+        For tables whose identity spans two columns (like store + SKU), Rails supports
+        <strong>composite primary keys</strong> using an array of values.
       </p>
       <pre><code># Parameterized conditions:
 User.where(email: params[:email])
@@ -214,10 +216,9 @@ end
 
 Product.find([3, "XYZ12345"]) # -&gt; SELECT ... WHERE store_id = 3 AND sku = 'XYZ12345'</code></pre>
       <p>
-        <strong>Output or effect:</strong> the hash condition produces a parameterized <code>WHERE email = ?</code>
-        query. The placeholder condition binds <code>7.days.ago</code> as a value. <code>Product.find</code> with a
-        composite key requires an array in the same order as the key columns and returns one record or raises
-        <code>ActiveRecord::RecordNotFound</code>.
+        Hash conditions and <code>?</code> placeholders bind values safely outside the SQL grammar.
+        <code>Product.find([3, "XYZ12345"])</code> expects values in key-column order and raises
+        <code>ActiveRecord::RecordNotFound</code> if missing.
       </p>
       <p>
         The composite primary keys guide also demonstrates association options for composite keys. A
@@ -229,10 +230,7 @@ Product.find([3, "XYZ12345"]) # -&gt; SELECT ... WHERE store_id = 3 AND sku = 'X
 
     <section class="card">
       <h2>5. Failure modes and edge cases</h2>
-      <p>
-        <strong>Definition.</strong> The following failures are observable as extra SQL queries, exceptions, or wrong
-        counts.
-      </p>
+      <p>Check for these query mistakes when pages slow down or return unexpected counts.</p>
       <ul>
         <li><strong>N+1 queries hidden in helpers or serializers.</strong> A view, partial, JSON serializer, or helper that calls an association for each record issues one query per row. Eager load in the controller query and assert query counts in a test.</li>
         <li><strong>Using <code>joins</code> and then accessing the association.</strong> <code>Book.joins(:author)</code> filters by author but does not hydrate <code>book.author</code>. Accessing it in the loop reintroduces N+1 queries; use <code>includes</code>, <code>preload</code>, or <code>eager_load</code>.</li>
@@ -248,7 +246,7 @@ Product.find([3, "XYZ12345"]) # -&gt; SELECT ... WHERE store_id = 3 AND sku = 'X
 
     <section class="card">
       <h2>6. References</h2>
-      <p><strong>Definition.</strong> The official sources below were checked on 2026-12-24.</p>
+      <p>Official Rails documentation checked on 2026-12-24:</p>
       <ul>
         <li><a href="https://guides.rubyonrails.org/association_basics.html" target="_blank" rel="noopener noreferrer">Rails Guides: Active Record Associations</a></li>
         <li><a href="https://guides.rubyonrails.org/active_record_querying.html" target="_blank" rel="noopener noreferrer">Rails Guides: Active Record Query Interface</a></li>

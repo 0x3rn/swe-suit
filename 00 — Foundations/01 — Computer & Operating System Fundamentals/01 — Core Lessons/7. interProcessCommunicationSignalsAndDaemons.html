@@ -23,7 +23,7 @@
     <section class="hero">
       <span class="hero-eyebrow">Lesson 07 · Core lesson</span>
       <h1>Inter-process communication, signals, and daemons</h1>
-      <p>Scope: how processes exchange data through pipes, sockets, shared memory, and message queues; how POSIX signals are delivered and handled; how zombies and orphans arise; and how a background service (daemon) is started and managed. The lesson assumes processes from Lesson 4 and file descriptors from Lesson 5.</p>
+      <p>See how separate processes talk to each other using pipes, sockets, shared memory, and POSIX signals — and how servers handle graceful shutdowns instead of getting killed mid-request. You will also learn how Linux manages background services with systemd.</p>
       <div class="hero-meta">
         <span class="hero-chip">Pipes and sockets</span>
         <span class="hero-chip">Shared memory</span>
@@ -57,16 +57,16 @@
 
     <section class="section-card">
       <h2>2. Pipes and FIFOs</h2>
-      <p>A <strong>pipe</strong> is an anonymous, one-way byte stream maintained by the kernel. It is created by <code>pipe()</code>, which returns two file descriptors: one for reading and one for writing. Data written to the write end is buffered in the kernel and can be read from the read end. A pipe has a finite buffer (64&nbsp;KiB by default on Linux); a writer blocks when the buffer is full, and a reader blocks when it is empty. A pipe has no message boundaries: if two writes are coalesced, the reader cannot tell where one message ended and the next began.</p>
-      <p>Closing the read end while a writer still writes raises <code>SIGPIPE</code> and fails the write with <code>EPIPE</code>. Programs usually ignore <code>SIGPIPE</code> and handle <code>EPIPE</code> explicitly. A shell pipeline such as <code>ps aux | grep node</code> connects the standard output of one process to the standard input of another through a pipe.</p>
-      <p>A <strong>FIFO</strong> (named pipe) is a pipe with a name in the filesystem, created with <code>mkfifo</code>. Unrelated processes can open the same FIFO by path. A FIFO is still a byte stream with a kernel buffer; it is not a file whose content persists after the writers close.</p>
+      <p>A <strong>pipe</strong> is a one-way byte stream inside the kernel, created with <code>pipe()</code> — giving you one FD to read and one to write. Linux buffers 64&nbsp;KiB by default; writes block when full, reads block when empty, and messages run together as one stream with no dividers.</p>
+      <p>Writing to a pipe whose read end is closed triggers <code>SIGPIPE</code> and fails with <code>EPIPE</code>. Most servers ignore <code>SIGPIPE</code> and handle <code>EPIPE</code> directly.</p>
+      <p>A <strong>FIFO</strong> (named pipe, made with <code>mkfifo</code>) works the same way, except unrelated processes can find it by a path on disk.</p>
     </section>
 
     <section class="section-card">
       <h2>3. Sockets and shared memory</h2>
-      <p>A <strong>Unix domain socket</strong> is a socket addressed by a filesystem path or an abstract name on one host. It supports stream and datagram semantics and, unlike a pipe, can pass <strong>file descriptors</strong> between processes using ancillary data (<code>SCM_RIGHTS</code>) and can report peer credentials. System services such as Docker's daemon and systemd's journal use Unix domain sockets.</p>
-      <p>A <strong>network socket</strong> uses an address and port and can communicate across hosts. The socket API is the same for local and remote endpoints, but the failure modes differ: a local socket fails when the path is missing or permissions deny access, while a network socket can time out, be refused, or be reset. The boundaries of a TCP stream are not message boundaries; an application protocol must frame its messages.</p>
-      <p><strong>Shared memory</strong> maps the same physical pages into two or more processes, so a write by one process is visible to the others without a copy through the kernel. POSIX shared memory uses <code>shm_open()</code> plus <code>mmap()</code>; System V uses <code>shmget()</code>; <code>mmap()</code> with <code>MAP_SHARED</code> can also share a file-backed region. Shared memory is the fastest IPC for large data, but it provides no synchronization: the processes must coordinate reads and writes with mutexes, semaphores, or atomics, and a crashed writer can leave the shared region in an inconsistent state.</p>
+      <p>A <strong>Unix domain socket</strong> uses a local file path instead of an IP address. Unlike pipes, it supports two-way traffic, message boundaries (in datagram mode), and passing open file descriptors (<code>SCM_RIGHTS</code>) between processes. Docker and systemd's journal both use them.</p>
+      <p>A <strong>network socket</strong> uses an IP address and port to talk across machines. It shares the same API, but adds network failures like timeouts, resets, and dropped packets. Because TCP is a byte stream, your protocol must mark where each message ends.</p>
+      <p><strong>Shared memory</strong> maps the exact same RAM pages into multiple processes so they share large data with zero copying (via <code>shm_open</code> + <code>mmap</code>, <code>shmget</code>, or <code>MAP_SHARED</code>). It is the fastest local IPC — but offers zero built-in locking, so processes must coordinate with mutexes, semaphores, or atomics.</p>
     </section>
 
     <section class="section-card">
@@ -93,11 +93,13 @@
       <p>The numbers above are the Linux x86-64 values; signal numbers differ on some architectures and operating systems, so portable code uses the symbolic names. Standard signals are not queued: if two <code>SIGCHLD</code> signals arrive before the handler runs, the process may receive only one notification. Real-time signals (numbers 32 to 64 on Linux) are queued and carry a value, but they are not portable to all systems.</p>
 
       <h3>4.1 Handlers and async-signal-safety</h3>
-      <p>A signal handler interrupts the program at an arbitrary instruction, including inside a library function. Only a restricted set of functions is <strong>async-signal-safe</strong>: <code>write()</code>, <code>_exit()</code>, and <code>sigaction()</code> are examples; <code>printf()</code>, <code>malloc()</code>, and most standard library functions are not. Calling an unsafe function from a handler can deadlock or corrupt state. The common design is to set a flag of type <code>volatile sig_atomic_t</code> (or write one byte to a pipe) in the handler and perform the real work in the main loop.</p>
-      <p>System calls that block can fail with <code>EINTR</code> when a signal is delivered and a handler runs. Programs must either retry the call or use <code>SA_RESTART</code> where the call supports it. A handler can also be delivered on a different thread than the one that received the signal; process-directed signals are delivered to any thread that does not block them.</p>
+      <p>Signal handlers can cut into your program at any instruction — even halfway through <code>malloc</code> or <code>printf</code>. Only a small list of <strong>async-signal-safe</strong> functions (like <code>write</code>, <code>_exit</code>, and <code>sigaction</code>) are safe inside a handler.</p>
+      <p>The clean pattern is to flip a <code>volatile sig_atomic_t</code> flag (or write one byte to a pipe) inside the handler, then run cleanup safely in your main loop.</p>
+      <p>Because signals can interrupt blocking calls with <code>EINTR</code>, retry interrupted calls or enable <code>SA_RESTART</code> where supported.</p>
 
       <h3>4.2 SIGTERM and SIGKILL</h3>
-      <p><code>SIGTERM</code> asks a process to terminate and can be caught so that the process can finish in-flight work, flush buffers, and close connections. <code>SIGKILL</code> cannot be caught or blocked: the kernel removes the process without running any user code. Killing a process with <code>SIGKILL</code> can therefore abandon transactions, lose buffered logs, and leave lock files or temporary files behind. Service managers send <code>SIGTERM</code> first and escalate to <code>SIGKILL</code> after a timeout. The shell reports a process killed by signal N with exit status 128+N, so <code>SIGKILL</code> appears as 137.</p>
+      <p><strong><code>SIGTERM</code></strong> politely asks a process to stop so it can finish active requests, flush logs, and close connections. <strong><code>SIGKILL</code></strong> cannot be caught or blocked — the kernel drops the process instantly, risking lost buffers or cut-off transactions.</p>
+      <p>Service managers send <code>SIGTERM</code> first and fall back to <code>SIGKILL</code> after a grace period. Shells report a signal kill as exit code <code>128 + signal</code>, which is why <code>SIGKILL</code> (9) shows up as <code>137</code>.</p>
     </section>
 
     <section class="section-card">
@@ -108,9 +110,9 @@
 
     <section class="section-card">
       <h2>6. Daemons and service management</h2>
-      <p>A <strong>daemon</strong> is a long-running background process that is not attached to a terminal. The traditional Unix <strong>daemonization</strong> sequence is: fork and let the parent exit, call <code>setsid()</code> to create a new session and detach from the controlling terminal, fork again so the process cannot acquire a terminal, change the working directory to <code>/</code>, reset the file mode creation mask, and close or redirect standard descriptors. The result is a process reparented to init, with no controlling terminal and no inherited open files.</p>
-      <p>Modern Linux systems usually do not implement that sequence manually. <strong>systemd</strong>, the service manager used by most Linux distributions, starts a service as a child process and supervises it. The unit file declares the command, the user, the working directory, restart policy, resource limits, and dependencies. Service types include <code>Type=simple</code> (the process stays in the foreground and systemd considers it started immediately), <code>Type=exec</code> (started after <code>execve</code> succeeds), <code>Type=forking</code> (the process daemonizes and the parent exits), and <code>Type=notify</code> (the service signals readiness with <code>sd_notify</code>). <code>Restart=</code> policies restart failed services, and per-service cgroup limits are applied by systemd (Lesson 9).</p>
-      <p>Logging is normally sent to the journal or to standard output rather than to a file opened by the daemon. A service that writes its own log file must handle rotation, permissions, and the deleted-but-open-file problem (Lessons 5 and 10). A service manager can also provide <strong>socket activation</strong>: it opens the listening socket, passes it to the service, and starts the service on the first connection.</p>
+      <p>A <strong>daemon</strong> is a background service not tied to a terminal. Classic Unix programs forked twice and called <code>setsid()</code> to detach manually.</p>
+      <p>Today, <strong>systemd</strong> handles supervision for you. A unit file declares the command, user, restart policy, and cgroup limits — using types like <code>Type=simple</code> (foreground), <code>Type=exec</code>, <code>Type=forking</code>, or <code>Type=notify</code> (signals readiness via <code>sd_notify</code>).</p>
+      <p>Modern services log to stdout or the system journal instead of juggling log rotation themselves, and can use <strong>socket activation</strong> so systemd opens the port and starts the service on the first incoming connection.</p>
     </section>
 
     <section class="section-card">

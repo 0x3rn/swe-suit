@@ -30,9 +30,9 @@ export default function PhaseZeroNotes() {
         React Development Environment and Tooling
       </h1>
       <p>
-        React applications are built with a toolchain: a terminal, a JavaScript
-        runtime, a package manager, and version control. This lesson covers the
-        commands and configuration required before writing React code.
+        Before writing React code, you need three everyday tools: a terminal to run
+        commands, Node.js and npm to install packages, and Git to track changes. This
+        lesson introduces the exact commands you will use throughout the React track.
       </p>
 
       {/* =====================================================================
@@ -41,8 +41,9 @@ export default function PhaseZeroNotes() {
       <section style={sectionStyle}>
         <h2>1. The command line</h2>
         <p>
-          The terminal creates files, starts the development server, and installs
-          dependencies. The commands below are the ones used in this track.
+          The terminal is a text-based way to navigate folders, create files, install
+          packages, and start your development server. Here are the commands you will
+          reach for most often.
         </p>
 
         <h3>1.1 Navigation</h3>
@@ -76,27 +77,31 @@ export default function PhaseZeroNotes() {
       <section style={sectionStyle}>
         <h2>2. Node.js and package managers</h2>
         <p>
-          React runs in the browser, but the build tools run on Node.js. Installing
-          Node.js also installs <strong>npm</strong>, its default package manager.
+          Even though your finished React app runs in the browser, the tools that build
+          and bundle it run on <strong>Node.js</strong> (JavaScript outside the browser).
+          Installing Node.js also installs <strong>npm</strong>, its default package
+          manager for downloading third-party libraries.
         </p>
 
         <h3>2.1 Project files</h3>
         <ul>
           <li>
-            <strong>Dependencies</strong> are third-party packages used by the
-            application, such as React, a router, or a styling library.
+            <strong>Dependencies</strong> are third-party packages your app relies on,
+            such as React itself, a router, or a styling library.
           </li>
           <li>
-            <strong>package.json</strong> records the project metadata, dependencies,
-            and scripts.
+            <strong>package.json</strong> is your project's manifest. It lists the
+            project name, dependencies, and shortcut commands (scripts).
           </li>
           <li>
-            <strong>node_modules/</strong> contains the installed package code. Files
-            here are generated; do not edit them and do not commit the directory.
+            <strong>node_modules/</strong> holds the actual downloaded code for every
+            package. Because it can be rebuilt anytime with <code>npm install</code>,
+            never edit it by hand and never commit it to Git.
           </li>
           <li>
-            <strong>package-lock.json</strong> records the resolved dependency
-            versions. Commit it, and do not edit it manually.
+            <strong>package-lock.json</strong> locks down the exact version numbers
+            that were installed so every developer gets the same setup. Commit it, and
+            let npm update it automatically.
           </li>
         </ul>
 
@@ -125,15 +130,18 @@ npm run start`}
 
         <h3>2.3 npx</h3>
         <p>
-          <strong>npx</strong> executes a package binary without a global install.
-          Project scaffolding such as <code>npx create-vite@latest</code> uses it.
+          <strong>npx</strong> runs a package's command once without installing it
+          globally on your computer. That keeps your system clean and ensures you get
+          the latest version—for example, when scaffolding a project with{" "}
+          <code>npx create-vite@latest</code>.
         </p>
 
         <h3>2.4 npm, yarn, and pnpm</h3>
         <p>
-          All three resolve and install packages. npm is the default; Yarn and pnpm
-          are alternatives with different installation and disk strategies. Use one
-          manager consistently within a project because lockfile formats differ.
+          All three tools install packages from the same registry, just with different
+          speeds and disk-caching strategies. npm comes built in, while Yarn and pnpm
+          are popular alternatives. Pick one per project and stick with it because each
+          writes its own lockfile format.
         </p>
       </section>
 
@@ -144,9 +152,10 @@ npm run start`}
       <section style={sectionStyle}>
         <h2>3. Version control with Git</h2>
         <p>
-          <strong>Git</strong> records the history of a repository on the local
-          machine. <strong>GitHub</strong> hosts Git repositories and provides
-          collaboration features.
+          <strong>Git</strong> saves snapshots of your code history on your own
+          computer so you can undo mistakes or test ideas safely.{" "}
+          <strong>GitHub</strong> hosts those Git repositories online so you can back
+          them up and collaborate with others.
         </p>
 
         <h3>3.1 Initialize a repository</h3>
@@ -162,9 +171,9 @@ git status`}
 
         <h3>3.2 The .gitignore file</h3>
         <p>
-          <code>.gitignore</code> lists paths that Git must not track. At minimum,
-          ignore <code>node_modules</code>, build output, and local environment
-          files.
+          <code>.gitignore</code> tells Git which files to skip. Always exclude{" "}
+          <code>node_modules/</code> (huge generated folder), build output like{" "}
+          <code>dist/</code>, and secret files like <code>.env</code>.
         </p>
         <pre style={codeBlockStyle}>
           <code>
@@ -192,8 +201,8 @@ git log`}
 
         <h3>3.4 Branches</h3>
         <p>
-          A branch isolates work in progress from the main line. Create a branch,
-          commit to it, then merge it.
+          A branch gives you a safe side copy to build a new feature without breaking
+          <code>main</code>. Once the feature works, merge the branch back in.
         </p>
         <pre style={codeBlockStyle}>
           <code>

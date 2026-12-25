@@ -1,16 +1,16 @@
 /* ============================================================================
    TYPESCRIPT LESSON 6: TYPE MANIPULATION
 
-   Scope: keyof and type-position typeof, indexed access types, conditional
-   types and infer, mapped types with modifiers and key remapping, template
-   literal types, and recursive types.
+   Instead of copying and pasting similar interfaces, TypeScript lets you build
+   new types from existing ones. This lesson covers `keyof`, `typeof`, indexed
+   access, conditional types, mapped types, template literals, and recursion.
    ============================================================================ */
 
 // ============================================================================
 // 1. keyof and type-position typeof
 // ============================================================================
-// typeof in a type position extracts the type of a value. keyof produces a union
-// of the property names of an object type.
+// Used in a type position, `typeof` reads the TypeScript type of a variable.
+// `keyof` turns an object type into a union of its property names.
 
 export const DEFAULT_SETTINGS = {
   theme: "dark",
@@ -25,9 +25,8 @@ export type SettingKey = keyof Settings;
 // ============================================================================
 // 2. Indexed access types
 // ============================================================================
-// An indexed access type reads the type of a property. Indexing with a union of
-// keys produces a union of the property types. Indexing an array type with
-// number extracts its element type.
+// Square brackets read a property's type directly—`Settings["theme"]` gives
+// `"dark"`, and `ArrayType[number]` pulls out an array's item type.
 
 export type ThemeSetting = Settings["theme"]; // "dark"
 export type AnySettingValue = Settings[SettingKey]; // "dark" | 16 | true
@@ -38,10 +37,9 @@ export type RoleName = (typeof ROLES)[number]; // "admin" | "member" | "guest"
 // ============================================================================
 // 3. Conditional types and infer
 // ============================================================================
-// A conditional type selects one of two branches based on assignability.
-// A naked type parameter distributes over a union, applying the condition to
-// each member and unioning the results. Wrapping both sides in tuples prevents
-// distribution.
+// A conditional type works like a ternary (`A extends B ? Yes : No`) for types.
+// On a plain type parameter `T`, TypeScript checks each union member one by
+// one. Wrap both sides in `[T]` to test the whole union at once.
 
 export type IsString<T> = T extends string ? true : false;
 export type CheckA = IsString<"hello">; // true
@@ -53,8 +51,8 @@ export type FilteredStrings = OnlyStrings<"a" | 1 | "b" | boolean>; // "a" | "b"
 export type IsExactUnionOfStrings<T> = [T] extends [string] ? true : false;
 export type NotAllStrings = IsExactUnionOfStrings<"a" | 1>; // false
 
-// infer declares a type variable inside the extends clause of a conditional
-// type and captures the matching part.
+// `infer` creates a temporary type variable inside an `extends` check so you
+// can pull out a nested type (like the item inside an array or a return value).
 export type UnwrapArray<T> = T extends readonly (infer Item)[] ? Item : T;
 export type NumberItem = UnwrapArray<number[]>; // number
 export type PlainBoolean = UnwrapArray<boolean>; // boolean
@@ -64,9 +62,9 @@ export type MyReturnType<T> = T extends (...args: never[]) => infer R ? R : neve
 // ============================================================================
 // 4. Mapped types, modifiers, and key remapping
 // ============================================================================
-// A mapped type iterates over the keys of a type and produces a new object type.
-// The -readonly and -? modifiers remove modifiers; the as clause renames or
-// filters keys.
+// A mapped type loops through every key of an object type to build a new one.
+// Prefix with `-readonly` or `-?` to remove those modifiers, and add `as ...`
+// to rename or drop keys.
 
 export type Nullable<T> = {
   [K in keyof T]: T[K] | null;
@@ -97,9 +95,8 @@ export type NumericProductFields = PickByValueType<Product, number>; // { price:
 // ============================================================================
 // 5. Template literal types
 // ============================================================================
-// Template literal types interpolate string literal unions and built-in string
-// transformations such as Capitalize. They generate the valid combinations
-// statically.
+// Template literal types plug string unions into backtick templates (and
+// helpers like `Capitalize`) so TypeScript computes every valid string pattern.
 
 export type HttpVerb = "GET" | "POST" | "DELETE";
 export type ApiVersion = "v1" | "v2";
@@ -114,8 +111,8 @@ export type EventHandlerName = `on${Capitalize<DomEventName>}`;
 // ============================================================================
 // 6. Recursive types
 // ============================================================================
-// A type may reference itself. Recursive conditional types require care: the
-// compiler limits instantiation depth, so recursion must reduce the input.
+// A type can refer to itself—great for trees or JSON. Keep recursive types
+// shrinking toward a base case because TypeScript caps how deep it will go.
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonObject | JsonArray;

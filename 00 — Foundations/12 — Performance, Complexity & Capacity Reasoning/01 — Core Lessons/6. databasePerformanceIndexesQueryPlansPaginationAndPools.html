@@ -26,7 +26,7 @@
       <span class="hero-kicker">Lesson 06 &bull; Indexes, plans, and pagination</span>
       <h1>Database performance: indexes, query plans, pagination, and pools</h1>
       <p>
-        Scope: how a database finds rows with and without an index, how composite and covering indexes behave, how to read a query plan, why offset pagination slows down, and how to size a connection pool. The lesson uses PostgreSQL terminology where a concrete example is needed and notes where MySQL differs.
+        This lesson explains how relational databases locate rows using indexes and how to read a query plan when a query turns slow. You will also learn why keyset pagination outperforms large offsets and how to size a connection pool safely.
       </p>
       <div class="hero-meta">
         <span class="hero-pill">Full scan vs B-tree</span>
@@ -41,7 +41,10 @@
     <section class="section-card">
       <h2>1. Access paths</h2>
       <p>
-        A relational table stores rows in data pages, commonly 8 KB each in PostgreSQL and InnoDB. Relational databases are queried with Structured Query Language (SQL). A query planner chooses an <strong>access path</strong>: the method used to find the rows that satisfy a query. The two broad choices are a full table scan and an index scan. An index scan uses an index to locate matching rows and then fetches those rows from the table.
+        A relational table stores rows on disk in fixed-size <strong>pages</strong> (commonly 8 KB in PostgreSQL and MySQL InnoDB). When you run a Structured Query Language (SQL) query, the planner picks an <strong>access path</strong>—the strategy for finding matching rows.
+      </p>
+      <p>
+        Most lookups come down to two choices: a full table scan that reads every page, or an index scan that jumps straight to matching rows.
       </p>
 
       <h3>1.1 Full table scan</h3>
@@ -51,7 +54,10 @@
 
       <h3>1.2 B-tree index</h3>
       <p>
-        A <strong>B-tree</strong> is a balanced tree of sorted keys with pointers to rows. Each node is a page, and a node can hold many keys, so the tree has a high <strong>fan-out</strong> (the number of child pointers per node) and a shallow depth. A lookup starts at the root, follows one child pointer per level, and reaches a leaf that points to the row. The cost is proportional to the number of levels, which is <code>O(log N)</code>. Most relational indexes use a <strong>B+tree</strong>, a variant in which internal pages hold only keys and all indexed values are stored in leaf pages.
+        A <strong>B-tree</strong> keeps keys sorted in a wide, shallow tree so lookups only visit a few pages (<code>O(log N)</code> cost). Each internal page holds many pointers—a high <strong>fan-out</strong>—leading down to leaf pages that point to actual rows.
+      </p>
+      <p>
+        Most databases specifically use a <strong>B+tree</strong>, where internal pages store only routing keys and all row pointers live at the leaf level.
       </p>
       <p>
         The fan-out depends on the key size and the page size. For an 8 KB page and short keys, a node can hold hundreds of entries. Under that assumption, a table with 100 million rows has a tree about three to four levels deep, so a point lookup reads a handful of pages rather than the whole table. The exact depth should be read from the query plan or the index metadata, not assumed.
@@ -69,7 +75,10 @@ levels grows logarithmically with the number of rows.</div>
 
       <h3>1.3 Selectivity and planner cost</h3>
       <p>
-        <strong>Selectivity</strong> is the fraction of rows a predicate matches. An index is most useful when the predicate is selective, because a small number of matching rows means few row lookups. If a predicate matches most of the table, a sequential scan can be cheaper than following many index entries and fetching many rows. The planner estimates both costs and chooses the lower one; it can be wrong when statistics are stale.
+        <strong>Selectivity</strong> is the share of rows a <code>WHERE</code> clause matches. Indexes pay off when selectivity is high (few matching rows), avoiding unnecessary page fetches.
+      </p>
+      <p>
+        If a query matches most of the table, scanning sequentially is often cheaper than hopping between index entries and table rows. The planner compares both estimates—though stale statistics can mislead it.
       </p>
 
       <h3>1.4 The cost of an index</h3>
@@ -96,17 +105,23 @@ levels grows logarithmically with the number of rows.</div>
         <li><code>WHERE created_at &gt; '2026-01-01'</code> alone cannot use the index efficiently for the same reason.</li>
       </ul>
       <p>
-        Some engines can skip a leading column under limited conditions. MySQL 8.0.13 and later supports index skip scan, and Oracle has a skip-scan optimization. PostgreSQL has not traditionally had a general skip scan; a separate index on the leading column is usually required, and the planner documentation for the target version should be checked. The rule above describes the default behavior, and the query plan confirms what the engine actually did.
+        Some engines can skip a leading column in narrow cases—for instance, MySQL 8.0.13+ supports index skip scans. PostgreSQL normally cannot, so queries filtering only on a trailing column usually need their own index. Always check the query plan to confirm what your version actually chose.
       </p>
 
       <h3>2.2 Equality before range</h3>
       <p>
-        As a general rule, equality predicates should precede range predicates in a composite index. An index on <code>(tenant_id, created_at)</code> supports <code>tenant_id = 42 AND created_at &gt; ...</code> well. An index on <code>(created_at, tenant_id)</code> does not narrow the range by tenant first, so it examines all rows in the date range. The rule is a default, not a proof; a covering index or a different query shape can change the best choice.
+        As a general rule, put equality columns before range columns in a composite index. An index on <code>(tenant_id, created_at)</code> narrows <code>tenant_id = 42 AND created_at &gt; ...</code> straight to one tenant before scanning dates.
+      </p>
+      <p>
+        Reversing the order to <code>(created_at, tenant_id)</code> forces the database to inspect every tenant in that date range. Treat this as a default—covering indexes or special queries can change the best order.
       </p>
 
       <h3>2.3 Covering indexes</h3>
       <p>
-        A <strong>covering index</strong> contains every column the query needs, so the database can answer from the index without visiting the table. The table&rsquo;s row storage is called the <strong>heap</strong>. PostgreSQL supports covering indexes with <code>INCLUDE</code> columns; a plain multi-column index can also cover a query. The plan shows an index-only scan. In PostgreSQL, an index-only scan still needs the visibility map (a structure that records which pages contain only visible rows) to confirm that the row version is visible, so a table with recent writes may require heap access even when the index covers the columns. The example below assumes an <code>orders</code> table with the listed columns.
+        A <strong>covering index</strong> includes every column the query needs, answering straight from the index without touching the main table (the <strong>heap</strong>). In PostgreSQL, you add extra projected columns with <code>INCLUDE</code> so the planner can run an <strong>index-only scan</strong>.
+      </p>
+      <p>
+        One caveat in PostgreSQL: an index-only scan still checks the visibility map (tracking which pages have rows visible to all transactions). After recent writes, the database may still visit the heap to confirm visibility.
       </p>
       <pre><code>-- PostgreSQL: index covering the filter and the projected column.
 CREATE INDEX orders_tenant_status_created
@@ -169,10 +184,10 @@ Seq Scan on orders  (cost=0.00..48210.00 rows=120 width=96)
 
       <h3>5.1 Sizing</h3>
       <p>
-        The PostgreSQL wiki suggests a starting point of <code>(2 &times; CPU cores) + effective_spindle_count</code> connections, where the spindle count is about 1 for solid-state drive (SSD) storage. The formula is a heuristic derived from throughput and input/output (I/O) concurrency, not a law. An 8-core database therefore starts near 17 connections. Many deployments use fewer, and the correct number is found by measuring throughput and wait time as the pool size changes.
+        The PostgreSQL wiki offers a starting heuristic: <code>(2 &times; CPU cores) + effective_spindle_count</code> (roughly 1 for SSD storage). An 8-core database starts near 17 connections—far fewer than many apps open by default.
       </p>
       <p>
-        A pool that is too large increases context switching, lock contention, and memory use without increasing throughput. A pool that is too small leaves requests waiting for a connection. A pooler such as PgBouncer in transaction mode multiplexes many client connections onto a small number of server connections, which is useful when the application has many processes.
+        Too many connections trigger context-switching and lock contention; too few force requests to wait. Use a pooler like PgBouncer (transaction mode) to multiplex many app processes onto a small set of database connections.
       </p>
 
       <h3>5.2 Pool exhaustion</h3>

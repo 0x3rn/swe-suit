@@ -23,30 +23,23 @@
       <span class="hero-eyebrow">Lesson 09 · Relational persistence in Go services</span>
       <h1>database/sql, pgx, transactions and pool tuning</h1>
       <p>
-        Scope: the <code>database/sql</code> package and its connection pool, context-aware queries, row scanning and
-        error handling, transactions and isolation, the third-party pgx driver and its native pool, sqlc code
-        generation, and sizing a database connection pool across replicas. The lesson assumes the context and error
-        handling from lessons 4 and 5, and a running PostgreSQL server for the database examples.
+        This lesson shows how Go connects to relational databases safely with <code>database/sql</code>,
+        <code>pgx</code>, and <code>sqlc</code>—covering parameterized queries, transactions, and row scanning. You
+        will also learn how to size connection pools across multiple replicas so pods never overwhelm Postgres.
       </p>
     </section>
 
     <section class="card">
       <h2>1. database/sql and the connection pool</h2>
       <p>
-        The <code>database/sql</code> package provides a generic, concurrency-safe interface to relational databases. It
-        uses a <strong>driver</strong> registered under a name; a driver's package is imported for its registration side
-        effect with a blank identifier. <code>sql.Open("driverName", dataSourceName)</code> returns a
-        <code>*sql.DB</code> that represents a <strong>pool</strong> of zero or more database connections, not a single
-        connection. <code>sql.Open</code> does not necessarily connect; call <code>PingContext</code> to verify
-        connectivity at startup.
+        <code>database/sql</code> provides a concurrency-safe database pool backed by a registered driver (imported
+        for side effects via <code>_ "github.com/jackc/pgx/v5/stdlib"</code>). Calling <code>sql.Open</code> does
+        not actually connect—call <code>PingContext</code> at startup to verify the database is reachable.
       </p>
       <p>
-        A <code>*sql.DB</code> is safe for concurrent use by many goroutines and is meant to be created once and
-        reused. Its pool can be configured with <code>SetMaxOpenConns</code> (maximum connections open at once, zero
-        means no limit), <code>SetMaxIdleConns</code> (maximum idle connections kept; the default is 2),
-        <code>SetConnMaxLifetime</code> (maximum age of a connection before it is closed), and
-        <code>SetConnMaxIdleTime</code> (maximum idle time before a connection is closed). <code>Close</code> closes the
-        pool and should be deferred in <code>main</code> or the owning service.
+        Create one <code>*sql.DB</code> per process and share it safely across goroutines. Tune it with
+        <code>SetMaxOpenConns</code>, <code>SetMaxIdleConns</code> (default 2), <code>SetConnMaxLifetime</code>,
+        and <code>SetConnMaxIdleTime</code>.
       </p>
       <table>
         <thead><tr><th>Call</th><th>Scope</th><th>Context behavior</th></tr></thead>
@@ -110,19 +103,14 @@ func main() {
     <section class="card">
       <h2>2. Queries, scanning rows, and SQL safety</h2>
       <p>
-        Query parameters are passed as arguments and bound by the driver, never concatenated into the SQL text.
-        Concatenating user input into a query creates a <strong>SQL injection</strong> vulnerability. Placeholder syntax
-        is defined by the driver: the pgx driver uses PostgreSQL's numbered placeholders <code>$1</code>, <code>$2</code>,
-        while other drivers may use <code>?</code>. A query should list columns explicitly rather than using
-        <code>SELECT *</code>, so that scanning code is explicit about the shape it expects.
+        Never build SQL strings with <code>fmt.Sprintf</code>—always pass values as driver placeholders
+        (<code>$1</code>, <code>$2</code> for Postgres/pgx) to stop <strong>SQL injection</strong>. List column
+        names explicitly instead of <code>SELECT *</code>.
       </p>
       <p>
-        <code>QueryContext</code> returns an <code>*sql.Rows</code> that holds a pooled connection until it is closed or
-        exhausted. Always <code>defer rows.Close()</code> after checking the error, iterate with <code>rows.Next()</code>,
-        and call <code>rows.Err()</code> after the loop; the loop ends both on normal completion and on an error, so
-        <code>rows.Err()</code> is the only way to distinguish them. A <code>Scan</code> error must also be handled.
-        Database NULL values cannot be scanned into plain string or int variables; use <code>sql.Null[T]</code>
-        (available since Go 1.22) or a pointer, or make the column <code>NOT NULL</code>.
+        Every <code>*sql.Rows</code> holds a pooled connection until closed. Always call
+        <code>defer rows.Close()</code>, check <code>rows.Err()</code> after the loop, and scan nullable columns
+        into <code>sql.Null[T]</code> (Go 1.22+) or pointers.
       </p>
       <pre><code>package main
 
@@ -227,18 +215,10 @@ missing row: true</code></pre>
     <section class="card">
       <h2>3. Transactions and isolation</h2>
       <p>
-        A <strong>transaction</strong> groups statements so that they either all commit or all roll back, and database
-        isolation controls which concurrent effects a transaction can observe. <code>db.BeginTx</code> starts a
-        transaction with optional <code>sql.TxOptions</code>: <code>Isolation</code> accepts
-        <code>sql.LevelDefault</code>, <code>sql.LevelReadCommitted</code>, <code>sql.LevelRepeatableRead</code>,
-        <code>sql.LevelSerializable</code>, and other levels; <code>ReadOnly</code> marks the transaction read-only.
-        Drivers may return an error for a level they do not support.
-      </p>
-      <p>
-        The transaction uses one connection from the pool until it ends. Keep transactions short, do not perform HTTP
-        calls or user interaction inside them, and always pair <code>BeginTx</code> with a deferred
-        <code>Rollback</code>. Calling <code>Rollback</code> after a successful <code>Commit</code> returns
-        <code>sql.ErrTxDone</code> and has no effect, so the deferred rollback is safe.
+        A <strong>transaction</strong> runs a group of statements all-or-nothing under your chosen isolation level
+        (<code>sql.TxOptions</code>). Always pair <code>BeginTx</code> with <code>defer tx.Rollback()</code>—it
+        becomes a harmless no-op after a successful <code>Commit()</code>—and never make HTTP calls while holding a
+        transaction open.
       </p>
       <pre><code>package main
 
@@ -324,11 +304,9 @@ func main() {
     fmt.Println("transfer committed; total cents:", total)
 }</code></pre>
       <p>
-        Effect on a fresh database: prints <code>transfer committed; total cents: 1000</code>. The
-        <code>SELECT ... FOR UPDATE</code> locks the source row until the transaction ends, so concurrent transfers
-        from the same account serialize. A row-level lock reduces concurrency but prevents two transactions from
-        reading the same balance and both approving a withdrawal that exceeds it. The total across accounts is
-        unchanged by a transfer, which is the invariant the transaction exists to preserve.
+        Prints <code>transfer committed; total cents: 1000</code>. <code>SELECT ... FOR UPDATE</code> locks the
+        source row until commit or rollback, stopping two concurrent withdrawals from overdrawing the same
+        account.
       </p>
       <table>
         <thead><tr><th>Concern</th><th>Practice</th><th>Why</th></tr></thead>
@@ -351,11 +329,8 @@ func main() {
         richer type mapping, and the <code>pgxpool</code> connection pool. pgx is not part of the Go standard library.
       </p>
       <p>
-        <strong>sqlc</strong> is a third-party code generator that reads SQL query files and a schema, then generates Go
-        functions and structs for those queries. It is not an object-relational mapper: the SQL is written by hand,
-        checked against the schema by the tool, and the generated Go code is compiled by the Go toolchain. Generated
-        code must be regenerated when queries or schema change and should be treated as build output, committed or
-        generated in continuous integration according to team policy.
+        <strong>sqlc</strong> is a third-party code generator (not an ORM) that reads your SQL queries and schema
+        to generate typed Go structs and functions. Re-run it whenever queries or tables change.
       </p>
       <pre><code>package main
 
@@ -428,19 +403,12 @@ func main() {
     <section class="card">
       <h2>5. Sizing the pool and operating the database</h2>
       <p>
-        A connection pool has a budget on both sides: the Go service's <code>MaxOpenConns</code> (or
-        <code>pgxpool</code>'s <code>MaxConns</code>) and the database server's <code>max_connections</code>. The total
-        maximum across all replicas, migration jobs, and other clients must stay below the database limit, leaving room
-        for administrative connections and failover. The Go process also consumes file descriptors and memory per open
-        connection, and each idle connection holds server-side resources.
+        Your total pool budget across <em>all replicas</em> (<code>replicas × MaxOpenConns</code>) plus jobs and
+        admin sessions must stay safely under Postgres's <code>max_connections</code>.
       </p>
       <p>
-        There is no universal correct pool size. A common starting point is to size a small pool per replica and measure
-        the rate of waiting for a connection, query latency, database CPU, and transaction time; the example in the lab
-        below uses a heuristic formula and must be treated as a starting estimate for testing, not as a documented rule.
-        The database documentation recommends keeping transactions short and limiting total concurrent connections to
-        what the database hardware can serve. Sizing forms part of the performance work in lesson 11, where pool
-        statistics and database metrics are inspected together.
+        When running dozens of pods, put a pooler like <strong>PgBouncer</strong> in transaction mode in front of
+        Postgres (just watch out for prepared statements and session-level <code>SET</code> commands).
       </p>
       <table>
         <thead><tr><th>Setting</th><th>Effect of too small</th><th>Effect of too large</th></tr></thead>
@@ -452,11 +420,9 @@ func main() {
         </tbody>
       </table>
       <p>
-        When the total demand across many replicas exceeds what the database can accept, a connection pooler such as
-        PgBouncer in transaction mode multiplexes client connections onto fewer server connections. Transaction-mode
-        pooling has consequences: server-side prepared statements, session-level settings, <code>LISTEN/NOTIFY</code>,
-        and <code>SET</code> statements may not work as expected unless the pooler and driver are configured for them.
-        Poolers are infrastructure, not Go packages; the application still sets a bounded pool and context timeouts.
+        When many replicas exceed what Postgres can hold, put <strong>PgBouncer</strong> in transaction mode in
+        front of it to multiplex connections. Watch out for server-side prepared statements, session
+        <code>SET</code> state, and <code>LISTEN/NOTIFY</code>, which assume a dedicated session.
       </p>
     </section>
 

@@ -22,12 +22,13 @@
     <section class="hero">
       <span class="hero-eyebrow">Lesson 12 · Secure defaults, memory behavior and production operations</span>
       <h1>Security, crypto, garbage collection, <code>jemalloc</code> and YJIT operations</h1>
-      <p>Scope: generating unpredictable tokens with <code>SecureRandom</code>, verifying webhook signatures with constant-time comparison and a Hash-based Message Authentication Code (HMAC), hashing passwords with bcrypt or Argon2, avoiding code execution through deserialization, <code>eval</code> and shell calls, reading garbage collector statistics, evaluating heap compaction and alternative memory allocators, and enabling YJIT with measured flags in a small production container image. The lesson assumes classes, blocks, exceptions, HTTP and Bundler from earlier lessons.</p>
+      <p>Learn the core security primitives for Ruby services—<code>SecureRandom</code>, HMAC verification, bcrypt/Argon2, and safe deserialization—alongside GC inspection, <code>jemalloc</code>, and YJIT container tuning. These practices close common attack paths and keep memory and latency predictable in production.</p>
     </section>
 
     <section class="card">
       <h2>1. Secure randomness, constant-time comparison and password hashing</h2>
-      <p>A <strong>cryptographically secure pseudorandom number generator (CSPRNG)</strong> produces values that an observer cannot predict from earlier outputs. Tokens, session identifiers, password reset codes, salts and nonces must come from a CSPRNG. Ruby's <code>SecureRandom</code> module, in the standard library, reads from the operating system's secure source (OpenSSL, <code>/dev/urandom</code> or the Windows equivalent) and raises <code>NotImplementedError</code> if no secure source is available.</p>
+      <p>Guessable session tokens or reset codes let attackers take over accounts. Always generate secrets with a <strong>CSPRNG</strong> (cryptographically secure pseudorandom number generator), which reads unpredictable bytes from the OS.</p>
+      <p>Ruby's standard <code>SecureRandom</code> module wraps the OS secure source (and raises <code>NotImplementedError</code> if none exists). Never use <code>rand</code> or <code>Array#sample</code> for secrets.</p>
       <table>
         <thead>
           <tr><th>Method</th><th>Source</th><th>Use for secrets</th></tr>
@@ -50,7 +51,8 @@ p api_token.length          # =&gt; 43
 p reset_code.length         # =&gt; 32
 p request_id.match?(/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/) # =&gt; true</code></pre>
       <h3>1.1 Constant-time comparison and HMAC verification</h3>
-      <p>An <strong>HMAC</strong> (Hash-based Message Authentication Code) combines a secret key with a message and a hash function, such as SHA-256, to produce a tag that proves the message came from someone holding the key and was not modified. A webhook receiver recomputes the tag over the raw request body and compares it with the tag supplied in a header. A normal <code>==</code> comparison stops at the first differing byte, so the time it takes can reveal how many leading bytes matched. <strong>Constant-time comparison</strong> examines the full value regardless of where the first difference occurs.</p>
+      <p>An <strong>HMAC</strong> (Hash-based Message Authentication Code) hashes a message together with a secret key (for example, using SHA-256) to prove the sender holds the key and nobody altered the body. Webhook receivers recompute the HMAC over the raw request body and compare it with the header.</p>
+      <p>Plain <code>==</code> stops at the first mismatched byte, leaking timing clues about how many characters matched. <strong>Constant-time comparison</strong> checks the whole value regardless of where it differs.</p>
       <table>
         <thead>
           <tr><th>Method</th><th>Length rules</th><th>When to use</th></tr>
@@ -86,9 +88,9 @@ end
 
 # secure_compare handles different lengths and returns false.
 p OpenSSL.secure_compare("short", "a different length") # =&gt; false</code></pre>
-      <p>Compare the signature over the exact raw body before parsing it as JSON, and limit body size before reading it. Use separate secrets per environment and rotate them when a leak is suspected. Constant-time comparison protects the comparison step only; it does not compensate for a weak or leaked secret.</p>
+      <p>Sign and verify the exact raw request bytes before JSON parsing, and enforce a body-size cap first. Use distinct secrets per environment and rotate them on suspected leaks—constant-time comparison cannot rescue a weak key.</p>
       <h3>1.2 Password hashing</h3>
-      <p>A password must never be stored in plaintext or as a fast unsalted hash such as bare SHA-256. Password hashing functions such as <strong>bcrypt</strong> and <strong>Argon2</strong> are deliberately slow and use a random salt per password, which makes bulk guessing and precomputed tables expensive. Both are available as third-party gems (<code>bcrypt</code> and <code>argon2</code>); they are not part of the Ruby standard library.</p>
+      <p>Never store passwords as plaintext or fast hashes like bare SHA-256. Use a slow, per-password-salted algorithm such as <strong>bcrypt</strong> or <strong>Argon2</strong> via their maintained gems (<code>bcrypt</code>, <code>argon2</code>)—neither is in the Ruby standard library.</p>
       <pre><code># frozen_string_literal: true
 # Gemfile: gem "bcrypt", "~&gt; 3.1"
 require "bcrypt"
@@ -143,13 +145,15 @@ p(run_action("exit") rescue $!.message)         # =&gt; "unknown action"
 # Example command shape:
 #   system("convert", user_path, "out.png")</code></pre>
       <h3>2.1 YAML, Marshal and the Ruby 4.0 defaults</h3>
-      <p>In Ruby 4.0, <code>YAML.load</code> (through Psych 4 and later) defaults to safe loading with only <code>Symbol</code> permitted, while <code>YAML.unsafe_load</code> remains available for trusted data. Code that passes <code>permitted_classes</code> containing application or library classes reintroduces the same object-creation risk. Ruby 4.0 also removed the deprecated behavior in which <code>Kernel#open</code> and IO class methods started a process when the path began with <code>|</code>; use <code>IO.popen</code> or <code>Open3</code> explicitly when a subprocess is intended, and never pass untrusted strings to them.</p>
-      <p>Run <code>bundle exec bundle-audit check --update</code> to check the locked gems against the Ruby Advisory Database, and run <code>brakeman</code> for Rails applications to scan for injection and mass-assignment patterns. These tools are third-party gems and should run in continuous integration (CI) alongside tests; a scan that finds nothing does not prove the application is free of vulnerabilities.</p>
+      <p>In Ruby 4.0 (via Psych 4+), <code>YAML.load</code> defaults to safe loading with only <code>Symbol</code> allowed; passing custom classes in <code>permitted_classes</code> reintroduces object-creation risk. <code>YAML.unsafe_load</code> is only for trusted input.</p>
+      <p>Ruby 4.0 also removed the legacy <code>|</code> subprocess shortcut from <code>Kernel#open</code> and IO class methods—use <code>IO.popen</code> or <code>Open3</code> explicitly, never with untrusted strings.</p>
+      <p>Run <code>bundle exec bundle-audit check --update</code> (gem advisories) and <code>brakeman</code> (Rails static security scan) in CI. A clean scan helps catch known issues, though it cannot guarantee zero bugs.</p>
     </section>
 
     <section class="card">
       <h2>3. Garbage collection, compaction and memory allocators</h2>
-      <p>Ruby objects are allocated on the heap and reclaimed by a <strong>garbage collector (GC)</strong>. CRuby's collector is mark-and-sweep with generational and incremental behavior. New objects are allocated in a young generation; minor collections reclaim most of them, and objects that survive several collections are promoted to the old generation and scanned less often. Major collections scan both generations. <code>GC.stat</code> exposes counters that describe how often collections run and how many objects and pages are in use.</p>
+      <p>Ruby allocates objects on the heap and frees unused ones with a generational, incremental mark-and-sweep <strong>garbage collector (GC)</strong>. Short-lived objects get swept quickly in <em>minor</em> collections; survivors move to the old generation and are scanned during <em>major</em> collections.</p>
+      <p>Inspect counts, heap pages, and allocations anytime with <code>GC.stat</code>.</p>
       <pre><code># frozen_string_literal: true
 require "json"
 
@@ -165,7 +169,8 @@ p GC.stat(:count) &gt;= 1                             # =&gt; true
 stats = GC.stat
 puts JSON.generate({ gc_count: stats[:count], heap_pages: stats[:heap_allocated_pages] })
 # =&gt; {"gc_count":...,"heap_pages":...} (values vary)</code></pre>
-      <p><strong>Heap compaction</strong> moves live objects together so pages can be freed and objects stay close in memory. On CRuby, <code>GC.compact</code> performs a full compaction and returns a Hash describing the objects moved; <code>GC.respond_to?(:compact)</code> reports whether the running build supports it. The Ruby 4.0 reference page for <code>GC</code> lists compaction counters such as <code>:compact_count</code> but does not list the <code>GC.compact</code> method itself; the method is present in CRuby 4.0 and is documented in the Ruby development documentation. Compaction is not free: it pauses the collector, cannot move objects pinned by C extensions that do not mark references as movable, and may not return as many pages to the operating system as a single call suggests. Measure with <code>GC.stat</code> before and after.</p>
+      <p><strong>Heap compaction</strong> (<code>GC.compact</code>) moves live objects closer together so fragmented memory pages can be freed. Check <code>GC.respond_to?(:compact)</code> first—it is present in CRuby 4.0, though the Ruby 4.0 reference page only lists counters like <code>:compact_count</code>.</p>
+      <p>Compaction pauses the VM and cannot move objects pinned by C extensions. Measure with <code>GC.stat</code> before and after rather than running it blindly.</p>
       <pre><code># frozen_string_literal: true
 if GC.respond_to?(:compact)
   GC.compact
@@ -173,12 +178,14 @@ if GC.respond_to?(:compact)
 else
   puts "GC.compact is not supported by this Ruby build"
 end</code></pre>
-      <p><strong>jemalloc</strong> is an alternative general-purpose memory allocator library. On Linux, CRuby uses the C library allocator (glibc <code>malloc</code>) by default. In multithreaded processes, glibc creates multiple arenas and can retain freed memory, which raises resident set size (RSS, the memory pages held in physical RAM). Two common mitigations are limiting glibc arenas with <code>MALLOC_ARENA_MAX=2</code> before starting Ruby, or installing <code>jemalloc</code> and preloading it through <code>LD_PRELOAD</code>. Neither setting changes the Ruby heap itself, and the effect on RSS depends on the workload. Treat any change as an experiment: compare RSS, latency and GC pause time under realistic load, and keep the change only if it helps.</p>
+      <p>Sometimes container memory (<strong>RSS</strong>, resident set size) climbs even when Ruby's live heap looks flat. On Linux, the default C allocator (glibc <code>malloc</code>) creates multiple arenas for threads and often holds onto freed pages.</p>
+      <p>Two common fixes to test under realistic load are <code>MALLOC_ARENA_MAX=2</code> or preloading <strong>jemalloc</strong> via <code>LD_PRELOAD</code>. Neither alters Ruby's GC—keep a setting only if your measurements improve.</p>
     </section>
 
     <section class="card">
       <h2>4. YJIT, ZJIT and production container settings</h2>
-      <p><strong>YJIT</strong> is CRuby's just-in-time compiler, written in Rust and shipped in Ruby 4.0. A <strong>just-in-time (JIT) compiler</strong> translates frequently executed Ruby bytecode into machine code while a process is running. YJIT is disabled by default in Ruby 4.0 and is enabled with the <code>--yjit</code> command-line option, the <code>RUBY_YJIT_ENABLE=1</code> environment variable, or <code>RubyVM::YJIT.enable</code> at run time. Because JIT-compiled code occupies executable memory, YJIT has its own limits and statistics.</p>
+      <p><strong>YJIT</strong> is CRuby's Rust-based JIT compiler, turning hot Ruby bytecode into native CPU code at runtime. It ships off by default in Ruby 4.0; enable it via <code>--yjit</code>, <code>RUBY_YJIT_ENABLE=1</code>, or <code>RubyVM::YJIT.enable</code>.</p>
+      <p>Because compiled machine code uses executable RAM, configure its memory budget and stats flags intentionally.</p>
       <table>
         <thead>
           <tr><th>Setting</th><th>Meaning</th><th>Default in the Ruby 4.0 YJIT documentation</th></tr>
@@ -207,7 +214,7 @@ end
 # Shell examples:
 #   ruby --yjit --yjit-mem-size=128 app.rb
 #   RUBYOPT="--yjit-stats" bundle exec ruby app.rb</code></pre>
-      <p><strong>ZJIT</strong> is a separate just-in-time compiler introduced as an experimental feature in Ruby 4.0 and enabled with <code>--zjit</code>; it requires a Ruby build with Rust 1.85.0 or later. The Ruby 4.0 release notes state that ZJIT is faster than the interpreter but not yet as fast as YJIT and advise against deploying it to production. YJIT is the production JIT for Ruby 4.0; measure its effect on the actual application with <code>--yjit-stats</code> instead of assuming a speedup.</p>
+      <p><strong>ZJIT</strong> (<code>--zjit</code>, requiring Rust 1.85.0+) is experimental in Ruby 4.0. The release notes say it is faster than the interpreter but slower than YJIT, and advise against production use. Stick with YJIT and measure with <code>--yjit-stats</code>.</p>
       <pre><code># Production multi-stage container image (illustrative; not built in this lesson).
 # Debian package and library paths depend on architecture: verify libjemalloc2's
 # path inside the chosen image (dpkg -L libjemalloc2) before copying this file.
@@ -237,12 +244,13 @@ ENV BUNDLE_PATH=/app/vendor/bundle \
     LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
 USER app
 CMD ["bundle", "exec", "puma", "-C", "config/puma.rb"]</code></pre>
-      <p>The builder stage compiles native extensions; the runtime stage copies only <code>vendor/bundle</code> and the application, excludes build headers and runs as the unprivileged <code>app</code> user. <code>BUNDLE_PATH</code>, <code>BUNDLE_WITHOUT</code> and <code>BUNDLE_DEPLOYMENT</code> ensure the runtime finds the bundled gems without development or test groups. The <code>LD_PRELOAD</code> path shown is the Debian <code>amd64</code> location; on another architecture or base image, verify the path before relying on it.</p>
+      <p>This two-stage Dockerfile compiles native gems in <code>builder</code>, then copies only <code>vendor/bundle</code> and app code into a clean runtime image running as non-root user <code>app</code>.</p>
+      <p><code>BUNDLE_PATH</code>, <code>BUNDLE_WITHOUT</code>, and <code>BUNDLE_DEPLOYMENT</code> keep production free of dev/test gems. Double-check the <code>libjemalloc.so.2</code> path if you build on ARM64 or a different base image.</p>
     </section>
 
     <section class="card">
       <h2>5. Demonstration: production issue triage</h2>
-      <p>The panel is a fixed teaching model that maps a symptom or risky code pattern to the checks and first remediation steps described in this lesson. It does not run code, inspect a live process or measure memory.</p>
+      <p>Pick a production symptom or risky pattern below to see the first diagnostic checks and remediation steps.</p>
       <section class="lab-panel">
         <div class="lab-header">
           <h3 class="lab-title">Interactive Lab: Ruby Production Memory &amp; Security Audit</h3>

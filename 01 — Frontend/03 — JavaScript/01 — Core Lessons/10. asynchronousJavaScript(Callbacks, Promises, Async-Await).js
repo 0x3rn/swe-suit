@@ -1,9 +1,9 @@
 /**
  * JAVASCRIPT LESSON 10: ASYNCHRONOUS JAVASCRIPT
  *
- * Scope: the event loop and task ordering, timers, callbacks, promises,
- * promise combinators, async/await, cancellation, and cleanup. The host
- * environment is assumed to be a browser or Node.js.
+ * This lesson explains how JavaScript handles slow work like timers and network
+ * requests without freezing the page. You will learn the event loop, promises,
+ * `async/await`, parallel requests, and cancellation with `AbortController`.
  */
 
 // ============================================================================
@@ -11,15 +11,14 @@
 // ============================================================================
 
 /*
- * JavaScript executes one task at a time on the main thread. The host
- * environment (browser or Node.js) provides asynchronous APIs for timers,
- * network I/O, and events. When an asynchronous operation completes, its
- * callback is queued as a task. The event loop takes the next task when the
- * call stack is empty, and drains the microtask queue after each task.
+ * JavaScript runs one piece of code at a time on a single main thread. Slow
+ * jobs (timers, fetch calls, clicks) are handled by the browser or Node.js, and
+ * their callbacks wait in queues until the call stack is empty.
  *
- * Microtasks include promise reactions and queueMicrotask callbacks. Tasks
- * include timer callbacks, I/O callbacks, and DOM events. All queued
- * microtasks run before the next task.
+ * The event loop runs queues in a strict order:
+ * 1. Synchronous code currently on the stack.
+ * 2. All microtasks (Promise `.then` callbacks and `queueMicrotask`).
+ * 3. One macrotask (timers like `setTimeout`, I/O, or DOM events).
  */
 
 console.log("A: synchronous");
@@ -38,18 +37,17 @@ queueMicrotask(() => {
 
 // Output order: A, B, C, D.
 
-// setTimeout's delay is a minimum, not a guarantee. Nested timers may be
-// clamped to 4 ms, and the callback still waits for the current task and all
-// microtasks to finish.
+// The delay passed to `setTimeout` is a minimum wait, not a promise of exact
+// timing. It still waits for synchronous code and microtasks to finish first.
 
 // ============================================================================
 // 2. Timers
 // ============================================================================
 
 /*
- * setTimeout and setInterval schedule callbacks on the host. clearTimeout and
- * clearInterval cancel them. Intervals must be cleared; otherwise the callback
- * keeps the interval and its captured state alive.
+ * `setTimeout` runs a callback once after a delay; `setInterval` repeats it.
+ * Save their ID so you can cancel them with `clearTimeout` or `clearInterval`.
+ * Always clear intervals when finished so they do not leak memory.
  */
 
 const timerId = setTimeout(() => {
@@ -73,10 +71,9 @@ const intervalId = setInterval(() => {
 // ============================================================================
 
 /*
- * A callback is a function passed to another function to be invoked later.
- * Node.js conventions often use an error-first callback:
- * callback(error, result). Deeply nested callbacks reduce readability and
- * error propagation; promises address this.
+ * A callback is a function you pass in to run once a job finishes. Older APIs
+ * (and Node.js) often use error-first callbacks: `callback(error, result)`.
+ * Deeply nested callbacks get hard to read, which is why Promises exist.
  */
 
 function downloadVideo(name, callback) {
@@ -99,9 +96,10 @@ downloadVideo("movie.mp4", (error, video) => {
 // ============================================================================
 
 /*
- * A promise is a state machine with three states: pending, fulfilled, and
- * rejected. Once settled, the state does not change. then, catch, and finally
- * register reactions; each call returns a new promise, which enables chaining.
+ * A Promise represents a value that is not ready yet. It moves through three
+ * states: `pending` (working), `fulfilled` (succeeded), or `rejected` (failed).
+ * Once settled, its state never changes. Each `.then()`, `.catch()`, or
+ * `.finally()` returns a new Promise so you can chain steps flatly.
  */
 
 // ---------------------------------------------------------
@@ -119,8 +117,8 @@ const order = new Promise((resolve, reject) => {
     }, 2000);
 });
 
-// The executor runs synchronously. resolve and reject settle the promise; the
-// first call wins. Resolving with another thenable adopts its state.
+// The executor function runs right away. Call `resolve` for success or
+// `reject` for failure; only the first call takes effect.
 
 // ---------------------------------------------------------
 // 4.2 Consuming and chaining
@@ -141,18 +139,20 @@ order
         console.log("Settled");
     });
 
-// A thrown value inside then rejects the derived promise and skips to the
-// nearest catch. A catch may return a value to recover.
+// Throwing inside `.then()` skips ahead to the nearest `.catch()`. Returning
+// a value from `.catch()` recovers the chain so later `.then()` steps run.
 
 // ============================================================================
 // 5. Promise combinators
 // ============================================================================
 
 /*
- * Promise.all waits for all promises and rejects as soon as one rejects.
- * Promise.allSettled waits for all and never rejects, reporting each outcome.
- * Promise.race settles with the first settlement. Promise.any fulfills with the
- * first fulfillment and rejects with AggregateError when all reject.
+ * Promise combinators let you run multiple promises together:
+ *
+ * - `Promise.all`: succeeds when all succeed; fails fast on the first failure.
+ * - `Promise.allSettled`: waits for all and reports every outcome (never rejects).
+ * - `Promise.race`: settles with whichever finishes first (success or failure).
+ * - `Promise.any`: succeeds with the first success; rejects only if all fail.
  */
 
 const users = new Promise((resolve) => setTimeout(() => resolve("Users"), 1000));
@@ -200,10 +200,9 @@ promise.then((value) => console.log(value)); // Output: Resolved externally
 // ============================================================================
 
 /*
- * An async function always returns a promise. await pauses the async function
- * until the operand settles, then resumes with its fulfillment value or throws
- * its rejection reason. await does not block the thread; other tasks run while
- * the function is suspended.
+ * `async/await` is cleaner syntax on top of Promises. An `async` function
+ * always returns a Promise. `await` pauses only that function until a Promise
+ * settles — the rest of the page keeps responding normally.
  */
 
 function getUserData() {
@@ -226,9 +225,8 @@ async function displayUser() {
 // ---------------------------------------------------------
 // 6.1 Sequential and parallel awaits
 // ---------------------------------------------------------
-// Awaiting independent operations one after another serializes their
-// durations. Start them together and await Promise.all to run them in
-// parallel.
+// Awaiting independent jobs one by one makes them wait in line. Start them
+// together with `Promise.all()` so they run at the same time.
 
 function getFollowers() {
     return new Promise((resolve) => setTimeout(() => resolve(500), 2000));
@@ -254,9 +252,8 @@ async function loadDashboardParallel() {
 // ---------------------------------------------------------
 // 6.2 Error handling
 // ---------------------------------------------------------
-// await propagates rejections as thrown values, so try/catch works inside an
-// async function. At the boundary, either catch locally or return the promise
-// to the caller. Do not leave an async call unhandled.
+// Inside an `async` function, rejected promises act like thrown errors, so
+// `try/catch` handles them naturally. Always handle errors at the caller level.
 
 async function safeRun() {
     try {
@@ -271,10 +268,9 @@ async function safeRun() {
 // ============================================================================
 
 /*
- * AbortController signals cancellation to supporting APIs such as fetch.
- * controller.abort(reason) records the reason on signal.reason and dispatches
- * the abort event. AbortSignal.timeout(ms) creates a signal that aborts after
- * a delay.
+ * `AbortController` lets you cancel supporting async APIs like `fetch()`. Call
+ * `controller.abort(reason)` to trigger its `signal`, or use
+ * `AbortSignal.timeout(ms)` to cancel automatically after a deadline.
  */
 
 const controller = new AbortController();

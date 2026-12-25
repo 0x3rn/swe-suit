@@ -21,13 +21,14 @@
       <span class="hero-eyebrow">Lesson 04 · ORM performance and transaction safety</span>
       <h1>Deep ORM, fetch modes and transactions</h1>
       <p>
-        Scope: when a <code>QuerySet</code> is evaluated and how N+1 query patterns arise, how <code>select_related</code>, <code>prefetch_related</code> and Django 6.1 fetch modes control related-object loading, how database-side expressions remove read-modify-write races, and how <code>transaction.atomic()</code>, <code>select_for_update()</code> and <code>transaction.on_commit()</code> keep writes consistent. The lesson assumes the models and migrations from lesson 3 and basic SQL; it does not assume prior query profiling.
+        A single innocent loop in Django can quietly fire hundreds of database queries, and two concurrent requests can overwrite each other's writes. In this lesson, you will learn how to prevent N+1 queries with eager loading and Django 6.1 fetch modes, and keep writes atomic with <code>F()</code> and transactions.
       </p>
     </section>
 
     <section class="card">
       <h2>1. QuerySet evaluation and the N+1 query problem</h2>
-      <p>A <strong>QuerySet</strong> is an object that represents a lazy database query. Building one with <code>filter()</code>, <code>exclude()</code>, <code>order_by()</code> or slicing does not send SQL to the database. The query runs when the QuerySet is <strong>evaluated</strong>: when code iterates over it, calls <code>list()</code>, <code>len()</code>, <code>bool()</code>, <code>repr()</code> or <code>get()</code> on it, or slices it with a step. After evaluation, a QuerySet keeps a result cache for that particular object, so iterating the same QuerySet again does not repeat the query. A new QuerySet built from it, such as <code>Order.objects.filter(...).filter(...)</code> or a differently filtered call, runs a new query.</p>
+      <p>A <strong>QuerySet</strong> is a lazy query builder: chaining <code>filter()</code>, <code>exclude()</code>, or <code>order_by()</code> touches zero databases. SQL only runs when you evaluate it—by looping, calling <code>list()</code>, <code>len()</code>, <code>bool()</code>, <code>repr()</code>, or <code>get()</code>.</p>
+      <p>Once evaluated, that QuerySet caches its rows so looping over it again does not re-run SQL. Building a new chained QuerySet runs a fresh query.</p>
 
       <pre><code># No SQL yet: each call returns a new, unevaluated QuerySet.
 qs = Order.objects.filter(status="paid")
@@ -36,7 +37,7 @@ qs = qs.order_by("-created_at")
 # Evaluated once here:
 orders = list(qs)
 
-# Loop A: one query for orders, then one query per order for customer => 1 + N.
+# Loop A: one query for orders, then one query per order for customer =&gt; 1 + N.
 for order in orders:
     print(order.customer.email)
 
@@ -78,12 +79,13 @@ for order in orders:
       <p>The effect of <code>select_related("customer")</code> is that <code>order.customer</code> is already populated when the row is read. With <code>prefetch_related("items")</code>, accessing <code>order.items.all()</code> reads the prefetched cache instead of running a query per order. Prefetching does not make a queryset lazy again: it executes the extra query when the main queryset is evaluated.</p>
 
       <h3>2.1 Deferred fields and <code>only()</code> / <code>defer()</code></h3>
-      <p><code>only("id", "status")</code> limits the selected columns to the listed fields, and <code>defer("notes")</code> excludes the listed fields. Accessing a deferred field loads it from the database on demand, which can produce the same N+1 pattern as accessing a missing relation. A queryset using <code>only("id")</code> then reading <code>order.customer</code> still needs a query for each customer unless <code>select_related()</code> or a fetch mode is applied. Serializers and templates frequently touch fields that were deferred, so verify the generated SQL with <code>str(qs.query)</code> or with query capture in tests.</p>
+      <p><code>only("id", "status")</code> fetches only those columns; <code>defer("notes")</code> skips the listed columns. Reading a skipped column later triggers an extra query—another easy source of N+1 loops.</p>
+      <p>Always check real SQL with <code>str(qs.query)</code> or query-count tests when templates or serializers touch model fields.</p>
     </section>
 
     <section class="card">
       <h2>3. Field fetch modes in Django 6.1</h2>
-      <p>Django 6.1 adds <strong>fetch modes</strong>, which control what happens when a model field was not loaded by the original query, such as a <code>ForeignKey</code>, <code>OneToOneField</code>, a relation's reverse accessor, a generic relation or a field deferred with <code>only()</code> or <code>defer()</code>. The mode is set per QuerySet with <code>fetch_mode()</code> and is copied to related instances fetched from that queryset. The modes live in <code>django.db.models</code>.</p>
+      <p>Django 6.1 introduces <strong>fetch modes</strong> to control what happens when code reads a relation or deferred field that was not loaded upfront. Call <code>.fetch_mode(...)</code> on a QuerySet with one of three constants from <code>django.db.models</code>:</p>
       <table>
         <thead><tr><th>Fetch mode</th><th>Behavior on first access to a missing field</th><th>Typical use</th></tr></thead>
         <tbody>
@@ -113,7 +115,7 @@ orders_strict = (
 )
 for order in orders_strict:
     print(order.customer.email)  # already loaded by the join</code></pre>
-      <p><code>FETCH_PEERS</code> is not a replacement for choosing indexes or limiting the queryset: it batches the extra lookup but still sends a query with an <code>IN</code> list of every peer primary key. <code>select_related()</code> remains the option that avoids the second round trip entirely for foreign keys. <code>FETCH_RAISE</code> applies to lazy loads only; fields loaded by <code>select_related()</code>, <code>prefetch_related()</code>, <code>only()</code> or <code>values()</code> are not blocked.</p>
+      <p><code>FETCH_PEERS</code> still runs a second query (with an <code>IN</code> list of peer IDs), so <code>select_related()</code> remains faster for foreign keys. <code>FETCH_RAISE</code> only blocks lazy loads—explicitly loaded fields still work normally.</p>
     </section>
 
     <section class="card">
@@ -139,12 +141,14 @@ posts = Post.objects.annotate(
     latest_text=Subquery(latest_comment.values("body")[:1]),
     comment_total=Count("comments"),
 )</code></pre>
-      <p>The effect of the <code>update()</code> is a single <code>UPDATE ... WHERE</code> statement: if two requests decrement stock concurrently, the second statement sees the value committed by the first, whereas reading <code>stock</code> into Python and saving it back allows both requests to write the same old value. Note that <code>QuerySet.update()</code> does not call <code>save()</code> or emit pre-save and post-save signals, and it bypasses model validation. Multiple aggregates over different relations in one <code>annotate()</code> can produce duplicated counts because both joins multiply rows; set <code>distinct=True</code> or compute one aggregate per subquery.</p>
+      <p><code>update()</code> emits one atomic SQL <code>UPDATE ... WHERE</code> statement, preventing two simultaneous buyers from overselling the same stock.</p>
+      <p>Trade-offs: <code>update()</code> skips <code>save()</code>, signals, and model validation. Also, combining multiple relation aggregates in one <code>annotate()</code> can inflate counts—pass <code>distinct=True</code> or use separate subqueries.</p>
     </section>
 
     <section class="card">
       <h2>5. Transactions: <code>atomic()</code>, row locks and <code>on_commit()</code></h2>
-      <p>A <strong>database transaction</strong> groups statements so that they either all commit or all roll back. <code>transaction.atomic()</code> is a context manager and decorator that opens a transaction, commits on a clean exit, and rolls back when an exception leaves the block. Nested <code>atomic()</code> blocks use savepoints. <code>select_for_update()</code> adds a row lock to a queryset: rows are locked until the enclosing transaction ends, so another transaction attempting to update them waits. <code>transaction.on_commit()</code> registers a callback to run after the outermost transaction commits.</p>
+      <p>Transferring money needs two writes that either both succeed or both fail. A <strong>database transaction</strong> guarantees that all-or-nothing rule.</p>
+      <p>Three Django tools work together here: <code>transaction.atomic()</code> wraps the unit of work (using savepoints when nested), <code>select_for_update()</code> locks matched rows until commit, and <code>transaction.on_commit()</code> delays emails or jobs until the data is safely committed.</p>
 
       <pre><code>from django.db import transaction
 
@@ -185,12 +189,12 @@ def transfer_funds(from_id: int, to_id: int, amount: int) -&gt; None:
       </table>
 
       <div class="danger-box">
-        <strong>Side effects inside an uncommitted transaction.</strong>
-        Calling a task queue, sending email, invalidating a cache or calling a third-party API directly inside <code>atomic()</code> can expose data before the commit and cannot be undone on rollback. A worker can start before the row is visible, and a rolled-back order can still produce a confirmation email. Register such work with <code>transaction.on_commit()</code>, and keep slow network calls out of the transaction block so row locks are held for as short a time as possible.
+        <strong>Keep side effects outside uncommitted transactions.</strong> Enqueueing jobs, sending emails, or calling external APIs directly inside <code>atomic()</code> can fire before rows commit—or even after a rollback. Use <code>transaction.on_commit()</code> and keep slow network calls out of lock blocks.
       </div>
 
       <h3>5.2 Locking details</h3>
-      <p><code>select_for_update()</code> is evaluated inside the transaction and locks the selected rows; it has no effect on rows that do not exist yet. On PostgreSQL, <code>nowait=True</code> raises an error instead of waiting, and <code>skip_locked=True</code> skips rows already locked by another transaction, which suits queue-style workers. Selecting related rows with <code>select_related()</code> also locks the joined rows unless the queryset uses <code>of=("self",)</code> on supported backends. SQLite ignores row locking and serializes writers at the database level, so concurrency tests must run against the production database engine. A transaction that waits on an external HTTP call while holding a lock can stall every request that touches the same rows.</p>
+      <p><code>select_for_update()</code> locks matching rows inside a transaction (it cannot lock rows that do not exist yet). On PostgreSQL, <code>nowait=True</code> fails immediately on a lock conflict, and <code>skip_locked=True</code> skips busy rows for queue-style workers.</p>
+      <p>Use <code>of=("self",)</code> to avoid locking joined rows from <code>select_related()</code>. SQLite ignores row locks and serializes writers, so always test concurrency against your production database engine.</p>
     </section>
 
     <section class="card">

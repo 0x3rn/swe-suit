@@ -29,7 +29,7 @@ const sectionStyle = {
 };
 
 /* ============================================================================
-   REAL CLASS ERROR BOUNDARY (React still requires a class for Error Boundaries!)
+   Class Error Boundary (React still requires a class for error boundaries)
    ============================================================================ */
 export class DemoErrorBoundary extends Component {
   constructor(props) {
@@ -80,30 +80,30 @@ export default function PhaseElevenNotes() {
         Phase 11: React 19.2 Components, DOM APIs, SSR &amp; A11y
       </h1>
       <p>
-        This lesson covers the remaining built-in components and DOM APIs, the
-        server-rendering and hydration model, and the accessibility practices that
-        apply to React components.
+        React includes built-in components and DOM APIs for hiding tabs without losing
+        input state, catching render crashes, and rendering HTML on the server. This
+        lesson covers each tool along with the accessibility habits every app needs.
       </p>
 
       {/* 1. <Activity> */}
       <section style={sectionStyle}>
         <h2>1. Activity</h2>
         <p>
-          Conditionally rendering a tab with a boolean expression unmounts it and
-          discards its state. Hiding it with CSS display keeps state but leaves effects
-          and updates running.
+          Hiding a tab with conditional rendering unmounts it and wipes any text the user
+          typed. Hiding it with CSS (<code>display: none</code>) keeps that text, but
+          effects and background updates keep running.
         </p>
         <p>
-          Activity, added in React 19.2, takes mode="visible" or "hidden". Hidden
-          content is not shown, its effects are cleaned up, and its updates are
-          deprioritized, while component state is preserved until it becomes visible
-          again.
+          <code>&lt;Activity&gt;</code> (added in React 19.2) gives you both benefits.
+          With <code>mode=&quot;hidden&quot;</code>, React hides the UI, cleans up its
+          effects, and lowers update priority, while keeping component state ready for
+          when the user returns.
         </p>
         <pre style={codeStyle}>
 {`import { Activity } from 'react';
 
 <Activity mode={activeTab === "notes" ? "visible" : "hidden"}>
-  <NotesEditor /> {/* Draft text survives switching tabs! */}
+  <NotesEditor /> {/* Draft text stays intact when switching tabs */}
 </Activity>`}
         </pre>
       </section>
@@ -113,14 +113,17 @@ export default function PhaseElevenNotes() {
         <h2>2. Profiler and keyed Fragment</h2>
         <ul>
           <li>
-            <strong>Keyed Fragment:</strong> the shorthand &lt;&gt;...&lt;/&gt; cannot take a key.
-            When a map returns multiple sibling elements, import Fragment and pass a key
-            to the Fragment itself.
+            <strong>Keyed Fragment:</strong> the shorthand <code>&lt;&gt;...&lt;/&gt;</code>{" "}
+            cannot accept a <code>key</code> prop. When a <code>.map()</code> returns
+            multiple sibling tags (like a <code>&lt;dt&gt;</code> and{" "}
+            <code>&lt;dd&gt;</code> pair) without a wrapper <code>&lt;div&gt;</code>,
+            import <code>Fragment</code> and pass <code>key</code> to it.
           </li>
           <li>
-            <strong>Profiler:</strong> wraps a subtree and calls onRender with the
-            component id, the phase, and the actual and base durations. It is intended
-            for measuring render cost during development or in a profiling build.
+            <strong>Profiler:</strong> wraps part of your component tree and calls{" "}
+            <code>onRender</code> with the component ID, whether it mounted or updated,
+            and how long the render took. Use it in development or profiling builds to
+            spot slow subtrees.
           </li>
         </ul>
       </section>
@@ -129,12 +132,17 @@ export default function PhaseElevenNotes() {
       <section style={sectionStyle}>
         <h2>3. Error boundaries</h2>
         <p>
-          An error boundary is a class component that implements
-          static getDerivedStateFromError to render a fallback and componentDidCatch to
-          log the error. It catches errors thrown during rendering, in lifecycle methods,
-          and in constructors of descendants. It does not catch errors in event
-          handlers, asynchronous callbacks, or server rendering, and it does not catch
-          errors thrown by the boundary itself.
+          Without an error boundary, a runtime error inside one small widget can crash
+          your entire React page to a blank screen. An error boundary acts like a
+          circuit breaker: it catches errors in child components and displays a fallback
+          UI instead.
+        </p>
+        <p>
+          React still requires a class component with{" "}
+          <code>static getDerivedStateFromError</code> (to switch to fallback UI) and{" "}
+          <code>componentDidCatch</code> (to log the error). It catches errors during
+          rendering, lifecycles, and constructors of children—not inside event handlers,
+          async callbacks, server rendering, or the boundary itself.
         </p>
       </section>
 
@@ -142,18 +150,37 @@ export default function PhaseElevenNotes() {
       <section style={sectionStyle}>
         <h2>4. React 19 DOM features</h2>
         <ul>
-          <li><strong>Ref callback cleanup:</strong> a callback ref may return a cleanup function, which React calls when the ref is detached.</li>
-          <li><strong>Context as a provider:</strong> render &lt;ThemeContext value="dark"&gt; instead of &lt;ThemeContext.Provider&gt;.</li>
-          <li><strong>Document metadata:</strong> rendering &lt;title&gt;, &lt;meta&gt;, and &lt;link&gt; inside a component hoists them to the document head.</li>
-          <li><strong>Resource hints:</strong> prefetchDNS, preconnect, preload, and preinit start network work before a resource is needed.</li>
-          <li><strong>flushSync(fn):</strong> forces a synchronous DOM update. Use it only when code must read layout immediately after an update; it bypasses batching and is a last resort.</li>
+          <li>
+            <strong>Ref callback cleanup:</strong> a callback ref can return a cleanup
+            function, which React runs automatically when the element unmounts.
+          </li>
+          <li>
+            <strong>Context as a provider:</strong> you can render{" "}
+            <code>&lt;ThemeContext value=&quot;dark&quot;&gt;</code> directly instead of{" "}
+            <code>&lt;ThemeContext.Provider&gt;</code>.
+          </li>
+          <li>
+            <strong>Document metadata:</strong> placing <code>&lt;title&gt;</code>,{" "}
+            <code>&lt;meta&gt;</code>, or <code>&lt;link&gt;</code> inside a component
+            automatically moves them into the document <code>&lt;head&gt;</code>.
+          </li>
+          <li>
+            <strong>Resource hints:</strong> <code>prefetchDNS</code>,{" "}
+            <code>preconnect</code>, <code>preload</code>, and <code>preinit</code> let
+            the browser start loading fonts, scripts, or connections earlier.
+          </li>
+          <li>
+            <strong>flushSync(fn):</strong> forces React to update the DOM immediately
+            instead of batching. Use it as a last resort when you must measure layout
+            right after a state change.
+          </li>
         </ul>
         <pre style={codeStyle}>
-{`// React 19 Ref Callback Cleanup (no useEffect needed for ResizeObserver!):
+{`// React 19 ref cleanup (no useEffect needed for ResizeObserver)
 <div ref={(node) => {
-  const observer = new ResizeObserver(() => console.log("Resized!"));
+  const observer = new ResizeObserver(() => console.log("Resized"));
   observer.observe(node);
-  return () => observer.disconnect(); // Runs automatically on unmount!
+  return () => observer.disconnect(); // Runs when the element unmounts
 }} />`}
         </pre>
       </section>
@@ -161,22 +188,45 @@ export default function PhaseElevenNotes() {
       {/* 5. Server APIs, SSR & Hydration */}
       <section style={sectionStyle}>
         <h2>5. Server rendering and hydration</h2>
+        <p>
+          With server-side rendering (SSR), the server sends ready-to-read HTML so users
+          see content right away. Hydration is the step where React loads in the browser
+          and attaches event listeners to that existing HTML without rebuilding it.
+        </p>
         <ul>
-          <li><strong>renderToString and renderToReadableStream:</strong> render the component tree to HTML on the server. Streaming sends HTML progressively as Suspense boundaries resolve.</li>
-          <li><strong>hydrateRoot:</strong> attaches React to server-rendered HTML without recreating the DOM. A mismatch occurs when the client's first render differs from the server HTML; avoid time, random values, and browser-only branches during the first render.</li>
-          <li><strong>cache(fn):</strong> memoizes a data function for the lifetime of one server request, deduplicating work across components in React Server Components.</li>
+          <li>
+            <strong>renderToString and renderToReadableStream:</strong> turn your
+            component tree into HTML on the server. Streaming sends HTML in chunks as{" "}
+            <code>&lt;Suspense&gt;</code> boundaries finish loading.
+          </li>
+          <li>
+            <strong>hydrateRoot:</strong> connects React to server-rendered HTML. A
+            hydration mismatch happens if the browser&apos;s first render differs from
+            the server&apos;s—for example, rendering <code>Date.now()</code>,{" "}
+            <code>Math.random()</code>, or a <code>window</code> check directly during
+            the first render.
+          </li>
+          <li>
+            <strong>cache(fn):</strong> stores a function&apos;s result for the duration
+            of a single server request, so multiple Server Components asking for the same
+            data do not repeat the query.
+          </li>
         </ul>
       </section>
 
       {/* 6. Accessibility (A11y) in React */}
       <section style={sectionStyle}>
         <h2>6. Accessibility in React</h2>
+        <p>
+          Good accessibility means your app works with keyboards and screen readers as
+          well as a mouse:
+        </p>
         <ul>
-          <li>Use native button and anchor elements; a clickable div does not provide keyboard or assistive-technology semantics.</li>
-          <li>Associate every input with a label using htmlFor and useId.</li>
-          <li>Move focus into a dialog when it opens, trap focus while it is open, close on Escape, and restore focus on close.</li>
-          <li>Announce dynamic status and errors with role="alert" or aria-live; a visual change alone is not conveyed to screen readers.</li>
-          <li>Do not use ARIA to replace missing native semantics; use it only to supply information that native elements cannot.</li>
+          <li>Use real <code>&lt;button&gt;</code> and <code>&lt;a&gt;</code> elements; a clickable <code>&lt;div&gt;</code> misses keyboard activation and screen-reader roles.</li>
+          <li>Pair every form input with a <code>&lt;label&gt;</code> using <code>htmlFor</code> and <code>useId</code>.</li>
+          <li>When a modal opens, move focus inside it, keep Tab cycling inside it, close it on <code>Escape</code>, and return focus to the trigger button on close.</li>
+          <li>Mark live status messages and errors with <code>role=&quot;alert&quot;</code> or <code>aria-live</code> so screen readers announce updates automatically.</li>
+          <li>Prefer native HTML elements over adding ARIA attributes to generic divs; use ARIA only when native HTML cannot express the role or state.</li>
         </ul>
       </section>
 
@@ -219,7 +269,7 @@ export default function PhaseElevenNotes() {
 }
 
 function StatefulTabPanel() {
-  const [note, setNote] = useState("Type here, hide me, then show me again!");
+  const [note, setNote] = useState("Type here, hide this panel, then show it again.");
   return (
     <div style={{ padding: "12px", background: "white", borderRadius: "6px", border: "1px solid #e2e8f0" }}>
       <label style={{ display: "block", marginBottom: "6px", fontWeight: "bold" }}>
@@ -236,7 +286,7 @@ function StatefulTabPanel() {
 
 function BuggyWidget({ shouldCrash }) {
   if (shouldCrash) {
-    throw new Error("Simulated component crash!");
+    throw new Error("Simulated component crash.");
   }
   return <p style={{ margin: 0, color: "#15803d" }}>Widget is healthy and rendering normally.</p>;
 }
@@ -259,10 +309,10 @@ function PortalModal({ isOpen, onClose }) {
       }}
     >
       <div style={{ background: "white", padding: "24px", borderRadius: "10px", maxWidth: "420px", width: "90%", boxShadow: "0 20px 40px rgba(0,0,0,0.2)" }}>
-        <h3 style={{ marginTop: 0 }}>Real <code>createPortal</code> Modal!</h3>
+        <h3 style={{ marginTop: 0 }}><code>createPortal</code> Modal</h3>
         <p>
-          Even though this JSX was written inside Phase 11, React mounted this dialog directly inside
-          <code> document.body</code> so parent <code>overflow: hidden</code> never clips it!
+          Even though this JSX was written inside Phase 11, React mounts this dialog directly inside
+          <code> document.body</code> so parent <code>overflow: hidden</code> cannot clip it.
         </p>
         <button
           onClick={onClose}

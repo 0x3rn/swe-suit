@@ -1,10 +1,9 @@
 /**
  * JAVASCRIPT LESSON 23: MEMORY MANAGEMENT, STRICT MODE, AND RESOURCE CLEANUP
  *
- * Scope: the memory lifecycle and garbage collection, common leak sources,
- * WeakRef and FinalizationRegistry, strict mode, remaining operators and
- * statements, and explicit resource management. Platform APIs are summarized;
- * their reference documentation lives in the Browser & Web APIs module.
+ * This lesson explains how JavaScript frees unused memory automatically, how
+ * common memory leaks happen, and how strict mode, rare operators, and resource
+ * cleanup (`using` / `try...finally`) work in modern code.
  */
 
 // ============================================================================
@@ -12,19 +11,18 @@
 // ============================================================================
 
 /*
- * Values move through allocation, use, and release. JavaScript uses automatic
- * garbage collection based on reachability: an object is collectible when no
- * root can reach it. Roots include the global environment, active stack frames,
- * and closures still in use. Modern engines use generational collectors that
- * reclaim young objects quickly and compact longer-lived objects; the exact
- * algorithm is an implementation detail.
+ * JavaScript allocates memory when you create values and frees it automatically
+ * through garbage collection. An object is safe to delete once nothing
+ * reachable—like globals, active function calls, or live closures—can still
+ * point to it. (Engines handle circular references fine because neither object
+ * is reachable from the outside.)
  */
 
-// A value remains reachable while a live binding refers to it:
+// An object stays in memory while any variable still points to it:
 let config = { theme: "dark" };
 config = null; // the previous object is now unreachable (assuming no other reference)
 
-// Cycles are not a problem for reachability-based collectors:
+// Circular references do not trap memory in modern collectors:
 const parent = {};
 const child = {};
 parent.child = child;
@@ -36,25 +34,25 @@ child.parent = parent;
 // ============================================================================
 
 /*
- * A leak is memory that remains reachable after it is no longer needed. The
- * common causes are unintentional references. The fix is almost always to
- * release the reference explicitly or use a weak collection.
+ * A memory leak happens when data you no longer need stays reachable by
+ * accident, so the garbage collector cannot free it. Most leaks come from
+ * forgetting to clear references, timers, or event listeners.
  */
 
 // ---------------------------------------------------------
 // 2.1 Accidental globals
 // ---------------------------------------------------------
-// Assigning to an undeclared identifier creates a global in sloppy mode and a
-// persistent property on globalThis. Strict mode and modules turn the assignment
-// into a ReferenceError.
+// Assigning to a variable you forgot to declare creates a global in sloppy
+// mode, keeping it alive forever. Strict mode and ES modules throw a
+// `ReferenceError` instead.
 
 // sloppyCounter = 1; // sloppy mode: creates a global; strict mode: ReferenceError
 
 // ---------------------------------------------------------
 // 2.2 Timers and intervals
 // ---------------------------------------------------------
-// A timer callback keeps its closure alive until the timer fires or is cleared.
-// Intervals must be cleared explicitly.
+// An active timer keeps everything its callback uses in memory until it runs
+// or you cancel it. Always clear intervals when you are done.
 
 const intervalId = setInterval(() => {
     // work
@@ -64,9 +62,9 @@ clearInterval(intervalId);
 // ---------------------------------------------------------
 // 2.3 Event listeners
 // ---------------------------------------------------------
-// Listeners attached to a long-lived target keep their closures and captured
-// values alive. removeEventListener requires the same reference, or an
-// AbortSignal can remove several listeners at once.
+// A listener on `window` or `document` keeps its callback's variables alive.
+// Remove it with `removeEventListener` (passing the same function) or cancel
+// a whole group at once with an `AbortController`.
 
 const controller = new AbortController();
 document.addEventListener("keydown", () => {}, { signal: controller.signal });
@@ -75,9 +73,8 @@ controller.abort();
 // ---------------------------------------------------------
 // 2.4 Detached DOM nodes
 // ---------------------------------------------------------
-// Removing an element from the document does not release it if a JavaScript
-// reference still points to it. Removing the reference makes the subtree
-// collectible.
+// Removing a DOM node from the page does not free it if a variable still
+// points to it. Set that variable to `null` once you no longer need it.
 
 const detached = document.createElement("div");
 // detached.remove(); // detach from the DOM when appropriate
@@ -86,9 +83,8 @@ const detached = document.createElement("div");
 // ---------------------------------------------------------
 // 2.5 Unbounded caches and retained closures
 // ---------------------------------------------------------
-// A Map that only ever grows retains every key and value. Use a WeakMap when the
-// keys are objects and lifetime should follow the key, or bound the cache with
-// an eviction policy.
+// A `Map` that only grows will eat memory forever. Use a `WeakMap` for
+// object keys, or enforce a maximum size and drop old entries.
 
 const cache = new Map();
 // cache.set(key, value); // needs an eviction strategy
@@ -98,11 +94,11 @@ const cache = new Map();
 // ============================================================================
 
 /*
- * WeakRef holds a weak reference; deref() returns the object or undefined after
- * collection. FinalizationRegistry registers a cleanup callback that may run
- * after an object is collected. Collection and callbacks are not guaranteed to
- * occur at a particular time, so neither is suitable for correctness-critical
- * cleanup. Prefer explicit close/dispose methods.
+ * `WeakRef` lets you point at an object without keeping it alive—call
+ * `.deref()` to get the object, or `undefined` if memory was already freed.
+ * `FinalizationRegistry` registers a callback to run after cleanup. Because
+ * garbage-collection timing is unpredictable, never rely on either for required
+ * cleanup—call explicit `close()` or `dispose()` methods instead.
  */
 
 let texture = { name: "large texture" };
@@ -116,17 +112,17 @@ registry.register(texture, "large texture");
 
 texture = null; // the entry is eligible for collection; the callback may run later
 
-// WeakRef does not keep the referent alive. The callback may never run if the
-// program ends or the object is retained elsewhere.
+// Neither tool forces cleanup to run—if your program exits first, a
+// `FinalizationRegistry` callback may never fire.
 
 // ============================================================================
 // 4. Strict mode
 // ============================================================================
 
 /*
- * Strict mode is enabled by a "use strict" directive at the start of a script
- * or function, and is automatic in modules and class bodies. It converts several
- * silent failures into errors and fixes the default value of this.
+ * Strict mode (`"use strict"`, automatic inside ES modules and classes) turns
+ * quiet bugs into clear errors and sets `this` to `undefined` for standalone
+ * function calls.
  */
 
 (function strictExample() {
@@ -149,10 +145,8 @@ texture = null; // the entry is eligible for collection; the callback may run la
 })();
 
 /*
- * Strict mode also forbids the with statement, octal literals such as 010,
- * deleting variables or non-configurable properties, and writing to
- * non-writable properties. Modules, class bodies, and functions declared with
- * the directive all use it.
+ * Strict mode also blocks `with`, legacy octal literals like `010`, deleting
+ * variables or non-configurable properties, and assigning to read-only fields.
  */
 
 // ============================================================================
@@ -160,23 +154,21 @@ texture = null; // the entry is eligible for collection; the callback may run la
 // ============================================================================
 
 /*
- * These operators complete the expression grammar. Most are rarely needed in
- * application code, but they appear in specifications, generated code, and
- * minified output.
+ * You will rarely write these by hand in app code, though you will spot them
+ * in minified bundles, libraries, and bit-manipulation code.
  */
 
 // ---------------------------------------------------------
 // 5.1 Unsigned right shift
 // ---------------------------------------------------------
-// >>> converts the left operand to an unsigned 32-bit integer, then shifts.
+// `>>>` treats the left side as an unsigned 32-bit integer before shifting.
 console.log(-1 >>> 0); // Output: 4294967295
 console.log(-1 >> 0); // Output: -1 (signed shift)
 
 // ---------------------------------------------------------
 // 5.2 Logical assignment
 // ---------------------------------------------------------
-// &&= assigns only when the left operand is truthy. ||= assigns when falsy;
-// ??= assigns when null or undefined.
+// `&&=` assigns only if truthy, `||=` only if falsy, `??=` only if `null`/`undefined`.
 
 let currentUser = { name: "Ada" };
 currentUser &&= { ...currentUser, active: true };
@@ -194,42 +186,37 @@ console.log(void console.log("evaluated")); // Output: undefined
 // ---------------------------------------------------------
 // 5.4 Comma operator
 // ---------------------------------------------------------
-// The comma operator evaluates operands left to right and returns the last
-// value. It is common in for headers.
+// Runs each expression left to right and returns the last one (handy inside `for` headers).
 const lastValue = (1 + 1, 2 + 2, 10 * 5);
 console.log(lastValue); // Output: 50
 
 // ---------------------------------------------------------
 // 5.5 debugger
 // ---------------------------------------------------------
-// The debugger statement pauses execution when a debugger is attached; it has
-// no effect otherwise. Remove it before shipping production code.
+// Pauses execution when DevTools or a debugger is attached. Remove before shipping.
 
 // ============================================================================
 // 6. eval and with
 // ============================================================================
 
 /*
- * eval executes a string as code in the current scope. It is a security risk
- * with untrusted input, prevents static analysis, and defeats engine
- * optimizations. The with statement extends the scope chain with an object and
- * is forbidden in strict mode. Avoid both; use JSON.parse, explicit property
- * access, or a designed plugin boundary instead.
+ * `eval()` runs a string as live code—dangerous with untrusted input, hard to
+ * read, and slow for the engine. `with` blurs variable scope and is banned in
+ * strict mode. Avoid both; use `JSON.parse()` or normal property lookups.
  */
 
-// Indirect eval (0, eval) runs in global scope; direct eval sees local bindings.
-// Neither is appropriate for untrusted input.
+// Indirect `(0, eval)(code)` runs in global scope; direct `eval(code)` can see
+// local variables. Neither is safe for untrusted user text.
 
 // ============================================================================
 // 7. Explicit resource management
 // ============================================================================
 
 /*
- * The explicit resource management proposal adds `using` and `await using`
- * declarations. A resource with a Symbol.dispose method (sync) or Symbol.asyncDispose
- * method (async) is disposed automatically when the block exits, including on
- * throw. Support varies by runtime and toolchain; the feature is not part of
- * every ECMAScript edition.
+ * The explicit resource management proposal adds `using` and `await using`.
+ * Objects with a `[Symbol.dispose]()` or `[Symbol.asyncDispose]()` method get
+ * cleaned up automatically when leaving the block, even if an error is thrown.
+ * Check your runtime or bundler before using it.
  */
 
 const supportsDispose = typeof Symbol.dispose === "symbol";
@@ -247,21 +234,18 @@ console.log(supportsDispose);
 //     console.log(file.read());
 // }
 
-// Until the feature is available, the equivalent is try/finally with an explicit
-// close method.
+// Where `using` is not available yet, clean up with `try/finally` and a `close()` method.
 
 // ============================================================================
 // 8. Platform APIs
 // ============================================================================
 
 /*
- * ECMAScript defines the language; the host defines platform APIs. In a browser
- * these include fetch, AbortController, FormData, WebSocket, EventSource, Web
- * Storage, IndexedDB, the Cache API, IntersectionObserver, ResizeObserver,
- * MutationObserver, Web Workers, Service Workers, Streams, Web Crypto, History,
- * Clipboard, Geolocation, Canvas, WebGL, Web Audio, and requestAnimationFrame.
- * They are specified by WHATWG and W3C documents, not by ECMA-262, and their
- * availability depends on the host and secure-context requirements.
+ * JavaScript itself (ECMAScript) only defines the core language. Features like
+ * `fetch`, `AbortController`, `FormData`, `WebSocket`, `localStorage`,
+ * `IndexedDB`, `Streams`, `Web Crypto`, `Canvas`, and `requestAnimationFrame`
+ * come from the host environment (browser or Node.js) and vary by platform.
+ * See the Browser & Web APIs module for full guides on those APIs.
  */
 
 // ============================================================================
@@ -269,18 +253,16 @@ console.log(supportsDispose);
 // ============================================================================
 
 /*
- * 1. Assuming garbage collection runs at a particular time; it does not.
- * 2. Relying on FinalizationRegistry for required cleanup; it may never run.
- * 3. Holding references to removed DOM nodes.
- * 4. Forgetting to clear intervals or abort listeners.
- * 5. Growing a cache without an eviction policy.
- * 6. Using eval on user input; it is a code injection risk.
- * 7. Depending on strict-mode behavior while writing sloppy-mode scripts.
- * 8. Assuming `using` is supported in every runtime.
- * 9. Treating platform APIs as part of the language; their availability
- *    differs by host and context.
- * 10. Using WeakRef where a strong reference is required; the referent may be
- *     gone on the next deref.
+ * 1. Expecting garbage collection to run on a predictable schedule.
+ * 2. Relying on `FinalizationRegistry` to run essential cleanup code.
+ * 3. Keeping JavaScript references to removed DOM elements.
+ * 4. Forgetting to clear `setInterval` timers or abort event listeners.
+ * 5. Letting an in-memory cache (`Map`) grow forever with no eviction limit.
+ * 6. Running `eval()` on user input (major code-injection security hole).
+ * 7. Writing non-module scripts assuming strict mode is turned on automatically.
+ * 8. Using `using` declarations without checking runtime or transpiler support.
+ * 9. Assuming browser APIs like `fetch` or `localStorage` exist in every JS host.
+ * 10. Holding only a `WeakRef` to an object you still need later (`deref()` can return `undefined`).
  */
 
 // ============================================================================

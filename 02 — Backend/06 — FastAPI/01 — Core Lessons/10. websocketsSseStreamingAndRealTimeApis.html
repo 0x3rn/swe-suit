@@ -21,14 +21,14 @@
       <span class="hero-eyebrow">Lesson 10 · Real-Time &amp; Streaming Responses</span>
       <h1>Server-Sent Events, WebSockets and streaming responses in FastAPI</h1>
       <p>
-        Scope: how FastAPI streams events from server to client with the native <code>fastapi.sse</code> support added in FastAPI 0.135.0, how bidirectional WebSocket connections are accepted, authenticated and coordinated across workers, and how <code>StreamingResponse</code> sends large bodies in chunks. The lesson assumes Hypertext Transfer Protocol (HTTP) requests and responses (lesson 1), async endpoint rules (lesson 6) and background work limits (lesson 9).
+        Standard HTTP requests return one response and close, which falls short for AI token streams, live feeds, and chat apps. In this lesson, you will learn when to use Server-Sent Events (<code>fastapi.sse</code>), WebSockets, or chunked <code>StreamingResponse</code>—and how to scale them past one worker.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Server-Sent Events with <code>fastapi.sse</code></h2>
-      <p><strong>Server-Sent Events (SSE)</strong> is a standard for one-way streaming over the Hypertext Transfer Protocol (HTTP): the server keeps a response connection open and writes a sequence of small text events, and the client receives each event as it arrives. Each event consists of fields such as <code>event</code>, <code>id</code>, <code>retry</code> and <code>data</code>, followed by a blank line. The <code>data</code> field carries text, and in FastAPI's implementation it is encoded as JavaScript Object Notation (JSON) by default. Browsers consume SSE with the <code>EventSource</code> interface, which automatically reconnects and resends the last received event identifier in the <code>Last-Event-ID</code> request header.</p>
-      <p>FastAPI 0.168.3 provides <code>EventSourceResponse</code> and <code>ServerSentEvent</code> in <code>fastapi.sse</code>. An endpoint sets <code>response_class=EventSourceResponse</code> and yields items or <code>ServerSentEvent</code> objects. The endpoint may use <code>async def</code> returning <code>AsyncIterable[...]</code> or a plain <code>def</code> returning <code>Iterable[...]</code>; both forms are supported, and a returned Pydantic model type is used for validation and serialization of each event's data.</p>
+      <p>Think of <strong>Server-Sent Events (SSE)</strong> as a one-way live ticker over plain HTTP: the server keeps the connection open and pushes small text blocks (<code>event</code>, <code>id</code>, <code>retry</code>, <code>data</code>) separated by blank lines. Browsers consume it with <code>EventSource</code>, which reconnects automatically and sends back <code>Last-Event-ID</code>.</p>
+      <p>FastAPI 0.168.3 includes native SSE support in <code>fastapi.sse</code> (added in 0.135.0). Set <code>response_class=EventSourceResponse</code> and yield items or <code>ServerSentEvent</code> objects from either an <code>async def</code> or plain <code>def</code> generator; Pydantic validates and JSON-encodes <code>data</code> automatically.</p>
 
       <h3>1.1 Event fields and response headers</h3>
       <table>
@@ -52,7 +52,8 @@
       </table>
 
       <h3>1.2 A complete SSE endpoint over POST and a resume endpoint over GET</h3>
-      <p>SSE works over any HTTP method on the server side, not only GET. FastAPI's documentation notes that streaming SSE over POST is used by protocols such as the <strong>Model Context Protocol (MCP)</strong>, an open protocol that lets AI applications exchange context and tool calls with external systems. A browser's built-in <code>EventSource</code> can only issue GET requests without a custom body; consuming a POST SSE endpoint from a browser requires a fetch-based client that reads the response stream.</p>
+      <p>On the server, SSE works with any HTTP method—including <code>POST</code>, which protocols like the <strong>Model Context Protocol (MCP)</strong> use for AI tool and token streams.</p>
+      <p>One browser catch: built-in <code>EventSource</code> only makes <code>GET</code> requests with no body, so consuming a <code>POST</code> stream in a browser requires reading the response stream via <code>fetch()</code>.</p>
       <pre><code># sse_demo.py — complete and runnable with fastapi 0.168.3
 import asyncio
 from collections.abc import AsyncIterable
@@ -100,7 +101,8 @@ with TestClient(app) as client:
 
     resumed = client.get("/items/stream", headers={"Last-Event-ID": "2"})
     print("id: 3" in resumed.text, "id: 2" in resumed.text)  # True False</code></pre>
-      <p>Effect: the POST request returns <code>200</code> with content type <code>text/event-stream; charset=utf-8</code> and seven event blocks, each terminated by a blank line. The first block has <code>event: token</code> and <code>id: 1</code>; the last has <code>event: done</code>. The GET request with <code>Last-Event-ID: 2</code> resumes after event 2 and emits identifiers 3 and 4, so the text contains <code>id: 3</code> and does not contain <code>id: 2</code>. The test client reads the whole stream to completion before splitting it, so the printed checks use substring membership instead of relying on field order on the wire.</p>
+      <p>The <code>POST</code> stream returns <code>200</code> with <code>text/event-stream</code> and seven blank-line-separated blocks: six <code>token</code> events plus one <code>done</code> event.</p>
+      <p>The <code>GET</code> request sending <code>Last-Event-ID: 2</code> resumes cleanly at event 3 (yielding IDs 3 and 4). Because <code>TestClient</code> buffers the full stream before returning, the assertions check substring membership instead of exact field ordering.</p>
       <div class="info-box">
         <strong>Reconnection is part of the protocol.</strong> When consuming SSE with the browser's <code>EventSource</code>, the browser retries after a connection drop and sends <code>Last-Event-ID</code>. The server must be able to look up events after that identifier, for example from a log, a table or a message broker. A stream generated from an in-memory counter cannot guarantee replay after a worker restart.
       </div>
@@ -108,7 +110,8 @@ with TestClient(app) as client:
 
     <section class="card">
       <h2>2. WebSockets and connection management</h2>
-      <p>A <strong>WebSocket</strong> is a full-duplex communication protocol defined in Request for Comments (RFC) 6455, a specification published in the RFC series, that begins as an HTTP upgrade request and then keeps a single Transmission Control Protocol (TCP) connection open for messages in both directions. Full-duplex means both peers can send messages at any time without waiting for a request-response cycle. FastAPI declares a WebSocket endpoint with <code>@app.websocket(path)</code>; its handler receives a <code>WebSocket</code> object whose <code>accept()</code>, <code>receive_text()</code> and <code>send_text()</code> methods are awaitable.</p>
+      <p>A <strong>WebSocket</strong> (RFC 6455) starts as an HTTP upgrade request and then stays open as a two-way (full-duplex) TCP connection. Either side can send messages anytime without waiting for a request.</p>
+      <p>In FastAPI, declare one with <code>@app.websocket(path)</code> and use <code>await websocket.accept()</code>, <code>receive_text()</code>, and <code>send_text()</code>.</p>
 
       <h3>2.1 SSE compared with WebSockets and long polling</h3>
       <table>
@@ -175,15 +178,17 @@ with TestClient(app) as client:
             print(alice.receive_text())  # [alpha] hello
             print(bob.receive_text())    # [alpha] hello
     print(len(manager.active))  # 0: both disconnect branches ran</code></pre>
-      <p>Effect: both test clients connect with the expected token. When Alice sends <code>hello</code>, the handler broadcasts <code>[alpha] hello</code> to every active socket, so both Alice and Bob receive the same text. Leaving the nested <code>with</code> blocks closes the client sockets; the server's <code>receive_text()</code> raises <code>WebSocketDisconnect</code>, the handler removes the socket from the set, and the final print shows <code>0</code>. With a wrong token, <code>close(1008)</code> runs before <code>accept()</code>, so the handshake is rejected. The query-string token is an illustration: query strings appear in access logs, so production systems pass credentials in a cookie, a subprotocol header or a first authenticated message before accepting application data.</p>
+      <p>Both Alice and Bob connect with the demo token. When Alice sends <code>hello</code>, both receive <code>[alpha] hello</code>; closing the sockets triggers <code>WebSocketDisconnect</code> and empties <code>manager.active</code> back to <code>0</code>.</p>
+      <p>An invalid token calls <code>close(code=1008)</code> before <code>accept()</code>, rejecting the handshake outright. In production, avoid tokens in query strings (which land in access logs); use cookies, headers, or an authenticated first message instead.</p>
       <div class="warning-box">
-        <strong>Per-worker connection registries do not span workers.</strong> The <code>ConnectionManager</code> above stores sockets in a Python set in one process. With <code>--workers 4</code> or several containers, a broadcast from a socket on worker 1 never reaches sockets on worker 2 or 3. To broadcast across workers, publish each message to a shared broker such as Redis Pub/Sub (publish/subscribe messaging) or NATS, and have every worker subscribe and forward messages to its own local sockets. A single-room chat with a handful of users can run with one worker; horizontal scaling requires the broker or sticky routing plus a shared store.
+        <strong>In-memory registries only reach one worker.</strong> With <code>--workers 4</code> or multiple containers, a broadcast on worker 1 never reaches clients connected to worker 2. Publish messages through a shared broker like Redis Pub/Sub or NATS so every worker forwards updates to its own local sockets.
       </div>
     </section>
 
     <section class="card">
       <h2>3. StreamingResponse for chunked bodies</h2>
-      <p><strong>Chunked transfer</strong> sends a response body as a series of pieces instead of buffering the entire body before sending the first byte. FastAPI's <code>StreamingResponse</code> accepts a synchronous or asynchronous iterable and an optional media type. An asynchronous generator is the preferred form in an <code>async def</code> endpoint because its <code>await</code> points yield control to the event loop; a synchronous generator is iterated in the threadpool by Starlette.</p>
+      <p>Exporting a 500 MB CSV by building the whole string in memory first will spike RAM. <strong>Chunked transfer</strong> sends pieces as you generate them so the client starts receiving bytes immediately.</p>
+      <p>Pass an async generator to <code>StreamingResponse</code> inside <code>async def</code> routes so each <code>await</code> yields control back to the event loop; a plain sync generator runs in Starlette's threadpool.</p>
       <pre><code># stream_demo.py — complete and runnable with fastapi 0.168.3
 from collections.abc import AsyncIterator
 from fastapi import FastAPI
@@ -212,7 +217,7 @@ with TestClient(app) as client:
     print(response.headers["content-disposition"])  # attachment; filename="orders.csv"
     lines = response.text.splitlines()
     print(len(lines), lines[0], lines[1])  # 1001 id,email,total 1,user1@example.com,10</code></pre>
-      <p>Effect: the export returns <code>200</code>, the CSV media type and an attachment disposition. The body has 1001 lines: the header plus rows for identifiers 1 through 1000. Only a small number of rows is held in memory at once while the generator runs, provided the generator itself does not accumulate rows and the receiving client or any proxy does not buffer the whole stream. Compression middleware, some load balancers and test clients that read the complete response (such as the one above) do hold more data, so streaming does not guarantee bounded memory everywhere in the path.</p>
+      <p>The route returns <code>200</code> with CSV headers and 1,001 lines (header plus 1,000 rows). Server memory stays small only if neither your generator nor a proxy/compression middleware buffers the entire response.</p>
       <p>For a client that disconnects mid-download, the generator is closed and can run <code>finally</code> cleanup. Long-running exports should also be moved to a background job with a stored file or object when the data cannot be regenerated quickly or when retries are required (lesson 9).</p>
     </section>
 

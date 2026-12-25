@@ -23,33 +23,33 @@
       <span class="hero-eyebrow">Lesson 10 · Streams, JSON and outbound HTTP</span>
       <h1>Streams, <code>System.Text.Json</code> source generation and <code>HttpClient</code> lifecycle</h1>
       <p>
-        Scope: asynchronous streams and file input/output (I/O), serialization with <code>System.Text.Json</code> and
-        its compile-time source generator, and safe <code>HttpClient</code> lifetime management with
-        <code>IHttpClientFactory</code> or a pooled <code>SocketsHttpHandler</code>. The lesson assumes
-        <code>async</code>/<code>await</code> from lesson 7, disposal from lesson 9 and source generators from lesson
-        6.
+        This lesson shows how to process large files and network bodies with async streams, serialize JSON without
+        run-time reflection using <code>System.Text.Json</code> source generators, and avoid exhausting server
+        sockets with <code>IHttpClientFactory</code>. These patterns keep memory usage flat and outbound API calls
+        reliable under load.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Streams and asynchronous file I/O</h2>
       <p>
-        A <strong>stream</strong> is an abstraction over a sequence of bytes that is read, written or both. The base
-        class is <code>System.IO.Stream</code>; common implementations include <code>FileStream</code> for files,
-        <code>MemoryStream</code> for memory and <code>NetworkStream</code> for sockets. Asynchronous stream methods take
-        <code>Memory&lt;byte&gt;</code> or <code>ReadOnlyMemory&lt;byte&gt;</code> and a <code>CancellationToken</code>,
-        allowing the runtime to release the calling thread while the device completes the operation. <code>Stream</code>
-        implements <code>IDisposable</code> and <code>IAsyncDisposable</code>; use <code>await using</code> for streams
-        that perform asynchronous cleanup.
+        Think of a <strong>stream</strong> (<code>System.IO.Stream</code>) as a conveyor belt of bytes—coming from a
+        file (<code>FileStream</code>), RAM (<code>MemoryStream</code>), or a socket (<code>NetworkStream</code>).
+        Async methods accept <code>Memory&lt;byte&gt;</code> and a <code>CancellationToken</code> so your thread is
+        never blocked waiting on disk or network I/O.
+      </p>
+      <p>
+        Because streams implement both <code>IDisposable</code> and <code>IAsyncDisposable</code>, wrap them in
+        <code>await using</code> so buffers flush asynchronously before closing.
       </p>
       <h3>1.1 Streaming instead of buffering</h3>
       <p>
-        Reading a whole file with <code>File.ReadAllText</code> or <code>File.ReadAllBytes</code> places the complete
-        content in memory. For a large log, export or request body, read in chunks or line by line. The
-        <code>File.ReadLinesAsync</code> method returns an <code>IAsyncEnumerable&lt;string&gt;</code> and yields one line
-        at a time. Streaming avoids a full-file allocation but still allocates a string per line; if the line is
-        processed as a span of characters or bytes, use a lower-level reader such as <code>StreamReader</code> with
-        <code>ReadAsync(Memory&lt;char&gt;)</code> or <code>System.IO.Pipelines</code>.
+        Calling <code>File.ReadAllText</code> loads an entire file into RAM—dangerous on a multi-gigabyte log.
+        <code>File.ReadLinesAsync</code> streams one line at a time as an <code>IAsyncEnumerable&lt;string&gt;</code>.
+      </p>
+      <p>
+        To avoid allocating a string per line on ultra-hot paths, read chunks into a buffer with
+        <code>StreamReader.ReadAsync(Memory&lt;char&gt;)</code> or <code>System.IO.Pipelines</code>.
       </p>
       <pre><code>using System;
 using System.IO;
@@ -72,18 +72,17 @@ Console.WriteLine(errorCount);
 // Effect: reads the file line by line without loading it all into memory
 // and prints the number of matching lines.</code></pre>
       <p>
-        Buffering is a trade-off. A small buffer reduces system calls; a large buffer increases memory per concurrent
-        operation. Flush a writer only when the data must be visible to another reader or when closing the stream; each
-        flush can force a system call. Disposing a writer flushes its buffered data, so a <code>using</code> block around
-        a writer is required even when the code already called <code>FlushAsync</code>.
+        Buffering is a trade-off: a small buffer cuts system calls, while a huge buffer raises RAM per request.
+        Flush a writer only when another reader must see the data immediately. Always wrap writers in
+        <code>using</code> so buffers flush automatically on exit.
       </p>
 
       <h3>1.2 Path traversal defense</h3>
       <p>
-        A path built from user input can escape an intended directory with segments such as <code>..</code>, an absolute
-        root or a symbolic link. <strong>Path traversal</strong> is the use of such input to read or write a file outside
-        the allowed directory. Canonicalize both the allowed root and the candidate path, then verify that the candidate
-        remains under the root plus a directory separator.
+        Never build file paths straight from user input: values like <code>../etc/passwd</code> cause
+        <strong>path traversal</strong>, letting attackers read or overwrite files outside your upload folder.
+        Resolve both the root folder and the candidate path with <code>Path.GetFullPath</code>, then verify the
+        candidate starts with the root plus a directory separator.
       </p>
       <pre><code>using System;
 using System.IO;
@@ -105,32 +104,32 @@ if (!candidate.StartsWith(prefix, comparison))
 // Symbolic links inside root still require resolution or a restricted
 // storage abstraction before the file is opened.</code></pre>
       <p>
-        String comparison is not a complete sandbox. A symbolic link inside the allowed root can point outside it, and
-        a file can be replaced between validation and opening (a time-of-check to time-of-use race). When the threat
-        model includes hostile local files, store files under generated identifiers, resolve links with the platform's
-        safe-open facilities, or keep user files outside the operating-system filesystem (for example in object
-        storage).
+        Keep in mind that string checks alone cannot stop symbolic links or race conditions between check and open.
+        When users upload untrusted files, store them under generated IDs or keep them in object storage instead of
+        your local filesystem.
       </p>
     </section>
 
     <section class="card">
       <h2>2. <code>System.Text.Json</code> and source generation</h2>
       <p>
-        <strong>JavaScript Object Notation (JSON)</strong> is a text format for structured data.
-        <strong><code>System.Text.Json</code></strong> is the JSON serializer in the .NET runtime. Its serializer works
-        internally on UTF-8 bytes, avoiding an intermediate UTF-16 string when writing to a stream or a byte buffer.
-        The reflection-based serializer discovers type metadata at run time; the <strong>source generator</strong> emits
-        that metadata as C# code during compilation when a type is annotated with <code>[JsonSerializable]</code>.
+        <strong><code>System.Text.Json</code></strong> is .NET's built-in JSON serializer. It reads and writes UTF-8
+        bytes directly so HTTP responses skip unnecessary UTF-16 string copies.
+      </p>
+      <p>
+        By default, it inspects types via reflection at run time. Adding <code>[JsonSerializable]</code> triggers a
+        <strong>source generator</strong> that writes specialized serialization code at compile time instead.
       </p>
 
       <h3>2.1 Source-generated serialization</h3>
       <p>
-        A generated <code>JsonSerializerContext</code> exposes a <code>JsonTypeInfo&lt;T&gt;</code> for each annotated
-        type. The generated code contains readers and writers specialized for the model, so no run-time reflection is
-        required for those types. This reduces startup and per-call overhead for the covered types and works with
-        trimming and Native Ahead-Of-Time (Native AOT) compilation, where reflection-based discovery can be trimmed
-        away. Types must be known at compile time; dynamic types or runtime-only polymorphism need a documented
-        fallback or a source-generation option for derived types.
+        A generated <code>JsonSerializerContext</code> exposes typed metadata (<code>JsonTypeInfo&lt;T&gt;</code>)
+        for each annotated model. That removes reflection overhead and makes JSON serialization safe for trimming and
+        Native AOT builds.
+      </p>
+      <p>
+        Types must be known at compile time; dynamic or runtime-only shapes need an explicit fallback or declared
+        polymorphism metadata.
       </p>
       <pre><code>using System;
 using System.Text.Json;
@@ -156,11 +155,13 @@ public partial class AppJsonContext : JsonSerializerContext
 {
 }</code></pre>
       <p>
-        The <code>JsonSerializerOptions</code> object holds a metadata cache and configuration. Creating a new instance
-        for every request forces the serializer to rebuild that cache. Configure options once and reuse them. Options
-        become read-only after the first serialization or deserialization; mutating them afterwards throws
-        <code>InvalidOperationException</code>. A generated context supplies its own configured options and should be
-        used directly instead of creating parallel options on every call.
+        Never create <code>new JsonSerializerOptions()</code> inside a request handler—each instance rebuilds an
+        expensive internal metadata cache. Store options once as a <code>static readonly</code> field, or pass a
+        source-generated context directly.
+      </p>
+      <p>
+        Once options are used for the first time, they freeze into read-only mode; editing them later throws
+        <code>InvalidOperationException</code>.
       </p>
       <pre><code>using System.Text.Json;
 
@@ -186,12 +187,9 @@ public static class JsonDefaults
     <section class="card">
       <h2>3. <code>HttpClient</code> lifecycle and <code>IHttpClientFactory</code></h2>
       <p>
-        <strong><code>HttpClient</code></strong> is a high-level API for sending HTTP requests. It is designed to be
-        reused; a single instance can send many requests concurrently. Calling <code>new HttpClient()</code> and
-        disposing it for every request closes the managed object but does not close the underlying Transmission Control
-        Protocol (TCP) connection immediately. The operating system keeps closed sockets in the <code>TIME_WAIT</code>
-        state for a period, and under high request rates the process can exhaust its ephemeral ports or accumulate
-        sockets. This is commonly called <strong>socket exhaustion</strong>.
+        <strong><code>HttpClient</code></strong> is meant to be shared and reused across concurrent requests. Wrapping
+        <code>new HttpClient()</code> in a <code>using</code> block on every API call leaves closed TCP sockets
+        lingering in <code>TIME_WAIT</code>—eventually causing <strong>socket exhaustion</strong> under load.
       </p>
       <table>
         <thead><tr><th>Hosting model</th><th>Recommended construction</th><th>Reason</th></tr></thead>
@@ -204,12 +202,13 @@ public static class JsonDefaults
 
       <h3>3.1 Standalone client with a finite connection lifetime</h3>
       <p>
-        A static <code>HttpClient</code> created with the default handler keeps pooled connections alive until the
-        server closes them, so a DNS record change or a blue-green deployment may not be observed for a long time.
-        Setting <code>PooledConnectionLifetime</code> on <code>SocketsHttpHandler</code> forces connections to be
-        replaced after the configured age; setting <code>ConnectTimeout</code> and <code>HttpClient.Timeout</code> bounds
-        how long a call can wait. Disable automatic redirects when the target URL comes from untrusted input, because
-        an allowed host can redirect to an internal address (server-side request forgery, SSRF).
+        A plain static <code>HttpClient</code> avoids socket exhaustion, but it can keep stale connections open
+        forever and miss DNS changes after a blue-green deploy. Set <code>PooledConnectionLifetime</code> on
+        <code>SocketsHttpHandler</code> to refresh connections periodically, and set finite timeouts.
+      </p>
+      <p>
+        Disable automatic redirects for untrusted URLs so an attacker cannot bounce your server into calling internal
+        endpoints (server-side request forgery, SSRF).
       </p>
       <pre><code>using System;
 using System.Net.Http;
@@ -241,22 +240,18 @@ catch (HttpRequestException ex)
     Console.WriteLine($"request failed: {ex.Message}");
 }</code></pre>
       <p>
-        <code>HttpCompletionOption.ResponseHeadersRead</code> completes the call as soon as headers arrive instead of
-        buffering the whole response body. The body can then be streamed with
-        <code>await response.Content.ReadAsStreamAsync(ct)</code>. The <code>HttpResponseMessage</code> owns the response
-        stream and must be disposed; disposing it before the body has been read makes the body unavailable. Use
-        <code>EnsureSuccessStatusCode</code> or inspect <code>StatusCode</code> explicitly to turn error responses into
-        failures rather than parsing an error page as a successful payload.
+        Passing <code>HttpCompletionOption.ResponseHeadersRead</code> returns control as soon as headers arrive so
+        you can stream large bodies with <code>ReadAsStreamAsync(ct)</code>. Always keep the
+        <code>HttpResponseMessage</code> in a <code>using</code> scope until the body is read, and check
+        <code>StatusCode</code> or call <code>EnsureSuccessStatusCode()</code> before parsing JSON.
       </p>
 
       <h3>3.2 Typed clients with <code>IHttpClientFactory</code></h3>
       <p>
-        <strong><code>IHttpClientFactory</code></strong> creates <code>HttpClient</code> instances that share pooled
-        handlers. A <strong>typed client</strong> is a class that receives an <code>HttpClient</code> configured for a
-        specific service through constructor injection. The factory rotates the underlying handler after its lifetime
-        and creates a new client object when the handler changes, so short-lived typed clients do not cause socket
-        exhaustion. The handler lifetime is configured with <code>SetHandlerLifetime</code>; the client timeout is
-        independent and should be finite.
+        <strong><code>IHttpClientFactory</code></strong> manages and rotates pooled handlers behind the scenes so
+        short-lived <strong>typed clients</strong> (services accepting <code>HttpClient</code> in their constructor)
+        stay safe from both socket exhaustion and stale DNS. Tune rotation via <code>SetHandlerLifetime</code> and
+        always configure a finite timeout.
       </p>
       <pre><code>using System;
 using System.Net.Http;

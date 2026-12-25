@@ -34,9 +34,10 @@ export default function PhaseFiveNotes() {
         Phase 5: TypeScript with React
       </h1>
       <p>
-        TypeScript adds static types to JavaScript and checks JSX components at
-        compile time. Files that contain JSX are saved as .tsx. Types are erased at
-        runtime; data from APIs and forms still requires runtime validation.
+        TypeScript checks your React props, state, and event handlers while you write
+        code—catching typos and missing fields before you ever open the browser. Files
+        with JSX use the <code>.tsx</code> extension, and remember that types disappear
+        at runtime, so API and form data still need runtime checks.
       </p>
 
       {/* =====================================================================
@@ -45,9 +46,9 @@ export default function PhaseFiveNotes() {
       <section style={sectionStyle}>
         <h2>1. Setting up a TypeScript project</h2>
         <p>
-          Vite provides a TypeScript template that configures the compiler and the
-          JSX transform. TypeScript is a build-time tool; the browser receives
-          JavaScript.
+          Use Vite's <code>react-ts</code> template to get TypeScript and JSX wired up
+          out of the box. TypeScript only runs during development and builds—the
+          browser still downloads plain JavaScript.
         </p>
         
         <pre style={codeStyle}>
@@ -70,9 +71,10 @@ npm install`}
       <section style={sectionStyle}>
         <h2>2. Props</h2>
         <p>
-          A props type defines the accepted properties. Required props are checked at
-          compile time, optional props use ?, and unions restrict a prop to specific
-          values. children is typed as React.ReactNode.
+          A props interface acts like a contract for what a component accepts. Mark
+          optional props with <code>?</code>, limit fixed options with union types
+          (<code>"Admin" | "User" | "Guest"</code>), and type <code>children</code> as{" "}
+          <code>React.ReactNode</code> so it accepts JSX, strings, numbers, or null.
         </p>
 
         <pre style={codeStyle}>
@@ -107,9 +109,11 @@ export function UserCard({ name, age, isEmployed = false, role, children }: User
       <section style={sectionStyle}>
         <h2>3. State</h2>
         <p>
-          useState infers its type from the initial value. Provide an explicit type
-          argument when the initial value is null or undefined, or when the state is
-          an array whose element type cannot be inferred from an empty initializer.
+          <code>useState</code> automatically guesses the type from your initial value
+          (like <code>false</code> → <code>boolean</code>). Pass an explicit type in
+          angle brackets (<code>&lt;User | null&gt;</code>) whenever the state starts
+          as <code>null</code>, <code>undefined</code>, or an empty array{" "}
+          <code>[]</code>.
         </p>
 
         <pre style={codeStyle}>
@@ -152,9 +156,11 @@ export function StateExample() {
       <section style={sectionStyle}>
         <h2>4. Event handlers</h2>
         <p>
-          React event types describe the synthetic event and its target element. Inline
-          handlers are inferred from the JSX attribute; extracted handlers need an
-          explicit type so target properties are typed.
+          When you write an event handler inline (<code>onChange=&#123;e =&gt; ...&#125;</code>),
+          TypeScript figures out the type of <code>e</code> automatically. When you
+          pull the handler into its own function above JSX, add the React event type
+          (such as <code>React.ChangeEvent&lt;HTMLInputElement&gt;</code>) so{" "}
+          <code>e.target.value</code> stays typed.
         </p>
 
         <pre style={codeStyle}>
@@ -197,9 +203,11 @@ export function FormExample() {
       <section style={sectionStyle}>
         <h2>5. Context</h2>
         <p>
-          A context created with createContext&lt;T | null&gt;(null) has no value until a
-          provider supplies one. A guarded consumer hook turns the missing-provider
-          case into an explicit error instead of a null dereference.
+          If you create a context with <code>null</code> as its starting value
+          (<code>createContext&lt;T | null&gt;(null)</code>), consumers have to handle
+          the missing-provider case. A custom hook like <code>useTheme()</code> that
+          throws if context is <code>null</code> turns silent bugs into a clear error
+          and guarantees the returned value is never null.
         </p>
 
         <pre style={codeStyle}>
@@ -246,9 +254,10 @@ export function useTheme() {
       <section style={sectionStyle}>
         <h2>6. Generic components</h2>
         <p>
-          A generic component preserves the relationship between its data prop and its
-          callbacks. The type argument is inferred at the call site, so the render
-          callback receives the exact item type.
+          Generics let a reusable component (like a <code>&lt;List&gt;</code>) work
+          with any item type without losing autocomplete. Pass an array of strings and
+          <code>renderItem</code> knows each item is a string; pass user objects and it
+          knows each item has an <code>id</code> and <code>name</code>.
         </p>
 
         <pre style={codeStyle}>
@@ -293,9 +302,9 @@ export const List = <T,>({ items, renderItem }: ListProps<T>) => {
       <section style={sectionStyle}>
         <h2>7. Project: task tracker</h2>
         <p>
-          The live component below is the JavaScript equivalent of a typed task
-          tracker. In a .tsx file, the task shape would be an interface, the priority
-          would be a union, and the event handlers would carry React event types.
+          This live task tracker runs in JavaScript so it works inside this browser
+          lesson. Comments in the source show the exact TypeScript interfaces, unions,
+          and event types you would add in a real <code>.tsx</code> file.
         </p>
         
         <div style={{ border: "2px solid #ccc", padding: "20px", borderRadius: "10px", backgroundColor: "#f9f9f9" }}>

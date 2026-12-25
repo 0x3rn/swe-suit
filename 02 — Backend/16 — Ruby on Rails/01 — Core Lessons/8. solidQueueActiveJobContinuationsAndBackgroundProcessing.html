@@ -23,17 +23,18 @@
     <section class="hero">
       <span class="hero-eyebrow">Lesson 08 · Background jobs with a database-backed queue</span>
       <h1>Solid Queue, concurrency controls, and Active Job Continuations</h1>
-      <p>Scope: This lesson explains how Solid Queue stores and executes Active Job jobs in a relational database, how concurrency controls and retry policies are declared on jobs, and how Rails 8.1 Active Job Continuations resume long-running jobs from saved steps. It also corrects the earlier claim that deferred job enqueueing is enabled by default.</p>
+      <p>Learn how Solid Queue runs Active Job workloads directly from your relational database, how to control retries and concurrency, and how Rails 8.1 Continuations resume long jobs after deploy restarts. You will also learn how to avoid racing open database transactions.</p>
     </section>
 
     <section class="card">
       <h2>1. Solid Queue stores jobs and executions in a database</h2>
       <p>
-        <strong>Definition.</strong> A <strong>background job</strong> is work that is queued and performed outside the
-        HTTP request cycle. <strong>Active Job</strong> is the Rails framework for declaring jobs, enqueueing them, and
-        binding them to a queue adapter. <strong>Solid Queue</strong> is the Active Job adapter that stores jobs and
-        their execution state in database tables. A <strong>worker</strong> claims and performs ready jobs; a
-        <strong>dispatcher</strong> moves scheduled jobs that are due into the ready state.
+        Sending welcome emails or processing CSV imports shouldn't stall a web request. <strong>Active Job</strong>
+        provides the Rails interface for moving <strong>background jobs</strong> outside the request cycle.
+      </p>
+      <p>
+        <strong>Solid Queue</strong> stores those jobs in ordinary SQL tables—a <strong>worker</strong> executes ready
+        jobs, and a <strong>dispatcher</strong> promotes scheduled jobs when their run time arrives.
       </p>
       <pre><code># Generated Rails 8 applications configure Solid Queue for production.
 # For an existing application:
@@ -47,19 +48,15 @@ bin/rails solid_queue:check
 # Start processing jobs:
 bin/jobs</code></pre>
       <p>
-        <strong>Output or effect:</strong> <code>bin/rails solid_queue:install</code> configures Solid Queue as the
-        production Active Job backend, creates <code>config/queue.yml</code>, <code>config/recurring.yml</code>, and
-        <code>db/queue_schema.rb</code>, and creates the <code>bin/jobs</code> executable. The README instructs
-        applications to add a queue database entry to <code>config/database.yml</code> and run
-        <code>db:prepare</code> in production. <code>bin/jobs</code> then starts processing jobs in all queues with
-        the configured dispatchers and workers.
+        <code>bin/rails solid_queue:install</code> sets up <code>config/queue.yml</code>,
+        <code>config/recurring.yml</code>, <code>db/queue_schema.rb</code>, and <code>bin/jobs</code>.
+        Add a queue database entry in <code>config/database.yml</code>, run <code>db:prepare</code>, and launch workers
+        with <code>bin/jobs</code>.
       </p>
       <p>
-        Solid Queue supports delayed jobs, concurrency controls, recurring jobs, pausing queues, numeric priorities per
-        job, priorities by queue order, and bulk enqueueing through Active Job's <code>perform_all_later</code>. It
-        works with MySQL, PostgreSQL, and SQLite, and uses <code>FOR UPDATE SKIP LOCKED</code> where the database
-        supports it. The README states that running Solid Queue in a separate database is recommended and that a
-        single shared database is also possible.
+        It supports MySQL, PostgreSQL, and SQLite (using <code>FOR UPDATE SKIP LOCKED</code> where available), plus
+        delays, priorities, recurring tasks, paused queues, and <code>perform_all_later</code>. Running it in a
+        separate database is recommended.
       </p>
       <table>
         <thead>
@@ -78,10 +75,12 @@ bin/jobs</code></pre>
     <section class="card">
       <h2>2. Jobs declare queues, retry policies, and concurrency limits</h2>
       <p>
-        <strong>Definition.</strong> A <strong>queue</strong> is a named lane of jobs. <strong>Concurrency control</strong>
-        is a Solid Queue extension to Active Job that limits how many jobs with a shared key may run at once.
-        <strong>Retry</strong> handling reschedules a job after a chosen exception; <strong>discard</strong> handling
-        stops retrying for exceptions that will never succeed.
+        A <strong>queue</strong> groups related jobs into a named lane. Solid Queue adds
+        <strong>concurrency controls</strong> to cap how many jobs with the same key run at once—preventing two
+        billing syncs for the same customer from colliding.
+      </p>
+      <p>
+        Use <code>retry_on</code> for temporary errors and <code>discard_on</code> for errors that will never recover.
       </p>
       <pre><code># app/jobs/sync_billing_job.rb
 class SyncBillingJob &lt; ApplicationJob
@@ -103,11 +102,9 @@ end
 # Enqueue:
 SyncBillingJob.perform_later(account.id)</code></pre>
       <p>
-        <strong>Output or effect:</strong> <code>perform_later</code> serializes the job class and arguments into the
-        queue database and returns a job instance. A worker later picks it up and calls <code>perform</code> with the
-        deserialized arguments. When <code>limits_concurrency</code> blocks a job because the limit is reached, the job
-        stays blocked until a running job finishes or the concurrency limit's duration expires. With
-        <code>on_conflict:</code> it can instead be discarded at enqueue time if a conflicting job is already enqueued.
+        <code>perform_later</code> writes the job class and arguments to the queue database for a worker to run later.
+        If <code>limits_concurrency</code> hits its limit, new jobs wait until a slot opens or <code>duration</code>
+        expires (or discard immediately if configured with <code>on_conflict:</code>).
       </p>
       <table>
         <thead>
@@ -122,24 +119,18 @@ SyncBillingJob.perform_later(account.id)</code></pre>
         </tbody>
       </table>
       <p>
-        For retries, the <code>retry_on</code> API documents a default wait of 3 seconds, a default of 5 attempts,
-        and the symbol <code>:polynomially_longer</code>. The API documentation gives that symbol's algorithm as
-        <code>((executions**4) + (Kernel.rand * (executions**4) * jitter)) + 2</code>, with waits of roughly 3 seconds,
-        then 18 seconds, then 83 seconds. <code>:attempts</code> may also be <code>:unlimited</code>.
-        <code>discard_on</code> discards the job for the listed exceptions, and <code>after_discard</code> registers a
-        callback for discarded jobs.
+        <code>retry_on</code> defaults to 5 attempts and a 3-second wait. With <code>wait: :polynomially_longer</code>,
+        delays grow via <code>((executions**4) + (Kernel.rand * (executions**4) * jitter)) + 2</code>—roughly 3s, 18s,
+        then 83s. Use <code>discard_on</code> and <code>after_discard</code> for permanent failures.
       </p>
     </section>
 
     <section class="card">
       <h2>3. Active Job Continuations resume interrupted jobs from saved steps</h2>
       <p>
-        <strong>Definition.</strong> <strong>Active Job Continuations</strong> is the Rails 8.1 feature that splits a
-        job's <code>perform</code> method into named steps with saved progress. The <strong>continuation</strong> stores
-        which step completed and an optional cursor, so an interrupted job resumes from the last completed work instead
-        of restarting from the beginning. The Rails 8.1 release notes state that Kamal deployments give job-running
-        containers thirty seconds to shut down by default, which makes graceful resumption relevant for jobs longer
-        than that window.
+        Kamal gives job containers 30 seconds to shut down during a deploy—not enough for a 10-minute CSV import.
+        <strong>Active Job Continuations</strong> (Rails 8.1) split <code>perform</code> into named steps with a saved
+        cursor so restarted jobs pick up where they stopped instead of starting over.
       </p>
       <pre><code>class ProcessImportJob &lt; ApplicationJob
   include ActiveJob::Continuable
@@ -171,29 +162,22 @@ SyncBillingJob.perform_later(account.id)</code></pre>
   end
 end</code></pre>
       <p>
-        <strong>Output or effect:</strong> when the job runs normally, the steps execute in declaration order and
-        <code>process</code> advances the saved cursor after each row. If the worker is interrupted during
-        <code>process</code>, Active Job records the current step and cursor. When the job runs again, completed steps
-        are skipped and <code>process</code> resumes with <code>find_each(start: step.cursor)</code>. The
-        <code>ActiveJob::Continuable</code> API exposes <code>resumptions</code>, the number of times the job has been
-        resumed, and <code>step(step_name, start: nil, isolated: false, &amp;block)</code>.
+        If a worker stops during <code>process</code>, Rails saves the step name and cursor. On resume, completed steps
+        are skipped and <code>find_each(start: step.cursor)</code> continues from the saved row.
       </p>
       <p>
-        Continuations support a block format such as <code>step :initialize do ... end</code>, a cursor format such as
-        <code>step :process do |step| ... end</code>, and a method format such as <code>step :finalize</code> that calls
-        a private method of the same name. The step names and order are part of the job's persisted progress; the cursor
-        must be a value that allows the work to resume correctly on the next run.
+        <code>ActiveJob::Continuable</code> exposes <code>resumptions</code> and
+        <code>step(step_name, start: nil, isolated: false, &amp;block)</code> in block, cursor, or method format. Keep
+        step names stable and make cursors safe to resume from.
       </p>
     </section>
 
     <section class="card">
       <h2>4. Job enqueue timing relative to database transactions</h2>
       <p>
-        <strong>Definition.</strong> <strong>Transactional enqueueing</strong> is the interaction between a database
-        transaction and a job enqueued while that transaction is open. In Rails 8 generated applications, Solid Queue
-        is configured with a separate queue database by default in production. The Active Job basics guide documents
-        that enqueuing inside a transaction can expose the job to workers before the transaction commits, and that a
-        rolled-back transaction does not remove the job when using a separate queue backend.
+        In Rails 8, Solid Queue uses a separate database by default in production. Enqueuing a job inside an open
+        primary transaction can let a worker grab the job before the row commits—or even after the transaction rolls
+        back.
       </p>
       <pre><code># Option 1: opt in globally for all jobs (Rails 8.1 does not enable this by default):
 class ApplicationJob &lt; ActiveJob::Base
@@ -225,12 +209,9 @@ Order.transaction do
   ReceiptJob.perform_later(order.id) # with opt-in, enqueued only after commit
 end</code></pre>
       <p>
-        <strong>Output or effect:</strong> without the opt-in setting, a job enqueued inside an open transaction is
-        submitted to the queue adapter immediately; if the transaction later rolls back, the job remains enqueued and
-        may run for a record that never committed. With <code>enqueue_after_transaction_commit = true</code> on the job
-        class, Active Job defers enqueueing until the surrounding transaction commits; a rollback means the job is
-        never enqueued. Enqueuing from an <code>after_commit</code> callback produces the same guarantee for that call
-        site.
+        Without opt-in deferral, jobs enqueue immediately even if the transaction later rolls back. Setting
+        <code>enqueue_after_transaction_commit = true</code>—or calling <code>perform_later</code> from
+        <code>after_commit</code>—waits until commit and skips rolled-back work.
       </p>
       <table>
         <thead>
@@ -252,7 +233,7 @@ end</code></pre>
 
     <section class="card">
       <h2>5. Failure modes and edge cases</h2>
-      <p><strong>Definition.</strong> The following failures are observable in production job processing.</p>
+      <p>Watch for these background-job bugs before running workers in production.</p>
       <ul>
         <li><strong>Non-idempotent job.</strong> A job interrupted after performing side effects can run again. Repeating a charge, email, or insert without a uniqueness check causes duplicates. Idempotency keys, unique database indexes, or state checks make retries safe.</li>
         <li><strong>Enqueue before commit without deferral.</strong> A job enqueued inside a transaction that rolls back may still be picked up by a worker. Use <code>enqueue_after_transaction_commit = true</code> or enqueue from <code>after_commit</code>.</li>
@@ -268,7 +249,7 @@ end</code></pre>
 
     <section class="card">
       <h2>6. References</h2>
-      <p><strong>Definition.</strong> The official sources below were checked on 2026-12-24 against Rails 8.1.4.1 documentation.</p>
+      <p>Official Rails 8.1.4.1 sources checked on 2026-12-24:</p>
       <ul>
         <li><a href="https://guides.rubyonrails.org/active_job_basics.html" target="_blank" rel="noopener noreferrer">Rails Guides: Active Job Basics</a></li>
         <li><a href="https://guides.rubyonrails.org/8_1_release_notes.html" target="_blank" rel="noopener noreferrer">Rails 8.1 Release Notes (Active Job Continuations)</a></li>

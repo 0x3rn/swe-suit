@@ -20,13 +20,13 @@
     <header class="lesson-header">
       <span class="lesson-badge">Lesson 7 &middot; Load control</span>
       <h1>Caching, rate limiting and background queues</h1>
-      <p>Scope: HTTP caching and application-level cache-aside, the main rate-limiting algorithms and their failure modes, and asynchronous work through queues and workers. The lesson assumes the request path from lesson 1 and the transaction model from lesson 6.</p>
+      <p>Learn how HTTP caching, cache-aside lookups, rate limiters, and background queues keep backends fast and responsive under load. Understanding staleness, atomic limits, and retries prevents traffic spikes from taking down your database.</p>
     </header>
 
     <section class="card">
       <h2>1. Caching fundamentals</h2>
-      <p>A <strong>cache</strong> is a store that holds a copy of data so that a later request can be served without repeating the original work. Every cache has a <strong>key</strong>, a stored <strong>value</strong>, and a <strong>freshness</strong> rule. The correctness of a cache depends on the key covering every input that changes the value and on the freshness rule matching how stale the data may be.</p>
-      <p>Caches exist at several layers: the browser's HTTP cache, a shared CDN or reverse proxy, an in-process memory cache, and a remote cache such as Redis or Memcached. Each layer has a different scope, a different eviction policy, and a different invalidation mechanism. A response may pass through several of them, and each may serve a stale copy.</p>
+      <p>Think of keeping a sticky note of a popular product's price on your desk instead of walking to the warehouse every time. A <strong>cache</strong> stores a temporary copy of data so repeated reads skip expensive work.</p>
+      <p>Every cache needs three things: a <strong>key</strong> (covering every input that changes the result), a <strong>value</strong>, and a <strong>freshness rule</strong> (how stale the copy may be). Browsers, CDNs, server memory, and Redis can all cache independently.</p>
 
       <h3>1.1 Hit, miss and invalidation</h3>
       <p>A <strong>cache hit</strong> returns the stored value. A <strong>cache miss</strong> loads the value from the source, stores it, and returns it. A <strong>negative cache</strong> stores the absence of a value, such as a not-found result, to avoid repeating an expensive lookup; it must have a short lifetime, because the resource may be created later.</p>
@@ -66,7 +66,8 @@ Cache-Control: private, max-age=0, must-revalidate</code></pre>
       <p>The same validators support optimistic concurrency. <code>If-Match</code> with an <code>ETag</code> makes an update conditional: if the representation changed since the client read it, the server returns <code>412 Precondition Failed</code> instead of overwriting the newer version. Lesson 9 develops this pattern.</p>
 
       <h3>2.3 Shared caches and private data</h3>
-      <p>A shared cache stores one response for many users. It must not store a response that depends on the caller unless the response explicitly permits it. RFC 9111 requires a shared cache to avoid storing a response to a request with an <code>Authorization</code> header unless the response explicitly allows it. A response that varies by cookie, tenant, or locale needs <code>Vary</code> to describe the request fields that selected it, and the cache key must include those fields.</p>
+      <p>A shared CDN cache stores one response for many users, so never let it save personal data accidentally. Under RFC 9111, shared caches avoid storing responses to requests with an <code>Authorization</code> header unless explicitly allowed.</p>
+      <p>If a response changes by cookie, tenant, or language, list those headers in <code>Vary</code> and ensure the cache key includes them.</p>
       <div class="warn">
         <strong><code>Vary</code> is not a substitute for correct cache keys.</strong> A cache key that ignores a query parameter or a header used by the application can return one variant for another request. A response that reflects an unvalidated header value and is cached can be poisoned for every user who receives the same cache key. Validate and canonicalise inputs before they influence a cacheable response.
       </div>
@@ -86,14 +87,20 @@ Cache-Control: private, max-age=0, must-revalidate</code></pre>
   }
   return product;
 }</code></pre>
-      <p>The pattern has a consistency window. A reader can miss, load an old value, and write it after a concurrent writer has already invalidated the key, leaving the stale value until the TTL expires. The window is usually accepted for product pages and catalogs; it is not acceptable for balances, inventory reservations, or authorization decisions. Those belong in the source of truth or in a design that tolerates no stale read.</p>
+      <p>Watch for a subtle race: a slow reader can miss the cache, fetch old data, and write it back right after a writer deleted the key—leaving stale data until the TTL expires.</p>
+      <p>That brief window is fine for product catalogs. It is unsafe for account balances, inventory counts, or permission checks—keep those reads on the source of truth.</p>
 
       <h3>3.1 Cache keys</h3>
       <p>A cache key must include every dimension that changes the value: the entity identifier, the tenant, the locale, the representation format, and any version that affects the shape. A key that omits the tenant can return one customer's data to another. Keys should be namespaced by application and environment so that two services sharing a Redis instance do not collide.</p>
 
       <h3>3.2 Cache stampede</h3>
-      <p>A <strong>cache stampede</strong> occurs when a popular key expires and many concurrent requests miss at the same time, so all of them load from the source. The database receives a burst proportional to the request rate, and the cache is repopulated with the same value many times.</p>
-      <p>Three mitigations are common. <strong>Single-flight</strong> or request coalescing lets one caller rebuild the value while the others wait or receive a short-lived stale value. <strong>TTL jitter</strong> spreads expirations over a window so that keys do not expire together. <strong>Early refresh</strong> refreshes a value before it expires while continuing to serve the current value.</p>
+      <p>When a viral homepage key expires, thousands of requests can miss at once and slam the database with the exact same query. That rush is a <strong>cache stampede</strong>.</p>
+      <p>Three techniques soften it:</p>
+      <ul>
+        <li><strong>Single-flight (coalescing):</strong> One caller rebuilds the value while concurrent callers wait or get a brief stale copy.</li>
+        <li><strong>TTL jitter:</strong> Adding small random offsets so keys do not all expire on the same second.</li>
+        <li><strong>Early refresh:</strong> Updating popular keys shortly before expiry.</li>
+      </ul>
       <pre><code>// Pseudocode: one rebuild per key, other callers wait for it.
 const inFlight = new Map();
 
@@ -125,7 +132,7 @@ async function loadOnce(key, loader) {
 
       <h3>4.2 Token bucket</h3>
       <p>A token bucket holds at most <code>B</code> tokens and refills at <code>r</code> tokens per second. Each request costs one token, or more for an expensive operation. A request is allowed when the bucket contains enough tokens; otherwise it is rejected with <code>429 Too Many Requests</code> and a <code>Retry-After</code> value computed from the deficit.</p>
-      <p>The bucket must be updated atomically in a shared store, or the limit is enforced once per instance. A read-modify-write sequence in application code has the same race as any other counter: two instances can read the same token count and both allow a request. Redis provides atomic increment and expiry operations, but a multi-step check-and-decrement still needs a Lua script or a transaction to be atomic.</p>
+      <p>The bucket must update atomically in a shared store (such as Redis via a Lua script or transaction), otherwise each server tracks its own limit and concurrent reads let extra requests slip past. If two instances read <code>1</code> token left, both allow the request.</p>
 
       <h3>4.3 Choosing the key and the limit</h3>
       <ul>
@@ -161,7 +168,8 @@ async function loadOnce(key, loader) {
       <p>A standard queue does not guarantee global order. A FIFO queue can guarantee order within a message group, at the cost of throughput and of ordering only within the group. If the domain requires per-entity ordering, the partition key must be the entity identifier; ordering across entities is usually unnecessary and expensive.</p>
 
       <h3>5.4 The transactional outbox</h3>
-      <p>A database transaction and a queue publish are two separate systems. If the transaction commits and the publish fails, the event is lost. If the publish succeeds and the transaction rolls back, consumers act on an event that never happened. The <strong>transactional outbox</strong> resolves the gap: the application writes the event to an outbox table in the same transaction as the state change, and a separate relay reads the outbox and publishes it. Consumers deduplicate by event identifier, because the relay can publish twice after a crash.</p>
+      <p>A database commit and a queue publish cannot share one atomic transaction. If the database commits and publishing fails, the event is lost; if publishing runs first and the transaction rolls back, workers act on a phantom order.</p>
+      <p>The <strong>transactional outbox</strong> solves this cleanly: insert the event into an <code>outbox</code> table inside the same database transaction as the state change, then let a relay worker publish and mark it sent. Workers still deduplicate by event ID because the relay may publish twice after a crash.</p>
 
       <h3>5.5 Backpressure and graceful shutdown</h3>
       <p>A queue absorbs a burst only while its storage and consumer capacity allow. When the queue grows without bound, latency and storage cost grow with it, and recovery after an incident takes longer. Monitor queue depth and age, cap the enqueue rate, and shed or reject low-priority work before the system collapses.</p>

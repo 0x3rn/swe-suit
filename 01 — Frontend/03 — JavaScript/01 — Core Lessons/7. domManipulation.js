@@ -1,9 +1,9 @@
 /**
  * JAVASCRIPT LESSON 7: THE DOCUMENT OBJECT MODEL
  *
- * Scope: the document tree, element selection, traversal, content updates,
- * classes and styles, attributes, datasets, node creation, insertion, and
- * removal. Examples assume a document containing a #container element.
+ * This lesson explains how JavaScript reads and updates a live web page through
+ * the DOM (Document Object Model). You will learn how to select elements,
+ * change text safely without security bugs, toggle classes, and add or remove nodes.
  */
 
 // ============================================================================
@@ -11,9 +11,9 @@
 // ============================================================================
 
 /*
- * The browser parses HTML into a tree of nodes. The document object is the
- * entry point to that tree. Element nodes, text nodes, and comment nodes are
- * all nodes; element nodes are the ones with tag names and attributes.
+ * When a browser loads HTML, it builds a tree of objects called the DOM. The
+ * `document` object is the root entry point. Everything inside — tags
+ * (elements), text, and comments — is a node in that tree.
  */
 
 // The document object exposes the page. Element and node properties are
@@ -25,9 +25,9 @@ console.log(document.title); // Output: the current document title
 // ============================================================================
 
 /*
- * querySelector(selector) returns the first element matching a CSS selector in
- * document order. querySelectorAll(selector) returns a static NodeList of all
- * matches. Both accept any valid CSS selector group.
+ * `querySelector()` returns the first element matching a CSS selector (or
+ * `null`). `querySelectorAll()` returns a static list (`NodeList`) of every
+ * matching element. Both accept any valid CSS selector.
  */
 
 // Assume this structure:
@@ -48,12 +48,12 @@ console.log(allParagraphs instanceof NodeList); // Output: true
 // ---------------------------------------------------------
 // 2.1 NodeList and HTMLCollection
 // ---------------------------------------------------------
-// A NodeList returned by querySelectorAll is static: it does not update when
-// the document changes. It has forEach but not map or filter. Convert it to an
-// array with Array.from or spread when array methods are required.
+// `querySelectorAll()` returns a static NodeList: it stays the same even if
+// the page changes later. It supports `.forEach()`, or you can convert it to a
+// real array with `Array.from()` to use `.map()` and `.filter()`.
 //
-// getElementsByClassName and getElementsByTagName return HTMLCollection
-// objects, which are live: they reflect later document changes.
+// `getElementsByClassName()` and `getElementsByTagName()` return a live
+// HTMLCollection that updates automatically as the page changes.
 
 const paragraphArray = Array.from(allParagraphs);
 console.log(Array.isArray(paragraphArray)); // Output: true
@@ -65,8 +65,8 @@ const byTag = document.getElementsByTagName("p"); // live HTMLCollection
 // ---------------------------------------------------------
 // 2.2 Scoped selection
 // ---------------------------------------------------------
-// querySelector and querySelectorAll exist on elements as well as document.
-// Selecting from an element limits the search to its subtree.
+// Call `querySelector()` on a specific container element to search only
+// inside that section instead of the entire page.
 
 const scopedParagraph = container?.querySelector(".text");
 console.log(scopedParagraph?.textContent ?? "not found");
@@ -76,10 +76,10 @@ console.log(scopedParagraph?.textContent ?? "not found");
 // ============================================================================
 
 /*
- * Element traversal uses element-only properties: parentElement, children,
- * firstElementChild, lastElementChild, nextElementSibling, and
- * previousElementSibling. The node variants (parentNode, childNodes) include
- * text and comment nodes.
+ * Use the `Element` traversal properties (`parentElement`, `children`,
+ * `firstElementChild`, `nextElementSibling`) to walk between HTML tags. The
+ * `Node` variants (`childNodes`, `parentNode`) also include invisible
+ * whitespace text nodes and comments.
  */
 
 const p1 = document.querySelector(".text");
@@ -99,10 +99,11 @@ console.log(p1?.previousElementSibling?.tagName); // Output: H1
 // ============================================================================
 
 /*
- * textContent returns or sets the text of a node and its descendants, including
- * text hidden by CSS. innerText is layout-aware and reflects rendered text.
- * innerHTML parses and serializes HTML. Assigning innerHTML reparses the markup
- * and creates new nodes; event handler attributes in the markup can run.
+ * Three properties read or change what is inside an element:
+ *
+ * - `textContent`: raw text inside the element, including CSS-hidden text.
+ * - `innerText`: visible rendered text as the user sees it (slower, checks layout).
+ * - `innerHTML`: parses HTML tags and replaces child nodes (risky with user input).
  */
 
 const titleElement = document.querySelector(".title");
@@ -119,10 +120,9 @@ console.log(titleElement.innerHTML); // Output: Hello <em>World</em>
 // ---------------------------------------------------------
 // 4.1 Cross-site scripting
 // ---------------------------------------------------------
-// Never assign untrusted input to innerHTML. Script elements inserted with
-// innerHTML are not executed by the parser, but event-handler attributes such
-// as <img src=x onerror="..."> and javascript: URLs do execute. Use
-// textContent or a sanitizer when the content is not trusted.
+// Never pass untrusted user text to `innerHTML`. Even though `<script>` tags
+// inserted that way do not run, attributes like `onerror="..."` can execute
+// attacker code (XSS). Use `textContent` so text stays plain text.
 
 const userInput = '<img src="x" onerror="alert(1)">';
 // titleElement.innerHTML = userInput; // unsafe
@@ -135,9 +135,9 @@ console.log(titleElement.textContent); // Output: <img src="x" onerror="alert(1)
 // ============================================================================
 
 /*
- * The classList API adds, removes, and toggles classes without overwriting
- * existing ones. The style property edits the inline style attribute; property
- * names use camelCase.
+ * Use `classList` to add, remove, or toggle CSS classes without wiping out
+ * existing ones. Use `.style` (with camelCase property names) only for dynamic
+ * inline styles that cannot live in CSS.
  */
 
 titleElement.classList.add("active");
@@ -149,17 +149,17 @@ titleElement.style.color = "red";
 titleElement.style.backgroundColor = "black";
 titleElement.style.fontSize = "3rem";
 
-// Inline styles have the highest specificity short of !important. Prefer
-// classes so that styling remains in the stylesheet.
+// Inline styles override normal stylesheet rules. Prefer CSS classes so
+// layout and visual rules stay in one place.
 
 // ============================================================================
 // 6. Attributes and datasets
 // ============================================================================
 
 /*
- * getAttribute, setAttribute, removeAttribute, and hasAttribute operate on the
- * attribute list. The dataset property exposes data-* attributes as a
- * DOMStringMap; names are converted from kebab-case to camelCase.
+ * Use `getAttribute`, `setAttribute`, `removeAttribute`, and `hasAttribute` to
+ * work with HTML attributes. Custom `data-*` attributes appear on `dataset`,
+ * automatically converted from kebab-case (`data-user-id`) to camelCase (`userId`).
  */
 
 const imgElement = document.createElement("img");
@@ -183,10 +183,9 @@ console.log(userDiv.dataset.role); // Output: admin
 // ============================================================================
 
 /*
- * document.createElement builds an element in memory. It is not part of the
- * document until it is inserted. appendChild, append, prepend, insertBefore,
- * and insertAdjacentElement insert nodes; a node that already has a parent is
- * moved, not duplicated.
+ * `document.createElement()` creates a new element in memory only — it does
+ * not appear on the page until you insert it. If you append an element that is
+ * already on the page, the browser moves it instead of making a copy.
  */
 
 // ---------------------------------------------------------
@@ -224,9 +223,8 @@ list.insertBefore(item2, item3); // insert item2 before item3
 console.log([...list.children].map((li) => li.textContent));
 // Output: [ 'Item 1', 'Item 2', 'Item 3' ]
 
-// insertAdjacentElement accepts four positions: beforebegin, afterbegin,
-// beforeend, afterend. The same positions are accepted by insertAdjacentHTML
-// and insertAdjacentText.
+// `insertAdjacentElement` accepts four positions: `beforebegin`, `afterbegin`,
+// `beforeend`, and `afterend`. The HTML and text variants use the same names.
 const ghost = document.createElement("div");
 // container.insertAdjacentElement("afterbegin", ghost);
 

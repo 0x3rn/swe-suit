@@ -1,9 +1,9 @@
 /**
  * JAVASCRIPT LESSON 9: ERROR HANDLING
  *
- * Scope: try/catch/finally, the Error object and native error types, throwing
- * and customizing errors, asynchronous error propagation, global handlers, and
- * error chaining with cause.
+ * This lesson teaches how to catch runtime failures cleanly instead of letting
+ * your program crash. You will learn `try/catch/finally`, built-in and custom
+ * `Error` objects, async error handling, and chaining errors with `cause`.
  */
 
 // ============================================================================
@@ -11,9 +11,9 @@
 // ============================================================================
 
 /*
- * A try block runs statements and transfers control to the catch block when a
- * statement throws. The finally block runs after the try and catch blocks,
- * whether or not an exception was thrown.
+ * Wrap risky code in `try` so a crash jumps to `catch` instead of halting the
+ * whole program. The `finally` block always runs afterward for cleanup, whether
+ * the code succeeded or failed.
  */
 
 console.log("1. Started");
@@ -32,9 +32,8 @@ console.log("4. Execution continues");
 // ---------------------------------------------------------
 // 1.1 finally semantics
 // ---------------------------------------------------------
-// finally runs after the try block completes, after a catch block completes,
-// or while the try block is unwinding from a throw. A return or throw inside
-// finally overrides the pending completion.
+// `finally` always runs after `try` (and `catch`, if it ran). Be careful:
+// putting a `return` or `throw` inside `finally` replaces the earlier result.
 
 let loading = true;
 
@@ -54,9 +53,9 @@ try {
 // ============================================================================
 
 /*
- * The Error constructor produces an object with name, message, and stack.
- * The stack property is not part of ECMAScript but is implemented by all major
- * engines. Native subclasses indicate the failure category.
+ * Every `Error` object gives you three useful properties: `name` (the error
+ * type), `message` (what went wrong), and `stack` (where it happened). Built-in
+ * subclasses like `TypeError` and `RangeError` label the kind of failure.
  */
 
 try {
@@ -98,9 +97,9 @@ try {
 // ============================================================================
 
 /*
- * throw accepts any value. Throwing an Error object (or a subclass) preserves
- * the stack trace and the standard name and message properties. A thrown
- * value propagates to the nearest enclosing catch or terminates the task.
+ * Use `throw` to signal that a function cannot finish safely. You can throw any
+ * value, but always throw an `Error` (or subclass) so callers get a stack trace,
+ * `name`, and `message`.
  */
 
 function withdraw(balance, amount) {
@@ -125,8 +124,8 @@ try {
 // ---------------------------------------------------------
 // 3.1 Custom error classes
 // ---------------------------------------------------------
-// Extend Error to add a category and additional fields. Set name so that
-// logging and serialization include the subclass name.
+// Extend `Error` to create domain-specific errors with extra fields like
+// `field`. Always set `this.name` so logs show your custom class name.
 
 class ValidationError extends Error {
     constructor(message, field) {
@@ -163,10 +162,9 @@ try {
 // ============================================================================
 
 /*
- * try/catch handles synchronous throws from the code it surrounds. A Promise
- * rejection is not caught by a surrounding try/catch unless it is awaited
- * inside that try block. A callback that runs later also runs outside the
- * original try/catch.
+ * `try/catch` only catches errors thrown right now on the same call stack. It
+ * will NOT catch a rejected Promise unless you `await` that Promise inside the
+ * `try` block.
  */
 
 // ---------------------------------------------------------
@@ -196,9 +194,8 @@ async function run() {
 // ---------------------------------------------------------
 // 4.2 Parse-time syntax errors
 // ---------------------------------------------------------
-// A SyntaxError in a script is detected before execution, so no try block in
-// that script can catch it. Syntax errors passed to eval() or new Function()
-// at runtime can be caught.
+// Syntax errors stop a script before it starts running, so `try/catch` in the
+// same file cannot catch them. Runtime-parsed code like `new Function()` can.
 
 try {
     new Function("let =");
@@ -211,9 +208,9 @@ try {
 // ============================================================================
 
 /*
- * Unhandled errors reach the window error event. Unhandled promise rejections
- * reach the window unhandledrejection event. These handlers are a last-resort
- * reporting mechanism, not a substitute for local handling.
+ * Errors that slip past every `try/catch` fire `window`'s `error` event.
+ * Unhandled promise rejections fire `unhandledrejection`. Use these only as a
+ * last-resort logging net, not to replace real error handling.
  */
 
 if (typeof window !== "undefined") {
@@ -231,9 +228,9 @@ if (typeof window !== "undefined") {
 // ============================================================================
 
 /*
- * Error.cause (ES2022) preserves the underlying error when rethrowing a
- * higher-level error. AggregateError groups several errors, as produced by
- * Promise.any().
+ * Pass `{ cause: originalError }` (ES2022) when throwing a friendlier error so
+ * you keep the original failure for debugging. `AggregateError` bundles
+ * multiple failures into one error object (used by `Promise.any()`).
  */
 
 function loadConfig(rawJson) {

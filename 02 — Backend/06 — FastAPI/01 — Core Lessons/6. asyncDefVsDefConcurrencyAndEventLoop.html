@@ -21,14 +21,14 @@
       <span class="hero-eyebrow">Lesson 06 · Event Loop &amp; Concurrency</span>
       <h1>Async and synchronous endpoints, the event loop and worker threads</h1>
       <p>
-        Scope: how FastAPI schedules <code>async def</code> and plain <code>def</code> endpoints and dependencies, what the asyncio event loop and the AnyIO threadpool each do, which libraries require which endpoint style, and how blocking calls and central processing unit (CPU)-bound work affect a worker process. The lesson assumes basic Python functions and the endpoint declarations from lessons 1 to 5.
+        Writing <code>async def</code> on a slow, blocking function can freeze an entire FastAPI worker for every user at once. In this lesson, you will learn how the event loop and threadpool differ, when to pick <code>async def</code> vs plain <code>def</code>, and where CPU-heavy work belongs.
       </p>
     </section>
 
     <section class="card">
       <h2>1. The execution model for endpoints and dependencies</h2>
-      <p>An <strong>event loop</strong> is a single-threaded scheduler that runs <strong>coroutines</strong>, functions defined with <code>async def</code>. A coroutine runs until it reaches an <code>await</code> expression that suspends it; the event loop then switches to another ready coroutine. When the awaited input/output (I/O) operation completes, the coroutine becomes ready again. Only one piece of Python code runs on the event loop at any moment, so any call that does not suspend blocks every coroutine on that loop until it returns.</p>
-      <p>A <strong>threadpool</strong> is a fixed set of operating-system threads that execute ordinary blocking functions. FastAPI inspects each endpoint and dependency at startup:</p>
+      <p>Think of an <strong>event loop</strong> as a single chef juggling orders: while soup simmers (an <code>await</code> on I/O), the chef starts chopping onions for the next table. Only one piece of Python runs at a time, so if a coroutine calls a blocking function that never yields, every other request on that worker freezes.</p>
+      <p>A <strong>threadpool</strong> is a fixed crew of helper threads that run ordinary blocking functions so the main loop stays free. FastAPI routes each endpoint and dependency based on whether it uses <code>async def</code> or plain <code>def</code>:</p>
       <table>
         <thead>
           <tr>
@@ -154,7 +154,12 @@ async def good_hybrid() -&gt; dict[str, object]:
 # The offloaded route needs no network and runs in the test client:
 with TestClient(app) as client:
     print(client.get("/good-hybrid").json())  # {'slept': True}</code></pre>
-      <p>Effect: running the file prints <code>{'slept': True}</code>. <code>/good-async</code> uses an asynchronous client so the event loop can serve other requests while the network call is pending. <code>/good-sync</code> uses the same blocking library inside a plain <code>def</code>, so the event loop remains free and only one threadpool thread waits. <code>/good-hybrid</code> keeps an asynchronous endpoint while moving one blocking call off the loop. <code>/bad-blocking</code> returns the same result as <code>/good-sync</code> in a single-request test, which is why the defect is easy to miss: the problem appears under concurrency.</p>
+      <p>Notice how easy it is to miss <code>/bad-blocking</code>: in a single-user test, it returns the same JSON as <code>/good-sync</code>. The freeze only shows up when real users hit the server at the same time.</p>
+      <ul>
+        <li><code>/good-async</code> suspends at <code>await</code>, freeing the loop for other requests.</li>
+        <li><code>/good-sync</code> uses plain <code>def</code>, so FastAPI runs the blocking call in a worker thread.</li>
+        <li><code>/good-hybrid</code> keeps an async endpoint and offloads one blocking call with <code>asyncio.to_thread</code>.</li>
+      </ul>
 
       <h3>2.1 Measuring the difference with a client</h3>
       <pre><code># stall.py — complete and runnable; no external network required
@@ -187,7 +192,7 @@ async def main() -&gt; None:
         print(round(time.perf_counter() - start, 2))  # about 0.20: both waits overlap
 
 asyncio.run(main())</code></pre>
-      <p>Effect: two concurrent requests to <code>/blocking</code> take about 0.4 seconds because the first <code>time.sleep</code> prevents the event loop from even starting the second request. Two concurrent requests to <code>/nonblocking</code> take about 0.2 seconds because both coroutines suspend at <code>await</code> and resume when their timers expire. The numbers are illustrative elapsed times with a 0.2-second delay; scheduler overhead adds a small amount.</p>
+      <p>Two concurrent requests to <code>/blocking</code> take roughly 0.4 seconds because the first <code>time.sleep</code> stalls the loop before the second can start. Two requests to <code>/nonblocking</code> overlap and finish in about 0.2 seconds.</p>
     </section>
 
     <section class="card">
@@ -219,7 +224,7 @@ asyncio.run(main())</code></pre>
           </tr>
         </tbody>
       </table>
-      <p>Free-threaded CPython builds, an optional build variant available in recent Python versions starting with Python 3.13, remove the GIL by default, but they are not the default interpreter and third-party extension compatibility varies. The guidance for this module does not depend on them: keep CPU-bound work out of request handlers and use separate processes or workers. The Python documentation and the FastAPI concurrency documentation describe these behaviours in more detail (section 6).</p>
+      <p>Free-threaded CPython builds (optional since Python 3.13) remove the GIL, though ecosystem support still varies. Regardless of build, keep heavy CPU work out of web request handlers and run it in separate processes or background workers.</p>
       <pre><code># cpu_offload.py — process pool pattern for a blocking CPU-heavy function
 import asyncio
 from concurrent.futures import ProcessPoolExecutor
@@ -239,7 +244,8 @@ async def handle(rows: int) -&gt; int:
 
 print(asyncio.run(handle(1000)))  # 2997
 # For production, prefer a task queue (lesson 9) so work survives restarts and is retried.</code></pre>
-      <p>Effect: the CPU function runs in a child process, leaving the event loop and the threadpool responsive. The printed <code>2997</code> is <code>sum(i % 7 for i in range(1000))</code>: 142 complete blocks of seven contribute 142 × 21 = 2982, and the remaining six values 0 through 5 contribute 15. A <code>ProcessPoolExecutor</code> created at module level belongs to that worker process; create and shut it down in the application lifespan (lesson 9). For production, prefer a task queue (lesson 9) so work survives restarts and can be retried.</p>
+      <p>Running <code>render_report</code> in a child process prints <code>2997</code> while keeping both the event loop and threadpool responsive.</p>
+      <p>Create and shut down a <code>ProcessPoolExecutor</code> inside your app's <code>lifespan</code> handler (lesson 9). For production jobs that must survive restarts or retry on failure, use a task queue instead.</p>
     </section>
 
     <section class="lab-panel">

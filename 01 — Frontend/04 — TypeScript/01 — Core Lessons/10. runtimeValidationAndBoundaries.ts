@@ -1,20 +1,20 @@
 /* ============================================================================
    TYPESCRIPT LESSON 10: RUNTIME VALIDATION AT TRUST BOUNDARIES
 
-   Scope: treating external input as unknown, the Result union, safe object
-   inspection, boundary parsers, safe JSON parsing, environment validation, and
-   schema libraries.
+   TypeScript checks disappear at runtime, so bad API responses or form inputs
+   can still sneak through. This lesson shows how to validate outside data at
+   the edge of your app using `unknown`, a `Result` type, and small parsers.
    ============================================================================ */
 
 // ============================================================================
 // 1. Runtime trust boundaries and the Result union
 // ============================================================================
-// Static types describe the code, not the data that arrives at runtime. JSON
-// responses, form values, URL parameters, storage contents, and environment
-// variables must be treated as unknown and validated once at the boundary.
+// Static types only check your source code—not live JSON, form fields, URL
+// params, or env vars. Treat outside input as `unknown` and validate it once
+// where it enters your app.
 //
-// A Result union makes the failure case explicit and forces the caller to check
-// it before reading a value.
+// Returning a `Result<T, E>` union makes success and failure explicit, forcing
+// callers to check `result.ok` before touching the value.
 
 export type Result<T, E = string> =
   | { readonly ok: true; readonly value: T }
@@ -31,9 +31,9 @@ export function err<E>(error: E): Result<never, E> {
 // ============================================================================
 // 2. Safe object inspection
 // ============================================================================
-// isPlainRecord rejects null and arrays and accepts other objects. A read of an
-// untrusted object must use own properties: inherited properties such as
-// toString and __proto__ are not part of the input data.
+// `isPlainRecord` filters out `null` and arrays so only plain objects pass.
+// Use `hasOwnProperty` when reading untrusted objects so inherited properties
+// like `toString` or `__proto__` never masquerade as real user fields.
 
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -46,9 +46,8 @@ function getOwn(obj: Record<string, unknown>, key: string): unknown {
 // ============================================================================
 // 3. A boundary parser
 // ============================================================================
-// The parser validates each field, rejects prototype-pollution keys, and returns
-// a new object containing only the accepted fields. Extra properties in the
-// input are discarded.
+// This parser checks every field, blocks prototype-pollution keys, and builds
+// a brand-new object containing only allowed fields (extra junk is dropped).
 
 export type ValidatedRole = "admin" | "member" | "guest";
 
@@ -112,15 +111,14 @@ export function parseUser(input: unknown): Result<ValidatedUser, string> {
   });
 }
 
-// The email check above is a structural check only. Address validity requires a
-// normalization step and, for deliverability, a verification service.
+// This email check only catches obvious formatting mistakes—real apps should
+// verify deliverability by sending a confirmation email.
 
 // ============================================================================
 // 4. Safe JSON parsing
 // ============================================================================
-// JSON.parse is typed as returning any in the standard library. Annotate the
-// result as unknown, then validate it. A parse failure is a distinct case from a
-// validation failure.
+// TypeScript types `JSON.parse()` as `any`. Store the result as `unknown`
+// first, handle broken JSON separately, then pass the parsed value to a parser.
 
 export function safeJsonParse(raw: string): Result<unknown, string> {
   try {
@@ -143,9 +141,8 @@ export function parseUserFromJson(rawJson: string): Result<ValidatedUser, string
 // ============================================================================
 // 5. Environment validation at startup
 // ============================================================================
-// Environment variables are strings or undefined. Parse and validate them once
-// at startup so the rest of the program can use typed values. Fail fast rather
-// than letting an invalid value propagate.
+// Environment variables arrive as `string | undefined`. Validate them once at
+// startup so misconfigurations fail immediately with a clear error message.
 
 export interface AppEnv {
   readonly NODE_ENV: "development" | "test" | "production";
@@ -176,9 +173,9 @@ export function parseEnv(rawEnv: Record<string, string | undefined>): Result<App
 // ============================================================================
 // 6. Schema libraries
 // ============================================================================
-// A schema library derives the static type from the runtime schema, so the two
-// cannot diverge. Zod and Valibot are common choices. The schema is the single
-// source of truth, and safeParse returns a discriminated result.
+// Schema libraries like Zod and Valibot let you define validation rules once
+// and generate the matching TypeScript type automatically—so your types and
+// runtime checks can never drift apart:
 //
 //   import { z } from "zod";
 //   const UserSchema = z.object({
@@ -189,9 +186,8 @@ export function parseEnv(rawEnv: Record<string, string | undefined>): Result<App
 //   type User = z.infer<typeof UserSchema>;
 //   const result = UserSchema.safeParse(untrustedData);
 //
-// Hand-written parsers remain appropriate for small boundaries or to avoid a
-// dependency. Both approaches must validate at runtime; neither replaces the
-// other with static types.
+// Hand-written parsers are great for small edges or zero-dependency code.
+// Either way, always validate untrusted input at runtime.
 
 // ============================================================================
 // 7. References

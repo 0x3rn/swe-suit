@@ -20,12 +20,12 @@
     <header class="lesson-header">
       <span class="lesson-badge">Lesson 4 &bull; Request lifecycle</span>
       <h1>The NestJS request lifecycle</h1>
-      <p>Scope: the order in which NestJS runs middleware, guards, interceptors, pipes, the handler and exception filters, how the binding level changes that order, and what the order implies for authorization and validation. The lesson assumes the controller and provider concepts from lessons 2 and 3.</p>
+      <p>Every NestJS request passes through middleware, guards, interceptors, pipes, your handler, and exception filters in a fixed order. Knowing that sequence tells you where auth belongs, why guards cannot trust unvalidated bodies, and why global pipes sometimes run twice.</p>
     </header>
 
     <section class="card">
       <h2>1. The lifecycle sequence</h2>
-      <p>The <strong>request lifecycle</strong> is the ordered sequence of stages that NestJS executes between receiving a Hypertext Transfer Protocol (HTTP) request and sending a response. Each stage can end the request early by throwing an exception or by returning a response; when that happens, later stages are skipped and control passes to the exception filters. The order below follows the NestJS request lifecycle reference.</p>
+      <p>The <strong>request lifecycle</strong> is the fixed order of stages a request visits on its way to a handler and back. Any stage can stop the flow early by throwing an exception, which jumps straight to the exception filters.</p>
       <table>
         <thead>
           <tr><th>Order</th><th>Stage</th><th>Binding order within the stage</th><th>Runs when</th></tr>
@@ -51,12 +51,12 @@
   7. Interceptors after handler (route, controller, global)
   8. Exception filters (route, controller, global) if an exception is uncaught
 Server response</code></pre>
-      <p>Effect: an exception thrown by a guard skips interceptors, pipes and the handler and goes directly to the filters. An exception caught inside the handler with <code>try/catch</code> reaches no filter at all. An exception thrown from middleware can only be handled by a <strong>global</strong> filter, because no controller or route has been selected yet.</p>
+      <p>Effect: a guard error skips interceptors, pipes, and your handler. Catching an error inside the handler keeps it out of filters, and middleware errors can only reach <strong>global</strong> filters because no route has been matched yet.</p>
     </section>
 
     <section class="card">
       <h2>2. What each stage receives and what it decides</h2>
-      <p>NestJS distinguishes the stages by the information they receive. Only guards, interceptors and pipes receive an <code>ExecutionContext</code>, which exposes the handler and controller class so that metadata set with decorators can be read through the <code>Reflector</code>. Middleware receives only the underlying request and response objects, and exception filters receive an <code>ArgumentsHost</code>.</p>
+      <p>Stages differ mainly by what context they receive. Guards, interceptors, and pipes get an <code>ExecutionContext</code> (so they can read route decorators like <code>@Roles()</code> via <code>Reflector</code>); middleware sees only raw <code>req</code>/<code>res</code>, and filters get an <code>ArgumentsHost</code>.</p>
       <table>
         <thead>
           <tr><th>Stage</th><th>Interface and method</th><th>Access to the handler target</th><th>Purpose</th></tr>
@@ -69,12 +69,13 @@ Server response</code></pre>
           <tr><td>Exception filter</td><td><code>ExceptionFilter.catch(exception: unknown, host: ArgumentsHost)</code></td><td>Can inspect the request and response for the current adapter, not through an <code>ExecutionContext</code>.</td><td>Convert an uncaught exception into a controlled HTTP response and log it.</td></tr>
         </tbody>
       </table>
-      <p>The practical consequence is that authorization belongs in guards, not middleware. A guard can read <code>@Roles('admin')</code>, <code>@Public()</code> or any custom decorator from the exact handler that is about to run. Middleware cannot see those decorators. The NestJS documentation describes middleware as context-blind for this reason.</p>
+      <p>Because middleware runs before routing picks a handler, NestJS calls it "context-blind"—it cannot read <code>@Roles('admin')</code> or <code>@Public()</code>. Put route authorization in <strong>guards</strong> instead.</p>
     </section>
 
     <section class="card">
       <h2>3. Guards run before pipes, and why that matters</h2>
-      <p>Guards execute at stage 2, before pipes at stage 4. Any <code>@Body()</code>, <code>@Query()</code> or <code>@Param()</code> value that a guard reads is therefore the raw parsed value. Validation, type conversion and <code>whitelist</code> stripping have not happened yet. A guard that reads <code>request.body.role</code> or <code>request.body.tenantId</code> is trusting client-supplied data and can be bypassed by adding or changing a field.</p>
+      <p>Guards run at stage 2—<em>before</em> validation pipes at stage 4. That means <code>request.body</code> and <code>request.query</code> are still raw, unvalidated client input when a guard sees them.</p>
+      <p>Never authorize off <code>request.body.role</code> or <code>request.body.tenantId</code>; rely only on verified token claims and server-side ownership checks.</p>
       <table>
         <thead>
           <tr><th>Data a guard needs</th><th>Safe source before pipes run</th><th>Unsafe source</th></tr>
@@ -90,7 +91,7 @@ Server response</code></pre>
 
     <section class="card">
       <h2>4. Interceptors and observable streams</h2>
-      <p>An <strong>interceptor</strong> wraps the handler call. Its <code>intercept()</code> method returns an RxJS <code>Observable</code>; RxJS stands for Reactive Extensions for JavaScript, a library for composing asynchronous sequences. The <code>CallHandler.handle()</code> method returns an observable that emits the handler's result. Code before <code>next.handle()</code> runs before the handler; operators attached to the returned observable run after the handler emits. Because each interceptor wraps the next one, the order after the handler is the reverse of the order before it.</p>
+      <p>An <strong>interceptor</strong> wraps your handler like an onion layer using an RxJS (Reactive Extensions for JavaScript) <code>Observable</code>. Code before <code>next.handle()</code> runs before the handler; RxJS operators chained onto <code>next.handle().pipe(...)</code> run after it emits—in reverse order.</p>
       <pre><code>import {
   CallHandler,
   ExecutionContext,
@@ -108,18 +109,18 @@ export class TimingInterceptor implements NestInterceptor {
     const start = Date.now();
     const handler = context.getHandler().name;
     return next.handle().pipe(
-      tap(() => {
+      tap(() =&gt; {
         this.logger.log(`${handler} completed in ${Date.now() - start} ms`);
       }),
     );
   }
 }</code></pre>
-      <p>Effect: the log line is written after the handler's observable emits a value. If the handler throws or a pipe throws before it, the <code>tap</code> callback does not run and the error travels to the exception filters. Use <code>finalize()</code> when the timing must be recorded for both success and failure, <code>map()</code> to change the emitted value, and <code>catchError()</code> to convert selected errors into another exception. Errors raised by guards or middleware occur before the interceptor is entered and can never be observed by it.</p>
+      <p>Effect: <code>tap()</code> logs only when the handler succeeds. Use <code>finalize()</code> to run on both success and failure, <code>map()</code> to reshape responses, and <code>catchError()</code> to translate errors. Errors thrown in middleware or guards never enter interceptors.</p>
     </section>
 
     <section class="card">
       <h2>5. Binding levels and global enhancers</h2>
-      <p>Guards, interceptors, pipes and exception filters are collectively called <strong>enhancers</strong>. They can be bound at three levels: globally, to a controller, or to a route. The binding mechanism decides both where the enhancer applies and whether it can use dependency injection (DI).</p>
+      <p>Guards, interceptors, pipes, and exception filters are collectively called <strong>enhancers</strong>. You can bind them globally, per controller, or per route—and how you bind a global enhancer determines whether it gets DI and runs in tests.</p>
       <table>
         <thead>
           <tr><th>Binding mechanism</th><th>Applies to</th><th>Dependency injection</th><th>Notes</th></tr>
@@ -150,10 +151,10 @@ export class TimingInterceptor implements NestInterceptor {
   ],
 })
 export class AppModule {}</code></pre>
-      <p>Effect: every route in the application, including routes of feature modules and routes exercised by an application created from <code>AppModule</code> in a test, runs this pipe with its injected configuration. Because the pipe reads <code>NODE_ENV</code> from the injected <code>ConfigService</code>, the same module behaves consistently in every environment. A global pipe registered with <code>app.useGlobalPipes()</code> in <code>main.ts</code> instead would not exist in a test that only compiles <code>AppModule</code> (lesson 9).</p>
+      <p>Effect: every route—including in tests that compile <code>AppModule</code>—shares the same DI-configured <code>ValidationPipe</code>. Registering it via <code>app.useGlobalPipes()</code> in <code>main.ts</code> instead would be skipped in tests that bypass <code>main.ts</code> (lesson 9).</p>
 
       <h3>5.1 Global pipes applied twice</h3>
-      <p>A global pipe is applied twice when two registrations are active at the same time. Common combinations are <code>app.useGlobalPipes(new ValidationPipe(...))</code> in <code>main.ts</code> together with an <code>APP_PIPE</code> provider in <code>AppModule</code>, or an <code>APP_PIPE</code> provider together with <code>@UsePipes(new ValidationPipe(...))</code> on a controller or route. Both pipes run for the same argument, in binding order: the global registration first, then the controller-level or route-level one.</p>
+      <p>Double registration is a common bug: combining <code>app.useGlobalPipes()</code> with <code>APP_PIPE</code>—or <code>APP_PIPE</code> with <code>@UsePipes()</code>—makes NestJS validate every request twice in binding order.</p>
       <table>
         <thead>
           <tr><th>Symptom</th><th>Cause</th><th>Correct arrangement</th></tr>
@@ -168,7 +169,7 @@ export class AppModule {}</code></pre>
 
     <section class="card">
       <h2>6. Demonstration: request lifecycle stepper</h2>
-      <p>The panel is a browser model, not a running NestJS application. It traces the four scenarios from section 1: a successful create, a guard rejection, a validation failure and a service exception. Output that mentions &ldquo;Problem JSON&rdquo; is illustrative; the built-in exception layer returns its own default body unless an exception filter formats a different shape, as lesson 6 describes. The model also omits timing and shows the stage that skips directly to the exception filter.</p>
+      <p>Choose a scenario to trace which lifecycle stages run and where an error jumps straight to the exception filter.</p>
       <div class="demo-box">
         <div class="controls">
           <select id="lcMode">

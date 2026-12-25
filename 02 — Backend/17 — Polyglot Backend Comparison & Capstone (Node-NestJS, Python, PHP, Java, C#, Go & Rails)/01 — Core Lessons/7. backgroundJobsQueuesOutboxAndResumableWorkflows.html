@@ -24,26 +24,23 @@
       <span class="hero-eyebrow">Lesson 07 · Asynchronous reliability patterns</span>
       <h1>Background jobs, queues, transactional outbox, and resumable workflows</h1>
       <p>
-        Scope: This lesson defines background job processing, the dual-write problem, the transactional outbox pattern,
-        delivery semantics, dead-letter queues, and resumable workflows across seven ecosystems. It assumes familiarity with
-        database transactions from Lesson 04 and focuses on correctness rules rather than queue product administration.
+        Understand how background queues work across seven ecosystems, how the transactional outbox prevents lost jobs,
+        and how idempotent handlers and checkpoints keep retries safe when workers crash.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Queue landscape and delivery semantics</h2>
       <p>
-        A <strong>background job</strong> is work executed outside the request-response cycle by a worker process. A
-        <strong>message queue</strong> or job broker stores jobs until workers claim them. A <strong>worker</strong> is a
-        process that polls or subscribes to the queue, executes jobs, and acknowledges completion, typically called an
-        <strong>ack</strong>. <strong>At-least-once delivery</strong> means a broker may redeliver a job if it does not
-        observe an acknowledgment, so handlers must tolerate duplicates. <strong>At-most-once delivery</strong> means a
-        job is never redelivered and may be lost if the worker crashes. Some systems claim
-        <strong>exactly-once</strong> processing, but end-to-end exactly-once behavior depends on transactional
-        coordination between the broker, the worker, and every external side effect; each claim requires proof for the
-        specific failure model. A common practical target is at-least-once delivery with idempotent handlers and unique
-        side-effect keys, sometimes called effectively-once processing.
+        A <strong>background job</strong> moves slow work outside the HTTP request. It sits in a
+        <strong>message queue</strong> until a <strong>worker</strong> picks it up, runs it, and sends an
+        <strong>ack</strong> (acknowledgment).
       </p>
+      <ul>
+        <li><strong>At-least-once delivery:</strong> retries if an ack is missed, so handlers must tolerate duplicates.</li>
+        <li><strong>At-most-once delivery:</strong> never retries; a crash loses the job.</li>
+        <li><strong>Effectively-once (practical target):</strong> combine at-least-once delivery with idempotent handlers and unique keys—end-to-end <em>exactly-once</em> across external side effects is hard to guarantee.</li>
+      </ul>
       <table>
         <thead>
           <tr><th>Stack</th><th>Common queue tools</th><th>Typical backing store</th><th>Notable model</th></tr>
@@ -64,21 +61,18 @@
       <h2>2. The dual-write problem and transactional outbox</h2>
       <h3>2.1 Dual write</h3>
       <p>
-        A <strong>dual write</strong> occurs when one operation must update two independent systems, such as committing an
-        order row to PostgreSQL and then publishing a job to Redis. Without a shared transaction, the process can crash or
-        the network can fail after the database commit and before the enqueue. The database contains the order while the
-        fulfillment job never exists. The reverse order has a different failure: the job may run for an order whose
-        database transaction later rolls back.
+        A <strong>dual write</strong> updates two separate systems—like committing an order to PostgreSQL and then
+        pushing a job to Redis. If the process crashes in between, the order exists without a fulfillment job (or
+        reversed, the job runs for a rolled-back order).
       </p>
       <h3>2.2 Transactional outbox</h3>
       <p>
-        The <strong>transactional outbox</strong> pattern writes the business row and an outbox row describing the event or
-        job inside the same local database transaction. Both commit or both roll back. A separate relay process, or the
-        queue's own worker polling the outbox table, reads committed outbox rows and delivers them to workers or external
-        brokers. Because delivery happens after commit, it is at-least-once: the relay can crash after delivering a job
-        and before marking the outbox row as done, causing redelivery. Some systems use a database-backed queue whose
-        insert is part of the caller's transaction, such as River on PostgreSQL or Solid Queue sharing the application
-        database; those tools still inherit the need for idempotent job handlers.
+        The <strong>transactional outbox</strong> writes the business row and an outbox event row inside the same SQL
+        transaction—both commit or both roll back. A relay or worker then delivers committed rows.
+      </p>
+      <p>
+        Delivery is still at-least-once (a relay can crash before marking a row done), even for SQL-backed queues like
+        River or Solid Queue—so handlers must stay idempotent.
       </p>
       <p>
         A worker polling a shared table can use <code>SELECT ... FOR UPDATE SKIP LOCKED</code> so concurrent workers claim
@@ -91,18 +85,13 @@
     <section class="card">
       <h2>3. Idempotent handlers and resumable workflows</h2>
       <p>
-        An <strong>idempotent handler</strong> produces the same observable result when the same job executes more than
-        once. Common techniques are a unique constraint on an event identifier recorded in the same transaction as the
-        database mutation, a conditional state transition that only succeeds from the expected prior state, or a
-        provider-supported idempotency key for external calls. External side effects such as email or payment capture need
-        a deduplication key on the provider or a two-phase state machine; recording an identifier locally after sending
-        the email cannot undo a duplicate send if the worker crashes between the send and the insert.
+        An <strong>idempotent handler</strong> gives the same result whether a job runs once or five times—using a
+        unique <code>event_id</code> table, conditional state transitions, or a provider idempotency key for payments
+        and email. Never record a processed marker only <em>after</em> sending an email, or a crash repeats it.
       </p>
       <p>
-        A <strong>resumable workflow</strong> checkpoints progress after each step so a long-running job can continue from
-        the last completed step after a restart. Workflow engines such as Temporal persist step history; in Rails 8.1,
-        Active Job provides job execution primitives while long multi-step processes need explicit checkpointing or a
-        workflow engine. The complete program below models a duplicate-safe handler for an in-transaction side effect.
+        A <strong>resumable workflow</strong> checkpoints completed steps (for example in Temporal) so restarted jobs
+        continue where they stopped. Here is a minimal duplicate-safe handler in Node.js:
       </p>
       <pre><code>// idempotent-handler.mjs — run with: node idempotent-handler.mjs
 const processedEvents = new Set();

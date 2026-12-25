@@ -22,14 +22,14 @@
     <section class="hero">
       <span class="hero-eyebrow">Lesson 08 · Concurrency and parallelism in CRuby</span>
       <h1>Concurrency, the GVL, threads, fibers and <code>Ractor::Port</code></h1>
-      <p>Scope: what the Global VM Lock (GVL) in CRuby does and does not serialize, how to coordinate threads with <code>Mutex</code> and <code>Thread::Queue</code>, how cooperative fibers and the <code>Fiber::Scheduler</code> interface handle non-blocking I/O, and how experimental Ractors communicate through <code>Ractor::Port</code> in Ruby 4.0. The lesson assumes methods, blocks, exceptions and basic object-oriented Ruby.</p>
+      <p>Understand CRuby's Global VM Lock (GVL), threads with <code>Mutex</code> and <code>Thread::Queue</code>, cooperative fibers, and Ruby 4.0's <code>Ractor::Port</code>. These tools determine how your Ruby web server handles slow I/O, multiple CPU cores, and shared state without race conditions.</p>
     </section>
 
     <section class="card">
       <h2>1. Concurrency, parallelism and the Global VM Lock</h2>
-      <p><strong>Concurrency</strong> is the overlap of multiple tasks that are in progress at the same time; a program can interleave tasks on one core while each waits for its next turn. <strong>Parallelism</strong> is the simultaneous execution of tasks on more than one processor core. <strong>CRuby</strong> (also called MRI, Matz's Ruby Interpreter) is the reference Ruby implementation, and it is the implementation whose internals this lesson describes.</p>
-      <p>The <strong>GVL</strong>, or Global VM Lock (historically also called the Giant VM Lock), is the lock inside a CRuby process that allows only one thread at a time to execute Ruby bytecode. A thread holding the GVL runs Ruby code until it yields, blocks or reaches a scheduling point. When a thread performs a blocking operation such as reading a socket, waiting for a database reply, sleeping or acquiring a contended <code>Mutex</code>, CRuby releases the GVL so another thread in the same process can run Ruby while the first thread waits. Some C extensions also release the GVL around long-running native work.</p>
-      <p>The GVL therefore provides concurrency for I/O-bound work and prevents multiple threads from running Ruby CPU instructions at the same time. It does not prevent data races on shared Ruby objects: a thread switch can occur between the bytecode operations of a compound statement such as <code>counter += 1</code>, which reads, adds and writes as separate steps. Shared mutable state still requires a lock or a thread-safe data structure.</p>
+      <p><strong>Concurrency</strong> means making progress on multiple tasks at once by switching while one waits for a database or API reply. <strong>Parallelism</strong> means literally running two tasks at the same instant on separate CPU cores.</p>
+      <p>In CRuby (MRI), the <strong>GVL</strong> (Global VM Lock) lets only one thread run Ruby bytecode at a time inside a process. When a thread blocks on I/O—reading a socket, querying a database, sleeping, or waiting on a <code>Mutex</code>—CRuby releases the GVL so another thread can run. Some C extensions release it too.</p>
+      <p>That gives you concurrency for I/O-heavy web apps, not multi-core CPU parallelism across threads. Just as important: the GVL does <em>not</em> make shared state thread-safe. A thread switch can happen mid-way through <code>counter += 1</code> (read, add, write), so shared mutable data still needs a lock or queue.</p>
       <table>
         <thead>
           <tr><th>Mechanism</th><th>Ruby code runs in parallel across cores</th><th>How tasks interact</th><th>Typical workload</th></tr>
@@ -41,7 +41,8 @@
           <tr><td>Ractors, experimental in Ruby 4.0</td><td>Yes. Ractors in the same process each have their own GVL.</td><td>No ordinary object sharing; only shareable objects by reference, or unshareable objects copied or moved as messages.</td><td>CPU-bound Ruby work that can be split into independent units.</td></tr>
         </tbody>
       </table>
-      <p><strong>Puma</strong> is a Ruby web server that supports two process modes. In clustered mode (also called worker mode), a main process starts several worker processes, and each worker process runs a pool of threads. A typical configuration uses one worker per available CPU core and a small number of threads per worker. The worker processes provide CPU parallelism; the threads overlap I/O waits inside each worker. Loading the application before forking with <code>preload_app!</code> lets workers start from copy-on-write pages, which reduces memory use as long as workers do not modify the shared pages heavily.</p>
+      <p><strong>Puma</strong> combines processes and threads in clustered mode: a primary process spawns worker processes (often one per CPU core), and each worker runs a small thread pool.</p>
+      <p>Workers give you CPU parallelism across cores; threads overlap database and HTTP waits inside each worker. Using <code>preload_app!</code> loads the app before forking so workers share unmodified memory via copy-on-write.</p>
       <pre><code># config/puma.rb — clustered mode (Puma configuration file)
 workers 4                      # four forked worker processes
 threads 3, 5                   # min and max threads per worker
@@ -52,7 +53,8 @@ preload_app!                   # load the application before forking workers
 
     <section class="card">
       <h2>2. Threads, shared state, <code>Mutex</code> and <code>Thread::Queue</code></h2>
-      <p>A <strong>Thread</strong> is a unit of execution within a process. <code>Thread.new</code> starts a thread that runs its block, and <code>Thread#join</code> waits for the thread to terminate. If the thread raised an exception that it did not handle, <code>join</code> re-raises that exception in the joining thread; <code>Thread#value</code> does the same and also returns the block's value. Unhandled exceptions in threads are also reported on the standard error stream by default (<code>Thread.report_on_exception</code>).</p>
+      <p>A <strong>Thread</strong> runs concurrently inside the same process and shares memory with other threads. Start one with <code>Thread.new</code> and wait for it with <code>join</code> (or <code>value</code> to get its return value).</p>
+      <p>Unhandled exceptions in a thread print to stderr by default (<code>Thread.report_on_exception</code>) and are re-raised when another thread calls <code>join</code> or <code>value</code>.</p>
       <table>
         <thead>
           <tr><th>Operation</th><th>Behavior</th></tr>
@@ -107,12 +109,14 @@ done &lt;&lt; 1
 done &lt;&lt; 2
 done.close
 p consumer.value                        # =&gt; [1, 2]</code></pre>
-      <p>Without the <code>Mutex</code>, the counter example can return a value below 5000 because two threads may read the same old value before either writes the incremented result. Lowering the GVL contention or using a thread-safe structure such as <code>Thread::Queue</code> avoids that race for the counter, but no scheduler setting makes arbitrary shared mutation safe. Closing a <code>Thread::Queue</code> wakes threads waiting on it: <code>push</code> then raises <code>ClosedQueueError</code>, and <code>pop</code> continues returning queued items until the queue is empty, after which it returns <code>nil</code>.</p>
+      <p>Without the <code>Mutex</code>, two threads can read the same count before either writes, dropping updates below <code>5000</code>. Use <code>Mutex#synchronize</code> or a thread-safe queue whenever threads share mutable data.</p>
+      <p>Closing a <code>Thread::Queue</code> signals shutdown cleanly: future <code>push</code> calls raise <code>ClosedQueueError</code>, while <code>pop</code> drains remaining items and then returns <code>nil</code>.</p>
     </section>
 
     <section class="card">
       <h2>3. Fibers and the <code>Fiber::Scheduler</code> interface</h2>
-      <p>A <strong>Fiber</strong> is a lightweight execution context with its own stack that can be paused and resumed explicitly. Fibers are cooperative: a fiber runs until it voluntarily yields control or terminates, and the runtime never preempts it. <code>Fiber.new</code> creates a suspended fiber, <code>Fiber#resume</code> starts or continues it and returns the value passed to <code>Fiber.yield</code> or the block's final value, and <code>Fiber.yield</code> suspends the current fiber and hands a value back to its caller. A fiber that has never been resumed or has terminated cannot be resumed again; doing so raises <code>FiberError</code>.</p>
+      <p>Think of a <strong>Fiber</strong> as a lightweight pauseable function with its own call stack. Unlike threads, fibers are <em>cooperative</em>: the runtime never preempts them—they run until they explicitly pause.</p>
+      <p>Create one with <code>Fiber.new</code>, start or continue it with <code>resume</code>, and pause it with <code>Fiber.yield</code>. Resuming a dead or never-properly-resumable fiber raises <code>FiberError</code>.</p>
       <pre><code># frozen_string_literal: true
 
 fiber = Fiber.new do |first|
@@ -124,8 +128,9 @@ p fiber.resume(10)      # =&gt; 11  (block paused at Fiber.yield)
 p fiber.resume(5)       # =&gt; 15  (Fiber.yield returned 5; block finished)
 p fiber.alive?          # =&gt; false
 p fiber.resume(1)       # raises FiberError: dead fiber called</code></pre>
-      <p><strong><code>Fiber::Scheduler</code></strong> is not a built-in scheduler class. It is an interface documented in the Ruby reference: an object that responds to hook methods and is installed for a thread with <code>Fiber.set_scheduler(scheduler)</code>. When code running in a non-blocking fiber reaches a blocking operation, Ruby calls the matching hook on the scheduler, and the scheduler records what the fiber is waiting for and switches to another fiber. The hooks cover sleeping (<code>kernel_sleep</code>), waiting for a process (<code>process_wait</code>), resolving addresses (<code>address_resolve</code>), waiting for I/O readiness (<code>io_wait</code>), blocking and unblocking (<code>block</code>, <code>unblock</code>), timeouts (<code>timeout_after</code>), creating fibers (<code>fiber</code>) and shutting down (<code>close</code>). The <code>io_read</code> and <code>io_write</code> hooks are marked experimental in the Ruby 4.0 documentation.</p>
-      <p>Ruby core ships the interface but no production scheduler implementation. Libraries such as the <code>async</code> gem implement the interface, and the Falcon web server runs on <code>async</code>. With a scheduler installed, <code>sleep</code>, socket reads and other supported operations suspend only the current fiber instead of the whole thread, so one thread can manage many waiting connections. Operations that do not go through a scheduler hook still block the thread; the scheduler changes how waits are multiplexed, not how fast Ruby executes CPU instructions.</p>
+      <p><strong><code>Fiber::Scheduler</code></strong> is an interface—not a built-in class—installed per thread with <code>Fiber.set_scheduler(scheduler)</code>. When a non-blocking fiber hits a wait like <code>sleep</code> or a socket read, Ruby calls the scheduler hook so another fiber can run.</p>
+      <p>The documented hooks cover <code>kernel_sleep</code>, <code>process_wait</code>, <code>address_resolve</code>, <code>io_wait</code>, <code>block</code>/<code>unblock</code>, <code>timeout_after</code>, <code>fiber</code>, and <code>close</code> (plus experimental <code>io_read</code> and <code>io_write</code> in Ruby 4.0).</p>
+      <p>Ruby core does not ship a scheduler itself; gems like <code>async</code> (and the Falcon web server built on it) implement the interface. Any blocking call that bypasses those hooks still stalls the whole thread.</p>
       <pre><code># frozen_string_literal: true
 # Illustrative interface only: a real scheduler must implement the documented
 # hooks and an event loop. Production code uses the async gem or another
@@ -149,14 +154,18 @@ end
 # Output (deterministic order because of the sleep durations):
 # task B finished
 # task A finished</code></pre>
-      <p>Fibers are not threads. They do not run in parallel, and a fiber that performs a long CPU computation without yielding prevents every other fiber on that thread from running. Error handling, shared mutable state and blocking operations that bypass the scheduler remain the programmer's responsibility.</p>
+      <p>Fibers do not run in parallel across cores. One heavy CPU loop that never yields starves every other fiber on that thread, and you still remain responsible for errors, shared state, and non-hooked blocking calls.</p>
     </section>
 
     <section class="card">
       <h2>4. Ractors and <code>Ractor::Port</code> in Ruby 4.0</h2>
-      <p>A <strong>Ractor</strong> is Ruby's actor-like concurrency abstraction, introduced as an experimental feature in Ruby 3.0 and still experimental in Ruby 4.0. Each Ractor is an isolated execution unit with its own GVL and its own thread or threads. Threads inside one Ractor cannot run Ruby code in parallel with each other, but Ractors in the same process can run Ruby code in parallel on multiple cores.</p>
-      <p>Ractors avoid data races by restricting object sharing. Most objects are <strong>unshareable</strong> and can be accessed only by the Ractor that created them. An object is <strong>shareable</strong> when it is deeply frozen and contains only shareable values, such as integers, symbols, frozen strings without unshareable instance variables, classes and modules, or Ractor objects. Shareable objects pass between Ractors by reference because they cannot be mutated. Unshareable objects pass by deep copy or by move, and a moved object can no longer be used by the sending Ractor.</p>
-      <p>Ruby 4.0 introduced <strong><code>Ractor::Port</code></strong> as the explicit message channel between Ractors. A port is created with <code>Ractor::Port.new</code>. Any Ractor can send to it with <code>port.send(message)</code> or its alias <code>port &lt;&lt; message</code>. Only the Ractor that created the port can call <code>port.receive</code> or <code>port.close</code>. Receiving blocks while the queue is empty; receiving from a closed, empty port raises <code>Ractor::ClosedError</code>, and sending to a closed port also raises <code>Ractor::ClosedError</code>. The same Ruby 4.0 release removed the earlier <code>Ractor.yield</code> and <code>Ractor#take</code> methods in favor of ports, and added <code>Ractor#join</code> and <code>Ractor#value</code>.</p>
+      <p>A <strong>Ractor</strong> is an experimental actor-like worker with its own GVL. Unlike ordinary threads, multiple Ractors in the same process can run Ruby CPU code in parallel across cores.</p>
+      <p>To prevent data races, Ractors strictly control what crosses their boundary:</p>
+      <ul>
+        <li><strong>Shareable objects</strong> (deeply frozen values, integers, symbols, classes, modules, Ractors) pass by reference.</li>
+        <li><strong>Unshareable objects</strong> (ordinary arrays, hashes, mutable strings) must be deeply copied or moved—and moved objects cannot be used by the sender again.</li>
+      </ul>
+      <p>Ruby 4.0 introduced <strong><code>Ractor::Port</code></strong> to replace the removed <code>Ractor.yield</code> and <code>Ractor#take</code> APIs. Any Ractor can send via <code>port.send(msg)</code> or <code>port &lt;&lt; msg</code>, while only the creating Ractor can call <code>port.receive</code> or <code>port.close</code>. Using a closed port (or receiving from an empty closed port) raises <code>Ractor::ClosedError</code>. Ruby 4.0 also added <code>Ractor#join</code> and <code>Ractor#value</code>.</p>
       <pre><code># frozen_string_literal: true
 # Ruby 4.0+ — Ractors are experimental. Run with warnings enabled to see the
 # experimental-feature notice.
@@ -182,12 +191,12 @@ p results.map(&amp;:last)
 # A port created inside a Ractor cannot be received from outside it.
 # Ractor.shareable_proc and Ractor.shareable_lambda create shareable callables
 # that can be sent between Ractors; ordinary procs and lambdas are unshareable.</code></pre>
-      <p>Ractors are a poor fit for workloads that need to mutate a large shared object graph, because every boundary crossing copies, moves or requires freezing. They are also still experimental: the API and performance characteristics can change between Ruby releases, and not every gem is Ractor-safe. For ordinary web applications, process-based scaling with Puma workers remains the default way to use multiple cores.</p>
+      <p>Ractors fit isolated CPU tasks poorly when they have to share large mutable object graphs. Because they remain experimental and not all gems are Ractor-safe, clustered Puma workers are still the standard way to scale web apps across cores.</p>
     </section>
 
     <section class="card">
       <h2>5. Demonstration: choosing a concurrency model</h2>
-      <p>The panel is a fixed teaching model, not a benchmark or interpreter. It maps four workload descriptions to the concurrency mechanisms described in this lesson and states the relevant limitation of each choice.</p>
+      <p>Pick a workload profile to match it to the right CRuby concurrency model and see its main trade-off.</p>
       <section class="lab-panel">
         <div class="lab-header">
           <h3 class="lab-title">Interactive Lab: Ruby Concurrency Model Chooser</h3>

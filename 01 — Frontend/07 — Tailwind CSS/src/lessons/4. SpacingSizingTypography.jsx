@@ -16,9 +16,10 @@ export default function LessonFour() {
           4. Spacing, sizing, and typography
         </h1>
         <p className="mt-2 text-slate-600">
-          Scope: how the spacing scale is derived, which utilities set padding, margin,
-          width, and height, and how the type scale, line height, and text overflow
-          utilities behave.
+          Tailwind drives padding, margin, width, and height from one simple spacing
+          multiplier so your interface feels consistent without guesswork. This lesson
+          covers that scale, responsive sizing, readable type settings, and text
+          truncation.
         </p>
       </header>
 
@@ -27,35 +28,33 @@ export default function LessonFour() {
 
         <h3 className="font-semibold text-slate-900">1.1 One theme variable drives the scale</h3>
         <p className="text-slate-700">
-          Padding, margin, gap, width, and height utilities derive their values from the{" "}
-          <code>--spacing</code> theme variable. Its default value is{" "}
-          <code>0.25rem</code>. A utility such as <code>p-4</code> compiles to{" "}
-          <code>padding: calc(var(--spacing) * 4)</code>, which is <code>1rem</code>, or
-          16px when the root font size is 16px.
+          Every padding, margin, gap, width, and height utility multiplies the{" "}
+          <code>--spacing</code> variable (default: <code>0.25rem</code>, or 4px at a
+          normal 16px browser font size). For example, <code>p-4</code> calculates{" "}
+          <code>4 × 0.25rem = 1rem</code> (16px).
         </p>
         <p className="text-slate-700">
-          In v4 the numeric scale is dynamic: any integer is accepted, so{" "}
-          <code>p-17</code> and <code>w-29</code> are valid even though they were not part
-          of the v3 scale. Negative margin utilities such as <code>-mt-4</code> negate the
-          same value.
+          In v4, any whole number works automatically—<code>p-17</code> or{" "}
+          <code>w-29</code> compiles out of the box without editing a config file. Add a
+          leading minus sign (like <code>-mt-4</code>) for negative margins.
         </p>
 
         <h3 className="font-semibold text-slate-900">1.2 Padding, margin, and logical properties</h3>
         <ul className="list-disc space-y-1 pl-6 text-slate-700">
-          <li><code>p-4</code> sets padding on all sides; <code>px-6</code> sets the inline sides; <code>py-2</code> sets the block sides; <code>pt-4</code>, <code>pr-4</code>, <code>pb-4</code>, and <code>pl-4</code> target one physical side.</li>
-          <li><code>ps-4</code> and <code>pe-4</code> set logical inline start and end padding. These follow the element&apos;s writing mode and direction, so they flip in a right-to-left document.</li>
-          <li><code>mx-auto</code> sets both inline margins to <code>auto</code>, which centers a block with a constrained width.</li>
-          <li><code>space-y-4</code> adds vertical space between adjacent children. In v4 the selector applies a bottom margin to every child except the last, rather than a top margin to every child after the first. Gap utilities are preferable inside flex and grid containers.</li>
+          <li><code>p-4</code> pads all four sides; <code>px-6</code> pads left and right; <code>py-2</code> pads top and bottom; <code>pt-4</code>, <code>pr-4</code>, <code>pb-4</code>, and <code>pl-4</code> target a single side.</li>
+          <li><code>ps-4</code> and <code>pe-4</code> (logical start/end padding) follow the reading direction—matching left/right in English, and flipping automatically for Arabic or Hebrew (RTL).</li>
+          <li><code>mx-auto</code> sets equal left and right auto margins, centering a box that has a max width.</li>
+          <li><code>space-y-4</code> adds bottom margin between sibling items (except the last). Inside flex or grid containers, prefer <code>gap-*</code> instead.</li>
         </ul>
       </section>
 
       <section className="space-y-3">
         <h2 className="text-xl font-bold text-slate-900">2. Sizing</h2>
         <ul className="list-disc space-y-1 pl-6 text-slate-700">
-          <li><code>size-12</code> sets both width and height to 3rem. It is equivalent to <code>w-12 h-12</code> and is useful for avatars and icons.</li>
-          <li><code>w-full</code> sets <code>width: 100%</code>; <code>w-1/2</code> sets 50%; <code>w-fit</code> uses fit-content; <code>w-max</code> uses max-content.</li>
-          <li><code>max-w-3xl</code> uses the container scale (48rem). <code>max-w-prose</code> is retained as a deprecated compatibility value of <code>65ch</code>; an explicit <code>max-w-[65ch]</code> or a named token is preferable in new code.</li>
-          <li><code>min-h-dvh</code> sets a minimum height of 100 dynamic viewport units. Unlike <code>h-screen</code>, the value accounts for viewport height changes caused by collapsible browser interface.</li>
+          <li><code>size-12</code> sets both width and height to 3rem at once—shorthand for <code>w-12 h-12</code> on icons and avatars.</li>
+          <li><code>w-full</code> stretches to <code>100%</code>; <code>w-1/2</code> takes 50%; <code>w-fit</code> hugs the content up to available space; <code>w-max</code> never wraps.</li>
+          <li><code>max-w-3xl</code> caps width at 48rem. For readable paragraphs, prefer <code>max-w-[65ch]</code> (about 65 characters wide) over the deprecated <code>max-w-prose</code>.</li>
+          <li><code>min-h-dvh</code> uses dynamic viewport height, which adjusts smoothly as mobile browser toolbars slide in and out (unlike <code>h-screen</code>).</li>
         </ul>
       </section>
 
@@ -64,10 +63,9 @@ export default function LessonFour() {
 
         <h3 className="font-semibold text-slate-900">3.1 Type scale and line-height shorthand</h3>
         <p className="text-slate-700">
-          Each <code>text-*</code> size utility sets <code>font-size</code> and a matching
-          default <code>line-height</code>. A slash modifier overrides the line height in
-          the same class: <code>text-lg/7</code> sets the large font size and a 1.75rem
-          line height. Weight, tracking, and leading have separate utilities.
+          Each <code>text-*</code> size utility pairs a font size with a comfortable
+          default line height. Add a slash to override the line height in the same class:
+          <code>text-lg/7</code> sets large text with a <code>1.75rem</code> line height.
         </p>
         <pre className="overflow-x-auto rounded-lg bg-slate-900 p-4 text-sm text-slate-100">
 {`<p class="text-4xl font-extrabold tracking-tight text-slate-900">Display title</p>
@@ -85,10 +83,10 @@ export default function LessonFour() {
 
         <h3 className="font-semibold text-slate-900">3.2 Wrapping, decoration, and numeric alignment</h3>
         <ul className="list-disc space-y-1 pl-6 text-sm text-slate-700">
-          <li><code>text-balance</code> sets <code>text-wrap: balance</code>, which balances lines in short blocks such as headings.</li>
-          <li><code>text-pretty</code> sets <code>text-wrap: pretty</code>, which reduces short final lines in paragraphs where the browser supports it.</li>
-          <li><code>underline decoration-sky-500 decoration-2 underline-offset-4</code> controls the decoration line, color, thickness, and offset independently.</li>
-          <li><code>tabular-nums</code> sets <code>font-variant-numeric: tabular-nums</code>, so numeric columns share a common digit width.</li>
+          <li><code>text-balance</code> evens out line lengths in short headings so one lone word is not stranded on line two.</li>
+          <li><code>text-pretty</code> avoids leaving a tiny single word on the final line of a paragraph (in supporting browsers).</li>
+          <li><code>underline decoration-sky-500 decoration-2 underline-offset-4</code> styles underline color, thickness, and spacing separately.</li>
+          <li><code>tabular-nums</code> gives every digit the same width so prices and counters stay lined up vertically in tables.</li>
         </ul>
 
         <h3 className="font-semibold text-slate-900">3.3 Truncation and line clamping</h3>
@@ -96,13 +94,13 @@ export default function LessonFour() {
           <div className="rounded-lg border border-slate-200 p-4">
             <p className="font-bold text-slate-900">Single-line truncation</p>
             <p className="mt-2 truncate rounded bg-slate-100 p-2 text-slate-700">
-              <code>truncate</code> prevents wrapping, hides overflow, and adds an ellipsis at the inline end.
+              <code>truncate</code> keeps text on one line, clips overflow, and adds an ellipsis at the end.
             </p>
           </div>
           <div className="rounded-lg border border-slate-200 p-4">
             <p className="font-bold text-slate-900">Multi-line clamping</p>
             <p className="mt-2 line-clamp-2 rounded bg-slate-100 p-2 text-slate-700">
-              <code>line-clamp-2</code> limits the block to two lines and adds an ellipsis. It uses the legacy flexbox-based line clamp, so it requires a constrained block.
+              <code>line-clamp-2</code> stops text after two lines with an ellipsis when placed inside a width-limited box.
             </p>
           </div>
         </div>
@@ -112,37 +110,34 @@ export default function LessonFour() {
         <h2 className="text-xl font-bold text-slate-900">4. Failure modes and edge cases</h2>
         <ul className="list-disc space-y-1 pl-6 text-slate-700">
           <li>
-            <strong>The 4px-per-step rule assumes a 16px root.</strong> Spacing values are
-            rem-based. If the root font size changes, every step scales with it; the pixel
-            values shown in examples assume the browser default.
+            <strong>4px per step assumes the default 16px root font.</strong> Because
+            spacing uses <code>rem</code>, zooming or changing the browser base font
+            size scales every spacing value together.
           </li>
           <li>
-            <strong><code>space-y-*</code> does not replace gap.</strong> It adds margins
-            between children and does not apply in multi-column or wrapped layouts. A flex
-            or grid container with <code>gap-*</code> is usually more predictable.
+            <strong><code>space-y-*</code> struggles in wrapped layouts.</strong> It adds
+            plain margins between direct siblings. Use <code>gap-*</code> with flex or
+            grid whenever items can wrap.
           </li>
           <li>
-            <strong><code>truncate</code> needs a constrained width.</strong> In an unbounded
-            container the text has no reason to overflow, so no ellipsis appears. The
-            element must also establish a block or inline-block formatting context.
+            <strong><code>truncate</code> needs a width limit.</strong> Without a max
+            width (or <code>min-w-0</code> inside a flex item), the box simply grows to
+            fit and never shows an ellipsis.
           </li>
           <li>
-            <strong><code>line-clamp-*</code> is not a general-purpose overflow tool.</strong>{" "}
-            It sets <code>display: -webkit-box</code> and a vertical box orientation. A
-            single unbreakable word can still overflow the clamped box unless{" "}
-            <code>break-words</code> or <code>overflow-wrap-anywhere</code> is added.
+            <strong>Long unbreakable words can escape <code>line-clamp-*</code>.</strong>{" "}
+            Add <code>break-words</code> or <code>overflow-wrap-anywhere</code> if text
+            may contain long URLs or IDs.
           </li>
           <li>
-            <strong><code>min-h-dvh</code> changes with browser interface.</strong> Dynamic
-            viewport units track the current visible viewport, so the element can resize
-            while the user scrolls. Use <code>svh</code> or <code>lvh</code> when a stable
-            viewport height is required.
+            <strong><code>min-h-dvh</code> can jump while scrolling on mobile.</strong>{" "}
+            If you want the viewport height to stay fixed during scrolling, use{" "}
+            <code>svh</code> (smallest) or <code>lvh</code> (largest).
           </li>
           <li>
-            <strong>Logical properties follow direction.</strong> <code>ps-*</code> and{" "}
-            <code>pe-*</code> map to the start and end of the writing mode. In a
-            left-to-right document they match left and right; in a right-to-left document
-            they are reversed.
+            <strong><code>ps-*</code> and <code>pe-*</code> flip in RTL pages.</strong>{" "}
+            Use them for directional spacing, and stick to <code>pl-*</code> /{" "}
+            <code>pr-*</code> only when the side must stay physically fixed.
           </li>
         </ul>
       </section>

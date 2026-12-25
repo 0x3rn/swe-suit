@@ -21,20 +21,19 @@
       <span class="hero-eyebrow">Lesson 09 · Asynchronous work and scheduled tasks</span>
       <h1>Queues, jobs, retries, Horizon and task scheduling</h1>
       <p>
-        Scope: This lesson covers Laravel queues, job classes, model serialization, retries and backoff, idempotent job
-        design, job batches and chains, Laravel Horizon, and the task scheduler in Laravel 13. It assumes Eloquent models
-        from Lesson 05, transactions and after-commit dispatch from Lesson 06, and the job examples in the module lab.
+        Sending emails, generating PDFs, and calling slow APIs inside an HTTP request leaves users waiting and
+        times out under load. This lesson covers Laravel queues, retries, idempotency, job batches, Horizon, and
+        the task scheduler.
       </p>
     </section>
 
     <section class="card">
       <h2>1. Queues, connections, jobs and workers</h2>
       <p>
-        A queue is a store of pending tasks processed outside the HTTP request that created them. A job is a PHP class
-        that represents one unit of queued work. A worker is a long-running process started with
-        <code>php artisan queue:work</code> that takes jobs from a queue and executes them. A queue connection is a
-        backend driver configuration such as <code>database</code>, <code>redis</code>, <code>sqs</code>, or
-        <code>sync</code>.
+        A <strong>queue</strong> holds background tasks so your controller can reply immediately instead of making
+        the user wait. Each task is a <strong>job</strong> class; a long-running <strong>worker</strong> process
+        (<code>php artisan queue:work</code>) pulls jobs off a <strong>connection</strong> (like Redis or SQS) and
+        runs them.
       </p>
       <table>
         <thead>
@@ -90,7 +89,7 @@ class SendOrderConfirmation implements ShouldQueue
     public function handle(InvoicePdf $pdf): void
     {
         // Re-run the work only when the order still needs it (idempotency).
-        if ($this->order-&gt;confirmed_at !== null) {
+        if ($this-&gt;order-&gt;confirmed_at !== null) {
             return;
         }
 
@@ -111,16 +110,13 @@ SendOrderConfirmation::dispatch($order)
 // Inside a queued job, dispatch another job.
 SendOrderConfirmation::dispatch($this-&gt;order)-&gt;afterCommit();</code></pre>
       <p>
-        Effect: the job is serialized onto the configured connection and picked up by a worker. Attributes on the class
-        set a maximum of five attempts, wait 10, 30, then 60 seconds between retries, and time out after 90 seconds.
-        The <code>handle()</code> method checks the order state before sending, so a repeated delivery does not send a
-        second confirmation.
+        Those attributes tell workers to try up to 5 times, wait 10, 30, then 60 seconds between attempts, and
+        stop after 90 seconds. Checking <code>confirmed_at</code> prevents a duplicate email if the job runs twice.
       </p>
       <h3>2.1 Model serialization in job payloads</h3>
       <p>
-        When a job accepts an Eloquent model, <code>Queueable</code> serializes only the model identifier into the queue
-        payload and re-retrieves the model from the database when the worker processes the job. Loaded Eloquent
-        relationships are also serialized and re-retrieved. Two consequences follow from the documentation:
+        When a job receives an Eloquent model, Laravel stores only its primary key in the queue payload and
+        re-queries the database when the worker runs. Keep two gotchas in mind:
       </p>
       <ul>
         <li>Any relationship constraints applied before dispatch are not preserved. A relation loaded with <code>with(['items' =&gt; fn ($q) =&gt; $q-&gt;where('active', true)])</code> is re-retrieved in full when the job runs, so the job must re-apply the filter if it needs only a subset.</li>
@@ -205,10 +201,9 @@ php artisan queue:flush</code></pre>
     <section class="card">
       <h2>4. Idempotency and duplicate processing</h2>
       <p>
-        Queue delivery is at least once: a worker may crash after performing side effects but before acknowledging the
-        job, the job may time out while the external call succeeded, or a failed job may be retried manually. Idempotency
-        means that running the same job more than once produces the same final state and the same external effects as
-        running it once.
+        Queues deliver jobs <strong>at least once</strong>—if a worker crashes or times out right after calling
+        Stripe, the job can run again. <strong>Idempotency</strong> means running the same job twice leaves the
+        database and external services in the exact same state as running it once.
       </p>
       <table>
         <thead>
@@ -245,18 +240,13 @@ public function handle(): void
     }
 }</code></pre>
       <p>
-        Effect: the <code>ledger_entries.reference</code> unique index lets only one delivery insert the entry and
-        decrement the balance. A second delivery hits the unique constraint and exits without changing the balance.
-        The database constraint, not application timing, enforces the guarantee.
+        The unique index on <code>ledger_entries.reference</code> lets only one run insert the row and deduct the
+        balance. Any duplicate retry hits the constraint and safely does nothing.
       </p>
       <p>
-        Unique jobs address a different problem. A job implementing <code>ShouldBeUnique</code> acquires a lock keyed by
-        the job class or a <code>uniqueId()</code> method at dispatch time, so a duplicate job is not placed on the queue
-        while the first is pending. The lock is released when the job completes or fails. This reduces duplicate work
-        but does not make an executing or retried job idempotent. The <code>#[UniqueFor]</code> attribute or
-        <code>uniqueFor</code> property bounds the lock duration, and <code>ShouldBeUniqueUntilProcessing</code> releases
-        the lock before processing starts. A job must not implement both <code>ShouldBeUnique</code> and the debouncing
-        feature at the same time.
+        <code>ShouldBeUnique</code> solves a different problem: it uses a lock to stop duplicate jobs from being
+        <em>queued</em> while one is pending (configurable with <code>#[UniqueFor]</code> or
+        <code>ShouldBeUniqueUntilProcessing</code>). It does not replace idempotency inside <code>handle()</code>.
       </p>
     </section>
 
@@ -295,18 +285,14 @@ Bus::chain([
     new ImportCsv(201, 300),
 ])-&gt;dispatch();</code></pre>
       <p>
-        Effect: the batch jobs are registered in the <code>job_batches</code> table and the batch <code>$batch-&gt;id</code>
-        can be used to query progress. The <code>then()</code> callback runs only after every job succeeds; the
-        <code>catch()</code> callback runs when a job fails; <code>finally()</code> always runs. The chain runs its jobs
-        strictly one after another.
+        Batch progress is tracked in the <code>job_batches</code> table: <code>then()</code> runs when all jobs
+        pass, <code>catch()</code> on failure, and <code>finally()</code> always. A chain runs jobs one at a time
+        and stops at the first failure.
       </p>
       <p>
-        Laravel Horizon is a queue dashboard and code-driven worker configuration package for Redis queues. Worker
-        counts, balancing, and queue assignment are declared in <code>config/horizon.php</code>, and the dashboard shows
-        throughput, runtime, and failures. Horizon requires Redis and is not compatible with Redis Cluster. After a
-        deployment that changes job code, run <code>php artisan horizon:terminate</code> so the Horizon processes restart
-        and load the new code. Horizon must run under a process manager such as Supervisor so that the termination and
-        restart are supervised.
+        <strong>Laravel Horizon</strong> adds a web dashboard and code-based worker scaling for Redis queues
+        (configured in <code>config/horizon.php</code>; not compatible with Redis Cluster). Run
+        <code>php artisan horizon:terminate</code> on deploy under Supervisor so workers restart with new code.
       </p>
     </section>
 

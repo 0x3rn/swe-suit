@@ -1,18 +1,16 @@
 /* ============================================================================
    TYPESCRIPT LESSON 1: BASIC TYPES AND EVERYDAY ANNOTATIONS
 
-   Scope: primitives, inference versus annotation, arrays and tuples, the
-   special types any/unknown/void/never, unions and literal types, const
-   assertions, satisfies, and type assertions. Types are erased at runtime;
-   runtime validation is covered in lesson 10.
+   This lesson teaches TypeScript's everyday building blocks: how it guesses
+   (infers) types, checks arrays and tuples, and keeps unions safe. All types
+   disappear when your code runs—Lesson 10 covers runtime checking.
    ============================================================================ */
 
 // ============================================================================
 // 1. Type checking and inference
 // ============================================================================
-// TypeScript checks the program before execution using static types. When the
-// type of a value is evident from its initializer, inference is preferred over
-// an explicit annotation: the annotation adds no information.
+// TypeScript checks your code before it runs. When the starting value makes
+// the type obvious, skip the type annotation and let TypeScript infer it.
 
 const username = "Ada"; // inferred as the literal type "Ada" (const binding)
 let score = 100; // inferred as number (let binding, reassignable)
@@ -20,31 +18,31 @@ let isLoggedIn: boolean = true; // explicit annotation, optional here
 const hugeNumber: bigint = 9_007_199_254_740_993n;
 const uniqueKey: symbol = Symbol("id");
 
-// With strictNullChecks enabled, null and undefined are distinct types and are
-// not assignable to string, number, or other types.
+// With `strictNullChecks` turned on, `null` and `undefined` are separate types
+// —you cannot assign them to a `string` or `number` unless you allow it.
 let nickname: string | null = null;
 nickname = "The Enchantress of Numbers";
 
 // ============================================================================
 // 2. Arrays and tuples
 // ============================================================================
-// T[] and Array<T> are equivalent. A readonly array type rejects mutating
-// methods at compile time.
+// `T[]` and `Array<T>` mean the same thing. Adding `readonly` stops you from
+// accidentally calling mutating methods like `push()` or `pop()`.
 
 const scores: number[] = [95, 88, 72];
 const tags: Array<string> = ["ts", "frontend"];
 const frozenTags: readonly string[] = ["immutable", "safe"];
 // frozenTags.push("nope"); // compile error: readonly array
 
-// With noUncheckedIndexedAccess, indexed reads include undefined because the
-// index may be out of range.
+// With `noUncheckedIndexedAccess` enabled, reading `list[0]` is typed as
+// `number | undefined` because the array might be empty.
 export function firstScoreOrZero(list: readonly number[]): number {
   const first = list[0]; // number | undefined
   return first ?? 0;
 }
 
-// A tuple fixes the length and the type of each position. Labels document the
-// meaning of each position; optional and rest elements are supported.
+// A tuple is a fixed-length array where each slot has its own type. Labels
+// (like `x: number`) make each slot easier to read, and slots can be optional.
 
 export type Coordinate = [x: number, y: number];
 export type HttpResult = [status: number, body: string, cached?: boolean];
@@ -57,10 +55,10 @@ const sampleRow: CsvRow = [1, "Ada", "Engineer", "London"];
 // ============================================================================
 // 3. Special types: any, unknown, void, never
 // ============================================================================
-// any disables type checking for the value and spreads that loss through every
-// use. unknown accepts any value but requires narrowing before use. void marks
-// a function that returns no useful value. never describes a value that cannot
-// exist: a function that always throws or a branch that is unreachable.
+// - `any`: turns off type checking entirely (avoid—it hides bugs everywhere it flows).
+// - `unknown`: accepts any value, but forces you to check its type before using it.
+// - `void`: marks a function that does not return a useful value.
+// - `never`: marks code that can never finish normally (like always throwing an error).
 
 export function describeUnknown(value: unknown): string {
   if (typeof value === "string") {
@@ -87,9 +85,9 @@ export function fail(reason: string): never {
 // ============================================================================
 // 4. Union and literal types
 // ============================================================================
-// A union accepts one of several types. A literal type restricts a value to the
-// exact listed literals. A union permits only the members shared by every
-// constituent until the value is narrowed.
+// A union (`A | B`) lets a value be one of several types. Literal types narrow
+// that down to exact values like `"light" | "dark"`. Until you check which
+// type you have, you can only use properties shared by every option.
 
 export type Theme = "light" | "dark" | "system";
 export type DiceRoll = 1 | 2 | 3 | 4 | 5 | 6;
@@ -116,9 +114,8 @@ export function getThemeBackground(theme: Theme): string {
 // ============================================================================
 // 5. Const assertions (`as const`)
 // ============================================================================
-// Without a const assertion, object and array properties widen to string or
-// number. `as const` preserves literal types and makes the value deeply
-// readonly.
+// Normally, TypeScript widens `{ retries: 3 }` to `{ retries: number }`.
+// Adding `as const` locks in the exact literal values and makes them readonly.
 
 export const HTTP_METHODS = ["GET", "POST", "PUT", "DELETE"] as const;
 // Type: readonly ["GET", "POST", "PUT", "DELETE"]
@@ -135,9 +132,9 @@ export const APP_CONFIG = {
 // ============================================================================
 // 6. The satisfies operator
 // ============================================================================
-// An annotated binding widens to the annotation and loses the specific types of
-// its properties. `satisfies` checks the value against a type while preserving
-// the inferred literal types.
+// Writing `: Record<string, ColorValue>` widens every property and loses
+// whether a color is a string or an RGB tuple. `satisfies` validates the shape
+// while keeping each property's exact inferred type.
 
 type ColorValue = string | [r: number, g: number, b: number];
 
@@ -147,19 +144,18 @@ export const PALETTE = {
   blue: [0, 0, 255],
 } satisfies Record<string, ColorValue>;
 
-// Each property keeps its precise type after the check:
+// Notice `PALETTE.green` is still known to be a string and `PALETTE.red` a tuple:
 export const greenUpper: string = PALETTE.green.toUpperCase();
 export const redChannel: number = PALETTE.red[0];
 
 // ============================================================================
 // 7. Type assertions and non-null assertions
 // ============================================================================
-// `value as T` is a compile-time assertion. It performs no conversion or
-// validation, so an incorrect assertion fails at runtime. Prefer narrowing or
-// runtime validation.
+// `value as T` tells TypeScript "trust me, this is a T"—it does zero checking
+// or conversion at runtime. If you guess wrong, your app crashes when it runs.
 //
-// The postfix `!` non-null assertion removes null and undefined from a type
-// without a check. Prefer an explicit null check or a fallback.
+// Similarly, `value!` strips `null` and `undefined` without checking. Prefer
+// an explicit `if` check or a fallback value instead.
 
 export function parseSafeNumberFromAssertionDemo(raw: unknown): number {
   // Avoid `return raw as number`: it is a compile-time claim, not a check.

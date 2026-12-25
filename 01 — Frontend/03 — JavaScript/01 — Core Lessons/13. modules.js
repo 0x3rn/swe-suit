@@ -1,9 +1,9 @@
 /**
  * JAVASCRIPT LESSON 13: ECMASCRIPT MODULES
  *
- * Scope: module scripts, named and default exports, imports, live bindings,
- * re-exports, dynamic imports, top-level await, import.meta, import
- * attributes, and the differences from CommonJS.
+ * This lesson explains how to split JavaScript across separate files using
+ * `import` and `export` (ES Modules). You will learn named vs. default exports,
+ * lazy loading with dynamic `import()`, and how ES Modules differ from CommonJS.
  */
 
 // ============================================================================
@@ -11,14 +11,11 @@
 // ============================================================================
 
 /*
- * A module is a JavaScript file parsed in strict mode with its own scope. The
- * file must be loaded as a module, for example with
- * <script type="module" src="main.js"></script> or import(). Module scripts are
- * deferred by default: they execute after the document is parsed, before
- * DOMContentLoaded.
+ * An ES module is a file with its own private scope, always running in strict
+ * mode. Load it in HTML with `<script type="module" src="main.js"></script>`.
+ * It waits for HTML parsing automatically and runs only once per import graph.
  *
- * Module requests follow CORS. Loading modules from file:// fails because the
- * file origin is opaque; serve the files over HTTP for development.
+ * Modules use CORS, so opening them via `file://` fails — use a local server.
  */
 
 // The following are consequences of module semantics:
@@ -32,9 +29,9 @@
 // ============================================================================
 
 /*
- * An export declaration exposes a binding by name. Export bindings are live:
- * importers observe later assignments to the exported binding. Values are not
- * copied at import time.
+ * `export` shares variables, functions, or classes with other files. Exports
+ * are live bindings: if the exporting file reassigns a `let` variable, every
+ * importer immediately sees the updated value.
  */
 
 // ---------------------------------------------------------
@@ -94,10 +91,9 @@ export class User {
 // ============================================================================
 
 /*
- * Import declarations are hoisted and evaluated before the module body. Named
- * imports use braces and the exported name. Default imports have no braces.
- * Namespace imports bind the module's exports as an object. Import aliasing
- * uses `as`.
+ * `import` statements run before the rest of the file. Use braces `{ }` for
+ * named exports, no braces for the default export, `* as Name` for everything,
+ * and `as` to rename an import locally.
  */
 
 // import { pi, addNumbers, subtract } from "./math-utils.js";
@@ -114,10 +110,8 @@ export class User {
 // ============================================================================
 
 /*
- * import(moduleSpecifier) returns a promise for the module namespace. It
- * loads the module at call time, so it can be used for code splitting, lazy
- * loading, and conditional loading. The module executes once even if imported
- * both statically and dynamically.
+ * Calling `import("./file.js")` loads a module on demand and returns a Promise.
+ * Use it for lazy loading heavy features only when the user actually needs them.
  */
 
 async function loadPlayer() {
@@ -132,9 +126,9 @@ async function loadPlayer() {
 // ============================================================================
 
 /*
- * In a module, await may appear at the top level. Module evaluation suspends
- * until the awaited promise settles; importers of the module wait for it.
- * Top-level await cannot be used in CommonJS or in classic scripts.
+ * Inside an ES module, you can use `await` at the top level without wrapping it
+ * in an `async` function. Keep in mind that any file importing this module
+ * waits until that top-level `await` finishes.
  */
 
 const response = await fetch("https://jsonplaceholder.typicode.com/todos/1");
@@ -149,9 +143,9 @@ export const todoTitle = todo.title;
 // ============================================================================
 
 /*
- * import.meta is an object containing metadata for the current module.
- * import.meta.url is the module's URL. Import attributes specify the type of a
- * non-JavaScript module, for example JSON.
+ * `import.meta` gives you metadata about the current module, such as its full
+ * URL (`import.meta.url`). Import attributes (`with { type: "json" }`) tell
+ * the runtime how to load non-JS files like JSON.
  */
 
 console.log(import.meta.url);
@@ -166,25 +160,20 @@ console.log(import.meta.url);
 // ============================================================================
 
 /*
- * ECMAScript modules use import and export and are the language standard.
- * CommonJS uses require and module.exports and is the original Node.js system.
+ * ES Modules (`import`/`export`) are the JavaScript standard for browsers and
+ * modern Node.js. CommonJS (`require`/`module.exports`) is Node's older system.
  *
- * ESM:
- * - static imports, enabling static analysis and tree shaking;
- * - live bindings;
- * - top-level await in modules;
- * - `this` is undefined at top level;
- * - file extension and package type determine the loader.
+ * ES Modules:
+ * - Static imports allow bundlers to drop unused code (tree shaking).
+ * - Live bindings reflect updates from the exporting module.
+ * - Support top-level `await`; top-level `this` is `undefined`.
  *
  * CommonJS:
- * - require is synchronous and dynamic;
- * - exports are copied values;
- * - module wrapper provides `this`, `exports`, and `require`;
- * - no top-level await.
+ * - `require()` runs synchronously and dynamically anywhere.
+ * - Exports copy values at require time; no top-level `await`.
  *
- * Node.js detects the module system by package.json "type" and file extension
- * (.mjs for ESM, .cjs for CommonJS). The two systems can interoperate, but the
- * rules differ for default-import interop.
+ * In Node.js, `package.json` `"type"` and `.mjs`/`.cjs` extensions decide
+ * which system runs.
  */
 
 // ============================================================================
