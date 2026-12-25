@@ -18,23 +18,40 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 06 · Django's Secret Weapon</span>
-      <h1>Django Admin Mastery, Performance &amp; Hardening</h1>
+      <span class="hero-eyebrow">Lesson 06 · Internal operations interface</span>
+      <h1>Django admin configuration, performance and hardening</h1>
       <p>
-        Django's built-in Admin saves months of internal back-office tooling—unless you accidentally load
-        1,000,000 ForeignKey rows into a dropdown! Learn how to customize, optimize, and lock down Django Admin for production.
+        Scope: how the built-in Django administrative site maps models to list, edit and delete pages, how <code>ModelAdmin</code> options control those pages, where N+1 queries and oversized foreign-key widgets arise, how admin actions and permissions work, and how to restrict the admin to trusted staff. The lesson assumes models from lesson 3 and users from lesson 7; it does not assume production operations experience.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Production-Grade <code>ModelAdmin</code> Configuration</h2>
-      <pre><code>from django.contrib import admin
-from .models import Order, OrderItem
+      <h2>1. The admin site and <code>ModelAdmin</code> configuration</h2>
+      <p>The <strong>Django admin</strong> is an application in <code>django.contrib.admin</code> that generates an internal interface from model definitions and registered <code>ModelAdmin</code> classes. It requires <code>django.contrib.admin</code>, <code>django.contrib.auth</code>, <code>django.contrib.contenttypes</code> and <code>django.contrib.sessions</code> in <code>INSTALLED_APPS</code>, the auth and contenttypes context processors and middleware, and a route to <code>admin.site.urls</code>. A <strong>ModelAdmin</strong> is the class that configures how one model appears in that interface.</p>
+
+      <pre><code># orders/admin.py
+from django.contrib import admin
+from django.contrib.auth import get_user_model
+
+from .models import Order, OrderItem, Product
+
+User = get_user_model()
+
+
+@admin.register(User)
+class CustomerAdmin(admin.ModelAdmin):
+    search_fields = ["username", "email"]
+
+
+@admin.register(Product)
+class ProductAdmin(admin.ModelAdmin):
+    search_fields = ["name"]
+
 
 class OrderItemInline(admin.TabularInline):
     model = OrderItem
     extra = 0
-    autocomplete_fields = ["product"]  # NEVER load 50k products in a &lt;select&gt; dropdown!
+    autocomplete_fields = ["product"]
 
 @admin.register(Order)
 class OrderAdmin(admin.ModelAdmin):
@@ -43,8 +60,6 @@ class OrderAdmin(admin.ModelAdmin):
     search_fields = ["id", "customer__email"]
     date_hierarchy = "created_at"
     ordering = ["-created_at"]
-
-    # Performance critical! Avoids N+1 on list page &amp; huge &lt;select&gt; menus on edit page
     list_select_related = ["customer"]
     autocomplete_fields = ["customer"]
     readonly_fields = ["total_cents", "created_at"]
@@ -60,37 +75,66 @@ class OrderAdmin(admin.ModelAdmin):
         self.message_user(request, f"Marked {updated} draft order(s) as paid.")
 
     actions = ["mark_as_paid"]</code></pre>
+      <p>The effect is that the order changelist shows customer, status, a formatted total and creation time, filters by status and date, searches by order ID or customer email, and loads customers with a join instead of one query per row. The change form offers a search widget for the customer field, a table of line items, read-only generated fields, and a bulk action that only updates rows still in draft status. The customer and product autocomplete widgets depend on the registered <code>CustomerAdmin</code> and <code>ProductAdmin</code> classes defining <code>search_fields</code>; the snippet assumes a <code>Product</code> model with a <code>name</code> field.</p>
+
+      <h3>1.1 <code>ModelAdmin</code> options used above</h3>
+      <table>
+        <thead><tr><th>Option</th><th>Controls</th><th>Performance or safety note</th></tr></thead>
+        <tbody>
+          <tr><td><code>list_display</code></td><td>Columns on the changelist page.</td><td>Callables run once per row. Related fields shown here need <code>list_select_related</code> or <code>prefetch_related</code> in <code>get_queryset()</code>.</td></tr>
+          <tr><td><code>list_filter</code></td><td>Filter sidebar on the changelist.</td><td>Filters on related fields or high-cardinality columns can add queries and slow the page; use <code>list_filter</code> with care on large tables.</td></tr>
+          <tr><td><code>search_fields</code></td><td>Columns searched by the search box, including relation lookups such as <code>customer__email</code>.</td><td>Leading-wildcard searches (<code>^</code> not used) can be slow on large unindexed text columns; also required on the related model's admin for <code>autocomplete_fields</code>.</td></tr>
+          <tr><td><code>date_hierarchy</code></td><td>Drill-down navigation by date.</td><td>Requires a date or datetime field; adds aggregate queries for the navigation links.</td></tr>
+          <tr><td><code>list_select_related</code></td><td>Calls <code>select_related()</code> on the changelist queryset.</td><td>Removes N+1 queries for foreign keys shown in <code>list_display</code>.</td></tr>
+          <tr><td><code>autocomplete_fields</code></td><td>Replaces a select widget with an AJAX search widget for foreign keys and many-to-many fields.</td><td>The referenced model must be registered with an admin that defines <code>search_fields</code>.</td></tr>
+          <tr><td><code>raw_id_fields</code></td><td>Replaces the select widget with a numeric ID input and lookup popup.</td><td>Lighter than autocomplete; less convenient for staff who do not know IDs.</td></tr>
+          <tr><td><code>readonly_fields</code></td><td>Displays fields without an input.</td><td>Required for computed or generated fields that cannot be edited directly, and useful for audit fields.</td></tr>
+          <tr><td><code>inlines</code></td><td>Embeds related models on the parent's change form.</td><td>Each inline adds queries and forms; foreign keys in inline fields have the same select-widget risk as the main form.</td></tr>
+          <tr><td><code>actions</code></td><td>Bulk operations available from the changelist dropdown.</td><td>Actions receive the selected queryset after the admin's queryset filtering; check object-level permissions if required.</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section class="card">
-      <h2>2. Four Classic Django Admin Mistakes (and Fixes)</h2>
+      <h2>2. Admin queries: list pages, edit pages and foreign-key widgets</h2>
+      <p>The admin's default pages are convenient but not automatically efficient at scale. Two distinct problems appear:</p>
+      <ul>
+        <li><strong>Changelist N+1.</strong> Each row in <code>list_display</code> that reads a related object, such as <code>customer</code> or a <code>__str__</code> method that touches a relation, triggers a query per row when the queryset does not join or prefetch it. A hundred rows become roughly a hundred and one queries.</li>
+        <li><strong>Edit-page select widgets.</strong> A <code>ForeignKey</code> rendered as a <code>&lt;select&gt;</code> loads every row of the referenced table into the HTML response and every request. With hundreds of thousands of users or products, the response grows to tens of megabytes, the browser stalls, and the worker spends its time serializing options that the staff member will never see.</li>
+      </ul>
+      <p>Use <code>list_select_related</code> for foreign keys on the changelist, or override <code>get_queryset()</code> for more complex joining and prefetching. For foreign-key inputs, choose between <code>autocomplete_fields</code> (needs <code>search_fields</code> on the related admin) and <code>raw_id_fields</code>. The same rules apply inside <code>InlineModelAdmin</code> classes. If the changelist queries are still slow, examine the generated SQL with Django Debug Toolbar in development or by logging <code>connection.queries</code>, and add indexes for the columns used in <code>list_filter</code>, <code>ordering</code> and <code>search_fields</code>.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Admin actions, permissions and the admin log</h2>
+      <p>The admin enforces <strong>model-level permissions</strong> through Django's permission framework. For each model, <code>add</code>, <code>change</code>, <code>delete</code> and <code>view</code> permissions are checked with <code>request.user.has_perm(...)</code>. Staff status (<code>is_staff=True</code>) allows access to the admin interface; <code>is_superuser=True</code> grants every permission. A user without the model permission does not see the model or receives a 403 response on direct URLs.</p>
+
+      <h3>3.1 Permissions and object-level checks</h3>
+      <p>Django's admin applies model-level permissions, not per-row ownership. Any staff user with <code>orders.change_order</code> can edit every order through the change form, and any staff user with the action permission can run a bulk action over every matched row. If multiple tenants or teams share one admin, override <code>get_queryset(request)</code> to restrict visible rows and check <code>has_change_permission(request, obj)</code> or an explicit ownership test inside actions and inlines. Actions receive the queryset after <code>get_queryset()</code> filtering, so scoping the queryset is the first line of defense, but a custom action that re-queries by primary key bypasses it.</p>
+
+      <p><code>LogEntry</code> records add, change and delete operations performed through the admin, including the acting user and a representation of the changed object. Changes made by <code>QuerySet.update()</code> in an action do not produce one <code>LogEntry</code> per updated row; if an audit trail is a requirement, update objects individually or write an explicit audit record. Admin actions also bypass <code>Model.save()</code> and its signals when they call <code>update()</code>, and they skip per-model validation, so keep the action's filter conditions in the database query and validate inputs explicitly.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Hardening and scope of the admin site</h2>
+      <p>The admin is an internal tool for trusted staff. Its defaults assume a trusted network and do not include multi-factor authentication, per-tenant isolation or a customer-facing design. The following measures reduce exposure:</p>
       <table>
-        <thead>
-          <tr><th>Mistake</th><th>Production Symptom</th><th>Fix</th></tr>
-        </thead>
+        <thead><tr><th>Control</th><th>How it is applied</th><th>What it does and does not solve</th></tr></thead>
         <tbody>
-          <tr>
-            <td>ForeignKey dropdown on a 500k-row table</td>
-            <td>Opening one Order edit page fetches 500,000 User rows -> 504 Timeout / OOM!</td>
-            <td>Add <code>autocomplete_fields = ["customer"]</code> (requires <code>search_fields</code> on <code>UserAdmin</code>) or <code>raw_id_fields</code>.</td>
-          </tr>
-          <tr>
-            <td>Showing FK columns in <code>list_display</code> without eager loading</td>
-            <td>100 extra SQL queries per admin page view.</td>
-            <td>Set <code>list_select_related = ["customer"]</code> or override <code>get_queryset()</code> with <code>prefetch_related()</code>.</td>
-          </tr>
-          <tr>
-            <td>Leaving Admin at public <code>/admin/</code> without 2FA or IP rules</td>
-            <td>Constant credential-stuffing bot traffic against staff accounts.</td>
-            <td>Move to a non-default URL (or internal VPN/Zero-Trust host), enforce staff 2FA (`django-otp`), and rate-limit login attempts.</td>
-          </tr>
-          <tr>
-            <td>Treating Django Admin as the customer-facing end-user app</td>
-            <td>Hard to maintain custom UX and tenant isolation.</td>
-            <td>Keep Django Admin strictly for trusted internal staff/ops; build customer UIs with views/templates or APIs.</td>
-          </tr>
+          <tr><td>Separate login and least privilege</td><td>Create dedicated staff accounts, grant only the model permissions each role needs, and avoid shared superusers.</td><td>Limits the blast radius of a compromised staff account. Superusers bypass all permission checks.</td></tr>
+          <tr><td>Multi-factor authentication</td><td>Place the admin behind an identity-aware proxy or SSO gateway, or use a maintained TOTP package such as <code>django-otp</code> with its admin integration.</td><td>Reduces credential-stuffing and phishing risk. Not part of built-in Django admin.</td></tr>
+          <tr><td>Network restriction</td><td>Serve the admin on a separate hostname or path reachable only from a VPN, office range or bastion, enforced at the reverse proxy.</td><td>Reduces internet-wide scanning. A changed path alone is not a security control.</td></tr>
+          <tr><td>Login rate limiting</td><td>Apply rate limits at the reverse proxy or via a package for the login view.</td><td>Slows password guessing; complements, not replaces, MFA and strong passwords.</td></tr>
+          <tr><td>HTTPS and secure cookies</td><td>Terminate TLS at the proxy and set <code>SESSION_COOKIE_SECURE</code>, <code>CSRF_COOKIE_SECURE</code> and <code>SECURE_SSL_REDIRECT</code> in production settings.</td><td>Protects session and CSRF cookies in transit. Lesson 12 covers deployment settings.</td></tr>
+          <tr><td>Keep the admin internal</td><td>Use views, templates or APIs for customers and partners; reserve admin for staff operations.</td><td>Admin does not provide per-customer data isolation, branded workflows or public-facing validation messages.</td></tr>
         </tbody>
       </table>
+      <p>The admin login view enforces <code>is_staff</code> and uses Django's authentication backend, password hashing and session handling. A staff user whose account is compromised can perform every action their permissions allow, so review who can change models with financial or access-control consequences. The default admin URL at <code>/admin/</code> is well known; moving it is optional hygiene, not a substitute for HTTP access controls.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: admin load estimator</h2>
+      <p>The panel estimates the practical effect of the two settings discussed in section 2 for a chosen users-table size. The response-size formula and timing claims are illustrative estimates in the script, not benchmarks of a real deployment.</p>
     </section>
 
     <section class="lab-panel">
@@ -111,6 +155,51 @@ class OrderAdmin(admin.ModelAdmin):
         <button class="btn" onclick="auditAdmin()">Simulate Admin Load</button>
       </div>
       <div id="admOut" class="output-box"></div>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>A foreign-key dropdown on a large table.</strong> Opening one edit page loads every referenced row into the select element. Use <code>autocomplete_fields</code> or <code>raw_id_fields</code>, including on inlines.</li>
+        <li><strong><code>autocomplete_fields</code> on a model whose admin has no <code>search_fields</code>.</strong> Django's system check reports an admin error (<code>admin.E039</code>/<code>admin.E040</code> family) and autocomplete cannot find rows. Register the related model with <code>search_fields</code> first.</li>
+        <li><strong>Changelist N+1 through <code>list_display</code> or <code>__str__</code>.</strong> Reading a relation per row issues one query per row. Add <code>list_select_related</code> or override <code>get_queryset()</code> with <code>select_related()</code> and <code>prefetch_related()</code>.</li>
+        <li><strong>Showing a computed column without <code>readonly_fields</code>.</strong> A <code>GeneratedField</code> or a method without a field cannot be saved as an editable input; the form either omits it or errors. Mark it read-only and set <code>@admin.display(ordering=...)</code> only when the ordering expression is a valid query expression.</li>
+        <li><strong>Assuming a bulk action checks ownership.</strong> The admin grants actions by model permission. A staff user with change permission can process every row returned by the action queryset; scope the queryset and check object permissions in the action.</li>
+        <li><strong>Assuming an action calls <code>save()</code>.</strong> <code>QuerySet.update()</code> bypasses model <code>save()</code>, signals and <code>LogEntry</code> per row. Write an audit record or update objects individually when those side effects matter.</li>
+        <li><strong>Leaving the admin open to the internet with one shared superuser.</strong> Credential stuffing, phishing or a leaked password gives full database control. Use named accounts, least privilege, MFA and network restrictions.</li>
+        <li><strong>Using the admin as the customer-facing application.</strong> Model-level permissions do not isolate tenants, and the admin has no per-tenant theming or workflow. Build customer-facing views and APIs instead.</li>
+        <li><strong>Searching on unindexed text columns.</strong> <code>search_fields</code> uses SQL <code>LIKE</code> or full-text search depending on backend and configuration; leading-wildcard patterns scan the table. Add indexes or a search backend for large text tables.</li>
+        <li><strong>Editing a model with a <code>PROTECT</code> foreign key in the admin delete view.</strong> Deleting a referenced object raises <code>ProtectedError</code> and shows an error page; use <code>PROTECT</code> deliberately for records with financial or audit value.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/contrib/admin/" target="_blank" rel="noopener noreferrer">Django documentation — The Django admin site</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/contrib/admin/#modeladmin-options" target="_blank" rel="noopener noreferrer">Django documentation — <code>ModelAdmin</code> options</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/contrib/admin/#django.contrib.admin.ModelAdmin.list_select_related" target="_blank" rel="noopener noreferrer">Django documentation — <code>list_select_related</code></a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/contrib/admin/#django.contrib.admin.ModelAdmin.autocomplete_fields" target="_blank" rel="noopener noreferrer">Django documentation — <code>autocomplete_fields</code></a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/contrib/admin/actions/" target="_blank" rel="noopener noreferrer">Django documentation — Admin actions</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/topics/auth/default/#permissions-and-authorization" target="_blank" rel="noopener noreferrer">Django documentation — Permissions and authorization</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/contrib/admin/#django.contrib.admin.models.LogEntry" target="_blank" rel="noopener noreferrer">Django documentation — <code>LogEntry</code></a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/topics/auth/default/#how-to-log-a-user-in" target="_blank" rel="noopener noreferrer">Django documentation — Authentication in Django</a></li>
+        <li><a href="https://owasp.org/www-project-top-ten/" target="_blank" rel="noopener noreferrer">OWASP Top Ten</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>What is a <code>ModelAdmin</code>, and which options control the changelist columns, filters and search fields?</li>
+        <li>Why does a default <code>ForeignKey</code> widget on an admin edit page become a performance problem on a large table, and which two options replace it?</li>
+        <li>What prerequisite must the related model's admin satisfy before <code>autocomplete_fields</code> works?</li>
+        <li>How does <code>list_select_related</code> change the queries generated by the changelist page?</li>
+        <li>Which permissions does Django check before a staff user can change a model in the admin? Does the admin enforce per-row ownership by default?</li>
+        <li>What side effects do <code>QuerySet.update()</code> and <code>LogEntry</code> have or skip when used in an admin action?</li>
+        <li>Name three controls that reduce admin exposure beyond changing the URL from <code>/admin/</code>.</li>
+        <li>Give two reasons the admin is unsuitable as a customer-facing application.</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">

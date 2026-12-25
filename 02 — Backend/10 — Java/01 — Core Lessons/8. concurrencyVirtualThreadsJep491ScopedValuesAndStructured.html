@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 08 — Concurrency, Virtual Threads (JEP 491), Scoped Values (JEP 506) &amp; Structured Concurrency</title>
+  <title>Lesson 08 — Threads, the Java memory model, virtual threads and scoped values</title>
   <link rel="stylesheet" href="java-styles.css" />
 </head>
 <body>
@@ -19,95 +19,284 @@
   </header>
 
   <main class="container">
-    <section class="hero">
-      <span class="hero-eyebrow">Lesson 08 · The Crown Jewel of Modern Java (21–27)</span>
-      <h1>Concurrency, Virtual Threads (JEP 491), Scoped Values (JEP 506) &amp; Structured Concurrency</h1>
+<section class="hero">
+      <span class="hero-eyebrow">Lesson 08 · Concurrency</span>
+      <h1>Threads, the Java memory model, virtual threads and scoped values</h1>
       <p>
-        Modern Java changed backend concurrency: write simple, linear, debuggable blocking code that scales to
-        <strong>millions of concurrent requests</strong> using lightweight Virtual Threads — now completely free of
-        <code>synchronized</code> pinning (JEP 491) and paired with Java 25 LTS's finalized <strong>Scoped Values (JEP 506)</strong>.
+        Scope: threads and the Java Memory Model (JMM), the visibility and atomicity rules of <code>volatile</code>,
+        <code>synchronized</code> and atomics, thread pools and <code>CompletableFuture</code>, virtual threads
+        (Project Loom) compared with platform threads, scoped values, and the preview structured concurrency API. The
+        lesson assumes lambdas, exceptions and the JVM memory areas from lesson 7.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Java Memory Model (JMM): Visibility vs Atomicity</h2>
+      <h2>1. Threads and the Java Memory Model</h2>
       <p>
-        Each CPU core has private L1/L2 caches. Without synchronization, Thread A writing <code>running = false</code> may sit in Core 1's cache forever while Thread B loops endlessly reading stale <code>true</code> from Core 2's cache!
+        A <strong>thread</strong> is a unit of execution with its own program counter, stack and local variables that
+        shares the heap and loaded classes with other threads in the same JVM. A <strong>platform thread</strong> is a
+        thread scheduled by the operating system, typically one-to-one with an OS thread. A <strong>virtual thread</strong>
+        is a lightweight thread scheduled by the JVM and mounted on a small number of carrier platform threads; it
+        unmounts from its carrier when it blocks on a supported blocking operation.
       </p>
-      <ul>
-        <li><strong><code>volatile</code>:</strong> Guarantees <strong>visibility</strong> and <strong>ordering</strong> (establishes a <em>happens-before</em> edge across cores), but does NOT make compound operations like <code>count++</code> atomic!</li>
-        <li><strong><code>AtomicLong</code> / <code>LongAdder</code>:</strong> Lock-free atomic CAS (Compare-And-Swap) updates. Use <code>LongAdder</code> for ultra-hot request counters.</li>
-        <li><strong><code>ConcurrentHashMap</code> + immutable <code>record</code>s:</strong> The cleanest way to eliminate shared mutable state bugs altogether.</li>
-      </ul>
-    </section>
-
-    <section class="card">
-      <h2>2. Virtual Threads (JEP 444) + Zero <code>synchronized</code> Pinning (JEP 491)</h2>
-      <div class="analogy">
-        <strong>Concurrency Architecture:</strong> Traditional platform threads map 1:1 to kernel threads (~1 MB stack each), limiting concurrency under heavy I/O waiting. Virtual Threads (Java 21+) multiplex hundreds of thousands of lightweight user-mode threads over a small pool of OS carrier threads by unmounting transparently at blocking I/O points.
-      </div>
-      <pre><code>import java.util.concurrent.Executors;
-
-// NEVER pool Virtual Threads! Create a fresh one per task — they are cheap and disposable.
-try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-    var userFuture   = executor.submit(() -&gt; userClient.fetch(userId));
-    var ordersFuture = executor.submit(() -&gt; orderRepo.findRecent(userId));
-    var prefsFuture  = executor.submit(() -&gt; prefsClient.get(userId));
-
-    return new Dashboard(userFuture.get(), ordersFuture.get(), prefsFuture.get());
-}</code></pre>
-      <div class="success-box">
-        <strong>Huge Java 24 / Java 25 LTS Upgrade — JEP 491 (Synchronize Virtual Threads Without Pinning):</strong>
-        In Java 21, blocking I/O inside a <code>synchronized</code> block "pinned" the virtual thread to its OS carrier thread, throttling throughput on legacy JDBC drivers. Starting in <strong>Java 24 &amp; Java 25 LTS</strong>, the JVM unmounts virtual threads cleanly even inside <code>synchronized</code> blocks! (Only native JNI calls still pin.)
-      </div>
-      <div class="warning-box">
-        <strong>When NOT to Use Virtual Threads:</strong> Virtual Threads speed up <strong>I/O-bound</strong> concurrency (HTTP, DB, Redis, Kafka). They do NOT speed up pure CPU-bound math (video encoding, hashing) — for CPU-heavy work, bound concurrency to CPU core count, and use a <code>Semaphore</code> if you need to rate-limit downstream DB connections instead of pooling Virtual Threads!
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>3. Java 25 LTS Finalized: Scoped Values (JEP 506) vs Legacy <code>ThreadLocal</code></h2>
       <p>
-        With 1 million Virtual Threads, legacy <code>ThreadLocal</code> causes huge memory overhead, mutable spaghetti state, and memory leaks when developers forget <code>.remove()</code>. <strong>Java 25 LTS finalized <code>ScopedValue</code> (JEP 506)</strong>:
+        The <strong>Java Memory Model (JMM)</strong>, defined in chapter 17 of the Java Language Specification, specifies
+        when writes made by one thread are guaranteed to be visible to another. It defines a partial order called
+        <strong>happens-before</strong>: if action A happens-before action B, then A's effects are visible to B. Without
+        a happens-before relationship, the compiler, JIT and processor may reorder or cache accesses, so a program with
+        a <strong>data race</strong> can observe stale or inconsistent values.
       </p>
       <table>
         <thead>
-          <tr><th>Property</th><th>Legacy <code>ThreadLocal</code></th><th>Java 25 <code>ScopedValue</code> (JEP 506)</th></tr>
+          <tr><th>Rule</th><th>Happens-before guarantee</th><th>Practical consequence</th></tr>
         </thead>
         <tbody>
-          <tr><td>Mutability</td><td>Mutable anywhere in call stack</td><td><strong>Immutable</strong> once bound for a dynamic scope</td></tr>
-          <tr><td>Lifetime</td><td>Lives until thread dies or manual <code>.remove()</code> (leak risk!)</td><td><strong>Automatically unbound</strong> when <code>where(...).run/call(...)</code> exits</td></tr>
-          <tr><td>Child Virtual Threads</td><td><code>InheritableThreadLocal</code> copies entire map per thread</td><td><strong>Zero-copy sharing</strong> across Structured Concurrency child tasks!</td></tr>
+          <tr><td>Program order</td><td>Each action in a thread happens-before every later action in that thread</td><td>A single thread always sees its own writes in order</td></tr>
+          <tr><td>Monitor lock</td><td>An unlock of a monitor happens-before every subsequent lock of the same monitor</td><td><code>synchronized</code> provides both mutual exclusion and visibility</td></tr>
+          <tr><td>Volatile variable</td><td>A write to a <code>volatile</code> field happens-before every subsequent read of that field</td><td>Visibility and ordering for that field; no mutual exclusion</td></tr>
+          <tr><td>Thread start</td><td>A call to <code>Thread.start()</code> happens-before the new thread's first action</td><td>State written before starting the thread is visible to it</td></tr>
+          <tr><td>Thread join</td><td>All actions in a thread happen-before another thread returns from <code>join()</code> on it</td><td>Results written by the finished thread are visible after join</td></tr>
+          <tr><td>Final fields</td><td>A properly constructed object's final fields are visible to all threads after publication</td><td>Final fields support safe publication when <code>this</code> does not escape during construction</td></tr>
         </tbody>
       </table>
-      <pre><code>import java.lang.ScopedValue;
-
-public final class RequestContext {
-    public static final ScopedValue&lt;String&gt; TRACE_ID = ScopedValue.newInstance();
-    public static final ScopedValue&lt;String&gt; TENANT_ID = ScopedValue.newInstance();
+      <pre><code>class Counter {
+    private long value;
+    synchronized void increment() { value++; }
+    synchronized long get() { return value; }
 }
 
-// At HTTP filter entry:
-ScopedValue.where(RequestContext.TRACE_ID, "trc-9f2a")
-           .where(RequestContext.TENANT_ID, "acme-corp")
-           .run(() -&gt; handleRequest());
+Counter counter = new Counter();
+Thread worker = new Thread(() -&gt; {
+    for (int i = 0; i &lt; 1_000; i++) {
+        counter.increment();
+    }
+});
+worker.start();
+worker.join();
+System.out.println(counter.get()); // 1000 — join establishes visibility</code></pre>
 
-// Deep inside any service or repository — no parameter drilling, zero leak risk:
-String currentTenant = RequestContext.TENANT_ID.get();</code></pre>
+      <h3>1.1 volatile, synchronized and atomics</h3>
+      <p>
+        A <code>volatile</code> field makes reads and writes directly visible across threads and prevents certain
+        reorderings, but it does not make compound operations atomic. <code>count++</code> is a read, an add and a write;
+        two threads can interleave those steps and lose an update even when <code>count</code> is volatile.
+        <code>synchronized</code> provides mutual exclusion and happens-before through the monitor, and it is reentrant.
+        Atomic classes use compare-and-set instructions for lock-free updates of a single value.
+      </p>
+      <pre><code>class Flag {
+    private volatile boolean running = true;
+    void stop() { running = false; }
+    void runUntilStopped() {
+        while (running) {
+            // do work
+        }
+    }
+}
+
+class AtomicCounter {
+    private final AtomicLong value = new AtomicLong();
+    void increment() { value.incrementAndGet(); }
+    long get() { return value.get(); }
+}
+
+AtomicCounter counter = new AtomicCounter();
+counter.increment();
+System.out.println(counter.get()); // 1</code></pre>
+      <p>
+        <code>synchronized</code> is not a substitute for designing critical sections: holding a lock while performing
+        HTTP calls, database queries or file I/O serialises all threads that need the same monitor. Use a lock only for
+        the shared state that needs mutual exclusion, and use <code>java.util.concurrent</code> collections or
+        <code>ReentrantLock</code> with timeouts where explicit control is needed.
+      </p>
     </section>
 
     <section class="card">
-      <h2>4. Structured Concurrency (Preview in Java 25–27: JEP 505 / 525 / 533)</h2>
+      <h2>2. ExecutorService, Future and CompletableFuture</h2>
       <p>
-        Structured Concurrency treats concurrent subtasks forked within a lexical block as a <strong>single unit of work</strong>: if subtask A fails, subtask B is automatically cancelled (no orphaned background threads!), thread dumps show clear parent-child trees, and <code>ScopedValue</code> bindings propagate automatically.
+        An <strong>ExecutorService</strong> manages a pool of worker threads and a task queue. Submitting a task returns a
+        <strong>Future</strong>, a handle whose <code>get()</code> blocks until the task completes and then returns its
+        result or throws <code>ExecutionException</code>. A <strong>CompletableFuture</strong> is a future that can be
+        completed explicitly and composed with dependent stages such as <code>thenApply</code>, <code>thenCompose</code>,
+        <code>exceptionally</code> and <code>allOf</code>.
       </p>
-      <pre><code>// Preview API (--enable-preview in JDK 25–27; evolving toward finalization):
-try (var scope = StructuredTaskScope.open()) {
-    var userTask   = scope.fork(() -&gt; findUser(id));
-    var creditTask = scope.fork(() -&gt; checkCreditScore(id));
-    scope.join(); // Waits for both; if either fails, cancels the other immediately!
-    return new Profile(userTask.get(), creditTask.get());
+      <table>
+        <thead>
+          <tr><th>Factory or method</th><th>Behaviour</th><th>Risk</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>Executors.newFixedThreadPool(n)</code></td><td>Fixed number of workers; submits wait in an unbounded queue</td><td>A slow consumer lets the queue grow without bound and exhausts memory</td></tr>
+          <tr><td><code>Executors.newCachedThreadPool()</code></td><td>Creates new threads as needed and reuses idle threads for 60 seconds</td><td>Effectively unbounded thread creation under load; native memory and OS limits are exhausted</td></tr>
+          <tr><td><code>Executors.newVirtualThreadPerTaskExecutor()</code></td><td>Creates a new virtual thread for every submitted task</td><td>Cheap threads can still overwhelm a bounded downstream resource such as a database pool</td></tr>
+          <tr><td><code>CompletableFuture.supplyAsync(fn)</code></td><td>Runs on <code>ForkJoinPool.commonPool()</code> when no executor is supplied</td><td>Blocking work on the common pool starves other parallel streams and completions</td></tr>
+          <tr><td><code>supplyAsync(fn, executor)</code></td><td>Runs on the supplied executor</td><td>The executor must be closed and sized for the workload</td></tr>
+        </tbody>
+      </table>
+      <pre><code>ExecutorService pool = Executors.newFixedThreadPool(4);
+try {
+    Future&lt;Integer&gt; future = pool.submit(() -&gt; 6 * 7);
+    System.out.println(future.get(2, TimeUnit.SECONDS)); // 42
+
+    CompletableFuture&lt;String&gt; username = CompletableFuture
+            .supplyAsync(() -&gt; "ada", pool)
+            .orTimeout(500, TimeUnit.MILLISECONDS)
+            .exceptionally(ex -&gt; "unknown");
+    System.out.println(username.join()); // ada
+} finally {
+    pool.shutdown();
 }</code></pre>
+      <p>
+        In Java 21 and later <code>ExecutorService</code> extends <code>AutoCloseable</code>, so try-with-resources can
+        close a pool and wait for its tasks to finish. <code>CompletableFuture.orTimeout</code> completes the future
+        exceptionally with <code>TimeoutException</code> but does not cancel the underlying computation; the task and
+        its I/O need their own timeout and cancellation handling. <code>Future.get()</code> without a timeout can block
+        indefinitely.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. Virtual threads and Project Loom</h2>
+      <p>
+        <strong>Virtual threads</strong> were finalised in Java 21 (JEP 444) as part of Project Loom. A virtual thread is
+        represented by a small Java object, carries a stack stored on the heap, and runs on a carrier platform thread
+        from a scheduler pool. When the virtual thread performs a blocking operation that the JDK implements with
+        unmounting, such as socket I/O, file I/O, <code>Thread.sleep</code> or waiting on a lock, it is unmounted and the
+        carrier runs another virtual thread. This allows a large number of concurrent tasks that mostly wait on I/O.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Characteristic</th><th>Platform thread</th><th>Virtual thread</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Implementation</td><td>One-to-one with an operating-system thread</td><td>Scheduled by the JVM on carrier threads</td></tr>
+          <tr><td>Cost per thread</td><td>Reserved stack (typically around 1 MB) and kernel resources</td><td>Small heap object; stack frames allocated on the heap as needed</td></tr>
+          <tr><td>Blocking behaviour</td><td>Blocks the OS thread</td><td>Unmounts from the carrier for supported blocking operations</td></tr>
+          <tr><td>Pooling</td><td>Common to pool platform threads to bound concurrency</td><td>Virtual threads are cheap; create one per task rather than pooling them</td></tr>
+          <tr><td>Best workload</td><td>CPU-bound work, or blocking operations that pin the carrier</td><td>High-concurrency I/O-bound work; does not add CPU cores</td></tr>
+          <tr><td>Downstream protection</td><td>Bounded pool size</td><td>Semaphore, connection pool or rate limiter around the limited resource</td></tr>
+        </tbody>
+      </table>
+      <pre><code>try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+    List&lt;Future&lt;String&gt;&gt; futures = new ArrayList&lt;&gt;();
+    for (int i = 0; i &lt; 3; i++) {
+        int id = i;
+        futures.add(executor.submit(() -&gt; {
+            Thread.sleep(10);
+            return "task-" + id;
+        }));
+    }
+    for (Future&lt;String&gt; future : futures) {
+        System.out.println(future.get());
+    }
+}
+System.out.println("executor closed");
+// Output:
+// task-0
+// task-1
+// task-2
+// executor closed</code></pre>
+      <p>
+        Virtual threads reduce the cost of waiting on I/O; they do not make CPU-bound computations faster. A service
+        that starts a virtual thread per request and performs a database query must still bound concurrent database
+        connections, because ten thousand virtual threads attempting to acquire one hundred connections will queue
+        inside the pool. A <code>Semaphore</code> or a connection pool with a bounded timeout provides that backpressure.
+      </p>
+
+      <h3>3.1 Pinning and JEP 491</h3>
+      <p>
+        A virtual thread is <strong>pinned</strong> to its carrier when it cannot unmount while blocked. Before JDK 24,
+        blocking inside a <code>synchronized</code> block or method pinned the carrier; JEP 491 removed that case.
+        Pinning can still occur when native code or the Foreign Function and Memory API calls back into Java, during
+        class loading or initialisation, and in some JDK-internal operations. JFR's
+        <code>jdk.VirtualThreadPinned</code> event records remaining pinning events. Replacing <code>synchronized</code>
+        with <code>ReentrantLock</code> is still useful for explicit try-lock timeouts and condition variables, but the
+        old rule that any <code>synchronized</code> block pins a virtual thread no longer applies on JDK 24 and later.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Scoped values and request context</h2>
+      <p>
+        A <strong>scoped value</strong> is an immutable binding from a key to a value that is valid only while a piece
+        of code runs inside a bounded scope. <code>ScopedValue</code> was finalised in Java 25 (JEP 506) in package
+        <code>java.lang</code>. A scoped value replaces many uses of <code>ThreadLocal</code> for request metadata such
+        as trace identifiers and authenticated user IDs, because the binding is explicit, cannot be changed by the
+        callee and is removed automatically when the scope exits.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Aspect</th><th><code>ThreadLocal</code></th><th><code>ScopedValue</code></th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Lifetime</td><td>Until <code>remove()</code> or thread termination</td><td>Only inside <code>where(...).run/call(...)</code></td></tr>
+          <tr><td>Mutability</td><td>Mutable through <code>set()</code></td><td>Immutable; a nested scope can bind a new value</td></tr>
+          <tr><td>Leak risk</td><td>High in pooled threads if <code>remove()</code> is missed</td><td>Automatic unbinding at scope exit</td></tr>
+          <tr><td>Sharing with child tasks</td><td>Copied or inherited depending on the API</td><td>Inherited by threads created within the binding scope</td></tr>
+        </tbody>
+      </table>
+      <pre><code>static final ScopedValue&lt;String&gt; REQUEST_ID = ScopedValue.newInstance();
+
+ScopedValue.where(REQUEST_ID, "req-42").run(() -&gt; {
+    System.out.println(REQUEST_ID.get()); // req-42
+    System.out.println(REQUEST_ID.isBound()); // true
+});
+System.out.println(REQUEST_ID.isBound()); // false — binding ended with the scope</code></pre>
+      <p>
+        <code>get()</code> throws <code>NoSuchElementException</code> when the value is not bound. Code that may run both
+        inside and outside a binding checks <code>isBound()</code> or uses <code>orElse</code>. A scoped value does not
+        remove the need to pass context through APIs whose contract does not bind it.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Structured concurrency (preview)</h2>
+      <p>
+        <strong>Structured concurrency</strong> treats a group of related tasks as one unit: child tasks are forked inside
+        a scope, the scope joins them, and cancellation or failure of one task cancels the others. The API was a preview
+        feature in JDK 27 (JEP 533, seventh preview; it requires <code>--enable-preview</code> at compile time and run
+        time and may change in a later release).
+      </p>
+      <pre><code>import java.util.concurrent.StructuredTaskScope;
+import java.util.concurrent.StructuredTaskScope.Subtask;
+
+public class HandleOrder {
+    static String findUser() throws InterruptedException {
+        Thread.sleep(10);
+        return "user-7";
+    }
+    static int fetchOrder() throws InterruptedException {
+        Thread.sleep(5);
+        return 42;
+    }
+
+    public static void main(String[] args) throws Exception {
+        try (var scope = StructuredTaskScope.open()) {
+            Subtask&lt;String&gt; user = scope.fork(() -&gt; findUser());
+            Subtask&lt;Integer&gt; order = scope.fork(() -&gt; fetchOrder());
+            scope.join();
+            System.out.println(user.get() + "/" + order.get());
+        }
+    }
+}
+// Compile with JDK 27: javac --release 27 --enable-preview HandleOrder.java
+// Run with JDK 27:     java --enable-preview HandleOrder
+// Output:              user-7/42</code></pre>
+      <p>
+        The <code>try</code>-with-resources block guarantees that no task outlives the scope. The default joiner waits
+        for all subtasks and propagates a failure; other joiners can implement fail-fast or collect-all policies. Until
+        the API is final, production code should use stable alternatives such as <code>ExecutorService</code> with
+        explicit cancellation and timeouts, or an established structured-concurrency library.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>6. Demonstration: thread capacity model</h2>
+      <p>
+        The panel below compares a platform-thread pool with a virtual-thread-per-task model using simple arithmetic
+        assumptions: a fixed stack size per platform thread, a fixed pool size and a fixed downstream wait. It is not a
+        measurement of a JVM or operating system, and the formulas ignore CPU, memory and downstream service limits.
+        The conclusion it illustrates is that queueing is governed by the downstream resource, not by the number of
+        threads alone.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -125,12 +314,60 @@ try (var scope = StructuredTaskScope.open()) {
         <label>JDK Version (JEP 491 Synchronized Pinning Check)
           <select id="vtJdk">
             <option value="21">Java 21 LTS (synchronized pins carriers)</option>
-            <option value="25" selected>Java 25 LTS / 27 (JEP 491 — zero synchronized pinning)</option>
+            <option value="25" selected>Java 25 LTS / 27 (JEP 491 - synchronized blocks do not pin; native pinning remains)</option>
           </select>
         </label>
         <button class="btn" id="runVtSim" type="button">Compare Thread Models</button>
       </div>
       <div class="output-box" id="vtOut"></div>
+    </section>
+
+<section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Unbounded thread pools.</strong> <code>Executors.newCachedThreadPool()</code> can create a thread per concurrent task, and <code>newFixedThreadPool()</code> hides unbounded work in an unbounded queue. Under overload either native memory or the heap is exhausted. Use an explicit <code>ThreadPoolExecutor</code> with a bounded queue and a rejection policy, or virtual threads with a semaphore around limited resources.</li>
+        <li><strong>Volatile is not atomic.</strong> Incrementing a <code>volatile</code> counter from multiple threads loses updates. Use <code>AtomicLong</code>, <code>LongAdder</code> or a <code>synchronized</code> or locked update for compound state.</li>
+        <li><strong>Unsynchronised shared mutable state.</strong> Sharing a <code>HashMap</code>, <code>ArrayList</code>, <code>SimpleDateFormat</code> or mutable domain object across threads without synchronisation causes data corruption and visibility failures. Prefer immutable objects, thread-confined state or concurrent collections.</li>
+        <li><strong>Swallowed <code>InterruptedException</code>.</strong> Catching the exception and ignoring it clears the thread's interruption status and defeats cancellation and timeouts. Restore the status with <code>Thread.currentThread().interrupt()</code> or rethrow the exception.</li>
+        <li><strong>Blocking without a timeout.</strong> <code>Future.get()</code>, <code>CompletableFuture.join()</code>, <code>Semaphore.acquire()</code> and lock acquisition can wait indefinitely. Use timed variants and propagate a timeout outcome to the caller.</li>
+        <li><strong>Running blocking work on the common pool.</strong> <code>CompletableFuture.supplyAsync</code> without an executor and parallel streams use <code>ForkJoinPool.commonPool()</code>. A blocking JDBC or HTTP call occupies a worker shared with unrelated code in the JVM.</li>
+        <li><strong>Pooling virtual threads.</strong> Virtual threads are cheap and intended to be created per task. A fixed pool of virtual threads offers no benefit and reintroduces the queueing problem it was meant to remove; use a virtual-thread-per-task executor and bound the downstream resource instead.</li>
+        <li><strong>Assuming one semaphore per thread is enough.</strong> A <code>Semaphore</code> bounds concurrent callers, but if the permit is released before the database connection is returned, concurrency inside the pool is still wrong. Acquire the permit around the whole unit of work, including connection checkout.</li>
+        <li><strong>Pinning by native calls.</strong> JEP 491 removed pinning from ordinary <code>synchronized</code> blocks on JDK 24 and later, but blocking in native code or during class loading can still pin a carrier. Check <code>jdk.VirtualThreadPinned</code> events before concluding that a virtual-thread service can use large native calls safely.</li>
+        <li><strong>Treating structured concurrency as final API.</strong> The JDK 27 API is a preview: it needs <code>--enable-preview</code>, produces version-locked class files and may change. Code that must run on multiple JDK versions should isolate preview usage behind an internal boundary.</li>
+        <li><strong>ThreadLocal leaks in pooled threads.</strong> Values in platform threads persist after a request finishes. Always call <code>remove()</code> in a <code>finally</code> block, or use a scoped value where the API supports it.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://docs.oracle.com/javase/specs/jls/se27/html/jls-17.html" target="_blank" rel="noopener noreferrer">The Java Language Specification, Java SE 27 Edition — chapter 17, Threads and Locks (Java Memory Model)</a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.base/java/lang/Thread.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.lang.Thread</code></a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.base/java/util/concurrent/ExecutorService.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.util.concurrent.ExecutorService</code></a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.base/java/util/concurrent/CompletableFuture.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.util.concurrent.CompletableFuture</code></a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.base/java/lang/ScopedValue.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.lang.ScopedValue</code></a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.base/java/util/concurrent/StructuredTaskScope.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.util.concurrent.StructuredTaskScope</code> (preview)</a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.base/java/util/concurrent/Semaphore.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.util.concurrent.Semaphore</code></a></li>
+        <li><a href="https://openjdk.org/jeps/444" target="_blank" rel="noopener noreferrer">JEP 444 — Virtual Threads</a></li>
+        <li><a href="https://openjdk.org/jeps/491" target="_blank" rel="noopener noreferrer">JEP 491 — Synchronize Virtual Threads without Pinning</a></li>
+        <li><a href="https://openjdk.org/jeps/506" target="_blank" rel="noopener noreferrer">JEP 506 — Scoped Values</a></li>
+        <li><a href="https://openjdk.org/jeps/533" target="_blank" rel="noopener noreferrer">JEP 533 — Structured Concurrency (Seventh Preview)</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Define happens-before and explain why two threads that access a shared variable without synchronisation can see different values.</li>
+        <li>Why does <code>volatile int count; count++;</code> lose updates, and which alternatives make the increment atomic?</li>
+        <li>What guarantee does <code>synchronized</code> provide beyond mutual exclusion, and what is its cost when held around I/O?</li>
+        <li>Explain the difference between a platform thread and a virtual thread in terms of scheduling, stack storage and blocking.</li>
+        <li>For which workloads do virtual threads improve throughput, and why do they not speed up CPU-bound computation?</li>
+        <li>How does a service using one virtual thread per request protect a database that can serve only a bounded number of connections?</li>
+        <li>What problem does <code>ScopedValue</code> solve compared with <code>ThreadLocal</code>, and what happens to a binding when its scope exits?</li>
+        <li>What is the status of structured concurrency in JDK 27, and what is required to compile and run the API?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">
@@ -153,14 +390,14 @@ try (var scope = StructuredTaskScope.open()) {
       document.getElementById("vtOut").textContent =
         "=== Workload: " + reqs.toLocaleString() + " concurrent I/O requests (" + waitMs + " ms wait each) ===\n\n" +
         "1) 1:1 Platform Threads (1 MB stack/thread):\n" +
-        "   - Stack RAM required : ~" + platformStackMb.toLocaleString() + " MB (" + (platformStackMb / 1024).toFixed(1) + " GB!) -> OS CRASH / OOM!\n" +
-        "   - Bounded 200-thread pool max throughput: ~" + poolThroughput.toLocaleString() + " req/sec (49,800 requests queued!)\n\n" +
+        "   - Illustrative stack RAM (1 MB each): ~" + platformStackMb.toLocaleString() + " MB (" + (platformStackMb / 1024).toFixed(1) + " GB); may exceed OS limits\n" +
+        "   - Bounded 200-thread pool illustrative rate: ~" + poolThroughput.toLocaleString() + " req/sec (" + Math.max(0, reqs - 200).toLocaleString() + " tasks waiting)\n\n" +
         "2) Modern Virtual Threads (Java " + jdk + "):\n" +
-        "   - Heap stack footprint: ~" + virtualStackMb.toLocaleString() + " MB (dynamic heap frames)\n" +
-        "   - Carrier OS threads  : ~8–16 (CPU cores only)\n" +
-        "   - Theoretical I/O concurrency ceiling: ~" + vtThroughput.toLocaleString() + " req/sec (protect DB with Semaphore/HikariCP!)\n" +
-        "   - synchronized blocks : " + (jdk === "25" ? "UNMOUNTS CLEANLY (JEP 491 — zero carrier pinning!)" : "WARNING: Pins carrier threads in JDK 21 — migrate to ReentrantLock or upgrade to JDK 25 LTS!") + "\n" +
-        "   - Request Context     : Use ScopedValue (JEP 506) instead of ThreadLocal.";
+        "   - Illustrative heap stack footprint: ~" + virtualStackMb.toLocaleString() + " MB (grows as needed)\n" +
+        "   - Carrier platform threads: bounded by the executor and CPU needs (illustrative)\n" +
+        "   - Illustrative completion rate if downstream keeps up: ~" + vtThroughput.toLocaleString() + " req/sec (bound the database with a Semaphore or pool)\n" +
+        "   - synchronized blocks : " + (jdk === "25" ? "blocking in synchronized does not pin ordinary virtual threads (JEP 491); native pinning remains possible" : "JDK 21 can pin the carrier while blocking inside synchronized; use ReentrantLock or upgrade to JDK 24 or later") + "\n" +
+        "   - Request Context     : ScopedValue (JEP 506) is an alternative to ThreadLocal for bounded request context.";
     }
 
     document.getElementById("runVtSim").addEventListener("click", runVtSim);

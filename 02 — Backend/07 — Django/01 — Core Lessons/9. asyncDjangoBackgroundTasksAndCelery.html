@@ -18,90 +18,209 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 09 · Concurrency &amp; Background Processing</span>
-      <h1>Async Django, Native <code>django.tasks</code> (6.0) &amp; Celery</h1>
+      <span class="hero-eyebrow">Lesson 09 · Concurrency and background processing</span>
+      <h1>Async Django, native tasks and background workers</h1>
       <p>
-        Understand when Django should run on WSGI vs ASGI, how to use async views and Django's async ORM methods
-        (<code>aget</code>, <code>afilter</code>, <code>acreate</code>), and how Django 6.0's built-in
-        <strong><code>django.tasks</code></strong> framework compares with Celery.
+        Scope: how WSGI and ASGI servers run Django, when an <code>async def</code> view helps, how Django's asynchronous ORM methods and <code>sync_to_async()</code> interact with the event loop, how the native <code>django.tasks</code> framework added in Django 6.0 defines and enqueues background work, and how Celery and <code>transaction.on_commit()</code> fit around it. The lesson assumes middleware and forms from lessons 2 and 5 and transactions from lesson 4; it does not assume prior asyncio or Celery experience.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Async Views &amp; Async ORM in Modern Django</h2>
-      <p>
-        Django supports both synchronous WSGI (<code>wsgi.py</code> + Gunicorn) and asynchronous ASGI (<code>asgi.py</code> + Uvicorn/Daphne).
-        Inside an <code>async def</code> view, NEVER call synchronous ORM methods (like <code>Order.objects.get()</code>)—Django raises
-        <code>SynchronousOnlyOperation</code> to protect your event loop! Use the native <code>a*</code> async methods instead:
-      </p>
-      <pre><code>import httpx
+      <h2>1. WSGI, ASGI and when async views help</h2>
+      <p>The <strong>Web Server Gateway Interface (WSGI)</strong> is a Python standard for synchronous web applications: a WSGI server calls a synchronous callable for each request. The <strong>Asynchronous Server Gateway Interface (ASGI)</strong> is its asynchronous successor, built on <code>async def</code> callables and able to carry HTTP, WebSockets and lifespan events. Django's <code>startproject</code> generates both entry points: <code>config/wsgi.py</code> exposes <code>application</code> for WSGI servers such as Gunicorn's synchronous workers, and <code>config/asgi.py</code> exposes an ASGI <code>application</code> for servers such as Uvicorn, Daphne, Hypercorn or Granian.</p>
+
+      <table>
+        <thead><tr><th>Aspect</th><th>WSGI</th><th>ASGI</th></tr></thead>
+        <tbody>
+          <tr><td>Execution model</td><td>Synchronous callable per request; each request occupies a worker thread or process until it finishes.</td><td>Asynchronous callable on an event loop; many requests can be in flight in one process while awaiting I/O.</td></tr>
+          <tr><td>Django views</td><td>Synchronous views run directly. Async views are adapted to run on an event loop inside the worker.</td><td>Async views run natively on the event loop. Synchronous views and middleware run in a thread pool via <code>sync_to_async</code>.</td></tr>
+          <tr><td>Best fit</td><td>Typical database-backed CRUD, server-rendered pages, admin, CPU-bound or ORM-heavy request paths.</td><td>Long-lived streaming responses, server-sent events, high concurrency of external HTTP or model-API calls, WebSockets through Django Channels.</td></tr>
+          <tr><td>Cost of blocking</td><td>A blocked worker thread reduces throughput for one request; adding workers adds memory.</td><td>A blocking call on the event loop stalls every request handled by that loop. Blocking libraries must be wrapped or avoided.</td></tr>
+          <tr><td>WebSockets</td><td>Not supported by the WSGI specification.</td><td>ASGI carries WebSocket connections; Django itself handles HTTP, and <strong>Django Channels</strong> adds WebSocket and background-worker support.</td></tr>
+          <tr><td>Persistent database connections</td><td><code>CONN_MAX_AGE</code> may hold connections per thread.</td><td>Django's settings documentation says to disable persistent connections under ASGI and use database connection pooling or a pooler instead (lesson 10).</td></tr>
+        </tbody>
+      </table>
+      <p>ASGI does not make CPU-bound work faster. Encoding video, hashing passwords, rendering huge templates and running heavy ORM queries still consume CPU or block threads. Async views reduce waiting time when a request spends most of its time awaiting network I/O, such as calling several external APIs concurrently. Moving slow work out of the request cycle to a task queue (sections 3 and 4) is usually the larger win.</p>
+    </section>
+
+    <section class="card">
+      <h2>2. Async views, asynchronous ORM methods and external requests</h2>
+      <p>Django supports <code>async def</code> views as well as synchronous ones. Inside an async view, calling a synchronous ORM method such as <code>Order.objects.get()</code> raises <code>SynchronousOnlyOperation</code>: Django detects that the thread has a running event loop and refuses a blocking call that would stall it. Every blocking ORM operation has an asynchronous variant: <code>aget()</code>, <code>aget_or_create()</code>, <code>afirst()</code>, <code>acreate()</code>, <code>aupdate()</code>, <code>adelete()</code>, <code>acount()</code>, <code>aexists()</code>, <code>aaggregate()</code>, <code>abulk_create()</code> and others, plus asynchronous iteration with <code>async for</code>.</p>
+
+      <pre><code># orders/views.py
+import httpx
 from django.http import JsonResponse
+from django.shortcuts import aget_object_or_404
 from .models import Order
 
 async def order_with_tracking(request, pk: int):
-    # Async ORM methods: aget, acreate, aupdate, adelete, afirst, acount, async for ...
-    order = await Order.objects.select_related("customer").aget(pk=pk, owner=request.user)
+    order = await aget_object_or_404(
+        Order.objects.select_related("customer"),
+        pk=pk,
+        owner=request.user,
+    )
 
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        carrier = await client.get(f"https://shipping.example.com/track/{order.tracking_no}")
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.get(
+                f"https://shipping.example.com/track/{order.tracking_no}"
+            )
+            response.raise_for_status()
+            carrier = response.json()
+    except httpx.HTTPError:
+        return JsonResponse({"error": "carrier unavailable"}, status=502)
 
-    return JsonResponse({"order_id": order.pk, "carrier": carrier.json()})</code></pre>
-      <div class="warning-box">
-        <strong>Honest Engineering Reality:</strong>
-        Django's async ORM methods currently execute synchronous DB drivers inside thread adapters under the hood.
-        Use <strong>WSGI (Gunicorn)</strong> for classic synchronous database-heavy Django apps, and switch to <strong>ASGI (Uvicorn)</strong>
-        when you have long-lived streaming/SSE/WebSockets (Django Channels) or fan out many concurrent external <code>httpx</code>/LLM API calls!
-      </div>
+    return JsonResponse({"order_id": order.pk, "carrier": carrier})</code></pre>
+      <p>The effect is that the request awaits the database lookup and the carrier HTTP call without holding a thread blocked on the network, and a carrier timeout or error becomes HTTP 502 instead of an unhandled exception. If several independent external calls are needed, run them concurrently with <code>asyncio.gather()</code> inside one view rather than awaiting them one after another, and create one shared <code>httpx.AsyncClient</code> in application startup where connection reuse matters.</p>
+
+      <h3>2.1 What asynchronous ORM methods actually do</h3>
+      <p>Django's async ORM methods delegate to the synchronous ORM in a worker thread (using <code>sync_to_async()</code> internally). The database driver itself remains synchronous for SQLite, PostgreSQL and MySQL backends; the query still occupies a thread while it runs, but the event loop can serve other requests during that time. Async ORM therefore helps concurrency, not raw query speed. For a block of synchronous code that is not transaction-sensitive, <code>asgiref.sync.sync_to_async(function)(*args)</code> calls it in a thread from async context. Database transactions are thread-local and cannot be shared across an <code>await</code> boundary: wrap a synchronous transactional service in <code>sync_to_async()</code> instead of mixing <code>transaction.atomic()</code> with async ORM calls.</p>
+
+      <pre><code>from asgiref.sync import sync_to_async
+from django.db import transaction
+
+def create_order_sync(user_id: int, sku: str, quantity: int):
+    with transaction.atomic():
+        # sync ORM and on_commit run together in one thread.
+        ...
+
+async def create_order_view(request):
+    order = await sync_to_async(create_order_sync)(request.user.id, "SKU-1", 2)
+    return JsonResponse({"id": order.pk}, status=201)</code></pre>
+      <p>The effect is that the whole synchronous transaction runs in one thread, so the <code>atomic()</code> block and its <code>on_commit()</code> callbacks share the same connection. Splitting the same transaction across several <code>await</code> points would place queries on different threads and different connections.</p>
     </section>
 
     <section class="card">
-      <h2>2. NEW in Django 6.0: Built-In Tasks Framework (<code>django.tasks</code>)</h2>
-      <p>
-        Django 6.0 introduced an official, standardized background Tasks API so your application code is no longer tightly coupled to one specific queue library:
-      </p>
-      <pre><code># orders/tasks.py (Django 6.0+)
+      <h2>3. Native tasks framework in Django 6.0 and later</h2>
+      <p>Django 6.0 introduced <code>django.tasks</code>, a standard interface for defining background work and enqueuing it to a configured <strong>task backend</strong>. A <strong>task</strong> is a unit of work described by a function decorated with <code>@task</code>. A <strong>task backend</strong> stores and runs enqueued tasks. A <strong>queue</strong> is a named channel inside a backend; a <strong>worker</strong> is a separate process that claims tasks from a backend and executes them. Django defines the task API and the enqueue contract, but it does not include a production worker: the documentation states that execution must be handled by external infrastructure, such as a separate process or service.</p>
+
+      <pre><code># config/settings.py
+TASKS = {
+    "default": {
+        "BACKEND": "django.tasks.backends.immediate.ImmediateBackend",
+    }
+}
+
+# orders/tasks.py
 from django.core.mail import send_mail
 from django.tasks import task
 
 @task
-def send_order_receipt(order_id: int, recipient_email: str) -&gt; None:
+def send_order_receipt(order_id: int, recipient_email: str) -> None:
     send_mail(
         subject=f"Receipt for Order #{order_id}",
-        message="Thank you for your purchase!",
+        message="Your order has been paid.",
         from_email="no-reply@example.com",
         recipient_list=[recipient_email],
     )
 
-# orders/services.py — ALWAYS enqueue inside transaction.on_commit()!
+# orders/services.py
 from django.db import transaction
 from .tasks import send_order_receipt
 
-def finalize_order(order):
+def finalize_order(order) -> None:
     with transaction.atomic():
         order.status = "paid"
         order.save(update_fields=["status"])
-        # Enqueues ONLY after PostgreSQL confirms the commit!
-        transaction.on_commit(lambda: send_order_receipt.enqueue(order.pk, order.customer.email))</code></pre>
+        transaction.on_commit(
+            lambda: send_order_receipt.enqueue(order.pk, order.customer.email)
+        )</code></pre>
+      <p>The effect is that <code>send_order_receipt</code> is a <code>Task</code> object whose function runs when a backend executes it. Calling <code>.enqueue()</code> passes the arguments and returns a <code>TaskResult</code>. With the default <code>ImmediateBackend</code>, the task executes synchronously during the <code>enqueue()</code> call, so it runs only after the database transaction commits because the call is wrapped in <code>transaction.on_commit()</code>. With another backend, the call records the task for a worker; the service code does not change when the backend changes.</p>
 
       <table>
-        <thead>
-          <tr><th>Backend / Tool</th><th>Best Used For</th></tr>
-        </thead>
+        <thead><tr><th>Backend or tool</th><th>Behavior</th><th>Appropriate use</th></tr></thead>
         <tbody>
-          <tr>
-            <td><strong><code>django.tasks</code> (`ImmediateBackend` / `DummyBackend`)</strong></td>
-            <td>Local development &amp; fast deterministic unit tests out of the box (no Redis required locally!).</td>
-          </tr>
-          <tr>
-            <td><strong><code>django.tasks</code> + Production DB/Worker Backend (e.g., <code>django-tasks</code> DB worker)</strong></td>
-            <td>Small-to-medium apps wanting zero extra broker infrastructure beyond PostgreSQL.</td>
-          </tr>
-          <tr>
-            <td><strong>Celery / Dramatiq + Redis or RabbitMQ</strong></td>
-            <td>High-throughput pipelines, complex retries/chains/chords, scheduled cron workflows (Celery Beat), dedicated GPU/CPU worker pools.</td>
-          </tr>
+          <tr><td><code>ImmediateBackend</code> (built in, default)</td><td>Executes the task inline when enqueued. Supports async task functions and priorities; does not support deferred <code>run_after</code>.</td><td>Local development, simple deployments while introducing the API, and tests that want deterministic execution without a worker.</td></tr>
+          <tr><td><code>DummyBackend</code> (built in)</td><td>Does not execute tasks; stores <code>TaskResult</code> objects in <code>results</code> for inspection. Results stay in the <code>READY</code> state.</td><td>Testing that a task was enqueued with the right arguments; never for production.</td></tr>
+          <tr><td>Production task backend (third party)</td><td>Implements the <code>django.tasks</code> backend contract, usually backed by a database table, Redis or another queue, and provides a worker process.</td><td>Small and medium applications that want the standard API. Evaluate the backend's support for retries, deferral, priorities and result storage before committing.</td></tr>
+          <tr><td>Celery or Dramatiq with Redis or RabbitMQ</td><td>Mature task systems with distributed workers, retries, scheduling and workflow primitives.</td><td>High-throughput queues, complex retry policies, recurring schedules, dedicated worker pools.</td></tr>
         </tbody>
       </table>
+
+      <h3>3.1 Task options and result semantics</h3>
+      <table>
+        <thead><tr><th>Feature</th><th>API or setting</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr><td>Priority</td><td><code>@task(priority=2)</code> or <code>.using(priority=2)</code></td><td>Integer from -100 to 100; larger numbers run sooner. Requires backend <code>supports_priority</code>.</td></tr>
+          <tr><td>Queue name</td><td><code>@task(queue_name="emails")</code></td><td>Defaults to <code>"default"</code>. The backend configuration must list the queue unless <code>QUEUES</code> is empty.</td></tr>
+          <tr><td>Deferred execution</td><td><code>.using(run_after=aware_datetime)</code></td><td>Requires backend <code>supports_defer</code>; <code>ImmediateBackend</code> raises <code>InvalidTask</code> when deferral is requested. Scheduled work needs a backend and worker that support it.</td></tr>
+          <tr><td>Context</td><td><code>@task(takes_context=True)</code></td><td>The function receives a <code>TaskContext</code> with task metadata such as the task id and attempt number.</td></tr>
+          <tr><td>Result retrieval</td><td><code>TaskResult</code> returned by <code>enqueue()</code></td><td>Built-in backends report <code>supports_get_result = False</code>; workers record results per backend implementation. Do not treat a task result as a value the request can synchronously wait on unless the backend and API support it.</td></tr>
+        </tbody>
+      </table>
+      <p>Task functions should receive primitive values such as IDs, not model instances, because arguments may be serialized for a worker in another process. Because queues commonly deliver at least once, make tasks <strong>idempotent</strong>: check a stored order status or use a unique job key so retrying a task after a worker crash does not send a second email. A commit can succeed while the subsequent enqueue fails; for critical side effects use a transactional outbox table written in the same transaction and a relay process that enqueues from the outbox.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Celery, brokers and recurring work</h2>
+      <p><strong>Celery</strong> is a distributed task queue for Python. It communicates through a <strong>message broker</strong> such as Redis or RabbitMQ: the web process publishes task messages, and one or more Celery worker processes consume them and execute the registered task functions. <strong>Celery Beat</strong> is a separate scheduler process that sends periodic tasks on a schedule, and <strong>Dramatiq</strong> is an alternative queue with similar broker and worker concepts. The broker should carry task identifiers and arguments, not large payloads; store uploaded files in object storage and pass the object key.</p>
+
+      <pre><code># config/celery.py
+import os
+from celery import Celery
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+app = Celery("config")
+app.config_from_object("django.conf:settings", namespace="CELERY")
+app.autodiscover_tasks()
+
+# config/__init__.py
+from .celery import app as celery_app
+__all__ = ("celery_app",)
+
+# config/settings.py
+CELERY_BROKER_URL = "redis://broker.internal:6379/0"
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_TIME_LIMIT = 300
+
+# orders/tasks.py
+from celery import shared_task
+from django.core.mail import send_mail
+
+@shared_task(bind=True, autoretry_for=(Exception,), retry_backoff=True, max_retries=3)
+def send_receipt(self, order_id: int, recipient_email: str) -> None:
+    send_mail(
+        subject=f"Receipt for Order #{order_id}",
+        message="Your order has been paid.",
+        from_email="no-reply@example.com",
+        recipient_list=[recipient_email],
+    )
+
+# Calling code
+send_receipt.delay(order.pk, order.customer.email)</code></pre>
+      <p>The effect is that <code>send_receipt.delay(...)</code> publishes a task message to Redis and returns a result handle immediately; a worker process that imports <code>orders.tasks</code> receives the message and sends the email. <code>autoretry_for</code> with <code>retry_backoff=True</code> retries transient failures with exponential delay up to <code>max_retries</code>, and the time limit stops a hung task. Like <code>django.tasks</code>, enqueue only after commit with <code>transaction.on_commit()</code>, and make the task idempotent because retries and late acknowledgements can run it twice.</p>
+
+      <table>
+        <thead><tr><th>Need</th><th>Celery or Dramatiq</th><th><code>django.tasks</code> with a production backend</th></tr></thead>
+        <tbody>
+          <tr><td>Standard task API decoupled from the queue library</td><td>Requires wrapping or a separate abstraction.</td><td>Built-in <code>@task</code> and <code>.enqueue()</code> API in Django 6.0+.</td></tr>
+          <tr><td>Retries and backoff</td><td>Built-in retry controls, custom retry policies and workflow primitives.</td><td>Depends on the third-party backend and any supported task options.</td></tr>
+          <tr><td>Scheduled and periodic tasks</td><td>Celery Beat or Dramatiq periodic tasks.</td><td>Requires backend support for deferred tasks; Django itself does not schedule them.</td></tr>
+          <tr><td>Operational components</td><td>Broker plus worker process (plus Beat if scheduled).</td><td>Backend store plus worker process provided by the backend project.</td></tr>
+          <tr><td>Built-in worker</td><td>No; Celery workers ship with Celery but run as separate processes.</td><td>No; Django provides only the API and development/testing backends.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>5. Enqueueing after commit and keeping tasks reliable</h2>
+      <p>Both task systems share the same transactional rule from lesson 4: enqueue side effects inside <code>transaction.atomic()</code> only through <code>transaction.on_commit()</code>, or the worker can receive the task before the row is visible or after the transaction rolls back. <code>on_commit()</code> callbacks are discarded on rollback and run immediately when no transaction is active, which means a service function must consistently wrap its writes and enqueue in the same <code>atomic()</code> block to get the guarantee.</p>
+      <table>
+        <thead><tr><th>Failure</th><th>What happens</th><th>Mitigation</th></tr></thead>
+        <tbody>
+          <tr><td>Enqueue called inside <code>atomic()</code> directly</td><td>Worker may start before the commit and fail to find the row, or process data that is later rolled back.</td><td>Wrap the enqueue in <code>transaction.on_commit()</code>.</td></tr>
+          <tr><td>Callback lost in a <code>TestCase</code></td><td>The test never commits, so callbacks do not run unless captured.</td><td>Use <code>captureOnCommitCallbacks(execute=True)</code> in tests (lesson 11).</td></tr>
+          <tr><td>Commit succeeds, enqueue fails</td><td>The database has the order but no task is queued; no automatic retry.</td><td>Transactional outbox table or a reconciliation job that finds rows missing their task.</td></tr>
+          <tr><td>Task retried after partial work</td><td>Email sent twice, charge duplicated or counter incremented again.</td><td>Idempotency key, status guard or unique constraint in the task.</td></tr>
+          <tr><td>Task argument contains a model instance</td><td>Serialization fails or the worker deserializes stale data.</td><td>Pass primary keys and primitive values; reload the row in the worker.</td></tr>
+          <tr><td>Long task exceeds worker time limit</td><td>Worker terminates the task; broker redelivers it, causing retries.</td><td>Set a time limit, split work into smaller tasks, and handle duplicate delivery.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>6. Demonstration: runtime and queue planner</h2>
+      <p>The selector maps three workloads to a suggested runtime and queue choice using the rules in sections 1 to 4. It is a fixed heuristic, not a benchmark.</p>
     </section>
 
     <section class="lab-panel">
@@ -120,6 +239,61 @@ def finalize_order(order):
         <button class="btn" onclick="planAsync()">Recommend Runtime &amp; Queue</button>
       </div>
       <div id="asyncOut" class="output-box"></div>
+    </section>
+
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Calling synchronous ORM methods in an <code>async def</code> view.</strong> Django raises <code>SynchronousOnlyOperation</code>. Use <code>aget()</code>, <code>acreate()</code>, <code>async for</code> or wrap the synchronous block in <code>sync_to_async()</code>.</li>
+        <li><strong>Blocking calls on the event loop.</strong> <code>requests</code>, <code>time.sleep()</code>, synchronous file I/O or a CPU-heavy loop stalls every request on that worker. Use async HTTP clients or run blocking work in a task queue.</li>
+        <li><strong>Mixing <code>transaction.atomic()</code> with async ORM calls.</strong> Transactions are per thread and connection; an <code>await</code> can switch threads. Keep the transactional block in one synchronous function and call it with <code>sync_to_async()</code>.</li>
+        <li><strong>Expecting <code>django.tasks</code> to include a worker.</strong> Django 6.0 ships only development and testing backends. Production needs a third-party backend and worker, or a task system such as Celery.</li>
+        <li><strong>Assuming <code>ImmediateBackend</code> is background execution.</strong> Tasks run inline during <code>enqueue()</code>, adding their duration to the request. Use it for development and tests, not as a production worker.</li>
+        <li><strong>Requesting <code>run_after</code> on a backend without deferral support.</strong> <code>ImmediateBackend</code> raises <code>InvalidTask</code>. Choose a backend with <code>supports_defer</code> or schedule with Celery Beat or an external scheduler.</li>
+        <li><strong>Enqueueing inside a transaction without <code>on_commit()</code>.</strong> Workers race the commit and may process rolled-back data. Register the enqueue call with <code>transaction.on_commit()</code>.</li>
+        <li><strong>Non-idempotent retried tasks.</strong> At-least-once delivery and retry policies can send duplicate emails or charge twice. Use unique keys, status checks or <code>get_or_create()</code> inside the task.</li>
+        <li><strong>Passing large payloads or model instances as task arguments.</strong> Serialization fails for model objects and brokers store large payloads poorly. Pass IDs and put files in object storage.</li>
+        <li><strong>Lost tasks after a successful commit.</strong> <code>on_commit()</code> runs after the commit; if the broker is down at that moment the task is never queued. Use a transactional outbox or reconciliation job for critical work.</li>
+        <li><strong>Persistent database connections under ASGI.</strong> Django's documentation advises disabling <code>CONN_MAX_AGE</code> under ASGI and using a connection pool or pooler instead. Leaving per-thread persistent connections enabled can exhaust database connections.</li>
+        <li><strong>Expecting WebSockets from plain Django on ASGI.</strong> Django's ASGI handler serves HTTP; WebSocket routing and channel layers require Django Channels.</li>
+        <li><strong>Unbounded concurrency in async views.</strong> Launching thousands of parallel <code>httpx</code> calls from one request can exhaust file descriptors, memory or upstream rate limits. Bound concurrency with a semaphore or split work into queued tasks.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://docs.djangoproject.com/en/6.1/topics/async/" target="_blank" rel="noopener noreferrer">Django documentation — Asynchronous support</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/topics/db/queries/#asynchronous-queries" target="_blank" rel="noopener noreferrer">Django documentation — Asynchronous queries</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/howto/deployment/asgi/" target="_blank" rel="noopener noreferrer">Django documentation — How to deploy with ASGI</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/howto/deployment/wsgi/" target="_blank" rel="noopener noreferrer">Django documentation — How to deploy with WSGI</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/topics/tasks/" target="_blank" rel="noopener noreferrer">Django documentation — Tasks framework</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/tasks/" target="_blank" rel="noopener noreferrer">Django reference — Tasks</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/releases/6.0/" target="_blank" rel="noopener noreferrer">Django 6.0 release notes — Tasks framework</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/topics/db/transactions/#performing-actions-after-commit" target="_blank" rel="noopener noreferrer">Django documentation — Performing actions after commit</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/settings/#conn-max-age" target="_blank" rel="noopener noreferrer">Django settings reference — <code>CONN_MAX_AGE</code> and ASGI</a></li>
+        <li><a href="https://docs.celeryq.dev/en/stable/" target="_blank" rel="noopener noreferrer">Celery documentation</a></li>
+        <li><a href="https://dramatiq.io/" target="_blank" rel="noopener noreferrer">Dramatiq documentation</a></li>
+        <li><a href="https://uvicorn.dev/deployment/" target="_blank" rel="noopener noreferrer">Uvicorn documentation — Deployment</a></li>
+        <li><a href="https://channels.readthedocs.io/en/stable/" target="_blank" rel="noopener noreferrer">Django Channels documentation</a></li>
+        <li><a href="https://docs.python.org/3/library/asyncio.html" target="_blank" rel="noopener noreferrer">Python documentation — asyncio</a></li>
+        <li><a href="https://www.python-httpx.org/" target="_blank" rel="noopener noreferrer">HTTPX documentation</a></li>
+        <li><a href="https://asgi.readthedocs.io/en/latest/" target="_blank" rel="noopener noreferrer">ASGI specification</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>What problem does ASGI solve that WSGI does not, and which workloads benefit from choosing ASGI?</li>
+        <li>What exception is raised when a synchronous ORM call runs inside an <code>async def</code> view, and which method replaces <code>Order.objects.get()</code>?</li>
+        <li>Explain why <code>transaction.atomic()</code> should not span an <code>await</code> with asynchronous ORM calls.</li>
+        <li>What does <code>@task</code> return, and what does calling <code>.enqueue()</code> do under <code>ImmediateBackend</code>?</li>
+        <li>Which two task backends does Django 6.0 include, and why are neither intended as a production worker system?</li>
+        <li>Why must <code>send_order_receipt.enqueue(...)</code> be called inside <code>transaction.on_commit()</code>?</li>
+        <li>Explain why a background task should be idempotent, and describe one mechanism that makes a receipt email idempotent.</li>
+        <li>When would Celery with Celery Beat be preferable to <code>django.tasks</code> with a production backend?</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">

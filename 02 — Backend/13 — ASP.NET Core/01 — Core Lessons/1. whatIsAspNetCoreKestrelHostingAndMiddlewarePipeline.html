@@ -21,88 +21,195 @@
   <main class="container">
     <section class="hero">
       <span class="hero-eyebrow">Lesson 01 · Kestrel Internals &amp; Request Pipeline Mastery</span>
-      <h1>What Is ASP.NET Core? Kestrel, Hosting &amp; Exact Middleware Pipeline Order</h1>
+      <h1>ASP.NET Core hosting, Kestrel and the middleware pipeline</h1>
       <p>
-        ASP.NET Core is one of the fastest web frameworks on Earth (consistently near the top of TechEmpower
-        benchmarks) thanks to its zero-allocation <strong>Kestrel</strong> server and razor-thin, composable
-        <strong>Middleware Pipeline</strong>. Understanding exact middleware order prevents half of all production
-        security and routing bugs!
+        Scope: how an ASP.NET Core 10 or 11 application starts, how the Kestrel server turns a network request into
+        an <code>HttpContext</code>, how middleware forms the request pipeline, and which ordering rules prevent
+        authentication, cross-origin and error-handling defects. The lesson assumes basic C# syntax and general
+        familiarity with Hypertext Transfer Protocol (HTTP) requests and responses; it does not teach C# itself.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Core Concept: Kestrel + Onion Middleware Pipeline</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Every incoming HTTP request enters Kestrel (which parses raw TCP/QUIC bytes into an <code>HttpContext</code> using <code>System.IO.Pipelines</code>) and travels inward through layers of <strong>Middleware</strong>: Exception Handler → Forwarded Headers → CORS → Rate Limiter → Authentication → Authorization → Output Cache → Your Endpoint — then travels right back outward so outer layers can add headers, log elapsed latency, or catch exceptions!
-      </div>
-      <div class="grid-3">
-        <div class="mini-card">
-          <h4>Kestrel Server</h4>
-          <p>Cross-platform, non-blocking HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) server built directly into ASP.NET Core — boosted further in .NET 11 for malformed-traffic resilience &amp; throughput.</p>
-        </div>
-        <div class="mini-card">
-          <h4><code>CreateBuilder(args)</code></h4>
-          <p>Standard full-featured builder (Kestrel, appsettings.json, env vars, logging, HTTPS, routing) for most JIT production apps.</p>
-        </div>
-        <div class="mini-card">
-          <h4><code>CreateSlimBuilder(args)</code></h4>
-          <p>Minimal trimmed builder designed for <strong>Native AOT</strong> Minimal APIs (omits startup extras like IIS/EventLog/HTTP3 unless opted in).</p>
-        </div>
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>2. The Sacred Production Middleware Order (Order Matters!)</h2>
+      <h2>1. Application startup and the hosting model</h2>
       <p>
-        Middleware runs in the <strong>exact top-to-bottom order</strong> you register it in <code>Program.cs</code>. Swapping two lines can silently expose protected endpoints or break CORS!
+        <strong>ASP.NET Core</strong> is the web framework in the .NET platform. An application starts from a
+        <code>Program.cs</code> file that creates a <strong>builder</strong>, registers services, builds a
+        <strong>host</strong>, configures the request pipeline, and runs. The host owns configuration, logging,
+        dependency injection (DI) and the server. The default server is <strong>Kestrel</strong>, a cross-platform
+        HTTP server that supports HTTP/1.1, HTTP/2 and HTTP/3; HTTP/1.1 and HTTP/2 run over the Transmission
+        Control Protocol (TCP), and HTTP/3 runs over QUIC, a User Datagram Protocol (UDP)-based transport
+        standardized in RFC 9000.
       </p>
       <pre><code>var builder = WebApplication.CreateBuilder(args);
-// ... register DI services (AddProblemDetails, AddAuthentication, AddRateLimiter, etc.)
+
+// Register application services (lesson 2 covers lifetimes).
+builder.Services.AddProblemDetails();
+
 var app = builder.Build();
 
-// 1. Outermost: catch ALL exceptions from every downstream middleware &amp; endpoint!
+// Configure the request pipeline.
 app.UseExceptionHandler();
+app.MapGet("/health", () =&gt; Results.Ok(new { status = "ok" }));
 
-// 2. If behind NGINX / Envoy / ALB, restore real Client IP &amp; HTTPS scheme FIRST:
-app.UseForwardedHeaders();
-if (!app.Environment.IsDevelopment()) app.UseHsts();
-
-// 3. Routing (implicit before Auth/Endpoints in modern Minimal Hosting)
-app.UseCors("FrontendPolicy");     // MUST run BEFORE Auth &amp; Response Caching!
-app.UseRateLimiter();              // Drop abusive floods early (or after Auth for per-user limits)
-app.UseAuthentication();           // WHO is calling? (populates HttpContext.User)
-app.UseAuthorization();            // ARE they allowed? (MUST come AFTER Authentication!)
-app.UseOutputCache();              // Serve cached responses after auth/CORS checks
-
-app.MapHealthChecks("/healthz");
-app.MapOrdersEndpoints();
 app.Run();</code></pre>
-      <div class="danger-box">
-        <strong>Two Classic Ordering Disasters:</strong>
-        (1) Putting <code>UseAuthorization()</code> <em>before</em> <code>UseAuthentication()</code> means <code>HttpContext.User</code> is always anonymous → every authorized endpoint returns 401/403!
-        (2) Putting <code>UseExceptionHandler()</code> <em>after</em> Auth/Endpoints means exceptions thrown earlier bypass your global RFC 9457 error handler!
-      </div>
+      <p>
+        <code>WebApplication.CreateBuilder</code> produces a full-featured builder intended for most applications.
+        <code>WebApplication.CreateSlimBuilder</code> produces a reduced builder intended for Minimal APIs and
+        ahead-of-time (AOT) compilation, where compiled native code replaces just-in-time (JIT) compilation and
+        unused framework features are trimmed. The table summarizes the documented difference.
+      </p>
+      <table>
+        <thead><tr><th>Builder</th><th>Included by default</th><th>Omitted or opt-in</th><th>Intended use</th></tr></thead>
+        <tbody>
+          <tr><td><code>WebApplication.CreateBuilder(args)</code></td><td>Configuration from JSON files, environment variables and command-line arguments; logging; Kestrel with HTTP/1.1, HTTP/2 and HTTP/3 and HTTPS when configured; routing; IIS integration; other web defaults.</td><td>Nothing that Minimal APIs need; extra features can be added through <code>builder.Services</code>.</td><td>General web applications and APIs.</td></tr>
+          <tr><td><code>WebApplication.CreateSlimBuilder(args)</code></td><td>Configuration from JSON files, environment variables and command-line arguments; logging; Kestrel with HTTP/1.1 and HTTP/2; routing.</td><td>IIS integration, HTTPS redirection, HTTP/3, and several startup conveniences. HTTPS and HTTP/3 require explicit configuration.</td><td>Minimal APIs targeting Native AOT or a small startup footprint.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        <code>builder.Build()</code> creates the host and its dependency injection container. <code>app.Run()</code>
+        starts Kestrel and blocks until the host shuts down. The <code>args</code> parameter carries command-line
+        arguments; command-line configuration is added by both builders.
+      </p>
+
+      <h3>1.1 What Kestrel and the hosting layer own</h3>
+      <ul>
+        <li><strong>Transport and parsing:</strong> Kestrel accepts TCP or QUIC connections, parses HTTP frames into <code>HttpContext</code> objects, and enforces limits on request body size, header count, header size, concurrent connections and timeouts.</li>
+        <li><strong>Connection management:</strong> keep-alive connections are reused; HTTP/2 multiplexes streams on one connection; HTTP/3 multiplexes streams over QUIC.</li>
+        <li><strong>Host lifecycle:</strong> the host loads configuration and logging, starts hosted services, and on shutdown stops accepting connections and drains in-flight requests within a timeout (lesson 9 covers background services and shutdown).</li>
+        <li><strong>Reverse proxy integration:</strong> TLS termination and client address forwarding are usually handled by a reverse proxy; the application receives forwarded headers only from trusted proxies (lesson 12 covers the configuration).</li>
+      </ul>
     </section>
 
     <section class="card">
-      <h2>3. Writing Clean Custom Middleware (<code>IMiddleware</code> vs Convention)</h2>
-      <pre><code>// Strongly-typed Scoped-safe IMiddleware (resolved per request via DI!):
-public sealed class CorrelationIdMiddleware : IMiddleware
+      <h2>2. Middleware and pipeline composition</h2>
+      <p>
+        <strong>Middleware</strong> is a component that receives an <code>HttpContext</code> and a delegate to the
+        next component. It can run code before calling the next component, decide not to call it (short-circuiting
+        the pipeline), and run code after the next component returns. Middleware is registered in
+        <code>Program.cs</code> in the order it runs for an incoming request; the response travels back through the
+        same components in reverse order. The pipeline is therefore nested rather than a flat list.
+      </p>
+      <pre><code>Request flow (inward):
+
+Kestrel -&gt; Exception handler -&gt; Forwarded headers -&gt; Routing -&gt; CORS
+        -&gt; Rate limiter -&gt; Authentication -&gt; Authorization
+        -&gt; Output cache -&gt; Endpoint
+
+Response flow (outward): the reverse of the sequence above.</code></pre>
+      <p>
+        The built-in middleware added by <code>WebApplication</code> covers routing and endpoint execution. The
+        order below is a common starting point for an HTTP application programming interface (API) and reflects the
+        dependencies between the components.
+      </p>
+      <pre><code>var app = builder.Build();
+
+// 1. Outermost: catches exceptions thrown by every later component.
+app.UseExceptionHandler();
+
+// 2. Must run before components that read the scheme or client address.
+app.UseForwardedHeaders();
+
+if (!app.Environment.IsDevelopment())
 {
-    public async Task InvokeAsync(HttpContext ctx, RequestDelegate next)
+    app.UseHsts();
+}
+
+// 3. Cross-origin resource sharing must precede authentication and caching.
+app.UseCors("FrontendPolicy");
+
+// 4. IP-partitioned limits work only after forwarded headers; user-partitioned
+//    limits require authentication and therefore belong after UseAuthentication.
+app.UseRateLimiter();
+
+// 5. Establish the caller identity, then evaluate authorization policies.
+app.UseAuthentication();
+app.UseAuthorization();
+
+// 6. Output caching must follow CORS and authorization, and precede endpoints.
+app.UseOutputCache();
+
+app.MapGet("/health", () =&gt; Results.Ok()).AllowAnonymous();
+app.MapOrderEndpoints();
+app.Run();</code></pre>
+
+      <h3>2.1 Ordering rules that come from the mechanism</h3>
+      <table>
+        <thead><tr><th>Rule</th><th>Reason</th><th>Defect when violated</th></tr></thead>
+        <tbody>
+          <tr><td><code>UseExceptionHandler</code> is registered before middleware that can throw.</td><td>Only components inside the exception handler's branch are covered.</td><td>Exceptions from earlier or later-uncovered components produce an empty or default <code>500</code> response instead of the configured Problem Details response.</td></tr>
+          <tr><td><code>UseForwardedHeaders</code> runs before scheme- or address-dependent middleware.</td><td>Forwarded headers restore the original scheme and client address when a trusted proxy terminated TLS.</td><td>HTTPS redirection loops, and IP-based rate limits group every client under the proxy address.</td></tr>
+          <tr><td><code>UseCors</code> runs after routing and before authentication, authorization and output caching.</td><td>Preflight <code>OPTIONS</code> requests carry no credentials and must be answered before authorization rejects them.</td><td>Preflight requests receive <code>401</code> or <code>404</code>; browsers block the cross-origin call.</td></tr>
+          <tr><td><code>UseRateLimiter</code> runs after forwarded headers; user-partitioned policies run after authentication.</td><td>Partition keys must use a trusted client address or an authenticated identity.</td><td>Shared-proxy throttling or anonymous users all share one partition.</td></tr>
+          <tr><td><code>UseAuthentication</code> runs before <code>UseAuthorization</code>.</td><td>Authorization evaluates the <code>ClaimsPrincipal</code> that authentication populates on <code>HttpContext.User</code>.</td><td>Protected endpoints reject valid credentials because the principal is still anonymous.</td></tr>
+          <tr><td><code>UseOutputCache</code> runs after CORS and authorization.</td><td>The cache must not serve a response to a caller who is not authorized, and cache keys must include <code>Vary</code> dimensions.</td><td>Private or cross-origin responses are reused incorrectly.</td></tr>
+          <tr><td>Endpoint mapping runs last.</td><td>Terminal middleware executes the selected endpoint only after all cross-cutting components have run.</td><td>Middleware registered after <code>Map*</code> still runs, but endpoints are not aware of it; ordering becomes misleading.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Some middleware requires a specific position relative to the others and throws at startup or at first
+        request when placed incorrectly. Others fail quietly; the table lists the mechanism, not a guaranteed
+        runtime error.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. Writing custom middleware</h2>
+      <p>
+        Custom middleware takes one of two forms: a class that implements <code>IMiddleware</code> and is resolved
+        from dependency injection for each request, or a convention-based class with an
+        <code>InvokeAsync(HttpContext)</code> method and a constructor-injected <code>RequestDelegate</code>.
+        <code>IMiddleware</code> is resolved per request, so scoped services can be injected into its constructor.
+      </p>
+      <pre><code>public sealed class CorrelationIdMiddleware : IMiddleware
+{
+    public async Task InvokeAsync(HttpContext context, RequestDelegate next)
     {
-        var traceId = ctx.Request.Headers["X-Correlation-Id"].FirstOrDefault() ?? ctx.TraceIdentifier;
-        ctx.Response.OnStarting(() =&gt; {
-            ctx.Response.Headers["X-Correlation-Id"] = traceId;
+        const string HeaderName = "X-Correlation-Id";
+        var correlationId = context.Request.Headers[HeaderName].FirstOrDefault()
+            ?? context.TraceIdentifier;
+
+        context.TraceIdentifier = correlationId;
+
+        // Register a callback so the header is added before the response starts.
+        context.Response.OnStarting(() =&gt;
+        {
+            context.Response.Headers[HeaderName] = correlationId;
             return Task.CompletedTask;
         });
-        await next(ctx); // Pass to next layer in the onion!
+
+        await next(context);
     }
-}</code></pre>
-      <div class="warning-box">
-        <strong>Never Modify <code>ctx.Response.Headers</code> After <code>await next(ctx)</code> Has Started Streaming</strong> Once response bytes begin flushing to Kestrel, mutating headers throws <code>InvalidOperationException</code>. Always register a <code>ctx.Response.OnStarting(...)</code> callback instead!
-      </div>
+}
+
+// Registration in Program.cs:
+builder.Services.AddScoped&lt;CorrelationIdMiddleware&gt;();
+// ...
+app.UseMiddleware&lt;CorrelationIdMiddleware&gt;();</code></pre>
+      <p>
+        Response headers cannot be modified after the response body has started streaming; the
+        <code>OnStarting</code> callback runs immediately before the first byte is written. The same rule applies
+        to status codes: set them before writing the body.
+      </p>
+
+      <h3>3.1 Conditional pipeline branches</h3>
+      <p>
+        <code>app.UseWhen(predicate, branch =&gt; { ... })</code> adds middleware to the main pipeline but runs the
+        branch only when the predicate matches, rejoining the main pipeline afterwards. <code>app.Map</code> (not
+        <code>MapGet</code>) creates a separate branch that does not rejoin and is selected by a path prefix.
+        Branching is appropriate for isolated concerns such as a health endpoint group; most cross-cutting
+        middleware belongs in the main pipeline.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Demonstration: pipeline order model</h2>
+      <p>
+        The panel below is an illustrative model of four pipeline configurations. It reports the ordering
+        consequences described in section 2.1; it does not execute middleware, does not represent a real
+        application, and any figures or timings stored in its inline script are assumptions, not measurements.
+        The checker is a static classification, not an analysis of a running host.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -122,6 +229,52 @@ public sealed class CorrelationIdMiddleware : IMiddleware
         <button class="btn" id="runMwLab" type="button">Audit Pipeline</button>
       </div>
       <div class="output-box" id="mwOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Exception handler registered after endpoints or authentication.</strong> Exceptions thrown before the handler is reached escape to the server and produce a generic <code>500</code> without the configured Problem Details body.</li>
+        <li><strong>Authorization before authentication.</strong> Policy evaluation sees an anonymous principal and returns <code>401</code> or <code>403</code> for valid credentials.</li>
+        <li><strong>Rate limiting before forwarded headers.</strong> Behind a reverse proxy, every client shares the proxy address in the partition key; one noisy client can exhaust the limit for all clients.</li>
+        <li><strong>Forwarded headers accepted from untrusted peers.</strong> A client can supply <code>X-Forwarded-For</code> or <code>X-Forwarded-Proto</code> directly. <code>ForwardedHeadersOptions</code> must list trusted proxies or networks, and the middleware must run first when it is used.</li>
+        <li><strong>CORS after authorization or output caching.</strong> Preflight requests fail authorization, and cached responses omit correct <code>Access-Control-Allow-Origin</code> headers.</li>
+        <li><strong>Response headers written after the body starts.</strong> Modifying <code>Response.Headers</code> after downstream middleware flushed bytes throws <code>InvalidOperationException</code> or corrupts the response; use <code>Response.OnStarting</code>.</li>
+        <li><strong>Calling <code>next</code> twice or not awaiting it.</strong> Calling <code>next</code> more than once re-executes the rest of the pipeline. Omitting <code>await</code> lets the middleware return before downstream work completes and breaks exception propagation.</li>
+        <li><strong>Middleware with a singleton lifetime that injects scoped services.</strong> Captive dependencies fail scope validation in Development and otherwise keep a request-scoped service alive for the process lifetime (lesson 2 covers this).</li>
+        <li><strong>Assuming <code>CreateSlimBuilder</code> includes every feature.</strong> HTTPS redirection, HTTP/3 and IIS integration are not enabled by default; missing features surface as connection or redirect failures at run time.</li>
+        <li><strong>Treating the demonstration output as a performance measurement.</strong> The inline script classifies ordering cases only; no latency or throughput value in this lesson is measured.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/introduction-to-aspnet-core?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Introduction to ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/servers/kestrel?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Kestrel web server in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/middleware/?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — ASP.NET Core middleware</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/middleware/write?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Write custom ASP.NET Core middleware</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/minimal-apis/overview?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Minimal APIs overview</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/native-aot?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — ASP.NET Core support for Native AOT</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/host/web-host?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — ASP.NET Core Web Host</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/release-notes/aspnetcore-11?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — What's new in ASP.NET Core in .NET 11</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110" target="_blank" rel="noopener noreferrer">RFC 9110 — HTTP Semantics</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9000" target="_blank" rel="noopener noreferrer">RFC 9000 — QUIC: A UDP-Based Multiplexed and Secure Transport</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>Name the server that ASP.NET Core uses by default and the three HTTP versions it supports.</li>
+        <li>State two features that <code>WebApplication.CreateSlimBuilder</code> omits and explain why they suit Native AOT or Minimal APIs.</li>
+        <li>Explain why <code>UseExceptionHandler</code> belongs at the start of the pipeline.</li>
+        <li>A valid token receives <code>401</code> on a protected endpoint. Which middleware ordering mistake explains this?</li>
+        <li>Behind a TLS-terminating reverse proxy, which middleware must run before <code>UseRateLimiter</code> and <code>UseHttpsRedirection</code>, and why?</li>
+        <li>Why does modifying <code>HttpContext.Response.Headers</code> after <code>await next(context)</code> fail once streaming begins, and which callback avoids the problem?</li>
+        <li>Compare <code>app.UseWhen</code> with <code>app.Map</code> in terms of whether the branch rejoins the main pipeline.</li>
+        <li>Why must <code>UseCors</code> run before <code>UseAuthentication</code> and <code>UseOutputCache</code>?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

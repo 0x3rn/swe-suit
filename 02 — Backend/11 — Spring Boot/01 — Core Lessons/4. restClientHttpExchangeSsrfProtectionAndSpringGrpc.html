@@ -20,116 +20,327 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 04 · Outbound HTTP, SSRF Defense &amp; gRPC (Spring Boot 4.0–4.1)</span>
-      <h1>Fluent <code>RestClient</code>, Declarative <code>@HttpExchange</code>, SSRF Filters &amp; Spring gRPC</h1>
+      <span class="hero-eyebrow">Lesson 04 · Outbound HTTP, SSRF controls and gRPC</span>
+      <h1>RestClient, declarative HTTP clients, SSRF protection and Spring gRPC</h1>
       <p>
-        Retire legacy <code>RestTemplate</code>! Modern Spring Boot 4 gives you the fluent synchronous
-        <strong><code>RestClient</code></strong> (ideal for Java Virtual Threads), auto-configured declarative
-        <strong><code>@HttpExchange</code></strong> interfaces, <strong>Boot 4.1 <code>InetAddressFilter</code></strong>
-        SSRF mitigation, and first-class <strong>Spring gRPC</strong>.
+        Scope: synchronous and declarative outbound HTTP clients in Spring Boot 4, timeouts and error mapping,
+        server-side request forgery (SSRF) controls with <code>InetAddressFilter</code>, and the Google
+        Remote Procedure Call (gRPC) server support added in Spring Boot 4.1. The lesson assumes HTTP semantics and Spring dependency injection.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Fluent <code>RestClient</code> vs <code>WebClient</code> vs Legacy <code>RestTemplate</code></h2>
+      <h2>1. Choosing an outbound HTTP client</h2>
+      <p>
+        An <strong>outbound HTTP client</strong> sends requests from the application to another service. Spring
+        offers a blocking fluent client, a reactive client and a declarative interface layer. <strong>Blocking</strong>
+        code waits for a response on the calling thread; <strong>reactive</strong> code returns a publisher such
+        as <code>Mono</code> or <code>Flux</code> from Project Reactor and composes without blocking a thread per
+        request.
+      </p>
       <table>
-        <thead>
-          <tr><th>Client</th><th>Model</th><th>When to Use in Spring Boot 4</th></tr>
-        </thead>
+        <thead><tr><th>Client</th><th>Model</th><th>Use when</th><th>Notes</th></tr></thead>
         <tbody>
-          <tr><td><strong><code>RestClient</code></strong></td><td>Fluent Synchronous (Blocking on Virtual Threads)</td><td><strong>Default for 90% of Spring MVC services!</strong> Clean API, tiny stack traces, scales easily with Virtual Threads.</td></tr>
-          <tr><td><strong><code>@HttpExchange</code></strong></td><td>Declarative Java Interface (backed by <code>RestClient</code> or <code>WebClient</code>)</td><td><strong>Cleanest service-to-service contracts!</strong> Native auto-configuration in Spring Boot 4 — no OpenFeign boilerplate needed!</td></tr>
-          <tr><td><strong><code>WebClient</code></strong></td><td>Reactive Non-Blocking (Project Reactor)</td><td>Use when building a WebFlux reactive service or streaming SSE/reactive backpressure pipelines.</td></tr>
-          <tr><td><code>RestTemplate</code></td><td>Legacy Synchronous</td><td>Maintenance mode — prefer <code>RestClient</code> for all new code.</td></tr>
+          <tr><td><code>RestClient</code></td><td>Fluent, synchronous, blocking</td><td>A Spring MVC service calls another HTTP service.</td><td>Default choice for new blocking Spring code; works with Java virtual threads.</td></tr>
+          <tr><td><code>@HttpExchange</code> interface</td><td>Declarative Java interface, backed by <code>RestClient</code> or <code>WebClient</code></td><td>The same remote API is called from several places and the contract should live in one interface.</td><td>Created through <code>HttpServiceProxyFactory</code>; not a separate transport.</td></tr>
+          <tr><td><code>WebClient</code></td><td>Reactive, non-blocking</td><td>A WebFlux service, streaming responses or explicit reactive composition.</td><td>Do not block its event-loop threads with synchronous calls.</td></tr>
+          <tr><td><code>RestTemplate</code></td><td>Legacy synchronous</td><td>Existing code that has not migrated.</td><td>Spring documentation describes it as maintenance mode; prefer <code>RestClient</code> for new code.</td></tr>
         </tbody>
       </table>
-      <pre><code>import org.springframework.web.service.annotation.*;
-import org.springframework.web.bind.annotation.*;
+      <pre><code>import org.springframework.boot.http.client.ClientHttpRequestFactoryBuilder;
+import org.springframework.boot.http.client.HttpClientSettings;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.client.ClientHttpRequestFactory;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestClient;
 
-// 1. Declarative HTTP Service Client (auto-configured in Spring Boot 4!):
+@Service
+public class BillingClient {
+    private final RestClient client;
+
+    public BillingClient(RestClient.Builder builder) {
+        ClientHttpRequestFactory requestFactory = ClientHttpRequestFactoryBuilder.jdk()
+            .build(HttpClientSettings.defaults()
+                .withConnectTimeout(java.time.Duration.ofSeconds(2))
+                .withReadTimeout(java.time.Duration.ofSeconds(5)));
+        this.client = builder
+            .baseUrl("https://billing.internal")
+            .requestFactory(requestFactory)
+            .defaultStatusHandler(HttpStatusCode::isError, (request, response) -&gt; {
+                throw new UpstreamBillingException(response.getStatusCode().value());
+            })
+            .build();
+    }
+
+    public Invoice getInvoice(String id) {
+        return client.get().uri("/v1/invoices/{id}", id).retrieve().body(Invoice.class);
+    }
+}
+
+// Effect: a connection that cannot be established fails after about 2 seconds;
+// a response that does not arrive within 5 seconds fails as a read timeout;
+// any 4xx or 5xx response throws UpstreamBillingException with the status code.</code></pre>
+      <p>
+        Spring Boot creates and preconfigures a prototype <code>RestClient.Builder</code> bean. The builder is
+        stateful: if it is shared and mutated after clients are built, later clients can inherit unintended
+        settings. Inject it, make the needed changes locally, and build the client once during bean
+        construction. Global concerns belong in a <code>RestClientCustomizer</code> bean rather than in every
+        service.
+      </p>
+
+      <h3>1.1 Timeout configuration</h3>
+      <p>
+        Spring Boot exposes global client timeout properties:
+        <code>spring.http.clients.connect-timeout</code> and <code>spring.http.clients.read-timeout</code>. The
+        property prefix is plural (<code>clients</code>), a frequent source of configuration that appears to be
+        ignored. A <strong>connect timeout</strong> bounds how long the TCP (Transmission Control Protocol)
+        connection setup may take; a <strong>read timeout</strong> bounds the wait for response data after the
+        request has been sent. Neither property imposes a total deadline across retries or a slow streaming
+        response.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>2. Declarative HTTP service clients</h2>
+      <p>
+        <strong><code>@HttpExchange</code></strong> is an annotation from Spring Framework's HTTP interface
+        support. An interface whose methods carry <code>@GetExchange</code>, <code>@PostExchange</code> and
+        related annotations describes a remote contract. <code>HttpServiceProxyFactory</code> creates a dynamic
+        proxy that translates method calls into HTTP requests through a <code>RestClient</code>,
+        <code>WebClient</code> or <code>RestTemplate</code> adapter. The proxy is a client-side pattern; it does
+        not require a server written in Spring.
+      </p>
+      <pre><code>import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.service.annotation.GetExchange;
+import org.springframework.web.service.annotation.HttpExchange;
+import org.springframework.web.service.annotation.PostExchange;
+
 @HttpExchange("/v1/customers")
 public interface BillingApiClient {
     @GetExchange("/{id}")
     CustomerDto getCustomer(@PathVariable String id);
 
     @PostExchange
-    InvoiceDto createInvoice(@RequestBody CreateInvoiceReq req);
+    InvoiceDto createInvoice(@RequestBody CreateInvoiceRequest request);
 }
 
-// 2. Or direct fluent RestClient with explicit timeouts + status error mapping:
-RestClient client = restClientBuilder
-    .baseUrl("https://billing.internal")
-    .defaultStatusHandler(HttpStatusCode::isError, (req, res) -&gt; {
-        throw new UpstreamBillingException(res.getStatusCode().value());
-    })
-    .build();</code></pre>
-    </section>
+import org.springframework.web.client.RestClient;
+import org.springframework.web.client.support.RestClientAdapter;
+import org.springframework.web.service.invoker.HttpServiceProxyFactory;
 
-    <section class="card">
-      <h2>2. Spring Boot 4.1 Security Upgrade: Built-in SSRF Mitigation (<code>InetAddressFilter</code>)</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Suppose your app fetches user-provided webhook URLs or preview images. An attacker passes <code>http://169.254.169.254/latest/meta-data/</code> (AWS IMDS) or a domain whose DNS resolves to <code>127.0.0.1</code>! Simple string checks fail against DNS rebinding. <strong>Spring Boot 4.1</strong> adds native <strong><code>InetAddressFilter</code></strong> support directly on HTTP clients so resolved IP addresses are verified against private/loopback/link-local blocks right at connection time!
-      </div>
-      <div class="danger-box">
-        <strong>Always Combine Three Outbound Guards:</strong> (1) Explicit connect + read timeouts (<code>spring.http.client.connect-timeout=3s</code>, <code>read-timeout=5s</code>), (2) <code>InetAddressFilter</code> blocking loopback/private/link-local IPs for user-supplied URLs, and (3) disable unvalidated redirects on webhook fetchers.
-      </div>
-    </section>
+RestClient restClient = RestClient.create("https://billing.internal");
+HttpServiceProxyFactory factory = HttpServiceProxyFactory
+    .builderFor(RestClientAdapter.create(restClient))
+    .build();
+BillingApiClient client = factory.createClient(BillingApiClient.class);
 
-    <section class="card">
-      <h2>3. Spring Boot 4.1 First-Class Spring gRPC Support</h2>
+// Effect: client.getCustomer("c_42") sends GET https://billing.internal/v1/customers/c_42.
+// A non-2xx response follows the RestClient error handling configured for that client.</code></pre>
       <p>
-        For ultra-low-latency internal microservice-to-microservice calls with strict Protobuf schemas and bidirectional streaming over HTTP/2, <strong>Spring Boot 4.1</strong> ships official <strong>Spring gRPC</strong> auto-configuration — supporting standalone Netty gRPC servers or Servlet-integrated HTTP/2 channels, integrated directly with Spring Security, Actuator health probes, and OpenTelemetry tracing!
+        The interface is also a useful seam for tests: replace the proxy with a fake implementation in unit tests
+        of the calling service, and use a stub HTTP server when the serialization and status mapping of the
+        client itself must be tested.
       </p>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4>Choose REST (JSON + HTTP/1.1–3) When:</h4>
-          <p>Public APIs, browser/mobile clients, third-party webhooks, human debuggability, and flexible caching via CDNs.</p>
-        </div>
-        <div class="mini-card">
-          <h4>Choose Spring gRPC (Protobuf + HTTP/2) When:</h4>
-          <p>High-QPS internal polyglot microservices (Java ↔ Go ↔ Python), strict binary schema contracts, or streaming RPCs.</p>
-        </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Server-side request forgery and <code>InetAddressFilter</code></h2>
+      <p>
+        <strong>Server-side request forgery (SSRF)</strong> is an attack in which an application is induced to
+        make an outbound request to an address chosen by the attacker. Typical targets are loopback services,
+        private network ranges, link-local cloud metadata endpoints and internal administration interfaces.
+        The attack is dangerous because the request originates from the server and may bypass network controls
+        intended for external clients.
+      </p>
+      <p>
+        Spring Boot 4.1 added <strong><code>InetAddressFilter</code></strong>, a functional interface that
+        restricts which IP (Internet Protocol) addresses an HTTP client may contact. The filter can be attached
+        to the <code>HttpClientSettings</code> used to build a request factory. The built-in
+        <code>InetAddressFilter.externalAddresses()</code> allows public routable addresses and rejects loopback,
+        private, link-local and other non-public ranges. A custom filter can accept specific CIDR blocks
+        (Classless Inter-Domain Routing ranges) with <code>of()</code> and exclude individual addresses with
+        <code>andNot()</code>.
+      </p>
+      <pre><code>import org.springframework.boot.http.client.ClientHttpRequestFactoryBuilder;
+import org.springframework.boot.http.client.HttpClientSettings;
+import org.springframework.boot.http.client.InetAddressFilter;
+import org.springframework.http.client.ClientHttpRequestFactory;
+import org.springframework.web.client.RestClient;
+
+InetAddressFilter onlyExternal = InetAddressFilter.externalAddresses();
+HttpClientSettings settings = HttpClientSettings.defaults()
+    .withInetAddressFilter(onlyExternal)
+    .withConnectTimeout(java.time.Duration.ofSeconds(2))
+    .withReadTimeout(java.time.Duration.ofSeconds(5));
+ClientHttpRequestFactory factory = ClientHttpRequestFactoryBuilder.jdk().build(settings);
+RestClient fetcher = RestClient.builder()
+    .requestFactory(factory)
+    .baseUrl("https://public.example")
+    .build();
+
+// Effect: a hostname that resolves to 127.0.0.1, 10.0.0.5, 169.254.169.254 or a link-local IPv6 address
+// is rejected during factory filtering instead of being contacted.</code></pre>
+      <table>
+        <thead><tr><th>Control</th><th>Defends against</th><th>Limit</th></tr></thead>
+        <tbody>
+          <tr><td>Allowed target allowlist</td><td>Requests to arbitrary hosts and ports chosen by the user.</td><td>An allowlisted host that becomes compromised can still be used.</td></tr>
+          <tr><td><code>InetAddressFilter</code></td><td>Hostnames that resolve to private, loopback or link-local addresses.</td><td>Must be applied to the client actually used for the request; custom clients can bypass defaults.</td></tr>
+          <tr><td>Redirect policy</td><td>An allowed URL redirecting to a metadata or internal address.</td><td>Disabling redirects can break legitimate integrations; validate each redirect target if enabled.</td></tr>
+          <tr><td>Timeouts</td><td>Unbounded waits on slow or unresponsive targets.</td><td>Do not stop a fast response from an internal attacker service.</td></tr>
+          <tr><td>Network egress policy</td><td>Connections to internal networks at the platform layer.</td><td>Requires infrastructure configuration and monitoring.</td></tr>
+        </tbody>
+      </table>
+      <div class="danger-box">
+        <strong>Never fetch user-supplied URLs without an egress policy.</strong> String checks for
+        <code>localhost</code> or <code>169.254.169.254</code> miss alternative IP encodings, IPv6 forms,
+        redirects and DNS names that resolve to internal addresses. Apply address filtering, disable or validate
+        redirects, impose timeouts and restrict network egress.
       </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Spring gRPC support</h2>
+      <p>
+        <strong>gRPC</strong> (Google Remote Procedure Call) is a remote procedure call (RPC) framework that uses binary messages
+        encoded with <strong>Protocol Buffers</strong> over HTTP/2. A <code>.proto</code> file defines services
+        and messages; generated Java classes implement or call those services. Spring Boot 4.1 provides
+        <code>spring-boot-starter-grpc-server</code> and client support. With the server starter, Netty is the
+        default server implementation and listens on port 9090 unless configured otherwise.
+      </p>
+      <pre><code>// src/main/proto/greeter.proto
+syntax = "proto3";
+option java_package = "com.example.greeter";
+option java_multiple_files = true;
+
+service Greeter {
+  rpc SayHello (HelloRequest) returns (HelloReply) {}
+}
+message HelloRequest { string name = 1; }
+message HelloReply { string message = 1; }
+
+// Java service in a scanned package
+import com.example.greeter.GreeterGrpc;
+import com.example.greeter.HelloReply;
+import com.example.greeter.HelloRequest;
+import io.grpc.stub.StreamObserver;
+import org.springframework.grpc.server.service.GrpcService;
+
+@GrpcService
+public class GreeterService extends GreeterGrpc.GreeterImplBase {
+    @Override
+    public void sayHello(HelloRequest request, StreamObserver&lt;HelloReply&gt; responseObserver) {
+        responseObserver.onNext(HelloReply.newBuilder()
+            .setMessage("Hello " + request.getName())
+            .build());
+        responseObserver.onCompleted();
+    }
+}
+
+// Effect with spring-boot-starter-grpc-server: the bean is exposed as a gRPC service.
+// A client using grpcurl -plaintext localhost:9090 Greeter.SayHello receives {"message":"Hello Ada"}.</code></pre>
+      <table>
+        <thead><tr><th>Concern</th><th>REST over HTTP and JSON</th><th>gRPC over HTTP/2 and Protocol Buffers</th></tr></thead>
+        <tbody>
+          <tr><td>Contract</td><td>OpenAPI or documentation; human-readable JSON.</td><td>Typed <code>.proto</code> schema with generated stubs.</td></tr>
+          <tr><td>Browser support</td><td>Direct support in browsers and intermediaries.</td><td>Requires gRPC-Web or a proxy for browser clients.</td></tr>
+          <tr><td>Streaming</td><td>Server-sent events or WebSocket are separate mechanisms.</td><td>Unary, server-streaming, client-streaming and bidirectional RPCs are part of gRPC.</td></tr>
+          <tr><td>Operations</td><td>Cacheable HTTP semantics and common debugging tools.</td><td>Binary payloads require schema-aware tools; HTTP/2 multiplexing is built in.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        A gRPC endpoint is still a network service: apply authentication and authorization, run it on a trusted
+        network or with TLS, register health checks and keep generated stubs compatible with older clients.
+        Adding a required field with an incompatible wire type breaks compatibility; field numbers are the
+        stable part of a Protocol Buffers schema.
+      </p>
     </section>
 
     <section class="lab-panel">
       <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: Outbound Client &amp; Boot 4.1 SSRF Guard Simulator</h3>
-        <span class="lab-tag">SSRF &amp; Protocol Advisor</span>
+        <h2 class="lab-title">5. Demonstration: outbound target and filter verdict</h2>
+        <span class="lab-tag">SSRF rule model</span>
       </div>
+      <p>
+        The model applies the public-address rule of an external-only filter to four resolved targets. It
+        assumes HTTPS where stated, a connect timeout of 2 seconds and a read timeout of 5 seconds, and does not
+        model redirects or DNS changes after the check.
+      </p>
       <div class="controls">
-        <label>Target URL / Resolved IP to Test Against <code>InetAddressFilter</code>
+        <label>Target URL and resolved address to test with <code>InetAddressFilter</code>
           <select id="ssrfTarget">
-            <option value="public">https://hooks.slack.com/services/... (resolves to 54.192.10.22)</option>
-            <option value="imds">http://169.254.169.254/latest/meta-data/ (Cloud Metadata)</option>
-            <option value="loopback">http://internal.attacker.test (DNS resolves to 127.0.0.1)</option>
-            <option value="rfc1918">http://10.0.4.18:5432 (Private VPC Subnet)</option>
+            <option value="public">https://hooks.example.com/services/... (public address)</option>
+            <option value="imds">http://169.254.169.254/latest/meta-data/ (cloud metadata)</option>
+            <option value="loopback">http://internal.attacker.test (resolves to 127.0.0.1)</option>
+            <option value="rfc1918">http://10.0.4.18:5432 (private network)</option>
           </select>
         </label>
-        <button class="btn" id="runClientLab" type="button">Evaluate Request</button>
+        <button class="btn" id="runClientLab" type="button">Evaluate request</button>
       </div>
       <div class="output-box" id="clientOut"></div>
     </section>
 
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Blocklist only for SSRF.</strong> Rejecting <code>localhost</code> and one metadata address leaves IPv6, decimal-encoded IPs, alternate schemes and DNS names resolving to private ranges. Use an allow policy and address filtering.</li>
+        <li><strong>Redirect to an internal address.</strong> The initial URL passes validation, then the server responds with a redirect to a metadata endpoint. Disable redirects or validate every hop.</li>
+        <li><strong>Timeout property misspelled.</strong> <code>spring.http.client.connect-timeout</code> is ignored because the property is <code>spring.http.clients.connect-timeout</code>. A connection can then hang until the operating system timeout.</li>
+        <li><strong>No overall deadline.</strong> Connect and read timeouts do not bound total work across retries, redirects or a slowly streaming body. Set a caller deadline and avoid retrying non-idempotent requests without idempotency keys.</li>
+        <li><strong>Shared mutable builder.</strong> Injecting one <code>RestClient.Builder</code>, mutating it in one service and building another client later leaks the base URL or headers. Build clients during bean creation or clone the builder.</li>
+        <li><strong>Blocking on a reactive event loop.</strong> Calling <code>RestClient</code> from a thread owned by WebClient's event loop stalls other requests. Keep blocking clients in servlet or virtual-thread paths, or use <code>WebClient</code> in reactive code.</li>
+        <li><strong>Retry without idempotency.</strong> Retrying a timed-out <code>POST</code> can create duplicate invoices or charges. Retry only safe or idempotent operations, or send a server-enforced idempotency key.</li>
+        <li><strong>Unprotected gRPC port.</strong> The default Netty listener on port 9090 has no application authentication of its own. Expose it only on trusted networks or configure TLS and authentication, and do not assume a separate port is hidden.</li>
+        <li><strong>Incompatible Protobuf change.</strong> Reusing a field number with a different type or meaning corrupts decoding for existing clients. Reserve removed field numbers and add new fields with new numbers.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://docs.spring.io/spring-framework/reference/integration/rest-clients.html" target="_blank" rel="noopener noreferrer">Spring Framework — REST clients, including RestClient and HTTP service clients</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/io/rest-client.html" target="_blank" rel="noopener noreferrer">Spring Boot — RestClient and RestClient.Builder autoconfiguration</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/io/rest-client.html" target="_blank" rel="noopener noreferrer">Spring Boot — HTTP client settings and InetAddressFilter</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/io/grpc.html" target="_blank" rel="noopener noreferrer">Spring Boot — gRPC client and server support</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/appendix/application-properties/index.html" target="_blank" rel="noopener noreferrer">Spring Boot — Application properties, including spring.http.clients.*</a></li>
+        <li><a href="https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-4.1-Release-Notes" target="_blank" rel="noopener noreferrer">Spring Boot 4.1 release notes — InetAddressFilter and gRPC support</a></li>
+        <li><a href="https://grpc.io/docs/what-is-grpc/introduction/" target="_blank" rel="noopener noreferrer">gRPC documentation — Introduction to gRPC</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Compare <code>RestClient</code>, <code>@HttpExchange</code> interfaces and <code>WebClient</code> by execution model and intended use.</li>
+        <li>What bean does Spring Boot autoconfigure for building <code>RestClient</code> instances, and why is that builder stateful?</li>
+        <li>Distinguish connect timeout from read timeout, and name the plural configuration prefix for the global client properties.</li>
+        <li>What object does <code>HttpServiceProxyFactory</code> create, and which adapter would connect it to a <code>RestClient</code>?</li>
+        <li>Define SSRF and explain why a string check against the hostname is insufficient.</li>
+        <li>How does <code>InetAddressFilter.externalAddresses()</code> restrict a client, and which other guard is needed to prevent redirects to internal addresses?</li>
+        <li>What default server and port does <code>spring-boot-starter-grpc-server</code> use, and which annotation exposes a gRPC service bean?</li>
+        <li>Give one reason a blocking <code>RestClient</code> call inside a WebFlux event loop is dangerous and one mitigation.</li>
+      </ol>
+    </section>
+
     <footer class="lesson-footer">
-      <a href="3.%20restControllersValidationApiVersioningJackson3AndProblemDetail.html">← Lesson 03: REST &amp; API Versioning</a>
-      <a href="5.%20springData4JpaHibernate7JdbcClientFlywayAndTransactions.html">Lesson 05: Spring Data 4, JPA/Hibernate 7 &amp; Flyway →</a>
+      <a href="3.%20restControllersValidationApiVersioningJackson3AndProblemDetail.html">← Lesson 03: REST controllers, validation and API versioning</a>
+      <a href="5.%20springData4JpaHibernate7JdbcClientFlywayAndTransactions.html">Lesson 05: Spring Data JPA, JdbcClient, transactions and Flyway →</a>
     </footer>
   </main>
 
   <script>
     const ssrfCases = {
-      public: { allowed: true, reason: "Public routable IP (54.192.10.22) + HTTPS scheme + bounded 3s/5s timeouts -> ALLOWED." },
-      imds: { allowed: false, reason: "BLOCKED by Boot 4.1 InetAddressFilter! 169.254.169.254 is link-local cloud metadata (classic AWS/GCP credential theft vector)." },
-      loopback: { allowed: false, reason: "BLOCKED by InetAddressFilter! Even though hostname looked external, resolved IP 127.0.0.1 is loopback (prevents DNS rebinding SSRF)." },
-      rfc1918: { allowed: false, reason: "BLOCKED by InetAddressFilter! 10.0.4.18 is RFC 1918 private internal network space." }
+      public: { allowed: true, reason: "Public routable address; the external-only filter permits it. The model assumes HTTPS and the configured timeouts." },
+      imds: { allowed: false, reason: "Rejected by the external-only InetAddressFilter: 169.254.169.254 is a link-local address used by cloud metadata services." },
+      loopback: { allowed: false, reason: "Rejected by the external-only InetAddressFilter: 127.0.0.1 is loopback, even though the hostname looked external." },
+      rfc1918: { allowed: false, reason: "Rejected by the external-only InetAddressFilter: 10.0.4.18 is in a private network range." }
     };
     function renderClient() {
       const c = ssrfCases[document.getElementById("ssrfTarget").value];
       document.getElementById("clientOut").textContent =
-        "Spring Boot 4.1 Outbound Filter Verdict: " + (c.allowed ? "PASS (200 OK)" : "REJECTED (SecurityException)") + "\n" +
-        "Details: " + c.reason;
+        "Outbound filter verdict: " + (c.allowed ? "ALLOWED" : "REJECTED") + "\n" +
+        "Details: " + c.reason + "\n" +
+        "Model limitation: redirects, DNS changes after filtering and custom clients are not modeled.";
     }
     document.getElementById("runClientLab").addEventListener("click", renderClient);
     document.getElementById("ssrfTarget").addEventListener("change", renderClient);

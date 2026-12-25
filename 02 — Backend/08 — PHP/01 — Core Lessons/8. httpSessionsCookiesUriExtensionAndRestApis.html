@@ -19,59 +19,261 @@
   <main class="container">
     <section class="hero">
       <span class="hero-eyebrow">Lesson 08 · Web Layer &amp; PHP 8.5 Core URI</span>
-      <h1>HTTP, Safe JSON, Core URI Extension (8.5) &amp; Hardened Sessions</h1>
+      <h1>HTTP, JSON, the core URI extension and sessions</h1>
       <p>
-        Parse JSON safely with <code>JSON_THROW_ON_ERROR</code>, replace fragile <code>parse_url()</code> hacks with
-        PHP 8.5's new standards-compliant <strong><code>Uri\Rfc3986\Uri</code></strong> &amp; <strong><code>Uri\WhatWg\Url</code></strong> extension,
-        and lock down sessions and cookies against hijacking and fixation.
+        Scope: how PHP exposes HTTP requests and responses, safe JSON encoding and decoding, the <code>Uri\Rfc3986\Uri</code> and <code>Uri\WhatWg\Url</code> classes added in PHP 8.5, cookie and session hardening, and the security boundaries of REST APIs and JSON Web Tokens (JWTs). The lesson assumes HTTP basics and the string and array material from lessons 2 and 3.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. PHP 8.5 Core URI Extension (Replaces Fragile <code>parse_url()</code>)</h2>
-      <p>
-        Legacy <code>parse_url()</code> has well-known RFC/browser parsing discrepancies that historically caused SSRF and open-redirect bypasses.
-        PHP 8.5 introduced an always-available, immutable, standards-compliant core URI extension backed by <code>uriparser</code> (RFC 3986) and <code>Lexbor</code> (WHATWG):
-      </p>
+      <h2>1. HTTP requests and responses in PHP</h2>
+      <p>PHP normally runs behind a web SAPI (Server Application Programming Interface) that translates an HTTP (Hypertext Transfer Protocol) request into superglobals and output into a response. A superglobal is a built-in array populated by the SAPI, such as <code>$_GET</code> for query-string parameters, <code>$_POST</code> for parsed form fields, <code>$_COOKIE</code>, <code>$_FILES</code>, <code>$_SERVER</code>, and <code>$_SESSION</code>. A response consists of a status code, headers, and a body; <code>http_response_code()</code> sets the status and <code>header()</code> sets a response header before output is sent.</p>
+      <table>
+        <thead>
+          <tr><th>Source</th><th>Contains</th><th>Notes</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>$_GET</code></td><td>Query-string parameters parsed from the request URI</td><td>Always treat values as untrusted strings or arrays</td></tr>
+          <tr><td><code>$_POST</code></td><td>Form fields for <code>application/x-www-form-urlencoded</code> and <code>multipart/form-data</code> POST requests</td><td>Not populated for JSON bodies or other methods by default</td></tr>
+          <tr><td><code>php://input</code></td><td>Raw request body read with <code>file_get_contents('php://input')</code></td><td>Used for JSON and other raw payloads</td></tr>
+          <tr><td><code>$_SERVER</code></td><td>Request method, URI, headers exposed as <code>HTTP_*</code>, server configuration</td><td>Header values are client-controlled unless a trusted proxy sets them</td></tr>
+          <tr><td><code>$_COOKIE</code></td><td>Cookies sent by the client in the <code>Cookie</code> header</td><td>Values are untrusted until validated</td></tr>
+          <tr><td><code>$_FILES</code></td><td>Metadata and temporary paths for uploaded files</td><td>Validate type, size, and storage location</td></tr>
+        </tbody>
+      </table>
+      <pre><code>&lt;?php
+declare(strict_types=1);
+
+function sendJson(int $status, array $payload): never
+{
+    http_response_code($status);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+$contentType = $_SERVER['CONTENT_TYPE'] ?? '';
+
+if ($method !== 'POST' || !str_starts_with($contentType, 'application/json')) {
+    sendJson(415, [
+        'type' => 'about:blank',
+        'title' => 'Unsupported Media Type',
+        'status' => 415,
+        'detail' => 'Expected a POST request with an application/json body',
+    ]);
+}
+
+$raw = file_get_contents('php://input');
+$raw = is_string($raw) ? $raw : '';
+
+try {
+    $payload = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+} catch (JsonException $e) {
+    sendJson(400, [
+        'type' => 'about:blank',
+        'title' => 'Bad Request',
+        'status' => 400,
+        'detail' => 'Request body is not valid JSON',
+    ]);
+}
+
+if (!is_array($payload)) {
+    sendJson(422, ['error' => 'JSON body must be an object or array']);
+}
+
+sendJson(200, ['received' => true]);</code></pre>
+      <p><strong>Effect:</strong> the script returns status 415 with a JSON error object when the request is not a JSON POST, status 400 when the JSON cannot be decoded, status 422 when the decoded value is not an object or array, and status 200 with <code>{"received":true}</code> otherwise. The error shape loosely follows Problem Details for HTTP APIs (RFC 9457), where <code>type</code>, <code>title</code>, <code>status</code>, and <code>detail</code> are standard members. The handler never echoes exception messages to the client, because <code>JsonException::getMessage()</code> can reveal parser details or payload fragments.</p>
+      <p>Response headers and status codes must be set before any body output unless output buffering is active; PHP emits a warning about headers already sent when output precedes <code>header()</code>. Values such as <code>$_SERVER['HTTP_HOST']</code> and <code>$_SERVER['HTTP_X_FORWARDED_FOR']</code> are request data and must not be trusted for authorization or for building security-sensitive links unless the deployment explicitly configures a trusted proxy.</p>
+    </section>
+
+    <section class="card">
+      <h2>2. JSON encoding and decoding</h2>
+      <p>JavaScript Object Notation (JSON) is a text format for structured data. PHP provides <code>json_encode()</code> and <code>json_decode()</code>. Without flags, decoding returns <code>null</code> for both a JSON <code>null</code> value and invalid input, so production code should pass <code>JSON_THROW_ON_ERROR</code> and catch <code>JsonException</code>. Encoding a value that contains invalid UTF-8 or an unsupported type (such as <code>NAN</code>) fails; with <code>JSON_THROW_ON_ERROR</code>, it throws instead of returning <code>false</code>.</p>
+      <table>
+        <thead>
+          <tr><th>Function or flag</th><th>Behavior</th><th>Use</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>json_decode($json, true, 512, JSON_THROW_ON_ERROR)</code></td><td>Decodes objects as associative arrays; throws <code>JsonException</code> on syntax error or depth overflow</td><td>Parsing request and storage payloads</td></tr>
+          <tr><td><code>json_decode($json)</code></td><td>Returns <code>null</code> on failure; check <code>json_last_error()</code> if not using the flag</td><td>Quick scripts only; not preferred at boundaries</td></tr>
+          <tr><td><code>JSON_BIGINT_AS_STRING</code></td><td>Large integers beyond PHP's integer range become strings instead of floats</td><td>Identifiers that must not lose precision</td></tr>
+          <tr><td><code>JSON_UNESCAPED_UNICODE</code></td><td>Keeps non-ASCII characters as UTF-8 in the output</td><td>Human-readable responses; still a valid JSON document</td></tr>
+          <tr><td><code>JSON_HEX_TAG</code>, <code>JSON_HEX_AMP</code>, <code>JSON_HEX_APOS</code>, <code>JSON_HEX_QUOT</code></td><td>Escapes characters that can break HTML or script contexts</td><td>Embedding JSON in an HTML <code>&lt;script&gt;</code> element</td></tr>
+          <tr><td><code>JSON_PRESERVE_ZERO_FRACTION</code></td><td>Encodes <code>1.0</code> as <code>1.0</code> instead of <code>1</code></td><td>Preserving a float representation</td></tr>
+        </tbody>
+      </table>
+      <pre><code>&lt;?php
+declare(strict_types=1);
+
+$raw = '{"id":42,"email":"ada@example.com","roles":["admin","editor"]}';
+
+try {
+    $data = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+    echo $data['email'], ' ', implode(',', $data['roles']), PHP_EOL;
+} catch (JsonException $e) {
+    echo 'Invalid JSON', PHP_EOL;
+}
+
+try {
+    json_decode('{bad json', true, 512, JSON_THROW_ON_ERROR);
+} catch (JsonException $e) {
+    echo get_class($e), PHP_EOL;
+}
+
+$encoded = json_encode(['id' => 42, 'name' => 'Ada'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+echo $encoded, PHP_EOL;
+
+$emptyList = json_encode([], JSON_THROW_ON_ERROR);
+$emptyObject = json_encode(new stdClass(), JSON_THROW_ON_ERROR);
+echo $emptyList, ' ', $emptyObject, PHP_EOL;</code></pre>
+      <p><strong>Output:</strong></p>
+      <pre><code>ada@example.com admin,editor
+JsonException
+{"id":42,"name":"Ada"}
+[] {}</code></pre>
+      <p>JSON does not distinguish an empty PHP array from an empty PHP object: <code>[]</code> encodes as a JSON array, and <code>new stdClass()</code> encodes as <code>{}</code>. A PHP array with non-sequential keys encodes as a JSON object, which is the behavior described in lesson 3 for <code>array_filter()</code>. JSON is an encoding, not an HTML escape: a string containing <code>&lt;/script&gt;</code> is valid JSON and dangerous if printed inside a script element, so embedded JSON should be encoded with the hexadecimal flags or delivered in a response with the correct media type. Large JSON numbers that exceed <code>PHP_INT_MAX</code> decode to floats unless <code>JSON_BIGINT_AS_STRING</code> is used, and floats must not be used for monetary amounts.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. The core URI extension (PHP 8.5)</h2>
+      <p>A Uniform Resource Identifier (URI) identifies a resource by scheme, authority, path, query, and fragment according to RFC 3986. A Uniform Resource Locator (URL) is a URI used to locate a resource over a network, and the WHATWG URL Standard defines the browser-compatible parsing rules. PHP 8.5 added a core URI extension with two immutable classes: <code>Uri\Rfc3986\Uri</code> for RFC 3986 parsing and resolution, and <code>Uri\WhatWg\Url</code> for WHATWG URL parsing. Both throw an exception on invalid input in the constructor and provide a static <code>parse()</code> method that returns <code>null</code> on failure.</p>
+      <table>
+        <thead>
+          <tr><th>API</th><th>Standard</th><th>Behavior</th><th>Security note</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>parse_url()</code></td><td>None; legacy helper</td><td>Returns an array of components or <code>false</code>; does not enforce RFC 3986 or WHATWG rules</td><td>Do not use as the authorization check for redirects or outbound requests</td></tr>
+          <tr><td><code>Uri\Rfc3986\Uri</code></td><td>RFC 3986</td><td>Immutable value object; getters, <code>with*()</code> methods, <code>resolve()</code>, <code>equals()</code>, <code>toString()</code></td><td>Syntactic parsing only; host allow-listing and network policy are separate checks</td></tr>
+          <tr><td><code>Uri\WhatWg\Url</code></td><td>WHATWG URL Standard</td><td>Immutable; handles relative resolution and browser-style host normalization; reports soft errors</td><td>Useful near browser-facing URL inputs; still requires an authorization policy</td></tr>
+        </tbody>
+      </table>
       <pre><code>&lt;?php
 declare(strict_types=1);
 
 use Uri\Rfc3986\Uri;
+use Uri\WhatWg\Url;
 
-$uri = new Uri('https://api.example.com:443/v1/orders?page=2#top');
+$uri = new Uri('https://api.example.com/v1/orders?page=2#top');
+echo $uri-&gt;getScheme(), '://', $uri-&gt;getHost(), $uri-&gt;getPath(), PHP_EOL;
+echo $uri-&gt;getQuery(), PHP_EOL;
 
-echo $uri-&gt;getScheme(); // "https"
-echo $uri-&gt;getHost();   // "api.example.com"
-echo $uri-&gt;getPath();   // "/v1/orders"
-
-// Immutable modification returns a brand-new Uri object:
 $nextPage = $uri-&gt;withQuery('page=3')-&gt;withFragment(null);
+echo $nextPage-&gt;toString(), PHP_EOL;
+var_dump($nextPage-&gt;getFragment());
 
-// Safe JSON decoding — ALWAYS pass JSON_THROW_ON_ERROR!
-$raw  = file_get_contents('php://input');
-$data = json_decode($raw ?: '{}', associative: true, flags: JSON_THROW_ON_ERROR);</code></pre>
+$url = new Url('https://Example.COM/Path?x=1');
+echo $url-&gt;getAsciiHost(), PHP_EOL;
+
+$relative = (new Uri('https://example.com/a/b/c'))-&gt;resolve('../d?x=1');
+echo $relative-&gt;toString(), PHP_EOL;</code></pre>
+      <p><strong>Output:</strong></p>
+      <pre><code>https://api.example.com/v1/orders
+page=2
+https://api.example.com/v1/orders?page=3
+NULL
+example.com
+https://example.com/a/d?x=1</code></pre>
+      <p>Capture the class-specific exceptions when parsing untrusted input: <code>Uri\InvalidUriException</code> for <code>Uri\Rfc3986\Uri</code> and <code>Uri\WhatWg\InvalidUrlException</code> for <code>Uri\WhatWg\Url</code>. The immutable <code>with*()</code> methods return a new object and leave the original unchanged, which makes parsed values safe to pass between functions without accidental mutation.</p>
+      <p>The parser validates syntax and normalizes components; it does not decide whether a destination is trusted. A redirect allow-list must compare the normalized scheme and host against an explicit list, reject userinfo when it is not expected, restrict ports, and handle relative URLs against a trusted base. Server-side fetches need additional controls against server-side request forgery (SSRF), covered in lesson 10: resolve the host and reject private, loopback, link-local, and cloud metadata addresses, and revalidate every redirect target.</p>
     </section>
 
     <section class="card">
-      <h2>2. Hardened Cookies &amp; Session Lifecycle</h2>
-      <pre><code>// Lock down session cookies BEFORE calling session_start()
+      <h2>4. Cookies and hardened sessions</h2>
+      <p>A cookie is a small name-value pair that a server sets with a <code>Set-Cookie</code> response header and the client sends back in the <code>Cookie</code> request header on matching requests. A session is server-side state associated with a session identifier (session ID) carried in a cookie. Session fixation is an attack in which an attacker arranges for a victim to use a session ID known to the attacker and then reuses that ID after the victim authenticates. Session hijacking is the use of a stolen or guessed session ID to act as the victim.</p>
+      <table>
+        <thead>
+          <tr><th>Cookie attribute or setting</th><th>Effect</th><th>Limitation</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>Secure</code></td><td>Cookie is sent only over HTTPS</td><td>Not sent on plain HTTP; the site must actually use HTTPS</td></tr>
+          <tr><td><code>HttpOnly</code></td><td>Cookie is not exposed to JavaScript through <code>document.cookie</code></td><td>Does not prevent cross-site request forgery or server-side bugs</td></tr>
+          <tr><td><code>SameSite=Lax</code></td><td>Cookie omitted on most cross-site subrequests and cross-site POST requests; sent on top-level safe navigation</td><td>Does not eliminate all cross-site requests; use a CSRF token for state changes</td></tr>
+          <tr><td><code>SameSite=Strict</code></td><td>Cookie sent only on same-site requests</td><td>Can break inbound links and external login flows</td></tr>
+          <tr><td><code>SameSite=None</code></td><td>Cookie sent on cross-site requests; requires <code>Secure</code></td><td>Needed only for explicitly cross-site cookies; increases exposure</td></tr>
+          <tr><td><code>session.use_strict_mode</code></td><td>Server rejects uninitialized session IDs supplied by the client</td><td>Must be enabled; PHP 8.6 changed the default to enabled</td></tr>
+          <tr><td><code>session_regenerate_id(true)</code></td><td>Issues a new session ID and deletes the old session storage</td><td>Must be called after authentication and privilege changes</td></tr>
+        </tbody>
+      </table>
+      <pre><code>&lt;?php
+declare(strict_types=1);
+
 session_set_cookie_params([
     'lifetime' =&gt; 0,
-    'path'     =&gt; '/',
-    'secure'   =&gt; true,      // HTTPS only!
-    'httponly' =&gt; true,      // Blocks document.cookie XSS theft!
-    'samesite' =&gt; 'Lax',     // Strong CSRF defense!
+    'path' =&gt; '/',
+    'secure' =&gt; true,
+    'httponly' =&gt; true,
+    'samesite' =&gt; 'Lax',
 ]);
-ini_set('session.use_strict_mode', '1'); // Reject uninitialized attacker-supplied session IDs!
+ini_set('session.use_strict_mode', '1');
+ini_set('session.use_only_cookies', '1');
 session_start();
 
-// CRITICAL on login: regenerate session ID and delete old session to prevent Session Fixation!
-session_regenerate_id(delete_old_session: true);</code></pre>
+// After credentials have been verified:
+// session_regenerate_id(delete_old_session: true);
+// $_SESSION['user_id'] = $userId;
+
+// Logout: clear the session array, expire the cookie, and destroy the session.
+// $_SESSION = [];
+// $params = session_get_cookie_params();
+// setcookie(session_name(), '', [
+//     'expires' =&gt; time() - 42000,
+//     'path' =&gt; $params['path'],
+//     'secure' =&gt; $params['secure'],
+//     'httponly' =&gt; $params['httponly'],
+//     'samesite' =&gt; $params['samesite'],
+// ]);
+// session_destroy();</code></pre>
+      <p><strong>Effect:</strong> the first part configures the session cookie and session handling before <code>session_start()</code>; the commented lines show the login and logout transitions. On successful login, <code>session_regenerate_id(delete_old_session: true)</code> replaces the pre-authentication session ID with a new random identifier and removes the old session data. A fixation attacker who knew the pre-login ID therefore cannot reuse it. On logout, the server-side session data must be destroyed and the cookie expired; merely removing <code>$_SESSION['user_id']</code> leaves other session data and the session file active.</p>
+      <p>PHP 8.6 changed the defaults for strict mode, cookie HttpOnly, and cookie SameSite to the safer values shown in the table. Explicit configuration remains useful for applications that must run on earlier supported branches and for reviewers who need the policy visible in code. Session data is stored on the server according to <code>session.save_handler</code> (files by default); on multi-server deployments it must be stored in a shared session store or a shared session handler, with access controls that match the application's security requirements.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. REST APIs and JSON Web Tokens</h2>
+      <p>REST (Representational State Transfer) is an architectural style for HTTP APIs that uses resources identified by URIs, standard HTTP methods, representations such as JSON, and stateless requests: each request carries the credentials and context needed to process it. A bearer token is an access credential presented in the <code>Authorization</code> header, typically as <code>Authorization: Bearer &lt;token&gt;</code>. A JSON Web Token (JWT) is a compact token format defined by RFC 7519 with three base64url-encoded parts: a header, a payload of claims, and a signature or message authentication code.</p>
+      <table>
+        <thead>
+          <tr><th>Credential mechanism</th><th>Where stored on the client</th><th>Server state</th><th>Revocation and CSRF notes</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Session cookie</td><td>Cookie (HttpOnly, Secure, SameSite)</td><td>Server or shared session store</td><td>Can be revoked by deleting server session; state-changing cookie requests need a CSRF token</td></tr>
+          <tr><td>JWT bearer token</td><td>Client memory or storage depending on client type</td><td>No required server lookup per request</td><td>Signed, not encrypted; payload claims are readable; revocation needs short expiry or a server-side denylist</td></tr>
+          <tr><td>Opaque API token</td><td>Client storage or secret manager</td><td>Server token table or key-value store</td><td>Easy to revoke by deleting the record; requires a lookup per request</td></tr>
+        </tbody>
+      </table>
+      <p>A JWT signature protects integrity: it lets the server detect modified header or payload contents when the key is correct. It does not hide the payload, because base64url is an encoding, not encryption. Confidential claims require a separate encryption layer such as a JSON Web Encryption (JWE) container, or they must not be placed in the token. Verification must use a maintained library and must check the allowed algorithm against a configured list, verify the signature with the correct key, validate the issuer (<code>iss</code>), audience (<code>aud</code>), expiration (<code>exp</code>), not-before (<code>nbf</code>), and issued-at (<code>iat</code>) claims, and reject tokens with <code>alg</code> set to <code>none</code> unless the application explicitly designs an unsigned mode, which is not appropriate for authentication.</p>
+      <pre><code>&lt;?php
+declare(strict_types=1);
+
+// A response helper used by an API endpoint.
+function apiResponse(int $status, array $payload): never
+{
+    http_response_code($status);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    echo json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+
+if ($method !== 'GET') {
+    apiResponse(405, ['error' => 'method_not_allowed']);
+}
+
+apiResponse(200, [
+    'data' =&gt; [
+        'id' =&gt; 42,
+        'status' =&gt; 'paid',
+    ],
+]);</code></pre>
+      <p><strong>Effect:</strong> a GET request returns status 200 with <code>Content-Type: application/json; charset=utf-8</code>, a <code>Cache-Control: no-store</code> header, and the JSON body <code>{"data":{"id":42,"status":"paid"}}</code>; any other method returns status 405 with <code>{"error":"method_not_allowed"}</code>. The helper ends execution with <code>exit</code> after writing the response, so a caller cannot accidentally append a second body.</p>
+      <p>Browser sessions and bearer tokens face different threats. A session cookie is sent automatically by the browser, so a state-changing request authenticated by a cookie needs a cross-site request forgery (CSRF) defense; lesson 10 covers the synchronizer token pattern. A token stored in <code>localStorage</code> or another JavaScript-readable location can be stolen through cross-site scripting (XSS), while an HttpOnly cookie is not readable by scripts but still needs CSRF protection. Tokens placed in URLs leak through browser history, proxy logs, and <code>Referer</code> headers, so credentials belong in the <code>Authorization</code> header or an HttpOnly cookie. All of these mechanisms require HTTPS in production.</p>
     </section>
 
     <section class="lab-panel">
       <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: PHP 8.5 URI Parser &amp; Open-Redirect Safety Checker</h3>
+        <h3 class="lab-title">Interactive Lab: PHP 8.5 URI parser &amp; open-redirect safety checker</h3>
         <span class="lab-tag">Interactive Exercise</span>
       </div>
       <div class="controls">
@@ -83,9 +285,62 @@ session_regenerate_id(delete_old_session: true);</code></pre>
       <div class="controls">
         <button class="btn btn-secondary" onclick="setU('https://app.example.com/orders')">Trusted Host</button>
         <button class="btn btn-secondary" onclick="setU('https://app.example.com@evil.com/steal')">Userinfo Trick (@evil.com)</button>
-        <button class="btn btn-secondary" onclick="setU('http://169.254.169.254/latest/meta-data/')">Cloud Metadata SSRF</button>
+        <button class="btn btn-secondary" onclick="setU('http://169.254.169.254/latest/meta-data/')">Cloud Metadata Address</button>
       </div>
       <div id="uriOut" class="output-box"></div>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Decoding JSON without <code>JSON_THROW_ON_ERROR</code>.</strong> <code>json_decode()</code> returns <code>null</code> for invalid JSON and for a valid JSON <code>null</code>. Code that checks only for <code>null</code> cannot tell the two apart and may process an empty value as if it were valid. Pass the flag and catch <code>JsonException</code>.</li>
+        <li><strong>Trusting <code>parse_url()</code> or a parser for authorization.</strong> <code>parse_url()</code> is not a security validator, and no URI parser decides whether a host is trusted. A URL such as <code>https://app.example.com@evil.com/</code> has userinfo <code>app.example.com</code> and host <code>evil.com</code>; a string prefix check can be bypassed by userinfo, case variants, trailing dots, or encoded characters.</li>
+        <li><strong>Session fixation.</strong> Authenticating a session without issuing a new ID lets an attacker who chose or knows the pre-login ID use the authenticated session. Call <code>session_regenerate_id(delete_old_session: true)</code> after a successful login and after privilege changes, and enable <code>session.use_strict_mode</code>.</li>
+        <li><strong>Treating <code>SameSite=Lax</code> as complete CSRF protection.</strong> Lax blocks many cross-site cookie sends, but browser behavior, top-level navigation, and same-site subdomains still require a request-forgery policy. Use a CSRF token or an equivalent Origin-based defense for state-changing requests.</li>
+        <li><strong>Starting a session after output.</strong> <code>session_start()</code> sends a <code>Set-Cookie</code> header when a new session starts. If the script has already emitted output, headers cannot be sent and the session cookie is not set. Start the session before producing output and avoid closing the PHP tag followed by whitespace in included files.</li>
+        <li><strong>Logout that clears only one key.</strong> Removing <code>$_SESSION['user_id']</code> leaves the session file and other data alive. Clear <code>$_SESSION</code>, expire the session cookie, and call <code>session_destroy()</code>; the session ID must not be reusable afterward.</li>
+        <li><strong>Treating a JWT payload as confidential.</strong> The payload is readable by anyone holding the token. Passwords, personal data, and secret keys must not be stored in claims; signed tokens provide integrity, not confidentiality.</li>
+        <li><strong>Misconfiguring or misusing JWT verification.</strong> Accepting the algorithm named in the token header without an allow-list, accepting <code>alg: none</code>, skipping <code>exp</code> and <code>aud</code> checks, or verifying with the wrong key enables token forgery or replay. Use a maintained library, configure accepted algorithms explicitly, and keep access token lifetimes bounded.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://www.php.net/manual/en/language.variables.superglobals.php" target="_blank" rel="noopener noreferrer">PHP Manual — Superglobals</a></li>
+        <li><a href="https://www.php.net/manual/en/function.http-response-code.php" target="_blank" rel="noopener noreferrer">PHP Manual — http_response_code()</a></li>
+        <li><a href="https://www.php.net/manual/en/function.header.php" target="_blank" rel="noopener noreferrer">PHP Manual — header()</a></li>
+        <li><a href="https://www.php.net/manual/en/function.json-decode.php" target="_blank" rel="noopener noreferrer">PHP Manual — json_decode()</a></li>
+        <li><a href="https://www.php.net/manual/en/function.json-encode.php" target="_blank" rel="noopener noreferrer">PHP Manual — json_encode()</a></li>
+        <li><a href="https://www.php.net/manual/en/json.constants.php" target="_blank" rel="noopener noreferrer">PHP Manual — JSON constants</a></li>
+        <li><a href="https://www.php.net/manual/en/class.uri-rfc3986-uri.php" target="_blank" rel="noopener noreferrer">PHP Manual — Uri\Rfc3986\Uri</a></li>
+        <li><a href="https://www.php.net/manual/en/class.uri-whatwg-url.php" target="_blank" rel="noopener noreferrer">PHP Manual — Uri\WhatWg\Url</a></li>
+        <li><a href="https://www.php.net/manual/en/migration85.new-features.php" target="_blank" rel="noopener noreferrer">PHP Manual — Migrating from PHP 8.4.x to PHP 8.5.x: New Features</a></li>
+        <li><a href="https://www.php.net/manual/en/migration86.new-features.php" target="_blank" rel="noopener noreferrer">PHP Manual — Migrating from PHP 8.5.x to PHP 8.6.x: New Features</a></li>
+        <li><a href="https://www.php.net/manual/en/function.session-set-cookie-params.php" target="_blank" rel="noopener noreferrer">PHP Manual — session_set_cookie_params()</a></li>
+        <li><a href="https://www.php.net/manual/en/function.session-regenerate-id.php" target="_blank" rel="noopener noreferrer">PHP Manual — session_regenerate_id()</a></li>
+        <li><a href="https://www.php.net/manual/en/session.security.php" target="_blank" rel="noopener noreferrer">PHP Manual — Session security</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110" target="_blank" rel="noopener noreferrer">RFC 9110 — HTTP Semantics</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc3986" target="_blank" rel="noopener noreferrer">RFC 3986 — Uniform Resource Identifier (URI): Generic Syntax</a></li>
+        <li><a href="https://url.spec.whatwg.org/" target="_blank" rel="noopener noreferrer">WHATWG — URL Living Standard</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc7519" target="_blank" rel="noopener noreferrer">RFC 7519 — JSON Web Token (JWT)</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9457" target="_blank" rel="noopener noreferrer">RFC 9457 — Problem Details for HTTP APIs</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Cheat Sheet Series — Session Management</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Name the superglobal that contains a raw JSON request body in PHP, and explain why <code>$_POST</code> is usually empty for a JSON request.</li>
+        <li>What happens on invalid JSON with and without <code>JSON_THROW_ON_ERROR</code>, and what PHP type does an empty JSON object decode to when the associative flag is true?</li>
+        <li>Why does <code>json_encode([])</code> produce different output from <code>json_encode(new stdClass())</code>, and how does this relate to key gaps after <code>array_filter()</code>?</li>
+        <li>State the class used for RFC 3986 parsing, the class used for WHATWG URL parsing, and the exception each throws on invalid input.</li>
+        <li>Explain why a URI parser alone does not make a redirect target or outbound request safe, and name two additional checks required for an allow-list.</li>
+        <li>Describe session fixation and explain how <code>session_regenerate_id(delete_old_session: true)</code> prevents it.</li>
+        <li>State what <code>HttpOnly</code>, <code>Secure</code>, and <code>SameSite=Lax</code> each do for a session cookie, and state one threat each attribute does not prevent.</li>
+        <li>Is a JWT payload encrypted? Explain what the signature protects and list three claims that must be validated when accepting a JWT.</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">
@@ -104,10 +359,10 @@ session_regenerate_id(delete_old_session: true);</code></pre>
         const isMeta = u.hostname === "169.254.169.254" || u.hostname === "localhost" || u.hostname === "127.0.0.1";
         const trusted = u.protocol === "https:" && u.hostname === "app.example.com" && !u.username;
         let verdict = trusted
-          ? "✅ SAFE TRUSTED HTTPS URL!"
+          ? "Allowed: trusted HTTPS host"
           : isMeta
-            ? "❌ BLOCKED SSRF! Targets private/cloud metadata IP!"
-            : "❌ BLOCKED! Untrusted host, non-HTTPS scheme, or userinfo (@) spoofing detected!";
+            ? "Blocked: targets loopback or cloud metadata address"
+            : "Blocked: untrusted host, non-HTTPS scheme, or userinfo spoofing detected";
         out.textContent = [
           `Scheme   : ${u.protocol.replace(":", "")}`,
           `Userinfo : ${u.username || "(none)"}`,
@@ -117,7 +372,7 @@ session_regenerate_id(delete_old_session: true);</code></pre>
           `Verdict  : ${verdict}`
         ].join("\n");
       } catch (e) {
-        out.textContent = "❌ Uri\\InvalidUriException: Malformed URI rejected before any network call!";
+        out.textContent = "Uri\\InvalidUriException: malformed URI rejected before any network call.";
       }
     }
     checkUri();

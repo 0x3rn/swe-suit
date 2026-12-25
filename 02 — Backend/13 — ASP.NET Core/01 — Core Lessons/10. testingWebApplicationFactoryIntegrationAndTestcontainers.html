@@ -20,53 +20,324 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 10 · Full-Stack In-Memory Verification Without Flakiness</span>
-      <h1>Testing ASP.NET Core: <code>WebApplicationFactory&lt;Program&gt;</code>, Testcontainers &amp; Respawn</h1>
+      <span class="hero-eyebrow">Lesson 10 · Automating Verification of the Real Request Pipeline</span>
+      <h1>Integration testing with <code>WebApplicationFactory&lt;Program&gt;</code>, Testcontainers and Respawn</h1>
       <p>
-        One of ASP.NET Core's most useful features is <strong><code>WebApplicationFactory&lt;Program&gt;</code></strong>:
-        it runs your ENTIRE real middleware pipeline, DI container, validation, auth policies, and serialization inside
-        an in-memory <code>TestServer</code> — paired with a real Docker PostgreSQL container via Testcontainers!
+        Scope: what each test level verifies in an ASP.NET Core application; how
+        <code>WebApplicationFactory&lt;Program&gt;</code> hosts the real application in an in-memory
+        <code>TestServer</code> for <code>HttpClient</code>-based tests; how Testcontainers runs a disposable
+        PostgreSQL instance and Respawn resets it between tests; how WireMock.Net replaces outbound HTTP
+        dependencies; and how to test Minimal API handlers and time-dependent logic directly. The lesson assumes
+        the pipeline and DI concepts from lessons 1–2, validation and errors from lesson 4, authentication from
+        lesson 5, data access from lesson 6 and resilience from lesson 7. Its code is not compiled on this host.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. End-to-End Integration Testing with <code>WebApplicationFactory</code> + Testcontainers</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Mocking every repository in unit tests never catches misordered middleware, broken JSON converters, wrong route constraints, or missing <code>[Authorize]</code> attributes! <code>WebApplicationFactory&lt;Program&gt;</code> boots your REAL <code>Program.cs</code> in memory in ~200 ms, swaps only the DB connection string to Testcontainers Postgres, and lets you fire real <code>HttpClient</code> requests at every endpoint!
-      </div>
-      <pre><code>public sealed class ApiFactory : WebApplicationFactory&lt;Program&gt;, IAsyncLifetime
+      <h2>1. What each test level can prove</h2>
+      <table>
+        <thead><tr><th>Level</th><th>What runs</th><th>Defects it can find</th><th>Defects it cannot find</th></tr></thead>
+        <tbody>
+          <tr><td>Domain unit test</td><td>Pure classes and functions with no host.</td><td>Wrong calculations, boundary conditions, state transitions.</td><td>Routing, model binding, serialization, middleware order, SQL constraints.</td></tr>
+          <tr><td>Direct handler test</td><td>A Minimal API handler method called as a normal .NET method.</td><td>Wrong result type or status decision for given inputs and fake dependencies.</td><td>Parameter binding, filters, authentication, validation middleware, JSON shape.</td></tr>
+          <tr><td>In-memory integration test</td><td><code>WebApplicationFactory</code> + <code>TestServer</code>, with the real pipeline and a real database container.</td><td>Middleware order, routing constraints, validation responses, authentication and authorization policies, EF Core mappings and SQL, Problem Details shape.</td><td>Kestrel-specific behavior, real network, TLS, HTTP/2, reverse proxy headers, browser behavior.</td></tr>
+          <tr><td>Out-of-process / browser test</td><td>A published app behind a real server and browser automation.</td><td>Kestrel configuration, HTTPS, proxy integration, client-side JavaScript flows.</td><td>Costs more to run and maintain; usually reserved for a small critical-path suite.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        A test suite is strongest when the layers complement each other. Most rules and branches are fastest to
+        check as unit tests; integration tests concentrate on the wiring that unit tests cannot reach, especially
+        the middleware order, authentication and model binding that only the real pipeline exercises. Replacing
+        the database with an in-memory provider would skip SQL translation, constraints and type mapping, which
+        are common sources of production-only failures.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>2. <code>WebApplicationFactory</code> and the in-memory test host</h2>
+      <p>
+        <strong>WebApplicationFactory&lt;TEntryPoint&gt;</strong>, from the
+        <code>Microsoft.AspNetCore.Mvc.Testing</code> package, boots the application described by the entry
+        point class in memory using a <strong>TestServer</strong> instead of Kestrel. It runs the application's
+        service registrations and middleware pipeline, and <code>CreateClient()</code> returns an
+        <code>HttpClient</code> whose messages are dispatched directly to the in-memory server, without
+        sockets or ports.
+      </p>
+      <pre><code>using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Hosting;
+using Testcontainers.PostgreSql;
+using Xunit;
+
+public sealed class ApiFactory : WebApplicationFactory&lt;Program&gt;, IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _pg = new PostgreSqlBuilder("postgres:17-alpine").Build();
+    private readonly PostgreSqlContainer _pg =
+        new PostgreSqlBuilder("postgres:17-alpine").Build();
 
     public async Task InitializeAsync() =&gt; await _pg.StartAsync();
-    public new async Task DisposeAsync() =&gt; await _pg.DisposeAsync();
+
+    public new async Task DisposeAsync()
+    {
+        await _pg.DisposeAsync();
+        await base.DisposeAsync();
+    }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
+        builder.UseEnvironment("Testing");
         builder.UseSetting("ConnectionStrings:OrdersDb", _pg.GetConnectionString());
-        builder.ConfigureTestServices(services =&gt;
-        {
-            // Swap external Stripe client for a deterministic fake or WireMock.Net URL!
-        });
     }
 }
 
 public sealed class OrdersApiTests(ApiFactory factory) : IClassFixture&lt;ApiFactory&gt;
 {
     [Fact]
-    public async Task RejectsInvalidPayloadWithProblemDetails400()
+    public async Task Post_orders_with_invalid_payload_returns_validation_problem_details()
     {
-        var client = factory.CreateClient();
-        var res = await client.PostAsJsonAsync("/api/v1/orders", new { sku = "", quantity = -5 });
+        using var client = factory.CreateClient();
 
-        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
-        Assert.Equal("application/problem+json", res.Content.Headers.ContentType?.MediaType);
+        using var response = await client.PostAsJsonAsync(
+            "/api/v1/orders",
+            new { sku = "", quantity = -5 });
+
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("application/problem+json",
+            response.Content.Headers.ContentType?.MediaType);
     }
 }</code></pre>
-      <div class="success-box">
-        <strong>Making Integration Suites Blazing Fast:</strong> Share ONE <code>ApiFactory</code> + PostgreSQL container across a test collection (<code>ICollectionFixture&lt;ApiFactory&gt;</code>) and use <strong>Respawn</strong> to reset modified Postgres tables in ~5 ms between tests!
-      </div>
+      <ul>
+        <li><strong>Entry point:</strong> top-level statements generate an internal <code>Program</code> class. The test project needs access to it, so projects historically added <code>public partial class Program { }</code> at the bottom of <code>Program.cs</code>. .NET 10 adds a source generator that emits the public partial declaration automatically and an analyzer that advises removing the explicit one. With earlier target frameworks the explicit declaration is still required.</li>
+        <li><strong>Configuration overrides:</strong> <code>UseSetting</code> supplies settings such as connection strings; the application's own startup code reads them as usual. Changes to services use <code>builder.ConfigureTestServices(services =&gt; ...)</code>, which runs after the application's registrations and is intended for replacing dependencies in tests.</li>
+        <li><strong>Environment:</strong> the factory defaults to the Development environment if it is not set explicitly; tests usually set <code>Testing</code> so environment-specific branches such as detailed error pages and HTTPS redirection do not interfere.</li>
+        <li><strong>Async fixture lifetime:</strong> the signatures above match xUnit.net v2 where <code>IAsyncLifetime</code> returns <code>Task</code>; xUnit.net v3 declares the same members with <code>ValueTask</code>. Check the version referenced by the test project.</li>
+        <li><strong>What is not exercised:</strong> TestServer does not listen on a port, does not run Kestrel connection limits, HTTP/2, HTTP/3 or TLS, and does not reproduce proxy behavior. Configuration of Kestrel, certificates and forwarded headers needs an out-of-process test against the published binary or a container (lessons 11–12).</li>
+      </ul>
+      <p>
+        To keep tests focused, an integration test should replace only slow or nondeterministic external
+        dependencies (payment gateways, email, third-party identity providers) while keeping the parts under test
+        real. Replacing authentication with a test handler that returns a chosen <code>ClaimsPrincipal</code> is
+        common, but it must still flow through the real authorization middleware and policies so that a missing
+        policy or wrong middleware order is detected.
+      </p>
+      <pre><code>// Test-only authentication scheme: produces a principal but still passes through
+// UseAuthentication, UseAuthorization and policy evaluation.
+public sealed class TestAuthHandler(
+    IOptionsMonitor&lt;AuthenticationSchemeOptions&gt; options,
+    ILoggerFactory logger,
+    UrlEncoder encoder) : AuthenticationHandler&lt;AuthenticationSchemeOptions&gt;(options, logger, encoder)
+{
+    protected override Task&lt;AuthenticateResult&gt; HandleAuthenticateAsync()
+    {
+        var identity = new ClaimsIdentity(
+            [new Claim("sub", "test-user-1"), new Claim(ClaimTypes.Role, "Admin")],
+            Scheme.Name);
+        var ticket = new AuthenticationTicket(new ClaimsPrincipal(identity), Scheme.Name);
+        return Task.FromResult(AuthenticateResult.Success(ticket));
+    }
+}</code></pre>
+      <p>
+        The handler is registered in <code>ConfigureTestServices</code> with
+        <code>services.AddAuthentication("Test").AddScheme&lt;AuthenticationSchemeOptions, TestAuthHandler&gt;("Test", _ =&gt; { });</code>.
+        Individual tests can vary the claims through a service or a request header.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. Testcontainers PostgreSQL and Respawn isolation</h2>
+      <p>
+        <strong>Testcontainers for .NET</strong> starts real databases and other services in Docker containers
+        from test code. The <code>Testcontainers.PostgreSql</code> module builds a PostgreSQL container, waits for
+        it to accept connections and exposes a connection string through <code>GetConnectionString()</code> on
+        the running container. The tests therefore run against the same database engine and SQL dialect as
+        production without installing PostgreSQL on the build agent, provided Docker is available.
+      </p>
+      <p>
+        Tests that share one container and one database must not leak state between each other.
+        <strong>Respawn</strong> resets a database by discovering the tables to clear and deleting their rows in
+        foreign-key-safe order, which is usually faster than dropping and recreating the schema per test.
+      </p>
+      <pre><code>using Npgsql;
+using Respawn;
+
+public sealed class DatabaseReset(string connectionString) : IAsyncDisposable
+{
+    private Respawner? _respawner;
+
+    public async Task InitializeAsync()
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        _respawner = await Respawner.CreateAsync(connection, new RespawnerOptions
+        {
+            DbAdapter = DbAdapter.Postgres,
+            TablesToIgnore = [new Table("__EFMigrationsHistory")]
+        });
+    }
+
+    public async Task ResetAsync()
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await _respawner!.ResetAsync(connection);
+    }
+
+    public ValueTask DisposeAsync() =&gt; ValueTask.CompletedTask;
+}
+
+// Applied once per factory after migrations, then before each test:
+//   await reset.ResetAsync();
+//   await using var scope = factory.Services.CreateAsyncScope();
+//   var db = scope.ServiceProvider.GetRequiredService&lt;OrdersDbContext&gt;();
+//   await db.Database.MigrateAsync(); // test container only, once per fixture</code></pre>
+      <table>
+        <thead><tr><th>Isolation choice</th><th>How it works</th><th>Trade-offs</th></tr></thead>
+        <tbody>
+          <tr><td>Respawn reset before each test</td><td>Deletes rows from all non-ignored tables in dependency order.</td><td>Fast for moderate schemas; tests in the same database cannot run concurrently because one test's cleanup deletes another test's rows.</td></tr>
+          <tr><td>Separate database or schema per test class</td><td>Each class gets its own database name or schema.</td><td>Allows parallel classes; requires creation and migration per class.</td></tr>
+          <tr><td>Transaction rollback per test</td><td>The test opens a transaction and rolls it back after assertions.</td><td>Avoids committed data entirely but does not work for code that commits internally or uses a separate connection, and does not test commit behavior.</td></tr>
+          <tr><td>Fresh container per test class</td><td>Each class starts and disposes its own container.</td><td>Strong isolation at the cost of container startup time and resource usage.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Test parallelization is a design constraint, not a detail: xUnit.net runs test collections in parallel by
+        default. A single shared database with Respawn cleanup must be placed in one collection so its tests run
+        sequentially, or each test class must operate on its own isolated database. The fixture should run
+        migrations on the dedicated test container; running <code>MigrateAsync()</code> against a shared
+        long-lived database from tests is acceptable only when that database is dedicated to the test run.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Simulating outbound HTTP with WireMock.Net</h2>
+      <p>
+        <strong>WireMock.Net</strong> is an HTTP stub and mock server for .NET. It listens on a local port and
+        returns configured responses for matching request paths, methods, headers and bodies. Pointing a typed
+        <code>HttpClient</code> at a WireMock server lets a test exercise the real <code>HttpClient</code>
+        pipeline, including the <code>AddStandardResilienceHandler()</code> pipeline from lesson 7, without
+        contacting a third-party service.
+      </p>
+      <pre><code>using Microsoft.Extensions.Http.Resilience;
+using WireMock.RequestBuilders;
+using WireMock.ResponseBuilders;
+using WireMock.Server;
+using Xunit;
+
+public sealed class PaymentClientResilienceTests : IDisposable
+{
+    private readonly WireMockServer _payments = WireMockServer.Start();
+
+    [Fact]
+    public async Task Retries_a_transient_503_and_returns_the_payment_result()
+    {
+        // First call fails with 503, second call succeeds.
+        _payments.Given(Request.Create().WithPath("/v1/charges").UsingPost())
+            .InScenario("charge-retry")
+            .WhenStateIs("Started")
+            .WillSetStateTo("Recovered")
+            .RespondWith(Response.Create().WithStatusCode(503));
+
+        _payments.Given(Request.Create().WithPath("/v1/charges").UsingPost())
+            .InScenario("charge-retry")
+            .WhenStateIs("Recovered")
+            .RespondWith(Response.Create()
+                .WithStatusCode(200)
+                .WithHeader("Content-Type", "application/json")
+                .WithBodyAsJson(new { id = "ch_123", status = "captured" }));
+
+        var services = new ServiceCollection();
+        services.AddHttpClient&lt;PaymentClient&gt;(client =&gt;
+                client.BaseAddress = new Uri(_payments.Url!))
+            .AddStandardResilienceHandler(options =&gt;
+            {
+                // Shorten delays so the test runs quickly and deterministically.
+                options.Retry.MaxRetryAttempts = 2;
+                options.Retry.Delay = TimeSpan.FromMilliseconds(10);
+                options.Retry.UseJitter = false;
+                options.AttemptTimeout.Timeout = TimeSpan.FromSeconds(1);
+                options.TotalRequestTimeout.Timeout = TimeSpan.FromSeconds(5);
+                options.CircuitBreaker.SamplingDuration = TimeSpan.FromSeconds(2);
+            });
+
+        await using var provider = services.BuildServiceProvider();
+        var client = provider.GetRequiredService&lt;PaymentClient&gt;();
+
+        var result = await client.CaptureAsync(Guid.NewGuid(), CancellationToken.None);
+
+        Assert.Equal("captured", result.Status);
+    }
+
+    public void Dispose() =&gt; _payments.Dispose();
+}</code></pre>
+      <p>
+        The <code>PaymentClient</code> is a typed client wrapping <code>HttpClient</code>. The resilience
+        handler's circuit breaker requires its sampling duration to be at least twice the attempt timeout;
+        these values are configured together, and test-friendly timeouts should not simply be copied into
+        production defaults. WireMock.Net can also simulate slow responses with a delay so that timeout and
+        circuit-breaker behavior can be asserted without waiting for a real dependency. For outbound clients
+        that must not be retried (non-idempotent operations), the test verifies that exactly one request reached
+        the stub.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Direct handler tests, domain tests and time</h2>
+      <p>
+        A Minimal API handler is an ordinary method or lambda. Extracting handlers as static methods with explicit
+        dependencies allows them to be invoked directly, avoiding a host for tests of status decisions. The
+        result's declared union type exposes the concrete <code>IResult</code> in <code>.Result</code>, which
+        can be asserted by type.
+      </p>
+      <pre><code>using Microsoft.AspNetCore.Http.HttpResults;
+using Xunit;
+
+public sealed class GetOrderHandlerTests
+{
+    [Fact]
+    public async Task Returns_NotFound_when_order_does_not_exist()
+    {
+        // Handler signature:
+        // static Task&lt;Results&lt;Ok&lt;OrderDto&gt;, NotFound&gt;&gt; GetOrderAsync(
+        //     Guid id, IOrderReader reader, CancellationToken ct)
+        var reader = new FakeOrderReader(existing: null);
+
+        var result = await OrderHandlers.GetOrderAsync(
+            Guid.NewGuid(), reader, CancellationToken.None);
+
+        var notFound = Assert.IsType&lt;NotFound&gt;(result.Result);
+        Assert.Equal(404, notFound.StatusCode);
+    }
+
+    [Fact]
+    public void Domain_pricing_uses_the_clock_provided()
+    {
+        var clock = new FakeTimeProvider(
+            new DateTimeOffset(2026, 12, 23, 12, 0, 0, TimeSpan.Zero));
+        var pricing = new PricingService(clock);
+
+        var total = pricing.PriceForOrder(
+            new Order(subtotal: 100m, couponExpiresAt: clock.GetUtcNow()));
+
+        Assert.Equal(100m, total);
+    }
+}</code></pre>
+      <p>
+        <strong>FakeTimeProvider</strong> is part of the <code>Microsoft.Extensions.TimeProvider.Testing</code>
+        package. Services take <code>TimeProvider</code> from the dependency injection container instead of
+        calling <code>DateTime.UtcNow</code> directly, so tests can set the start time and call
+        <code>Advance</code> or <code>SetUtcNow</code>. This makes expiry, retry windows and scheduling rules
+        deterministic without waiting. An in-memory fake repository works for handler and domain tests, but it
+        does not replace integration tests against the real EF Core context, which would exercise a different
+        query implementation.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>6. Demonstration: testing strategy selector model</h2>
+      <p>
+        The panel maps four test targets to a fixed recommended approach. It is an illustrative model: it does
+        not create a test project, start a container or run any tests, and any timing figures in its script
+        output are assumptions rather than measurements.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -78,14 +349,64 @@ public sealed class OrdersApiTests(ApiFactory factory) : IClassFixture&lt;ApiFac
         <label>What Are You Testing?
           <select id="atCase">
             <option value="pure" selected>Pure pricing/discount domain logic</option>
-            <option value="full_api">Middleware order, Auth 401/403, .NET 10/11 Validation &amp; Postgres SQL</option>
-            <option value="stripe">Outbound StripeClient retry &amp; 503 circuit-breaker behavior</option>
+            <option value="full_api">Middleware order, Auth 401/403, .NET 10/11 Validation & Postgres SQL</option>
+            <option value="stripe">Outbound StripeClient retry & 503 circuit-breaker behavior</option>
             <option value="handler">Direct TypedResults return value of a Minimal API static handler</option>
           </select>
         </label>
         <button class="btn" id="runAtLab" type="button">Get Test Blueprint</button>
       </div>
       <div class="output-box" id="atOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Missing entry point accessibility.</strong> On target frameworks before .NET 10 the test project cannot see the internal generated <code>Program</code> class unless <code>Program.cs</code> declares <code>public partial class Program { }</code>; the test project fails to compile with a type access error.</li>
+        <li><strong>Keeping <code>public partial class Program</code> on .NET 10 or later.</strong> The .NET 10 source generator already emits the declaration; a manual duplicate triggers an analyzer warning recommending its removal, and leaving it in causes confusion when the generator changes.</li>
+        <li><strong>Using <code>ConfigureServices</code> instead of <code>ConfigureTestServices</code> in the factory.</strong> ConfigureServices calls in the factory run before the application's registrations, so overrides are overwritten by the app's own services; <code>ConfigureTestServices</code> runs afterwards and is the supported replacement hook.</li>
+        <li><strong>Removing only the interface registration when replacing a service.</strong> Registering a fake after the app's registration adds a second registration; resolving a single service returns the last one, but resolving <code>IEnumerable&lt;T&gt;</code> returns both. Remove the original descriptor or use the intended replace extension.</li>
+        <li><strong>Testing against the in-memory EF Core provider.</strong> It does not enforce relational constraints, does not translate SQL and accepts queries a relational provider rejects; integration tests should use the real database engine.</li>
+        <li><strong>Sharing one database across parallel test classes with Respawn.</strong> One class's cleanup deletes rows another class is asserting on, producing intermittent failures. Isolate per class or in a single sequential collection.</li>
+        <li><strong>Assuming Respawn resets sequences and everything else.</strong> Respawn deletes rows and can reset identity columns if configured; it does not revert schema changes, sequences unless configured, or objects in ignored or excluded schemas. Use <code>TablesToIgnore</code> for tables such as <code>__EFMigrationsHistory</code>.</li>
+        <li><strong>Assuming Docker is available in every test environment.</strong> Testcontainers requires a reachable Docker daemon or compatible container runtime; CI agents and local machines without it fail at container startup unless the integration suite is skipped or run in a container-enabled job.</li>
+        <li><strong>Leaking one shared <code>WebApplicationFactory</code> host across unrelated tests with mutated singletons.</strong> Singletons live as long as the factory, so test state that changes singleton or static state can leak into later tests; use a factory per test class and avoid mutable statics.</li>
+        <li><strong>Using the real resilience defaults in tests.</strong> Retries with a two-second exponential backoff make a retry test slow and close to the total timeout; shorten timeouts and delays for the test while leaving production defaults reasonable.</li>
+        <li><strong>Configuring the circuit breaker sampling duration lower than twice the attempt timeout.</strong> The resilience validation fails fast with an exception rather than running the test, because the breaker needs to observe at least two attempts in its sampling window.</li>
+        <li><strong>Testing only that a request was retried, not what was sent.</strong> A retry of a charge with a new idempotency key or changed body can create duplicate side effects; assert the exact request bodies and headers received by the WireMock server.</li>
+        <li><strong>Using <code>DateTime.UtcNow</code> in logic that tests want to control.</strong> The timing assertion waits real time, is flaky on slow machines or fails around midnight; inject <code>TimeProvider</code> and use <code>FakeTimeProvider</code>.</li>
+        <li><strong>Expecting <code>WebApplicationFactory</code> to verify Kestrel, TLS, HTTP/2 or proxy headers.</strong> <code>TestServer</code> bypasses the network stack, so those behaviors need out-of-process or container tests.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/test/integration-tests?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Integration tests in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/minimal-apis/test-min-api?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Test Minimal APIs in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/release-notes/aspnetcore-10.0?view=aspnetcore-10.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — What's new in ASP.NET Core in .NET 10</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/resilience/http-resilience" target="_blank" rel="noopener noreferrer">Microsoft Learn — Build resilient HTTP apps: key development patterns</a></li>
+        <li><a href="https://dotnet.testcontainers.org/" target="_blank" rel="noopener noreferrer">Testcontainers for .NET — Documentation</a></li>
+        <li><a href="https://dotnet.testcontainers.org/modules/postgres/" target="_blank" rel="noopener noreferrer">Testcontainers for .NET — PostgreSQL module</a></li>
+        <li><a href="https://github.com/jbogard/Respawn" target="_blank" rel="noopener noreferrer">Respawn — GitHub repository and documentation</a></li>
+        <li><a href="https://github.com/WireMock-Net/WireMock.Net" target="_blank" rel="noopener noreferrer">WireMock.Net — GitHub repository and documentation</a></li>
+        <li><a href="https://xunit.net/" target="_blank" rel="noopener noreferrer">xUnit.net — Documentation</a></li>
+        <li><a href="https://www.npgsql.org/doc/basic-usage.html" target="_blank" rel="noopener noreferrer">Npgsql — Basic usage</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>What does <code>WebApplicationFactory&lt;Program&gt;</code> host, and which HTTP server does it replace?</li>
+        <li>Why did projects historically need <code>public partial class Program</code>, and what changed in .NET 10?</li>
+        <li>How do <code>ConfigureTestServices</code> and <code>ConfigureWebHost</code> differ in purpose when building a test factory?</li>
+        <li>What does Testcontainers' PostgreSQL module provide to a test, and what must the environment have to run it?</li>
+        <li>What does Respawn do, and why must tests sharing a Respawn-cleaned database avoid parallel execution?</li>
+        <li>How does a WireMock.Net stub allow the retry and circuit-breaker behavior of a typed <code>HttpClient</code> to be tested?</li>
+        <li>When is invoking a Minimal API handler method directly appropriate, and which pipeline behaviors does that skip?</li>
+        <li>Why inject <code>TimeProvider</code> into time-dependent services, and which package provides <code>FakeTimeProvider</code>?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

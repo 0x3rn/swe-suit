@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 11 — Database Access: Parameterized ADO.NET, Dapper, EF Core &amp; ACID Transactions</title>
+  <title>Lesson 11 — Database access with ADO.NET, Dapper, EF Core and ACID transactions</title>
   <link rel="stylesheet" href="csharp-styles.css" />
 </head>
 <body>
@@ -20,73 +20,320 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 11 · Production Data Access on .NET</span>
-      <h1>Database Access: ADO.NET, Dapper, EF Core (<code>AsNoTracking</code>) &amp; ACID Transactions</h1>
+      <span class="hero-eyebrow">Lesson 11 · Relational data access</span>
+      <h1>Database access: ADO.NET, Dapper, EF Core and ACID transactions</h1>
       <p>
-        .NET offers the strongest database access spectrum in backend engineering: raw <strong>ADO.NET</strong>
-        (e.g., <code>NpgsqlDataSource</code>), razor-fast <strong>Dapper</strong> (and Native-AOT <strong>Dapper.AOT</strong>),
-        and full-featured <strong>Entity Framework Core</strong>. Learn how to pick cleanly and eliminate SQL injection and N+1 traps.
+        Scope: the trade-offs between ADO.NET providers, Dapper and Entity Framework Core (EF Core); parameterized
+        SQL and SQL injection; EF Core change tracking, projections and server-side bulk operations; <code>DbContext</code>
+        lifetime and thread safety; connection pooling; and atomic transactions with ACID guarantees. The lesson assumes
+        <code>async</code>/<code>await</code> from lesson 7, resource disposal from lesson 9 and LINQ from lesson 6.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Comparing ADO.NET vs Dapper vs Entity Framework Core</h2>
+      <h2>1. ADO.NET, Dapper and EF Core</h2>
+      <p>
+        <strong>ADO.NET</strong> is the base data-access API in .NET. Provider packages such as
+        <code>Npgsql</code> for PostgreSQL and <code>Microsoft.Data.SqlClient</code> for SQL Server implement
+        <code>DbConnection</code>, <code>DbCommand</code>, <code>DbDataReader</code> and <code>DbTransaction</code>.
+        A command sends SQL and parameters; a reader streams result rows. The caller constructs SQL, maps columns to
+        objects and controls each command. <strong>Dapper</strong> is a micro Object-Relational Mapper (ORM): a library of
+        extension methods over ADO.NET that executes SQL and maps rows to objects or records. A full
+        <strong>ORM</strong> such as <strong>EF Core</strong> maps .NET types to a relational model, translates LINQ
+        query expressions into SQL, tracks changes to loaded entities and produces database commands on
+        <code>SaveChanges</code>.
+      </p>
       <table>
-        <thead>
-          <tr><th>Tool</th><th>Strengths</th><th>Watch-Outs</th></tr>
-        </thead>
+        <thead><tr><th>Approach</th><th>What the application controls</th><th>Costs and constraints</th></tr></thead>
         <tbody>
-          <tr><td><strong>ADO.NET (<code>NpgsqlDataSource</code>)</strong></td><td>Zero overhead, native Postgres multiplexing &amp; binary COPY, 100% Native AOT compatible.</td><td>Manual column mapping.</td></tr>
-          <tr><td><strong>Dapper / Dapper.AOT</strong></td><td>Write exact SQL, maps straight into C# <code>record</code>s at near-raw ADO.NET speed; Dapper.AOT uses compile-time Source Generators!</td><td>No automatic change tracking or migrations (pair with FluentMigrator / DbUp / EF Migrations).</td></tr>
-          <tr><td><strong>EF Core (EF 9 / 10 / 11)</strong></td><td>Strongly typed LINQ <code>IQueryable</code>, change tracking, bulk <code>ExecuteUpdateAsync</code>/<code>ExecuteDeleteAsync</code>, compiled models, migrations.</td><td>Always use <code>.AsNoTracking()</code> on read queries, avoid Cartesian explosions (<code>AsSplitQuery()</code>), and watch <code>DbContext</code> thread safety!</td></tr>
+          <tr><td>ADO.NET provider</td><td>Every SQL statement, parameter type, reader and result mapping.</td><td>Least abstraction and no hidden query generation; the application owns mapping, disposal, transactions and batching.</td></tr>
+          <tr><td>Dapper</td><td>SQL remains explicit; Dapper maps parameter objects and result rows.</td><td>No change tracker, migrations or LINQ provider. Dapper maps with generated code and reflection in its standard form; Dapper.AOT and other source-generated mappers avoid run-time reflection for ahead-of-time scenarios.</td></tr>
+          <tr><td>EF Core 11</td><td>The model, LINQ queries, change tracking, migrations, concurrency tokens and transaction boundaries.</td><td>EF Core 11 requires the .NET 11 SDK to build and .NET 11 runtime to run. Query translation and tracking have their own rules and performance traps; raw SQL is still available when needed.</td></tr>
         </tbody>
       </table>
-      <div class="danger-box">
-        <strong>NEVER Share One <code>DbContext</code> Across Concurrent Tasks</strong>
-        EF Core's <code>DbContext</code> is NOT thread-safe. Calling <code>Task.WhenAll(ctx.Users.ToListAsync(), ctx.Orders.ToListAsync())</code> on the SAME <code>DbContext</code> throws <code>InvalidOperationException</code>! Use scoped-per-request <code>DbContext</code> or inject <code>IDbContextFactory&lt;AppDbContext&gt;</code> for parallel queries.
-      </div>
-    </section>
 
-    <section class="card">
-      <h2>2. SQL-Injection-Proof Queries &amp; Modern Bulk Operations</h2>
-      <pre><code>// 1. Dapper — parameterized cleanly (NEVER interpolate raw strings into SQL!):
-var order = await conn.QuerySingleOrDefaultAsync&lt;OrderDto&gt;(
-    "SELECT id, total, created_at FROM orders WHERE id = @Id AND tenant_id = @TenantId",
+      <h3>1.1 Parameterized commands and SQL injection</h3>
+      <p>
+        <strong>SQL injection</strong> occurs when untrusted text is treated as SQL syntax. A parameterized command
+        sends the SQL text and the parameter values separately, so a value such as <code>1; DROP TABLE users</code> is
+        passed as a value and not parsed as another statement. Interpolation and concatenation place the text inside
+        the SQL string and create the vulnerability. Identifiers such as column names and sort directions cannot be
+        passed as value parameters; map user input to a fixed allowlist of identifiers.
+      </p>
+      <pre><code>using System;
+using System.Threading;
+using System.Threading.Tasks;
+using Npgsql;
+
+string connectionString = "Host=localhost;Database=app;Username=app;Password=change-me";
+Guid orderId = Guid.Parse("11111111-1111-1111-1111-111111111111");
+Guid tenantId = Guid.Parse("22222222-2222-2222-2222-222222222222");
+CancellationToken ct = default;
+
+await using NpgsqlDataSource dataSource = NpgsqlDataSource.Create(connectionString);
+await using NpgsqlConnection conn = await dataSource.OpenConnectionAsync(ct);
+
+await using NpgsqlCommand cmd = new(
+    "SELECT id, total, created_at FROM orders WHERE id = @id AND tenant_id = @tenantId",
+    conn);
+cmd.Parameters.AddWithValue("id", orderId);
+cmd.Parameters.AddWithValue("tenantId", tenantId);
+
+await using NpgsqlDataReader reader = await cmd.ExecuteReaderAsync(ct);
+if (await reader.ReadAsync(ct))
+{
+    Console.WriteLine(reader.GetDecimal(1));
+}
+// Effect: sends one SELECT with two bound parameters. A malicious value
+// in either parameter is data, not SQL syntax.</code></pre>
+      <p>
+        Dapper uses the same parameters through its parameter object or <code>DynamicParameters</code>. The SQL
+        string contains <code>@Id</code> and <code>@TenantId</code>; the values come from the anonymous object or
+        dictionary. Npgsql and other providers perform type inference for parameter values, which is convenient but can
+        choose a less efficient type or operator for some queries; specify the provider's typed parameter API where
+        plans or indexes depend on it.
+      </p>
+      <pre><code>using System;
+using System.Threading.Tasks;
+using Dapper;
+
+// conn is an open NpgsqlConnection (or any ADO.NET IDbConnection).
+// await using NpgsqlConnection conn = await dataSource.OpenConnectionAsync(ct);
+var order = await conn.QuerySingleOrDefaultAsync&lt;OrderRow&gt;(
+    """
+    SELECT id, total, created_at
+    FROM orders
+    WHERE id = @Id AND tenant_id = @TenantId
+    """,
     new { Id = orderId, TenantId = tenantId });
 
-// 2. EF Core — Read-only projection (skips change-tracker overhead completely!):
-var recent = await db.Orders
-    .AsNoTracking()
-    .Where(o =&gt; o.TenantId == tenantId &amp;&amp; o.Status == "Paid")
-    .OrderByDescending(o =&gt; o.CreatedAt)
-    .Take(50)
-    .Select(o =&gt; new OrderSummaryDto(o.Id, o.Total, o.CreatedAt))
-    .ToListAsync(ct);
-
-// 3. EF Core — Bulk server-side update (1 SQL statement, zero entities loaded into RAM!):
-await db.Sessions
-    .Where(s =&gt; s.ExpiresAt &lt; now)
-    .ExecuteDeleteAsync(ct);</code></pre>
+public sealed record OrderRow(Guid Id, decimal Total, DateTimeOffset CreatedAt);</code></pre>
+      <p>
+        Dapper's <code>QuerySingleOrDefaultAsync</code> returns <code>null</code> when no row matches and throws when
+        more than one row matches. <code>ExecuteAsync</code> runs a statement and returns the number of affected rows.
+        Keep the SQL visible and reviewed, and pass every value as a parameter.
+      </p>
     </section>
 
     <section class="card">
-      <h2>3. ACID Transactions &amp; Built-In Connection Pooling</h2>
+      <h2>2. EF Core queries, tracking and bulk operations</h2>
+      <h3>2.1 <code>DbContext</code> as a unit of work</h3>
       <p>
-        Good news: ADO.NET drivers (<code>Npgsql</code>, <code>Microsoft.Data.SqlClient</code>) include high-performance <strong>connection pooling built in by default</strong>! Just open a connection inside <code>await using var conn = await dataSource.OpenConnectionAsync(ct);</code> and keep transactions short:
+        A <strong><code>DbContext</code></strong> is a unit-of-work and repository-like session for a database. It
+        owns the model, the connection or transaction, the change tracker and the identity map for the lifetime of one
+        operation or request. The <strong>change tracker</strong> records the original and current values of loaded
+        entities and generates <code>INSERT</code>, <code>UPDATE</code> and <code>DELETE</code> statements on
+        <code>SaveChanges</code>. A <code>DbContext</code> is not thread-safe and is not designed to be a singleton or
+        shared between concurrent tasks. Register it as scoped in dependency injection and create a separate context
+        with <code>IDbContextFactory&lt;TContext&gt;</code> for each parallel or background operation.
       </p>
-      <pre><code>await using var conn = await dataSource.OpenConnectionAsync(ct);
-await using var tx = await conn.BeginTransactionAsync(ct);
+      <p>
+        <strong><code>AsNoTracking</code></strong> tells EF Core not to keep loaded entities in the change tracker. It
+        reduces memory and snapshot work for read-only queries, but the returned entities are not tracked, so modifying
+        them and calling <code>SaveChanges</code> does not persist the changes. A DTO projection usually does not need
+        change tracking; use <code>AsNoTracking</code> as an explicit signal for read-only entity queries and
+        <code>AsNoTrackingWithIdentityResolution</code> when a query returns related entities and one instance per key is
+        required.
+      </p>
+      <pre><code>using System;
+using System.Linq;
+using System.Threading.Tasks;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+
+await using SqliteConnection connection = new("Data Source=:memory:");
+await connection.OpenAsync();
+
+DbContextOptions&lt;AppDb&gt; options = new DbContextOptionsBuilder&lt;AppDb&gt;()
+    .UseSqlite(connection)
+    .Options;
+
+await using var db = new AppDb(options);
+await db.Database.EnsureCreatedAsync();
+
+db.Orders.Add(new Order { Id = 1, Paid = true, Total = 42m });
+await db.SaveChangesAsync();
+
+var recent = await db.Orders
+    .AsNoTracking()
+    .Where(o =&gt; o.Paid)
+    .OrderByDescending(o =&gt; o.Id)
+    .Select(o =&gt; new OrderSummary(o.Id, o.Total))
+    .ToListAsync();
+
+Console.WriteLine(recent[0]); // output: OrderSummary { Id = 1, Total = 42 }
+
+public sealed record OrderSummary(int Id, decimal Total);
+
+public sealed class Order
+{
+    public int Id { get; set; }
+    public bool Paid { get; set; }
+    public decimal Total { get; set; }
+}
+
+public sealed class AppDb(DbContextOptions&lt;AppDb&gt; options) : DbContext(options)
+{
+    public DbSet&lt;Order&gt; Orders =&gt; Set&lt;Order&gt;();
+}</code></pre>
+      <p>
+        The example requires the <code>Microsoft.EntityFrameworkCore.Sqlite</code> package. The projection selects only
+        <code>Id</code> and <code>Total</code> and constructs a record directly; the entity type is never
+        materialized. For a read-only entity query, keep <code>AsNoTracking</code>; for a query that will modify an
+        entity, load it tracked so <code>SaveChanges</code> can compare original and current values.
+      </p>
+
+      <h3>2.2 Relationship loading, N+1 queries and cartesian explosions</h3>
+      <p>
+        The <strong>N+1 query problem</strong> is one query for a list plus one additional query for each item in the
+        list, usually caused by lazy loading or by a loop that queries a navigation property. Lazy loading is off by
+        default unless the model calls <code>UseLazyLoadingProxies</code> or the application explicitly loads a
+        navigation; explicit per-item loading has the same cost. Eager loading with <code>Include</code> and
+        <code>ThenInclude</code> loads related data in the same query. Including two or more collections in one query
+        multiplies rows into a <strong>cartesian explosion</strong>; <code>AsSplitQuery</code> issues separate SQL
+        queries and joins the results on the client. A projection to DTOs often avoids loading unrelated columns and
+        relationships at all.
+      </p>
+      <pre><code>// Single query with one collection: Include avoids one query per order.
+var orders = await db.Orders
+    .AsNoTracking()
+    .Include(o =&gt; o.Lines)
+    .Where(o =&gt; o.TenantId == tenantId)
+    .OrderByDescending(o =&gt; o.CreatedAt)
+    .Take(50)
+    .ToListAsync(ct);
+
+// Two collections: split the query to avoid multiplying Order x Lines x Payments.
+var ordersWithDetails = await db.Orders
+    .AsNoTracking()
+    .Include(o =&gt; o.Lines)
+    .Include(o =&gt; o.Payments)
+    .AsSplitQuery()
+    .Where(o =&gt; o.TenantId == tenantId)
+    .Take(50)
+    .ToListAsync(ct);</code></pre>
+
+      <h3>2.3 Server-side bulk updates and deletes</h3>
+      <p>
+        <code>ExecuteUpdateAsync</code> and <code>ExecuteDeleteAsync</code> translate a LINQ query directly into one
+        SQL <code>UPDATE</code> or <code>DELETE</code> statement. They execute immediately, do not load entities into
+        memory and do not update the change tracker. Any entity already tracked with the old values remains stale;
+        <code>ExecuteDeleteAsync</code> without a <code>Where</code> clause deletes every row in the table. Database
+        cascade behavior still applies to related rows, but EF Core's in-memory fix-up does not run.
+      </p>
+      <pre><code>DateTimeOffset now = DateTimeOffset.UtcNow;
+
+int deleted = await db.Sessions
+    .Where(s =&gt; s.ExpiresAt &lt; now)
+    .ExecuteDeleteAsync(ct);
+
+// Effect: one server-side DELETE statement; 'deleted' is the affected row count.
+// No Session entity was loaded, and tracked Session instances (if any)
+// still show their old state.</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. Transactions, ACID and connection pooling</h2>
+      <p>
+        A <strong>transaction</strong> groups several statements into one atomic unit. The acronym <strong>ACID</strong>
+        describes four guarantees: <strong>atomicity</strong>, all statements commit or none do;
+        <strong>consistency</strong>, constraints and invariants hold at commit; <strong>isolation</strong>, concurrent
+        transactions do not observe each other's uncommitted changes and behave according to an isolation level; and
+        <strong>durability</strong>, a committed transaction survives a crash according to the database's storage
+        guarantees. Isolation levels trade consistency for concurrency; for example, read committed prevents dirty
+        reads, while serializable prevents phenomena such as phantom reads and lost updates. Snapshot isolation is
+        offered by some databases as an alternative that avoids many reader-writer conflicts.
+      </p>
+      <p>
+        With a lower isolation level, a read-modify-write sequence can lose an update when two transactions read the
+        same old value and both write a new one. An <strong>optimistic concurrency token</strong> is a column such as a
+        version number that the update checks in its <code>WHERE</code> clause; if another transaction changed the row,
+        the update affects zero rows and EF Core or the application reports a concurrency conflict. Retry such a
+        conflict by re-reading, or retry a transient serialization failure or deadlock at the transaction boundary.
+        Retries must be safe for the whole unit of work, including side effects such as sending email outside the
+        transaction.
+      </p>
+
+      <h3>3.1 An ADO.NET transaction shared by every command</h3>
+      <pre><code>using System;
+using System.Threading;
+using System.Threading.Tasks;
+using Npgsql;
+
+string connectionString = "Host=localhost;Database=app;Username=app;Password=change-me";
+Guid fromAccount = Guid.Parse("11111111-1111-1111-1111-111111111111");
+Guid toAccount = Guid.Parse("22222222-2222-2222-2222-222222222222");
+decimal amount = 25m;
+CancellationToken ct = default;
+
+await using NpgsqlDataSource dataSource = NpgsqlDataSource.Create(connectionString);
+await using NpgsqlConnection conn = await dataSource.OpenConnectionAsync(ct);
+await using NpgsqlTransaction tx = await conn.BeginTransactionAsync(ct);
+
 try
 {
-    await conn.ExecuteAsync("UPDATE accounts SET balance = balance - @Amt WHERE id = @From AND balance &gt;= @Amt", ... , tx);
-    await conn.ExecuteAsync("UPDATE accounts SET balance = balance + @Amt WHERE id = @To", ... , tx);
+    await using (NpgsqlCommand debit = new(
+        "UPDATE accounts SET balance = balance - @amount WHERE id = @id AND balance &gt;= @amount",
+        conn, tx))
+    {
+        debit.Parameters.AddWithValue("amount", amount);
+        debit.Parameters.AddWithValue("id", fromAccount);
+        int affected = await debit.ExecuteNonQueryAsync(ct);
+        if (affected != 1)
+        {
+            throw new InvalidOperationException("Insufficient funds or unknown account.");
+        }
+    }
+
+    await using (NpgsqlCommand credit = new(
+        "UPDATE accounts SET balance = balance + @amount WHERE id = @id",
+        conn, tx))
+    {
+        credit.Parameters.AddWithValue("amount", amount);
+        credit.Parameters.AddWithValue("id", toAccount);
+        int affected = await credit.ExecuteNonQueryAsync(ct);
+        if (affected != 1)
+        {
+            throw new InvalidOperationException("Destination account not found.");
+        }
+    }
+
     await tx.CommitAsync(ct);
 }
 catch
 {
     await tx.RollbackAsync(ct);
     throw;
-}</code></pre>
+}
+// Effect: both balance changes commit, or neither does. Every command uses the
+// same connection and transaction; the connection returns to the pool when disposed.</code></pre>
+      <p>
+        Dapper commands receive the same transaction with the <code>transaction</code> argument, for example
+        <code>conn.ExecuteAsync(sql, args, tx)</code>; omitting it can run a command on a different implicit
+        transaction. EF Core wraps a single <code>SaveChanges</code> call in a transaction automatically. When one
+        business operation uses multiple <code>SaveChanges</code> calls, raw SQL and <code>SaveChanges</code>, or a
+        Dapper command and EF Core, start an explicit transaction with
+        <code>await db.Database.BeginTransactionAsync(ct)</code> and pass it to every participating command. Opening a
+        second connection while the first transaction is active creates an independent transaction, not part of the
+        atomic unit.
+      </p>
+      <p>
+        ADO.NET providers include <strong>connection pooling</strong> by default. Closing or disposing a connection
+        returns it to a pool keyed by the connection string; opening one takes a pooled physical connection when
+        available. Connections should be opened just before use and disposed immediately afterwards; holding one open
+        while waiting on a user or another service consumes a pooled connection and can exhaust the pool. Commands,
+        readers and transactions must also be disposed: an open <code>DataReader</code> keeps its connection busy until
+        it is closed or fully read.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Demonstration: data-access strategy advisor model</h2>
+      <p>
+        The panel maps a workload description to a recommended data-access pattern. It is a static decision aid; the
+        latency and startup statements in the preserved panel text are illustrative and were not measured by this
+        module.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -106,6 +353,57 @@ catch
         <button class="btn" id="runDbLab" type="button">Recommend Pattern</button>
       </div>
       <div class="output-box" id="dbOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Building SQL with interpolation or concatenation.</strong> User input becomes SQL syntax and enables SQL injection. Use parameters for values and an allowlist for identifiers such as sort columns and table names; never parameterize by pasting text into the SQL string.</li>
+        <li><strong>Sharing one <code>DbContext</code> across concurrent tasks.</strong> EF Core throws <code>InvalidOperationException</code> when a second operation starts on the same context, and unsynchronized access corrupts its state. Use a scoped context per request and <code>IDbContextFactory&lt;TContext&gt;</code> for parallel or background work.</li>
+        <li><strong>Keeping a <code>DbContext</code> alive for the lifetime of the process.</strong> The change tracker grows, entities become stale and concurrent callers share state. Create a context per unit of work and dispose it at the end of the scope.</li>
+        <li><strong>Modifying an entity loaded with <code>AsNoTracking</code>.</strong> <code>SaveChanges</code> does not see the changes because the entity is not tracked. Load it tracked for updates or attach it with an explicit state and handle concurrency.</li>
+        <li><strong>Lazy-loading or querying per item inside a loop.</strong> One query plus one query per row produces N+1 round trips. Use <code>Include</code>, a projection or an explicit batch query; enable lazy loading only with an understanding of this cost.</li>
+        <li><strong>Including multiple collections in one query.</strong> The join multiplies rows (a cartesian explosion) and transfers duplicated data. Use <code>AsSplitQuery</code> or separate projections for multiple collections.</li>
+        <li><strong>Calling <code>ExecuteDeleteAsync</code> without a predicate.</strong> It deletes every row in the table. Always verify the <code>Where</code> clause, keep the operation inside an explicit transaction when it is part of a larger change, and refresh or discard tracked entities afterwards.</li>
+        <li><strong>Assuming <code>ExecuteUpdateAsync</code> updates tracked entities.</strong> It bypasses the change tracker, so already-loaded entities keep old values and concurrency tokens are not checked automatically. Plan the context lifetime and concurrency checks around the bulk operation.</li>
+        <li><strong>Omitting the transaction from one command.</strong> A Dapper call without the <code>transaction</code> argument or a second connection opened inside the block runs outside the atomic unit. Pass the same transaction and connection to every statement.</li>
+        <li><strong>Leaking connections or readers.</strong> An undisposed <code>DbDataReader</code> holds its connection, and an unclosed connection exhausts the pool under load. Dispose connections, commands, readers and transactions with <code>using</code> or <code>await using</code>.</li>
+        <li><strong>Ignoring concurrency and isolation.</strong> A read-modify-write outside a transaction or at a weak isolation level can lose an update. Use a concurrency token, appropriate isolation, or an atomic conditional update such as <code>WHERE balance &gt;= @amount</code> and check the affected row count.</li>
+        <li><strong>Catching every database exception and retrying a transaction blindly.</strong> Not every failure is transient, and a retry after commit may duplicate side effects or statements. Retry only documented transient errors, only at the transaction boundary and only for idempotent work.</li>
+        <li><strong>Masking the original error with a failing rollback.</strong> If <code>RollbackAsync</code> throws because the connection already broke, its exception can replace the original cause. Preserve the original exception and report the rollback failure separately.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/framework/data/adonet/" target="_blank" rel="noopener noreferrer">Microsoft Learn — ADO.NET technologies</a></li>
+        <li><a href="https://github.com/DapperLib/Dapper" target="_blank" rel="noopener noreferrer">Dapper — GitHub repository and documentation</a></li>
+        <li><a href="https://www.npgsql.org/doc/" target="_blank" rel="noopener noreferrer">Npgsql — documentation</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/" target="_blank" rel="noopener noreferrer">Microsoft Learn — Entity Framework Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/querying/tracking" target="_blank" rel="noopener noreferrer">Microsoft Learn — EF Core change tracking</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/querying/related-data/eager" target="_blank" rel="noopener noreferrer">Microsoft Learn — EF Core eager loading</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/querying/related-data/" target="_blank" rel="noopener noreferrer">Microsoft Learn — EF Core querying related data</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/saving/execute-insert-update-delete" target="_blank" rel="noopener noreferrer">Microsoft Learn — EF Core bulk updates and deletes</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/saving/transactions" target="_blank" rel="noopener noreferrer">Microsoft Learn — EF Core transactions</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/saving/concurrency" target="_blank" rel="noopener noreferrer">Microsoft Learn — EF Core concurrency conflicts</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/what-is-new/ef-core-11.0/whatsnew" target="_blank" rel="noopener noreferrer">Microsoft Learn — What's new in EF Core 11</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/sql/relational-databases/sql-server-transaction-locking-and-row-versioning-guide" target="_blank" rel="noopener noreferrer">Microsoft Learn — Transaction locking and row versioning</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>Compare ADO.NET, Dapper and EF Core: who writes the SQL, who maps result rows and who tracks changes?</li>
+        <li>Why does a parameterized command prevent SQL injection, and why can a column name not be parameterized?</li>
+        <li>What is the N+1 query problem, and how do <code>Include</code>, projections and <code>AsSplitQuery</code> address it?</li>
+        <li>Why can a <code>DbContext</code> not be shared by two concurrent queries, and what does <code>IDbContextFactory&lt;TContext&gt;</code> provide?</li>
+        <li>What does <code>AsNoTracking</code> change about memory and about updating entities?</li>
+        <li>What does <code>ExecuteDeleteAsync</code> do, and why can tracked entities be stale afterwards?</li>
+        <li>Explain the four ACID properties and how an optimistic concurrency token detects a lost update.</li>
+        <li>Why must every command in an ADO.NET or Dapper transaction receive the same connection and transaction object?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

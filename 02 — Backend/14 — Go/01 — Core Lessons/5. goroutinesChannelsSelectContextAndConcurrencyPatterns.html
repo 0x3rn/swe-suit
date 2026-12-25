@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 05 — Goroutines, Channels, select, context &amp; Production Concurrency Patterns</title>
+  <title>Lesson 05 — Goroutines, channels, select, context, and concurrency patterns</title>
   <link rel="stylesheet" href="go-styles.css" />
 </head>
 <body>
@@ -20,68 +20,399 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 05 · Structured concurrency and zero leaks</span>
-      <h1>Goroutines, Channels, <code>select</code>, <code>context.Context</code> &amp; <code>errgroup</code></h1>
+      <span class="hero-eyebrow">Lesson 05 · Concurrent execution, communication, and cancellation</span>
+      <h1>Goroutines, channels, select and context</h1>
       <p>
-        Spawning a goroutine takes one word (<code>go fn()</code>) — which makes it dangerously easy to leak
-        thousands of goroutines if you forget cancellation! Master the 4 Channel Axioms, <code>context.Context</code>
-        deadlines, bounded worker pools, <code>errgroup</code>, and Go 1.27's Goroutine Leak Profiles.
+        Scope: creating and coordinating goroutines, the send, receive, close, and range rules for buffered and
+        unbuffered channels, <code>select</code> with cancellation and timer cases, <code>context</code> propagation,
+        and common concurrency patterns including worker pools, pipelines, and the third-party
+        <code>errgroup</code> package. The lesson assumes the syntax and error model from lessons 1 through 4.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. The 4 Channel Axioms Every Go Engineer Memorizes</h2>
-      <table>
-        <thead>
-          <tr><th>Operation</th><th><code>nil</code> Channel</th><th>Open Channel</th><th>Closed Channel</th></tr>
-        </thead>
-        <tbody>
-          <tr><td><strong>Send (<code>ch &lt;- v</code>)</strong></td><td>Blocks forever</td><td>Sends (or blocks if full)</td><td><strong>PANIC!</strong></td></tr>
-          <tr><td><strong>Receive (<code>v, ok := &lt;-ch</code>)</strong></td><td>Blocks forever</td><td>Receives (or blocks if empty)</td><td><strong>Returns zero value immediately</strong> (<code>ok == false</code>)</td></tr>
-          <tr><td><strong><code>close(ch)</code></strong></td><td><strong>PANIC!</strong></td><td>Closes &amp; wakes ALL receivers</td><td><strong>PANIC!</strong></td></tr>
-        </tbody>
-      </table>
+      <h2>1. Goroutines and their lifecycle</h2>
+      <p>
+        A <strong>goroutine</strong> is a function executing concurrently with other goroutines under the management of
+        the Go runtime. The <code>go</code> statement evaluates the function value and its arguments in the calling
+        goroutine, then starts a new goroutine that executes the call. The caller continues without waiting. The runtime
+        scheduler multiplexes goroutines onto a bounded set of operating-system threads, as described in lesson 1;
+        goroutines are not operating-system threads.
+      </p>
+      <pre><code>package main
+
+import (
+    "fmt"
+    "sync"
+)
+
+func main() {
+    var wg sync.WaitGroup
+    for i := 0; i &lt; 3; i++ {
+        wg.Add(1)
+        go func(n int) {
+            defer wg.Done()
+            fmt.Println("worker", n)
+        }(i)
+    }
+    wg.Wait()
+    fmt.Println("all workers finished")
+}</code></pre>
+      <p>
+        Output (the order of the first three lines is unspecified, because goroutines run concurrently; one possible
+        interleaving is shown):
+      </p>
+      <pre><code>worker 0
+worker 2
+worker 1
+all workers finished</code></pre>
       <div class="warning-box">
-        <strong>Golden Ownership Rule:</strong> ONLY the <strong>sender</strong> should close a channel — NEVER the receiver! Closing a channel broadcasts a signal to every waiting goroutine (great for shutdown signals like <code>&lt;-ctx.Done()</code>).
+        <strong>The program does not wait for goroutines implicitly.</strong> When <code>main</code> returns, the process
+        exits and remaining goroutines stop. Synchronization is required before relying on a goroutine's result:
+        <code>sync.WaitGroup</code>, a channel receive, or another synchronization primitive. Polling with <code>time.Sleep</code> is not synchronization.
       </div>
+      <p>
+        A goroutine ends when its function returns, when it calls <code>runtime.Goexit</code> (which still runs deferred
+        calls), or when the process exits. A goroutine that is blocked on a channel, lock, or condition that no other
+        goroutine will ever satisfy is <strong>leaked</strong> until the process exits and its memory remains in use. Every
+        goroutine must have a clear path to exit, usually because a channel closes or a context is cancelled.
+      </p>
     </section>
 
     <section class="card">
-      <h2>2. <code>context.Context</code> &amp; Preventing Goroutine Leaks</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Every goroutine you launch MUST have a clear exit condition — never fire a goroutine without knowing how and when it terminates! Passing <code>ctx context.Context</code> as the <strong>first parameter</strong> wires every SQL query, HTTP call, and channel <code>select</code> directly to the same cancellation cord!
-      </div>
-      <pre><code>// 1. Always defer cancel() immediately so child timer/context resources never leak!
-ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
-defer cancel()
+      <h2>2. Channels: buffering, close, and range</h2>
+      <p>
+        A <strong>channel</strong> is a typed conduit through which goroutines send and receive values with synchronization.
+        Channels are created with <code>make</code>: <code>make(chan T)</code> is <strong>unbuffered</strong>, and
+        <code>make(chan T, n)</code> has a buffer of capacity <code>n</code>. A send on an unbuffered channel blocks
+        until another goroutine receives the value; a receive blocks until another goroutine sends. Buffered channels
+        hold up to <code>n</code> values, so sends block only while the buffer is full and receives block only while it
+        is empty.
+      </p>
+      <table>
+        <thead><tr><th>State</th><th>Send</th><th>Receive</th><th>Close</th></tr></thead>
+        <tbody>
+          <tr><td><code>nil</code> channel (<code>var ch chan T</code>)</td><td>Blocks forever.</td><td>Blocks forever.</td><td>Panics: close of nil channel.</td></tr>
+          <tr><td>Open, unbuffered</td><td>Blocks until a receiver is ready.</td><td>Blocks until a sender is ready.</td><td>Succeeds; blocked receivers get the zero value and <code>ok == false</code>.</td></tr>
+          <tr><td>Open, buffered with free space</td><td>Succeeds without blocking.</td><td>Receives a buffered value, or blocks while empty.</td><td>Succeeds; buffered values can still be received before the channel reports closed.</td></tr>
+          <tr><td>Open, buffered and full</td><td>Blocks until a receiver frees a slot.</td><td>Receives a buffered value without blocking.</td><td>Succeeds; sends still blocked at close panic.</td></tr>
+          <tr><td>Closed</td><td>Panics: send on closed channel.</td><td>Returns zero value and <code>ok == false</code> without blocking.</td><td>Panics: close of closed channel.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Only the sending side closes a channel, and only when no more sends will occur. Closing is a broadcast signal: a
+        receive from a closed channel returns immediately. The two-value receive <code>v, ok := &lt;-ch</code> reports
+        whether <code>v</code> was sent before the close; a one-value receive returns the zero value after close. A
+        <code>for v := range ch</code> loop receives values and ends when the channel is closed and drained.
+        <code>close</code> is not a message sent to the receiver, and closing a channel does not close any other channel.
+      </p>
+      <pre><code>package main
 
-// 2. Leak-proof channel send using select + ctx.Done():
-select {
-case results &lt;- val:
-case &lt;-ctx.Done():
-    return ctx.Err() // Cleanly exits instead of hanging forever if receiver left!
-}</code></pre>
-      <div class="success-box">
-        <strong>Structured Fan-Out with <code>golang.org/x/sync/errgroup</code>:</strong>
-        <pre><code>g, gCtx := errgroup.WithContext(ctx)
-g.SetLimit(16) // Bounded concurrency bulkhead!
+import "fmt"
 
-for _, id := range orderIDs {
-    g.Go(func() error {
-        // Go 1.22+ fixed loop-var capture: 'id' is safely scoped per iteration!
-        return processOrder(gCtx, id) // If ANY task returns error, gCtx cancels all siblings!
-    })
+func producer(out chan&lt;- int) {
+    defer close(out) // the sender closes the channel
+    for i := 1; i &lt;= 4; i++ {
+        out &lt;- i * i
+    }
 }
-if err := g.Wait(); err != nil {
-    return fmt.Errorf("batch failed: %w", err)
+
+func main() {
+    ch := make(chan int) // unbuffered
+    go producer(ch)
+
+    for v := range ch {
+        fmt.Println("received", v)
+    }
+
+    v, ok := &lt;-ch
+    fmt.Println("after range:", v, ok)
+
+    done := make(chan struct{})
+    go func() {
+        fmt.Println("closing done")
+        close(done)
+    }()
+    &lt;-done
 }</code></pre>
-      </div>
-      <div class="danger-box">
-        <strong>3 Context Anti-Patterns:</strong>
-        (1) Never store <code>context.Context</code> inside a struct field — pass it explicitly as parameter #1.
-        (2) Never use <code>context.WithValue</code> for optional function parameters or DI — restrict it strictly to request-scoped cross-cutting metadata (traceId, auth subject) using unexported custom key types (<code>type ctxKey struct{}</code>).
-        (3) Never pass <code>context.Background()</code> inside an HTTP handler when you already have <code>r.Context()</code>!
+      <p>Output:</p>
+      <pre><code>received 1
+received 4
+received 9
+received 16
+after range: 0 false
+closing done</code></pre>
+      <p>
+        The parameter <code>chan&lt;- int</code> is a send-only channel type, which prevents <code>producer</code> from
+        receiving from the channel and documents the direction of ownership. A <code>chan struct{}</code> carries no data
+        and is used for signals such as completion or cancellation.
+      </p>
+      <p>
+        On a nil channel, every send and receive blocks forever. A nil channel can be useful inside a <code>select</code>
+        statement: assigning <code>nil</code> to a channel variable disables that case, because a receive or send on nil
+        is never ready. This idiom removes a case from consideration until it is needed again.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. select and ownership patterns</h2>
+      <p>
+        The <code>select</code> statement waits until one of its cases can proceed, executes that case, and is then done.
+        If several cases are ready, the runtime chooses one pseudo-randomly. A <code>default</code> case runs when no
+        communication case is ready; a select with only a default case never waits.
+      </p>
+      <pre><code>package main
+
+import (
+    "context"
+    "fmt"
+    "time"
+)
+
+func generator(ctx context.Context) &lt;-chan int {
+    out := make(chan int)
+    go func() {
+        defer close(out)
+        for i := 1; ; i++ {
+            select {
+            case out &lt;- i:
+            case &lt;-ctx.Done():
+                return
+            }
+        }
+    }()
+    return out
+}
+
+func main() {
+    ctx, cancel := context.WithCancel(context.Background())
+    ch := generator(ctx)
+
+    for i := 0; i &lt; 3; i++ {
+        fmt.Println("got", &lt;-ch)
+    }
+    cancel()
+    time.Sleep(10 * time.Millisecond) // illustration only; tests use synchronization
+
+    select {
+    case _, ok := &lt;-ch:
+        fmt.Println("channel closed:", !ok)
+    case &lt;-time.After(time.Second):
+        fmt.Println("timed out")
+    }
+}</code></pre>
+      <p>Output:</p>
+      <pre><code>got 1
+got 2
+got 3
+channel closed: true</code></pre>
+      <p>
+        The <code>ctx.Done()</code> case makes the producer able to exit when the consumer stops early. Without it, the
+        producer would block forever on <code>out &lt;- i</code> after the consumer stops receiving, leaking the goroutine.
+        The <code>time.Sleep</code> in <code>main</code> only makes the timing of the receive observable; production code and
+        tests synchronize with channels or <code>sync.WaitGroup</code>, or use the deterministic fake clock described in lesson 10.
+      </p>
+      <table>
+        <thead><tr><th>Pattern</th><th>Structure</th><th>Ownership rule</th></tr></thead>
+        <tbody>
+          <tr><td>Pipeline</td><td>Each stage receives from an input channel and sends to an output channel.</td><td>Each stage closes only its own output channel when it stops sending.</td></tr>
+          <tr><td>Fan-out</td><td>Several goroutines receive from one shared input channel.</td><td>The sender closes the input; each worker exits when input is drained or context is done.</td></tr>
+          <tr><td>Fan-in</td><td>One goroutine (or a <code>sync.WaitGroup</code> plus a closer goroutine) merges several outputs into one.</td><td>The closer goroutine closes the merged channel after all inputs are drained.</td></tr>
+          <tr><td>Worker pool</td><td>A fixed number of workers read jobs from a bounded queue.</td><td>The producer closes jobs; workers send results on a separate channel that is closed once all workers exit.</td></tr>
+          <tr><td>Done signal</td><td>A channel is closed to release all waiters.</td><td>Any goroutine may wait on done; exactly one owner closes it.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        The Go blog and documentation state a design guideline as the proverb "Do not communicate by sharing memory;
+        share memory by communicating." It is a guideline, not a prohibition or a language rule. Channels transfer
+        ownership of data between goroutines and make synchronization explicit; they are not always the right tool.
+        The next lesson covers <code>sync.Mutex</code>, atomics, and other primitives for state that is naturally
+        shared, such as caches, counters, and connection pools. Many programs use both.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. context: cancellation and deadlines</h2>
+      <p>
+        The <code>context</code> package carries a cancellation signal and, optionally, a deadline and request-scoped
+        values across API boundaries and goroutines. The base constructors are <code>context.Background()</code> for
+        roots such as <code>main</code>, initialization, and tests, and <code>context.TODO()</code> when no context is
+        available yet. Derived contexts are created with <code>context.WithCancel</code>,
+        <code>context.WithTimeout</code>, or <code>context.WithDeadline</code>, each of which returns a context and a
+        cancel function.
+      </p>
+      <p>
+        Cancellation propagates from parent to child: cancelling a parent context cancels every context derived from it.
+        The <code>ctx.Done()</code> method returns a channel that is closed when the context is cancelled or its deadline
+        expires; <code>ctx.Err()</code> reports the reason (<code>context.Canceled</code> or
+        <code>context.DeadlineExceeded</code>) after <code>Done</code> is closed. Callers must call the cancel function
+        when the work finishes, even if the work succeeds, to release resources the derived context holds. Failing to
+        call cancel leaks a timer or a parent registration until the parent is cancelled.
+      </p>
+      <table>
+        <thead><tr><th>Constructor</th><th>When the derived context ends</th><th>Cancel function</th></tr></thead>
+        <tbody>
+          <tr><td><code>context.Background()</code></td><td>Never cancelled, no deadline, no values.</td><td>None.</td></tr>
+          <tr><td><code>context.WithCancel(parent)</code></td><td>When <code>cancel()</code> is called, or when <code>parent</code> ends.</td><td>Yes; call it to release resources.</td></tr>
+          <tr><td><code>context.WithTimeout(parent, d)</code></td><td>When <code>d</code> elapses, <code>cancel()</code> is called, or <code>parent</code> ends.</td><td>Yes; calling it early releases the timer.</td></tr>
+          <tr><td><code>context.WithDeadline(parent, t)</code></td><td>At time <code>t</code>, <code>cancel()</code> is called, or <code>parent</code> ends.</td><td>Yes; calling it early releases the timer.</td></tr>
+          <tr><td><code>context.WithValue(parent, key, val)</code></td><td>When <code>parent</code> ends.</td><td>No cancel function; inherit the parent's.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>package main
+
+import (
+    "context"
+    "errors"
+    "fmt"
+    "time"
+)
+
+func slowWork(ctx context.Context) (string, error) {
+    select {
+    case &lt;-time.After(200 * time.Millisecond):
+        return "finished", nil
+    case &lt;-ctx.Done():
+        return "", fmt.Errorf("slowWork: %w", ctx.Err())
+    }
+}
+
+func main() {
+    ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+    defer cancel()
+
+    _, err := slowWork(ctx)
+    fmt.Println(err)
+    fmt.Println(errors.Is(err, context.DeadlineExceeded))
+
+    parent, cancelParent := context.WithCancel(context.Background())
+    child, cancelChild := context.WithCancel(parent)
+    defer cancelChild()
+
+    cancelParent()
+    &lt;-child.Done()
+    fmt.Println("child err:", child.Err())
+}</code></pre>
+      <p>Output:</p>
+      <pre><code>slowWork: context deadline exceeded
+true
+child err: context canceled</code></pre>
+      <p>
+        Context values are for request-scoped metadata such as trace identifiers and authentication principals, not for
+        optional function parameters or dependencies. A context should be passed as the first parameter, named
+        <code>ctx</code>, and not stored in a long-lived struct; the standard library and third-party libraries
+        conventionally expect <code>ctx context.Context</code> first. Server handlers receive a context from
+        <code>Request.Context()</code>, which is cancelled when the client disconnects, the request is cancelled, or the
+        handler returns.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Worker pools, errgroup, and bounded concurrency</h2>
+      <p>
+        An <strong>errgroup</strong> is a helper for running a group of goroutines that share cancellation and return
+        errors. The <code>golang.org/x/sync/errgroup</code> package is a separate module, not part of the Go standard
+        library. <code>errgroup.WithContext</code> returns a group and a derived context that is cancelled when any
+        goroutine returns a non-nil error or when <code>Wait</code> returns; <code>g.SetLimit(n)</code> bounds the
+        number of goroutines that may run concurrently.
+      </p>
+      <pre><code>package main
+
+import (
+    "context"
+    "errors"
+    "fmt"
+
+    "golang.org/x/sync/errgroup"
+)
+
+func fetch(ctx context.Context, id int) (int, error) {
+    if id == 2 {
+        return 0, errors.New("upstream 500")
+    }
+    return id * 10, nil
+}
+
+func main() {
+    ctx := context.Background()
+    g, gctx := errgroup.WithContext(ctx)
+    g.SetLimit(2)
+
+    results := make([]int, 4)
+    for i := range results {
+        g.Go(func() error {
+            v, err := fetch(gctx, i)
+            if err != nil {
+                return err
+            }
+            results[i] = v
+            return nil
+        })
+    }
+
+    if err := g.Wait(); err != nil {
+        fmt.Println("group error:", err)
+        fmt.Println("context cancelled:", gctx.Err() != nil)
+    }
+}</code></pre>
+      <p>Output (the error message and the order of execution are deterministic here because only id 2 fails):</p>
+      <pre><code>group error: upstream 500
+context cancelled: true</code></pre>
+      <p>
+        The closures capture the loop variable <code>i</code>. In modules declaring Go 1.22 or later each iteration has
+        its own variable, so the closures see distinct indexes. Modules declaring an earlier language version share one
+        variable and require <code>i := i</code> or an explicit parameter. The goroutines write to distinct elements of
+        the <code>results</code> slice, which is safe because each index is written by exactly one goroutine and read
+        after <code>g.Wait()</code>.
+      </p>
+      <pre><code>package main
+
+import (
+    "fmt"
+    "sync"
+)
+
+func main() {
+    jobs := make(chan int, 10)
+    results := make(chan int, 10)
+
+    var wg sync.WaitGroup
+    for w := 1; w &lt;= 3; w++ {
+        wg.Add(1)
+        go func() {
+            defer wg.Done()
+            for j := range jobs {
+                results &lt;- j * j
+            }
+        }()
+    }
+
+    for i := 1; i &lt;= 6; i++ {
+        jobs &lt;- i
+    }
+    close(jobs)
+
+    wg.Wait()
+    close(results)
+
+    for r := range results {
+        fmt.Print(r, " ")
+    }
+    fmt.Println()
+}</code></pre>
+      <p>Output (order of results is unspecified because three workers run concurrently):</p>
+      <pre><code>1 4 9 16 25 36 </code></pre>
+      <p>
+        The pool size is the number of worker goroutines, not the number of jobs. Only the goroutine that sends jobs
+        closes the <code>jobs</code> channel, after all sends finish. The results channel is closed after
+        <code>wg.Wait()</code> guarantees no worker can send again; closing earlier would panic in a worker that is
+        still sending.
+      </p>
+      <div class="success-box">
+        <strong>Bound concurrency to a resource budget.</strong> A goroutine per request is cheap until thousands of
+        goroutines each open a database connection, perform a DNS lookup, or call an upstream service with no limit.
+        Bound workers with a fixed pool, a buffered channel used as a semaphore, or <code>errgroup.SetLimit</code>, and
+        give each goroutine a cancellation path.
       </div>
     </section>
 
@@ -110,6 +441,57 @@ if err := g.Wait(); err != nil {
       <div class="output-box" id="chOut"></div>
     </section>
 
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Goroutine leak on an unbuffered send with no receiver.</strong> A goroutine blocked in <code>ch &lt;- v</code> when the only intended receiver has already returned stays blocked forever. Send from a <code>select</code> that also waits on <code>ctx.Done()</code>, or use a bounded buffer and a shutdown path.</li>
+        <li><strong>Closing a channel from the receiver.</strong> Only the sender should close a channel. When the receiver closes it, a sender that is still active panics with send on closed channel, and two closers panic with close of closed channel.</li>
+        <li><strong>Closing a channel twice.</strong> <code>close</code> panics on an already closed channel. If several paths can trigger shutdown, guard the close with <code>sync.Once</code> or arrange a single owner goroutine that performs the close.</li>
+        <li><strong>Sending on a nil or closed channel.</strong> A send to nil blocks forever; a send to a closed channel panics. The same code path may hit either state after a configuration change or double shutdown, so state transitions must be owned by one goroutine.</li>
+        <li><strong>Range over a channel whose sender never closes.</strong> The loop waits forever after the last value. Every producer must close its output when finished, and every consumer must know which goroutine owns that close.</li>
+        <li><strong>Returning an unbuffered result channel from a function that can exit early.</strong> If the consumer stops reading before the send completes, the producer blocks forever. Give producers a cancellation case or make the result channel buffered with capacity one when exactly one value is sent.</li>
+        <li><strong>Using a <code>default</code> case in a retry or polling loop.</strong> A select with a default never waits and can spin at full CPU. Use a blocking select with a timer case or a context case.</li>
+        <li><strong>Ignoring context cancellation in downstream work.</strong> A handler that starts database queries or HTTP calls with <code>context.Background()</code> keeps that work running after the client disconnects. Derive every child context from the request context and check <code>ctx.Err()</code> on error paths.</li>
+        <li><strong>Forgetting to call the cancel function.</strong> A derived context's timer or parent registration stays alive until the parent ends. Use <code>defer cancel()</code> immediately after creating the context.</li>
+        <li><strong>Restarting a loop variable in older language versions.</strong> In modules declaring Go 1.21 or earlier, closures started in a loop share the loop variable, so goroutines observe its final value. Use <code>i := i</code>, pass the value as a parameter, or declare Go 1.22 or later in <code>go.mod</code>.</li>
+        <li><strong>Runtime nondeterminism in tests.</strong> Tests that use <code>time.Sleep</code> to wait for goroutines are timing-dependent. Synchronize through channels or <code>WaitGroup</code>, and use <code>testing/synctest</code> for time-dependent concurrency as described in lesson 10.</li>
+        <li><strong>Relying on <code>select</code> case order.</strong> When several cases are ready, the runtime chooses pseudo-randomly. Priority or ordering must be implemented with nested selects or explicit state, not by the order in which cases are written.</li>
+        <li><strong>Treating the "share memory by communicating" proverb as a ban on mutexes.</strong> The proverb is a design guideline. Named return paths and pointer-owning goroutines are not automatically safe; use <code>sync</code> primitives or channels deliberately, and verify with the race detector.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://go.dev/ref/spec#Go_statements" target="_blank" rel="noopener noreferrer">The Go Language Specification — Go statements</a></li>
+        <li><a href="https://go.dev/ref/spec#Channel_types" target="_blank" rel="noopener noreferrer">The Go Language Specification — Channel types, send, receive, and close</a></li>
+        <li><a href="https://go.dev/ref/spec#Select_statements" target="_blank" rel="noopener noreferrer">The Go Language Specification — Select statements</a></li>
+        <li><a href="https://go.dev/blog/share-memory-by-communicating" target="_blank" rel="noopener noreferrer">Go Blog — Share Memory By Communicating</a></li>
+        <li><a href="https://go.dev/blog/pipelines" target="_blank" rel="noopener noreferrer">Go Blog — Go Concurrency Patterns: Pipelines and cancellation</a></li>
+        <li><a href="https://pkg.go.dev/context" target="_blank" rel="noopener noreferrer">Package context — cancellation, deadlines, and values</a></li>
+        <li><a href="https://go.dev/blog/context" target="_blank" rel="noopener noreferrer">Go Blog — Go Concurrency Patterns: Context</a></li>
+        <li><a href="https://pkg.go.dev/golang.org/x/sync/errgroup" target="_blank" rel="noopener noreferrer">Package golang.org/x/sync/errgroup — third-party module</a></li>
+        <li><a href="https://pkg.go.dev/sync#WaitGroup" target="_blank" rel="noopener noreferrer">Package sync — WaitGroup</a></li>
+        <li><a href="https://go.dev/doc/effective_go#concurrency" target="_blank" rel="noopener noreferrer">Effective Go — Concurrency</a></li>
+        <li><a href="https://go.dev/doc/go1.22" target="_blank" rel="noopener noreferrer">Go 1.22 Release Notes — loop variable per-iteration semantics</a></li>
+        <li><a href="https://go.dev/doc/faq#goroutines" target="_blank" rel="noopener noreferrer">Go FAQ — Why goroutines instead of threads?</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>What does the <code>go</code> statement evaluate in the calling goroutine, and what happens to remaining goroutines when <code>main</code> returns?</li>
+        <li>A channel is open and unbuffered. What happens to a sender with no receiver, and how does that differ for a buffered channel with one free slot?</li>
+        <li>Which side of a channel should call <code>close</code>, and what does a receive return from a closed channel in the one-value and two-value forms?</li>
+        <li>List the send, receive, and close behavior for a nil channel, a closed channel, and a channel that is closed twice, and explain how assigning <code>nil</code> to a channel variable disables it inside a <code>select</code>.</li>
+        <li>What does the Go proverb about sharing memory by communicating actually claim, and does it forbid <code>sync.Mutex</code>?</li>
+        <li>When must a context's cancel function be called, and what does cancelling a parent context do to its derived contexts?</li>
+        <li>Why does an unbuffered send leak a goroutine when its receiver stops early, and which two additions prevent it?</li>
+        <li>What does <code>errgroup.WithContext</code> cancel, what does <code>SetLimit</code> bound, and how can a closure created in a <code>for</code> loop capture a different index per iteration?</li>
+      </ol>
+    </section>
+
     <footer class="lesson-footer">
       <a href="4.%20errorsWrappingErrorsIsAsJoinDeferPanicAndRecover.html">← Lesson 04: Errors, defer &amp; panic</a>
       <a href="6.%20syncMutexRWMutexAtomicOncePoolAndRaceDetector.html">Lesson 06: sync.Mutex, atomic, sync.Pool &amp; -race →</a>
@@ -118,15 +500,15 @@ if err := g.Wait(); err != nil {
 
   <script>
     const matrix = {
-      "nil:send": "BLOCKS FOREVER (goroutine leak unless in a select branch — disabling a select case by setting a channel to nil is actually a pro Go idiom!).",
-      "nil:recv": "BLOCKS FOREVER (goroutine leak unless intentionally disabling a select arm).",
-      "nil:close": "RUNTIME PANIC: close of nil channel!",
-      "open_unbuf:send": "Rendezvous: blocks until another goroutine executes <-ch! (Use buffered chan(1) or select with <-ctx.Done() to prevent goroutine leaks if receiver abandons early!)",
-      "open_unbuf:recv": "Blocks until another goroutine sends or closes the channel.",
-      "open_unbuf:close": "SUCCEEDS: marks channel closed and immediately wakes ALL blocked receivers!",
-      "closed:send": "RUNTIME PANIC: send on closed channel! (Rule: ONLY the sender may close a channel.)",
-      "closed:recv": "RETURNS IMMEDIATELY: v = zero value (0), ok = false! (Never blocks — ideal for broadcast shutdown signals!)",
-      "closed:close": "RUNTIME PANIC: close of closed channel! (Protect multi-caller close with sync.Once.)"
+      "nil:send": "Blocks forever. A goroutine blocked here cannot be released by closing the channel; it leaks unless the process exits or another path is selected.",
+      "nil:recv": "Blocks forever. A nil channel case in select is never ready, which is used deliberately to disable that case.",
+      "nil:close": "Runtime panic: close of nil channel.",
+      "open_unbuf:send": "Blocks until another goroutine executes a corresponding receive. Use a buffered channel or add a ctx.Done() case in select to avoid leaking the sender if the receiver stops early.",
+      "open_unbuf:recv": "Blocks until another goroutine sends a value or closes the channel.",
+      "open_unbuf:close": "Succeeds. Marks the channel closed and wakes all blocked receivers; no further sends are permitted.",
+      "closed:send": "Runtime panic: send on closed channel. Only the sender should close a channel, and only after its last send.",
+      "closed:recv": "Returns immediately with the zero value and ok == false. Useful as a broadcast signal for shutdown.",
+      "closed:close": "Runtime panic: close of closed channel. Protect multi-caller close with sync.Once or a single owner goroutine."
     };
     function renderCh() {
       const k = document.getElementById("chState").value + ":" + document.getElementById("chOp").value;

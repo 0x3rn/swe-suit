@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 11 — Observability: log/slog, pprof, Go 1.27 Goroutine Leak Profiles &amp; OpenTelemetry</title>
+  <title>Lesson 11 — Observability: slog, metrics, pprof, goroutine leak profiles, and tracing</title>
   <link rel="stylesheet" href="go-styles.css" />
 </head>
 <body>
@@ -20,60 +20,380 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 11 · Built-in profiling and telemetry (Go 1.21–1.27)</span>
-      <h1><code>log/slog</code>, <code>pprof</code>, Go 1.27 Goroutine Leak Profiles &amp; OpenTelemetry</h1>
+      <span class="hero-eyebrow">Lesson 11 · Logs, metrics, profiles, and traces in production</span>
+      <h1>Observability: logs, metrics, profiles and traces</h1>
       <p>
-        Go ships arguably the best built-in profiling toolkit of any backend language: structured zero-dependency
-        <strong><code>log/slog</code></strong>, live low-overhead <strong><code>pprof</code></strong> flame graphs,
-        <strong>Go 1.27's GA Goroutine Leak Profiles</strong>, the Execution Tracer, and OpenTelemetry OTLP!
+        Scope: structured logging with <code>log/slog</code>, request instrumentation and metrics concepts, runtime
+        profiles through <code>runtime/pprof</code> and <code>net/http/pprof</code>, the goroutine leak profile generally
+        available in Go 1.27, execution traces with the Go 1.25 flight recorder, and distributed tracing with
+        OpenTelemetry. The lesson assumes the HTTP server from lesson 7 and the concurrency and memory model from
+        lessons 5 and 6.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Structured JSON Logging with <code>log/slog</code></h2>
-      <pre><code>logger := slog.New(slog.NewJSONHandler(os.Stdout, &amp;slog.HandlerOptions{
-    Level: slog.LevelInfo,
-}))
-slog.SetDefault(logger)
+      <h2>1. Structured logging with log/slog</h2>
+      <p>
+        Go 1.21 added the standard library package <code>log/slog</code> for structured, leveled logging. A
+        <strong>structured log record</strong> is a message plus typed key-value attributes emitted in a machine-parsable
+        format. A <code>slog.Logger</code> sends records to a <code>slog.Handler</code>; the standard library provides
+        <code>slog.NewTextHandler</code> for <code>key=value</code> text output and <code>slog.NewJSONHandler</code> for
+        one JSON object per line. Handlers may be called concurrently by multiple goroutines and are responsible for
+        their own synchronization, so a logger built once at startup can be shared across request handlers and workers.
+      </p>
+      <p>
+        Log levels are ordered: <code>DEBUG</code>, <code>INFO</code>, <code>WARN</code>, and <code>ERROR</code>. The
+        handler's minimum level filters records; the default is <code>INFO</code>. A <code>slog.LevelVar</code> allows
+        the level to be changed at run time and is safe for concurrent use. Attributes can be grouped with
+        <code>slog.Group</code>, attached permanently with <code>Logger.With</code>, or passed as alternating key and
+        value arguments. The <code>Context</code> variants such as <code>InfoContext</code> pass a
+        <code>context.Context</code> to the handler so it can extract trace identifiers or other request metadata.
+      </p>
+      <pre><code>package main
 
-// Attach request-scoped fields cleanly via .With():
-reqLog := logger.With("trace_id", traceID, "tenant_id", tenantID)
-reqLog.InfoContext(ctx, "order created",
-    slog.String("order_id", order.ID),
-    slog.Int64("amount_cents", order.AmountCents),
+import (
+    "context"
+    "log/slog"
+    "os"
 )
-// Tip: Use slog.String/slog.Int64 typed attributes (LogAttrs) on ultra-hot paths to avoid boxing allocations!</code></pre>
+
+func main() {
+    var level slog.LevelVar
+    level.Set(slog.LevelInfo)
+
+    handler := slog.NewJSONHandler(os.Stdout, &amp;slog.HandlerOptions{
+        Level: &amp;level,
+    })
+    logger := slog.New(handler).With(
+        slog.String("service", "orders"),
+        slog.String("version", "2026.12"),
+    )
+
+    ctx := context.Background()
+    logger.InfoContext(ctx, "order accepted",
+        slog.Int("order_id", 1042),
+        slog.String("sku", "KB-42"),
+        slog.Group("customer", slog.String("tier", "gold")),
+    )
+
+    level.Set(slog.LevelDebug)
+    logger.Debug("cache lookup finished", slog.Bool("hit", true))
+}</code></pre>
+      <p>
+        Output (one JSON object per line; the timestamp may vary):
+      </p>
+      <pre><code>{"time":"2026-12-24T10:00:00.000Z","level":"INFO","msg":"order accepted","service":"orders","version":"2026.12","order_id":1042,"sku":"KB-42","customer":{"tier":"gold"}}
+{"time":"2026-12-24T10:00:00.001Z","level":"DEBUG","msg":"cache lookup finished","service":"orders","version":"2026.12","hit":true}</code></pre>
+      <p>
+        Use <code>slog.SetDefault(logger)</code> to route the package-level functions such as <code>slog.Info</code> to
+        the configured logger, and pass a <code>*slog.Logger</code> explicitly to packages that should not depend on
+        global state. Log messages should describe the event; attributes carry searchable fields such as request
+        identifiers, durations, status codes, and error values. Never log credentials, session tokens, full payment
+        details, or other secrets, because logs are often widely readable and retained longer than request data.
+      </p>
+      <table>
+        <thead><tr><th>Element</th><th>API</th><th>Guidance</th></tr></thead>
+        <tbody>
+          <tr><td>Logger</td><td><code>slog.New(handler)</code></td><td>Construct once and inject; safe for concurrent use when the handler is.</td></tr>
+          <tr><td>Handlers</td><td><code>NewJSONHandler</code>, <code>NewTextHandler</code></td><td>JSON lines for log processors; text for interactive tools.</td></tr>
+          <tr><td>Levels</td><td><code>Debug</code>, <code>Info</code>, <code>Warn</code>, <code>Error</code></td><td>Use error for failed operations that need attention, warn for recoverable anomalies, info for state changes.</td></tr>
+          <tr><td>Dynamic level</td><td><code>slog.LevelVar</code></td><td>Change verbosity at run time without recreating the logger.</td></tr>
+          <tr><td>Scoped attributes</td><td><code>logger.With(...)</code></td><td>Attach request, tenant, or job identifiers once in middleware.</td></tr>
+          <tr><td>Efficient typed attributes</td><td><code>LogAttrs</code> and <code>slog.Int</code>, <code>slog.String</code>, <code>slog.Duration</code></td><td><code>LogAttrs</code> accepts only <code>Attr</code> values and avoids the alternating-argument overhead.</td></tr>
+          <tr><td>Context-aware logging</td><td><code>InfoContext</code>, <code>ErrorContext</code></td><td>Lets a handler read trace identifiers stored in the context.</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section class="card">
-      <h2>2. Live Production Profiling with <code>net/http/pprof</code> &amp; Go 1.27 Goroutine Leak Profiles</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        With <code>pprof</code> bound to a <strong>private internal admin port</strong> (e.g., <code>127.0.0.1:6060</code> — NEVER on your public internet mux!), you can capture 30-second live CPU flame graphs, heap allocation profiles, mutex contention profiles, and in <strong>Go 1.27</strong> built-in <strong>Goroutine Leak Profiles</strong> from a live Kubernetes pod with negligible overhead!
-      </div>
-      <div class="success-box">
-        <strong>Go 1.27 Breakthrough — Out-of-the-Box Goroutine Leak Profiles:</strong> Previously, hunting down a slow goroutine leak meant manually diffing thousands of goroutine stack dumps in <code>/debug/pprof/goroutine</code>. Go 1.27 uses the garbage collector's reachability graph to identify goroutines permanently blocked on unreachable channels/locks — pinpointing exact leaked goroutine stacks automatically!
-      </div>
-      <pre><code># Capture a 30s live CPU flame graph from an internal admin port:
-go tool pprof -http=:8081 http://127.0.0.1:6060/debug/pprof/profile?seconds=30
+      <h2>2. Request instrumentation, metrics, and OpenTelemetry</h2>
+      <p>
+        <strong>Observability</strong> conventionally rests on three signals: logs (discrete events), metrics
+        (aggregated numeric time series), and traces (causally linked spans of a request across services). Logs answer
+        what happened in one case; metrics show aggregate rates and distributions over time; traces show where time
+        was spent along one request path.
+      </p>
+      <p>
+        A <strong>metric</strong> has a name, a type such as counter, gauge, or histogram, and attributes called
+        <strong>labels</strong>. Label values must come from a bounded set: a label whose value is a user identifier,
+        request identifier, or raw URL path creates a new time series for every value, which is called
+        <strong>unbounded cardinality</strong> and can exhaust a metrics backend. Logs and traces can carry identifiers
+        for drill-down; metrics should use values such as route template, status class, method, and region, and
+        histograms aggregate latency into buckets.
+      </p>
+      <p>
+        <strong>OpenTelemetry</strong> is a vendor-neutral specification and set of libraries for traces, metrics,
+        logs, and context propagation. In Go, <code>go.opentelemetry.io/otel</code> and its instrumentation packages
+        such as <code>go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp</code> are third-party modules, not
+        part of the standard library. The instrumentation uses <code>context.Context</code> to carry the active span
+        through handlers, outgoing requests, and database calls. Exporter configuration and sampling decisions are
+        deployment concerns managed in the bootstrap code, not in every handler.
+      </p>
+      <pre><code>package main
 
-# Capture heap allocation hotspots (alloc_space vs inuse_space):
-go tool pprof -http=:8081 http://127.0.0.1:6060/debug/pprof/heap
+import (
+    "fmt"
+    "io"
+    "log/slog"
+    "net/http"
+    "net/http/httptest"
+    "os"
+    "time"
+)
 
-# Capture Go 1.27 Goroutine Leak Profile:
-go tool pprof -http=:8081 http://127.0.0.1:6060/debug/pprof/goroutineleak</code></pre>
-      <div class="danger-box">
-        <strong>Security Trap — Importing <code>_ "net/http/pprof"</code> Registers on <code>http.DefaultServeMux</code></strong>
-        If your public server uses <code>http.DefaultServeMux</code>, importing <code>_ "net/http/pprof"</code> exposes <code>/debug/pprof/</code> to the entire internet (allowing attackers to trigger CPU profiles or inspect memory symbols)! Always create an explicit <code>mux := http.NewServeMux()</code> for public traffic and bind <code>pprof</code> ONLY on a localhost/internal admin port!
-      </div>
+func requestLogger(logger *slog.Logger, next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        start := time.Now()
+        rec := &amp;statusRecorder{ResponseWriter: w, status: http.StatusOK}
+        next.ServeHTTP(rec, r)
+        logger.InfoContext(r.Context(), "http request",
+            slog.String("method", r.Method),
+            slog.String("route", "GET /health"),
+            slog.Int("status", rec.status),
+            slog.Duration("duration", time.Since(start)),
+        )
+    })
+}
+
+type statusRecorder struct {
+    http.ResponseWriter
+    status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+    s.status = code
+    s.ResponseWriter.WriteHeader(code)
+}
+
+func main() {
+    logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+    mux := http.NewServeMux()
+    mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+        fmt.Fprintln(w, "ok")
+    })
+
+    server := httptest.NewServer(requestLogger(logger, mux))
+    defer server.Close()
+
+    resp, err := http.Get(server.URL + "/health")
+    if err != nil {
+        fmt.Println("request error:", err)
+        return
+    }
+    io.Copy(io.Discard, resp.Body)
+    resp.Body.Close()
+    fmt.Println("client status:", resp.Status)
+}</code></pre>
+      <p>Effect (the JSON log line includes the actual timestamp; the client line is exact):</p>
+      <pre><code>{"time":"2026-12-24T10:00:00.000Z","level":"INFO","msg":"http request","method":"GET","route":"GET /health","status":200,"duration":123456}
+client status: 200 OK</code></pre>
+      <p>
+        The <code>statusRecorder</code> wrapper captures the status code written by the wrapped handler. The
+        <code>route</code> attribute is a fixed value for this single route; in a larger server it should come from a
+        bounded set of route patterns rather than from <code>r.URL.Path</code>, which would create unbounded label or
+        attribute values. Wrapping <code>ResponseWriter</code> also hides optional interfaces such as
+        <code>http.Flusher</code> and <code>http.Hijacker</code> unless the wrapper forwards them or embeds the original
+        and re-exposes them as needed.
+      </p>
     </section>
 
     <section class="card">
-      <h2>3. OpenTelemetry Go &amp; Execution Tracer (<code>go tool trace</code>)</h2>
-      <ul>
-        <li><strong>OpenTelemetry Go (<code>go.opentelemetry.io/otel</code>):</strong> Wrap your router with <code>otelhttp.NewHandler</code> and pass <code>r.Context()</code> down to <code>pgx</code> and <code>http.Client</code> — exporting correlated OTLP traces and Prometheus/OTLP RED metrics smoothly.</li>
-        <li><strong><code>go tool trace</code>:</strong> When p99 latency spikes even though CPU is low, capture a 2-second execution trace to visualize exact G-M-P scheduling delays, GC STW pauses, network wait, and mutex blocking down to the microsecond!</li>
-      </ul>
+      <h2>3. CPU, heap, and latency profiles with pprof</h2>
+      <p>
+        A <strong>profile</strong> is a statistical sample of runtime activity. The <code>runtime/pprof</code> package
+        writes profiles in the pprof format, and the <code>go tool pprof</code> command visualizes them. The standard
+        profiles include <code>cpu</code> (CPU time sampled by stack trace), <code>heap</code> (live and allocated
+        memory samples), <code>goroutine</code> (current goroutine stacks), <code>allocs</code> (allocation samples),
+        <code>block</code> (contention on synchronization primitives when enabled), and <code>mutex</code> (mutex
+        contention when enabled).
+      </p>
+      <p>
+        The <code>net/http/pprof</code> package registers HTTP handlers under <code>/debug/pprof/</code> on the default
+        mux when imported for its side effect, or exposes them individually for mounting on a dedicated server. As of
+        Go 1.22 the endpoints require GET requests. The <code>pprof</code> HTTP server should listen only on a local or
+        private administrative address, protected by network policy or authentication; it exposes memory contents,
+        command line arguments, and CPU-consuming profiling endpoints. It must not be mounted on the public
+        application mux.
+      </p>
+      <pre><code>package main
+
+import (
+    "log"
+    "net/http"
+    "net/http/pprof"
+    "time"
+)
+
+func main() {
+    admin := http.NewServeMux()
+    admin.HandleFunc("/debug/pprof/", pprof.Index)
+    admin.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+    admin.HandleFunc("/debug/pprof/profile", pprof.Profile)
+    admin.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+    admin.HandleFunc("/debug/pprof/trace", pprof.Trace)
+    admin.Handle("/debug/pprof/goroutineleak", pprof.Handler("goroutineleak"))
+
+    srv := &amp;http.Server{
+        Addr:              "127.0.0.1:6060",
+        Handler:           admin,
+        ReadHeaderTimeout: 5 * time.Second,
+    }
+    log.Println("pprof admin server on 127.0.0.1:6060")
+    log.Fatal(srv.ListenAndServe())
+}</code></pre>
+      <p>
+        Effect: the admin server listens on loopback only, and profiles are fetched with the pprof tool. Commands used
+        against it include:
+      </p>
+      <pre><code>go tool pprof -http=:8081 "http://127.0.0.1:6060/debug/pprof/profile?seconds=30"
+go tool pprof -http=:8081 "http://127.0.0.1:6060/debug/pprof/heap"
+go tool pprof -alloc_space "http://127.0.0.1:6060/debug/pprof/heap"
+go tool pprof -http=:8081 "http://127.0.0.1:6060/debug/pprof/goroutine"</code></pre>
+      <table>
+        <thead><tr><th>Profile</th><th>Answers</th><th>Notes on interpretation</th></tr></thead>
+        <tbody>
+          <tr><td><code>cpu</code></td><td>Which functions consume CPU time on sampled stack traces.</td><td>Collect under representative load for at least the sampling window; an idle server shows little.</td></tr>
+          <tr><td><code>heap</code> <code>-inuse_space</code></td><td>Which allocations are still reachable and occupying memory.</td><td>Default view for live memory; does not show short-lived garbage that was already collected.</td></tr>
+          <tr><td><code>heap</code> <code>-alloc_space</code></td><td>Which functions allocated the most bytes over the process lifetime sample.</td><td>Useful for allocation churn even when in-use memory is low.</td></tr>
+          <tr><td><code>alloc_objects</code></td><td>Where object counts are allocated.</td><td>High object count with low bytes often indicates many small allocations.</td></tr>
+          <tr><td><code>goroutine</code></td><td>Current stacks of all goroutines, with counts.</td><td>Shows blocked goroutines but not whether they can ever unblock.</td></tr>
+          <tr><td><code>block</code>, <code>mutex</code></td><td>Time blocked on synchronization and on mutexes.</td><td>These are sampled contention profiles; their collection is controlled with <code>runtime.SetBlockProfileRate</code> and <code>runtime.SetMutexProfileFraction</code>. Check the package documentation for the current defaults in the target Go release.</td></tr>
+          <tr><td><code>goroutineleak</code></td><td>Goroutines permanently blocked on unreachable primitives.</td><td>Generally available in Go 1.27; see the next section for scope and limits.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        For in-process profiling, <code>runtime/pprof.StartCPUProfile</code> and <code>StopCPUProfile</code> bracket a
+        measurement period, and a test can write a profile with <code>go test -cpuprofile cpu.out -memprofile mem.out</code>.
+        The <code>testing</code> flags write profiles for the test binary, which is useful for benchmarking allocation
+        and CPU hot spots without a running server. Profiling adds overhead; remove continuous CPU profiling from
+        latency-critical request paths and prefer on-demand collection.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Goroutine leak profiles in Go 1.27</h2>
+      <p>
+        A <strong>goroutine leak</strong> is a goroutine that is blocked forever because the channel, lock, condition, or
+        other primitive it waits on can never be readied. In earlier Go releases, leaks were found by comparing
+        <code>/debug/pprof/goroutine?debug=1</code> stack counts over time or by reasoning about code. Go 1.26 introduced
+        an experimental <strong>goroutine leak profile</strong>, and Go 1.27 made the profile type
+        <code>goroutineleak</code> generally available in <code>runtime/pprof</code> and at the HTTP endpoint
+        <code>/debug/pprof/goroutineleak</code> when <code>net/http/pprof</code> is registered.
+      </p>
+      <p>
+        As described in the Go 1.27 release notes, the runtime detects leaked goroutines using the garbage collector's
+        reachability analysis: if a goroutine is blocked on a concurrency primitive and that primitive is unreachable
+        from any runnable goroutine, or from any goroutine those runnable goroutines could unblock, then the primitive
+        can never be readied and the blocked goroutine can never wake. The profile reports those goroutines with their
+        stacks. This catches a large class of leaks, such as a goroutine blocked sending on an unbuffered channel whose
+        receiver has exited, or blocked locking a mutex that no live goroutine will unlock.
+      </p>
+      <table>
+        <thead><tr><th>Leak shape</th><th>Detected by the goroutine leak profile?</th><th>Reason</th></tr></thead>
+        <tbody>
+          <tr><td>Sender blocked on an unbuffered channel with no receiver left and no references to the channel from runnable goroutines.</td><td>Yes, in the common case.</td><td>The channel is unreachable, so it can never be readied.</td></tr>
+          <tr><td>Goroutine blocked sending to a channel still referenced by a global variable and never read again.</td><td>Not reliably.</td><td>The primitive is reachable from a global, so the runtime cannot prove it will never be readied.</td></tr>
+          <tr><td>Goroutine waiting forever on a context that is never cancelled and still referenced by live code.</td><td>Not reliably.</td><td>The context and its done channel remain reachable.</td></tr>
+          <tr><td>Goroutine intentionally parked for program lifetime as a worker waiting for work.</td><td>No.</td><td>It is blocked on a reachable channel and is not a leak.</td></tr>
+          <tr><td>Goroutine leaked through a primitive stored in a global registry.</td><td>Not reliably.</td><td>The release notes state that leaks reachable through global variables or local variables of runnable goroutines may not be identified.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        The leak profile is a diagnostic, not a production invariant checker. Request it from the admin server when
+        goroutine counts grow or memory grows without a matching load increase, and combine it with heap profiles and
+        goroutine counts over time. Lesson 5 covers the code patterns that avoid these leaks: every goroutine has an
+        exit path through context cancellation, channel close, or bounded work.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Execution traces, the flight recorder, and distributed tracing</h2>
+      <p>
+        An <strong>execution trace</strong> is a detailed record of runtime events: goroutine creation, blocking,
+        unblocking, syscalls, garbage collection phases, and processor changes, with timestamps. The
+        <code>runtime/trace</code> package collects execution traces, viewed with <code>go tool trace</code>. It explains
+        latency caused by scheduling delays, syscall blocking, or garbage collection pauses that CPU profiles miss
+        because the goroutine is not running on a CPU.
+      </p>
+      <p>
+        Go 1.25 added the <strong>flight recorder</strong> to <code>runtime/trace</code>: <code>NewFlightRecorder</code>
+        with a <code>FlightRecorderConfig</code> keeps a moving window of recent trace data, bounded by an age hint
+        (<code>MinAge</code>) and a size hint (<code>MaxBytes</code>), without writing a trace file upfront. When an
+        interesting event occurs, the application stops the recorder and writes the buffered window with
+        <code>WriteTo</code>. At most one flight recorder may be active at a time, and the documentation states that the
+        size settings are hints rather than strict guarantees.
+      </p>
+      <pre><code>package main
+
+import (
+    "fmt"
+    "os"
+    "runtime/trace"
+    "time"
+)
+
+func main() {
+    cfg := trace.FlightRecorderConfig{
+        MinAge:   5 * time.Second,
+        MaxBytes: 2 &lt;&lt; 20,
+    }
+    fr := trace.NewFlightRecorder(cfg)
+    if err := fr.Start(); err != nil {
+        fmt.Println("flight recorder start:", err)
+        return
+    }
+
+    work()
+
+    // Trigger condition in a real service: a slow request or health alert.
+    fr.Stop()
+    f, err := os.Create("incident.trace")
+    if err != nil {
+        fmt.Println("create:", err)
+        return
+    }
+    defer f.Close()
+
+    n, err := fr.WriteTo(f)
+    fmt.Println("trace bytes written:", n, "err:", err)
+}
+
+func work() {
+    ch := make(chan int, 1)
+    go func() { ch &lt;- 42 }()
+    fmt.Println("worker result:", &lt;-ch)
+    time.Sleep(10 * time.Millisecond)
+}</code></pre>
+      <p>
+        Effect: prints <code>worker result: 42</code> and <code>trace bytes written: &lt;n&gt; err: &lt;nil&gt;</code>,
+        and writes a small execution trace covering the work and the preceding window to <code>incident.trace</code>.
+        Inspect it with <code>go tool trace incident.trace</code>. The byte count varies with runtime activity and
+        configuration, and the 2 MiB setting is a hint for the window size.
+      </p>
+      <p>
+        A <strong>distributed trace</strong> is a different kind of trace: a tree of <strong>spans</strong>, each naming an
+        operation with a start time, duration, and attributes, linked by a shared trace identifier across processes.
+        OpenTelemetry provides the API and software development kit (SDK); instrumentation libraries create spans for
+        inbound HTTP requests, outbound HTTP calls, database queries, and message handlers. Trace context is propagated
+        across service boundaries in headers such as the W3C <code>traceparent</code> format.
+      </p>
+      <table>
+        <thead><tr><th>Signal</th><th>Question it answers</th><th>Go support</th><th>Cardinality and cost</th></tr></thead>
+        <tbody>
+          <tr><td>Structured logs</td><td>What happened in this specific event?</td><td><code>log/slog</code> in the standard library.</td><td>Per-event volume; sample or filter high-frequency debug logs.</td></tr>
+          <tr><td>Metrics</td><td>What are the rates, errors, and latency distributions across the system?</td><td>Third-party client libraries and OpenTelemetry metrics; standard library does not ship a metrics client.</td><td>Labels must be bounded; aggregates are cheap to query.</td></tr>
+          <tr><td>Runtime profiles</td><td>Where is CPU, memory, or blocking spent inside this process?</td><td><code>runtime/pprof</code>, <code>net/http/pprof</code>, <code>runtime/trace</code>.</td><td>Sampling overhead; collect on demand or during incidents.</td></tr>
+          <tr><td>Distributed traces</td><td>Which service or span dominates the latency of this request?</td><td>Third-party OpenTelemetry SDK and instrumentation.</td><td>Per-request spans; use sampling to control volume.</td></tr>
+          <tr><td>Execution traces</td><td>How did the Go scheduler, syscalls, and GC affect latency in this process?</td><td><code>runtime/trace</code> and <code>go tool trace</code>.</td><td>High event volume; use short windows or the flight recorder.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Correlate the signals by putting the active trace identifier and span identifier into log records, and by
+        exemplars or derived metrics where supported. Without correlation, a dashboard shows an error rate, logs show
+        scattered failures, and traces show a slow dependency, but operators must search manually to connect them. Keep
+        correlation identifiers in context, extract them in the logging handler, and never place unbounded identifiers
+        in metric labels.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -82,17 +402,67 @@ go tool pprof -http=:8081 http://127.0.0.1:6060/debug/pprof/goroutineleak</code>
         <span class="lab-tag">SRE Playbook</span>
       </div>
       <div class="controls">
-        <label>Live Production Symptom
+        <label>Observed Symptom
           <select id="goObsCase">
-            <option value="cpu" selected>Pod CPU pegged at 95% under normal traffic</option>
-            <option value="leak">Goroutine count climbs +500/hour steadily until OOM</option>
-            <option value="alloc">High GC CPU time; short-lived allocations churning heap</option>
-            <option value="tail">Low CPU (20%) yet random 300 ms p99 tail-latency spikes</option>
+            <option value="cpu" selected>Pod CPU usage is high under normal traffic</option>
+            <option value="leak">Goroutine count rises steadily over hours until memory is exhausted</option>
+            <option value="alloc">High garbage collection CPU time; short-lived allocations dominate the heap</option>
+            <option value="tail">Low average CPU yet occasional high tail latency spikes</option>
           </select>
         </label>
-        <button class="btn" id="runGoObs" type="button">Pick Exact Go Tool</button>
+        <button class="btn" id="runGoObs" type="button">Pick Go Tool</button>
       </div>
       <div class="output-box" id="goObsOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Logging secrets or personal data.</strong> Authorization headers, cookies, tokens, passwords, and full payment data end up in log stores with broad access and long retention. Log identifiers and redacted fields; add a review rule for new log statements.</li>
+        <li><strong>Unbounded metric labels or log attributes.</strong> Using user identifiers, request identifiers, or full URL paths as metric labels creates a new time series per value. Restrict labels to bounded enumerations and put unique identifiers in logs or trace span attributes instead.</li>
+        <li><strong>Exposing pprof on the public listener.</strong> The debug endpoints reveal memory contents, command lines, and source information, and the CPU profile endpoint consumes cycles. Mount them on a loopback or private admin server with access control.</li>
+        <li><strong>Profiling for too short a window or without load.</strong> CPU profiles need representative traffic and a sampling interval long enough to collect samples. A one-second idle profile is not evidence about production behavior.</li>
+        <li><strong>Reading only the default heap view.</strong> The default heap profile emphasizes live memory; allocation churn that drives garbage collection appears in the <code>-alloc_space</code> and <code>alloc_objects</code> views. Compare both before changing allocation code.</li>
+        <li><strong>Treating the goroutine leak profile as complete.</strong> The leak profile reports leaks whose blocking primitive is unreachable from runnable goroutines; leaks retained through globals or other reachable state may be missed. A clean profile does not prove the absence of leaks.</li>
+        <li><strong>Assuming the flight recorder keeps exact bounds or runs alongside another recorder.</strong> <code>MinAge</code> and <code>MaxBytes</code> are hints, not strict guarantees, and at most one flight recorder may be active at a time. Handle <code>Start</code> errors and stop the recorder before starting trace collection for other purposes.</li>
+        <li><strong>Leaving debug logging on in hot loops.</strong> Although a disabled log call is inexpensive, enabled logging allocates attributes and serializes records on every iteration. Choose levels deliberately and avoid logging per item when per-batch summaries suffice.</li>
+        <li><strong>Losing correlation across services.</strong> Logs without a trace identifier, or a propagated context replaced by <code>context.Background()</code> in an outbound call, break the link between a trace and its logs. Propagate the request context and extract identifiers into logs and spans.</li>
+        <li><strong>Running execution tracing continuously at high event rates.</strong> Execution traces capture many runtime events and have overhead and storage cost. Use bounded windows, the flight recorder, or incident-triggered snapshots rather than an always-on trace of the entire process.</li>
+        <li><strong>Blindly adding an error log at every layer.</strong> Wrapping and logging the same error at each layer multiplies noise and hides the first failure site. Log once at the boundary where the error is handled, with the context needed to act on it.</li>
+        <li><strong>Creating a new JSON handler or logger per request.</strong> Construct the handler and base logger once and derive request loggers with <code>With</code>. Per-request handler creation re-parses options and discards handler state.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://pkg.go.dev/log/slog" target="_blank" rel="noopener noreferrer">Package log/slog — Logger, Handler, LevelVar, Attr, LogAttrs</a></li>
+        <li><a href="https://go.dev/doc/go1.21" target="_blank" rel="noopener noreferrer">Go 1.21 Release Notes — log/slog package</a></li>
+        <li><a href="https://pkg.go.dev/runtime/pprof" target="_blank" rel="noopener noreferrer">Package runtime/pprof — profiles and Lookup</a></li>
+        <li><a href="https://pkg.go.dev/net/http/pprof" target="_blank" rel="noopener noreferrer">Package net/http/pprof — HTTP profile handlers</a></li>
+        <li><a href="https://go.dev/doc/go1.22" target="_blank" rel="noopener noreferrer">Go 1.22 Release Notes — pprof endpoints require GET</a></li>
+        <li><a href="https://go.dev/doc/go1.27" target="_blank" rel="noopener noreferrer">Go 1.27 Release Notes — goroutine leak profile generally available</a></li>
+        <li><a href="https://pkg.go.dev/runtime/trace" target="_blank" rel="noopener noreferrer">Package runtime/trace — execution traces and FlightRecorder</a></li>
+        <li><a href="https://go.dev/doc/go1.25" target="_blank" rel="noopener noreferrer">Go 1.25 Release Notes — execution trace flight recorder</a></li>
+        <li><a href="https://go.dev/doc/diagnostics" target="_blank" rel="noopener noreferrer">Go Diagnostics — profiling, tracing, and debug endpoints</a></li>
+        <li><a href="https://opentelemetry.io/docs/languages/go/" target="_blank" rel="noopener noreferrer">OpenTelemetry — Go documentation</a></li>
+        <li><a href="https://pkg.go.dev/go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp" target="_blank" rel="noopener noreferrer">otelhttp — third-party OpenTelemetry HTTP instrumentation</a></li>
+        <li><a href="https://www.w3.org/TR/trace-context/" target="_blank" rel="noopener noreferrer">W3C Trace Context — traceparent header format</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Which standard library package provides structured logging, and what is the difference between <code>NewJSONHandler</code> and <code>NewTextHandler</code>?</li>
+        <li>What does <code>slog.LevelVar</code> allow, and what does the package documentation say about concurrent handler calls?</li>
+        <li>Why is a user identifier a poor metric label, and where should such identifiers appear instead?</li>
+        <li>Which pprof endpoint collects CPU samples over a time window, and which views of the heap profile distinguish live memory from cumulative allocations?</li>
+        <li>Why must the pprof HTTP handlers not share the public application listener, and which Go release made those endpoints GET-only?</li>
+        <li>How does the goroutine leak profile decide that a blocked goroutine is leaked, and which two situations can it fail to identify?</li>
+        <li>What does the <code>runtime/trace</code> flight recorder keep in memory, how is a snapshot written, and how many flight recorders may be active at once?</li>
+        <li>What are the three observability signals, and how does <code>context.Context</code> connect a distributed trace to log records and outbound calls?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">
@@ -103,10 +473,10 @@ go tool pprof -http=:8081 http://127.0.0.1:6060/debug/pprof/goroutineleak</code>
 
   <script>
     const goObsMap = {
-      cpu: "Run: go tool pprof -http=:8081 http://127.0.0.1:6060/debug/pprof/profile?seconds=30\nInspect the Flame Graph to find exact hot functions (e.g., regex recompilation, JSON reflection, or busy spin loops).",
-      leak: "Run Go 1.27 Goroutine Leak Profile (/debug/pprof/goroutineleak)!\nThe GC reachability engine immediately isolates goroutines permanently stuck on unreachable channels/locks with exact line numbers!",
-      alloc: "Run: go tool pprof -alloc_space http://127.0.0.1:6060/debug/pprof/heap\nLook at alloc_objects/alloc_space (not just inuse_space!) to find hot allocations, then check escape analysis ('go build -gcflags=-m') or add sync.Pool / slice pre-allocation!",
-      tail: "Run: /debug/pprof/mutex + Execution Tracer (/debug/pprof/trace?seconds=3 -> 'go tool trace')!\nReveals lock contention, GC mark-assist pauses, and scheduler/syscall latency down to the microsecond."
+      cpu: "Profile: go tool pprof -http=:8081 \"http://127.0.0.1:6060/debug/pprof/profile?seconds=30\"\nRead the CPU profile under representative load to find functions consuming CPU, such as repeated regular-expression compilation, reflection-heavy encoding, or busy loops. CPU profiles sample stacks; they do not explain time spent blocked off-CPU.",
+      leak: "Profile: /debug/pprof/goroutineleak (Go 1.27+, generally available)\nThe leak profile reports goroutines blocked on concurrency primitives that the garbage collector finds unreachable from runnable goroutines. Compare with /debug/pprof/goroutine counts and stacks; leaks retained through global variables may not be reported.",
+      alloc: "Profile: go tool pprof -alloc_space \"http://127.0.0.1:6060/debug/pprof/heap\"\nInspect cumulative allocation bytes and objects (not only inuse_space) to find hot allocation sites. Then check escape analysis output (go build -gcflags=-m) and reduce allocations with pre-sized slices, value types, or sync.Pool where appropriate.",
+      tail: "Profiles and traces: /debug/pprof/mutex or /debug/pprof/block, and an execution trace (/debug/pprof/trace?seconds=3 viewed with go tool trace, or a trace flight recorder snapshot)\nHigh tail latency with low average CPU can come from lock contention, scheduler delay, syscall blocking, or garbage collection pauses; execution traces show where goroutines wait off-CPU."
     };
     function renderGoObs() {
       document.getElementById("goObsOut").textContent = goObsMap[document.getElementById("goObsCase").value];

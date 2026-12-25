@@ -19,46 +19,105 @@
   <main class="container">
     <section class="hero">
       <span class="hero-eyebrow">Lesson 08 · Authentication &amp; Authorization</span>
-      <h1>Security: OAuth2, PyJWT, <code>pwdlib</code> (Argon2) &amp; RBAC</h1>
+      <h1>Authentication and authorization with OAuth2, JWTs, pwdlib and RBAC</h1>
       <p>
-        Build modern, production-safe authentication using FastAPI's current official stack:
-        <strong><code>pwdlib[argon2]</code></strong> (replacing deprecated <code>passlib</code>),
-        <strong><code>PyJWT</code></strong> (replacing unmaintained <code>python-jose</code>),
-        OAuth2 Bearer flows, scopes, and resource-level ownership guards.
+        Scope: how FastAPI applications hash passwords with <code>pwdlib</code> and Argon2, issue and verify JavaScript Object Notation (JSON) Web Tokens (JWTs) with PyJWT, implement the OAuth2 password bearer flow, and enforce role-based access control (RBAC) and resource ownership checks to prevent insecure direct object references (IDOR). The lesson assumes Hypertext Transfer Protocol (HTTP) status codes from lesson 4, the official <code>fastapi[standard]</code> installation from lesson 1, and the concurrency rules from lesson 6.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Why Modern FastAPI Replaced <code>passlib</code> and <code>python-jose</code></h2>
+      <h2>1. Authentication, authorization and the current library stack</h2>
+      <p><strong>Authentication</strong> establishes who is making a request; <strong>authorization</strong> decides whether that identity may perform the requested action on the requested resource. Failures have different status codes, and using the wrong one confuses clients and leaks information.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Failure</th>
+            <th>Status</th>
+            <th>Required headers or body</th>
+            <th>Meaning</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>No credentials, malformed token, expired token, bad signature</td><td><code>401 Unauthorized</code></td><td><code>WWW-Authenticate: Bearer</code>; generic detail such as <code>Invalid or expired credentials</code></td><td>The request is not authenticated. The name of the status code is historical; it means unauthenticated, not forbidden.</td></tr>
+          <tr><td>Authenticated identity lacks a role or scope</td><td><code>403 Forbidden</code></td><td>JSON detail</td><td>The identity is known and not permitted to perform this action.</td></tr>
+          <tr><td>Resource does not exist or belongs to another user</td><td><code>404 Not Found</code></td><td>JSON detail</td><td>Returning 404 for another user's resource avoids confirming that the identifier exists. Returning 403 here would let an attacker enumerate identifiers.</td></tr>
+        </tbody>
+      </table>
+      <p><strong>OAuth 2.0</strong> is an authorization framework (Request for Comments (RFC) 6749) that defines how a client obtains an access token for a resource server. The <strong>OAuth2 password bearer flow</strong> implemented in FastAPI's official tutorial has the client send credentials to a token endpoint and then present the returned <strong>bearer token</strong> in the <code>Authorization: Bearer &lt;token&gt;</code> header on later requests. FastAPI's <code>OAuth2PasswordBearer</code> reads that header and publishes the security scheme in the OpenAPI document; it does not validate the token itself. The token endpoint uses <code>OAuth2PasswordRequestForm</code>, which reads <code>username</code> and <code>password</code> from form-encoded data, so <code>python-multipart</code> must be installed (it is included by <code>fastapi[standard]</code>).</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Task</th>
+            <th>Older tutorials</th>
+            <th>Current FastAPI documentation recommendation</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Password hashing</td><td><code>passlib</code> with bcrypt</td><td><code>pwdlib[argon2]</code> with <code>PasswordHash.recommended()</code>; checked with pwdlib 0.4.2.</td></tr>
+          <tr><td>JWT encoding and decoding</td><td><code>python-jose</code></td><td><code>PyJWT</code> (imported as <code>jwt</code>); checked with PyJWT 2.15.1.</td></tr>
+          <tr><td>Token transport</td><td>Bearer header</td><td>Bearer header through <code>OAuth2PasswordBearer</code>; cookies with security flags for browser refresh tokens.</td></tr>
+        </tbody>
+      </table>
+      <p>The migration is documented in the FastAPI OAuth2 JWT tutorial, which itself uses <code>pwdlib</code> and <code>PyJWT</code>. Password storage uses a one-way <strong>hash</strong> with a random salt and a deliberately expensive algorithm (Argon2id in pwdlib's recommended configuration), so that a stolen database does not reveal passwords and guesses are costly. A hash is not encryption: it is not meant to be reversed. A <strong>JSON Web Token (JWT)</strong> is a compact token safe for use in a Uniform Resource Locator (URL), defined in RFC 7519, whose payload contains claims; this lesson uses signed JWTs, formally JSON Web Signature (JWS, RFC 7515) tokens, not encrypted JSON Web Encryption (JWE, RFC 7516) tokens.</p>
       <div class="warning-box">
-        <strong>Update Your Stack (Official FastAPI Docs 2025/2026):</strong>
-        Older tutorials use <code>passlib[bcrypt]</code> (unmaintained, breaks on Python 3.13+ due to removed stdlib <code>crypt</code> and bcrypt 4.1+ changes) and <code>python-jose</code> (stale).
-        FastAPI's official security guide now recommends:
-        <code>uv add "pwdlib[argon2]" pyjwt python-multipart</code>.
+        <strong>JWTs are signed, not encrypted.</strong> Anyone holding a JWT can decode its header and payload; only the signature prevents modification without the secret key. Never place passwords, personal data or other secrets in the payload. The signature proves that the token was issued by a holder of the key and was not altered, nothing more.
       </div>
-      <pre><code>import asyncio
+    </section>
+
+    <section class="card">
+      <h2>2. A complete token-based authentication and ownership example</h2>
+      <p>The file below is complete and runnable with <code>pip install "fastapi[standard]==0.168.3" "pwdlib[argon2]==0.4.2" "pyjwt==2.15.1" "httpx==0.29.0"</code>. It replaces database access with two in-memory dictionaries so the security flow is visible on its own; lessons 7 and 11 show how to store users and sessions in a database.</p>
+      <pre><code># security_demo.py — complete and runnable
+import asyncio
+import os
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from fastapi.testclient import TestClient
 from pwdlib import PasswordHash
 
-app = FastAPI()
-password_hash = PasswordHash.recommended()  # Uses Argon2id with safe memory/time cost!
+# In production this secret comes from the environment or a secret manager and is
+# the same in every worker process. The fallback exists only so the example runs locally.
+SECRET_KEY = os.environ.get("JWT_SECRET") or "development-only-change-me-before-deploy"
+ALGORITHM = "HS256"
+ACCESS_TOKEN_MINUTES = 15
+
+password_hash = PasswordHash.recommended()
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
 
-SECRET_KEY = "LOAD_FROM_ENV_NEVER_HARDCODE"
-ALGORITHM = "HS256"
+app = FastAPI()
 
+# Hashing is central processing unit (CPU)-heavy, so verification runs in a worker thread (lesson 6).
 async def verify_password(plain: str, hashed: str) -&gt; bool:
-    # Offload CPU-heavy Argon2 verification to threadpool so event loop stays snappy!
     return await asyncio.to_thread(password_hash.verify, plain, hashed)
 
-def create_access_token(user_id: str, role: str, minutes: int = 15) -&gt; str:
+def hash_password(plain: str) -&gt; str:
+    return password_hash.hash(plain)
+
+USERS: dict[str, dict[str, str]] = {
+    "ada": {
+        "id": "42",
+        "role": "member",
+        "password_hash": hash_password("correct-horse-battery"),
+    },
+    "grace": {
+        "id": "99",
+        "role": "member",
+        "password_hash": hash_password("another-long-password"),
+    },
+}
+
+INVOICES: dict[int, dict[str, object]] = {
+    10: {"invoice_id": 10, "owner_id": "42", "amount_cents": 4900},
+}
+
+def create_access_token(user_id: str, role: str, minutes: int = ACCESS_TOKEN_MINUTES) -&gt; str:
     now = datetime.now(timezone.utc)
     payload = {
-        "sub": user_id,
+        "sub": user_id,                       # RFC 7519 subject claim; PyJWT expects a string
         "role": role,
         "iat": now,
         "exp": now + timedelta(minutes=minutes),
@@ -66,60 +125,211 @@ def create_access_token(user_id: str, role: str, minutes: int = 15) -&gt; str:
     }
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
-async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -&gt; dict:
+async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -&gt; dict[str, str]:
     unauthorized = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid or expired credentials",
         headers={"WWW-Authenticate": "Bearer"},
     )
     try:
-        # ALWAYS pass explicit algorithms=[ALGORITHM] to prevent 'alg: none' forgery!
+        # An explicit algorithms list accepts only HS256 and prevents algorithm confusion.
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        if payload.get("type") != "access" or not payload.get("sub"):
-            raise unauthorized
-        return {"user_id": payload["sub"], "role": payload.get("role", "member")}
     except jwt.InvalidTokenError:
-        raise unauthorized</code></pre>
+        raise unauthorized
+    if payload.get("type") != "access" or not payload.get("sub"):
+        raise unauthorized
+    return {"user_id": str(payload["sub"]), "role": str(payload.get("role", "member"))}
+
+CurrentUser = Annotated[dict[str, str], Depends(get_current_user)]
+
+@app.post("/auth/token")
+async def login(form: Annotated[OAuth2PasswordRequestForm, Depends()]) -&gt; dict[str, str]:
+    user = USERS.get(form.username)
+    if user is None:
+        # Perform a dummy verification so unknown usernames take similar time.
+        await verify_password(form.password, USERS["ada"]["password_hash"])
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if not await verify_password(form.password, user["password_hash"]):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return {
+        "access_token": create_access_token(user["id"], user["role"]),
+        "token_type": "bearer",
+    }
+
+@app.get("/invoices/{invoice_id}")
+async def get_invoice(invoice_id: int, user: CurrentUser) -&gt; dict[str, object]:
+    invoice = INVOICES.get(invoice_id)
+    if invoice is None or (user["role"] != "admin" and invoice["owner_id"] != user["user_id"]):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found")
+    return invoice
+
+client = TestClient(app)
+print(client.get("/invoices/10").status_code)  # 401: no bearer token
+
+ada_token = client.post(
+    "/auth/token",
+    data={"username": "ada", "password": "correct-horse-battery"},
+).json()["access_token"]
+ada_headers = {"Authorization": f"Bearer {ada_token}"}
+print(client.get("/invoices/10", headers=ada_headers).json())
+# {'invoice_id': 10, 'owner_id': '42', 'amount_cents': 4900}
+
+grace_token = client.post(
+    "/auth/token",
+    data={"username": "grace", "password": "another-long-password"},
+).json()["access_token"]
+print(client.get("/invoices/10", headers={"Authorization": f"Bearer {grace_token}"}).status_code)  # 404
+
+print(client.post("/auth/token", data={"username": "ada", "password": "wrong"}).status_code)  # 401
+# JWT_SECRET must be at least 32 random bytes for HS256; generate one with:
+# python -c "import secrets; print(secrets.token_urlsafe(32))"</code></pre>
+      <p>Effect: the unauthenticated request returns <code>401</code>. The token endpoint verifies the Argon2 hash in a worker thread and returns a signed JWT. Ada, the owner of invoice 10, receives the invoice; Grace, authenticated but not the owner, receives <code>404</code> because the endpoint checks ownership and does not reveal whether invoice 10 exists. A wrong password returns <code>401</code> with the same generic message as an unknown username. The example prints the expected status codes and JSON shown in the comments.</p>
     </section>
 
     <section class="card">
-      <h2>2. Authentication vs Authorization (Preventing IDOR)</h2>
-      <p>
-        <strong>Authentication (401 Unauthorized)</strong> proves <em>who</em> you are.
-        <strong>Authorization (403 Forbidden)</strong> proves <em>what you are allowed to touch</em>.
-        Checking only that a user is logged in is NOT enough—you must enforce <strong>resource ownership</strong> on every query!
-      </p>
-      <pre><code># ❌ VULNERABLE (IDOR): Any logged-in user can read invoice #999 belonging to someone else!
-@app.get("/invoices/{invoice_id}")
-async def bad_get_invoice(invoice_id: int, user: CurrentUser, db: SessionDep):
-    return await db.get(Invoice, invoice_id)
+      <h2>3. JWT structure, validation and token lifetime</h2>
+      <p>A JWT has three Base64URL-encoded parts separated by dots: a header naming the signature algorithm, a payload of claims, and a signature over the first two parts. The payload is readable by anyone, so validation focuses on the signature, the algorithm, the claims and the trust placed in the token's issuer.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Claim or header</th>
+            <th>Meaning</th>
+            <th>Rule in this lesson</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>alg</code> (header)</td><td>Signature algorithm recorded in the token.</td><td>Decode with an explicit <code>algorithms=["HS256"]</code> list. Never pass the token's own header value as the allowed algorithm.</td></tr>
+          <tr><td><code>sub</code></td><td>Subject: the user identifier, as a string.</td><td>Required; validate that it maps to an existing user or is allowed by the service.</td></tr>
+          <tr><td><code>exp</code></td><td>Expiration time as a numeric Coordinated Universal Time (UTC) date.</td><td>PyJWT verifies it by default on decode and raises <code>ExpiredSignatureError</code> (a subclass of <code>InvalidTokenError</code>).</td></tr>
+          <tr><td><code>iat</code>, <code>nbf</code></td><td>Issued-at and not-before times.</td><td>Use timezone-aware UTC datetimes; claim validation for these is optional or configurable in PyJWT.</td></tr>
+          <tr><td><code>role</code></td><td>Application-specific claim used for authorization.</td><td>Trusted only because the signature verified. If a role changes, old tokens keep the old role until they expire.</td></tr>
+          <tr><td><code>type</code></td><td>Application-specific claim distinguishing access and refresh tokens.</td><td>Reject a refresh token presented as an access token and the reverse.</td></tr>
+          <tr><td><code>aud</code>, <code>iss</code></td><td>Audience and issuer.</td><td>Pass <code>audience=</code> and <code>issuer=</code> to <code>jwt.decode()</code> when tokens can come from more than one service; missing expectations otherwise allow token confusion between services.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># token_checks.py — complete and runnable with pyjwt 2.15.1
+from datetime import datetime, timedelta, timezone
+import jwt
 
-# ✅ SECURE: Scope the query directly to the authenticated owner (or admin role)
-@app.get("/invoices/{invoice_id}")
-async def safe_get_invoice(invoice_id: int, user: CurrentUser, db: SessionDep):
-    stmt = select(Invoice).where(Invoice.id == invoice_id)
-    if user["role"] != "admin":
-        stmt = stmt.where(Invoice.owner_id == user["user_id"])
-    invoice = (await db.execute(stmt)).scalar_one_or_none()
-    if not invoice:
-        raise HTTPException(status_code=404, detail="Invoice not found")
-    return invoice</code></pre>
+SECRET = "example-secret-used-only-in-this-snippet-not-for-production-0123456789"
+ALGORITHM = "HS256"
 
-      <h3>Three Extra Production Security Rules</h3>
-      <div class="grid-3">
-        <div class="mini-card">
-          <h4>Constant-Time API Keys</h4>
-          <p>Never compare API keys or webhook signatures with <code>==</code>. Always use <code>secrets.compare_digest(a, b)</code> to stop timing attacks.</p>
-        </div>
-        <div class="mini-card">
-          <h4>Short Access + Rotating Refresh</h4>
-          <p>Keep JWT access tokens short-lived (15 min) and store revocable refresh tokens hashed in your DB (sent via <code>HttpOnly; Secure; SameSite=Lax</code> cookies for web apps).</p>
-        </div>
-        <div class="mini-card">
-          <h4>OAuth2 <code>SecurityScopes</code></h4>
-          <p>Use <code>Security(get_current_user, scopes=["billing:write"])</code> when you need fine-grained permission scopes documented right inside Swagger UI.</p>
-        </div>
-      </div>
+def make_token(minutes: int) -&gt; str:
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {"sub": "42", "role": "member", "type": "access", "iat": now, "exp": now + timedelta(minutes=minutes)},
+        SECRET,
+        algorithm=ALGORITHM,
+    )
+
+good = make_token(15)
+claims = jwt.decode(good, SECRET, algorithms=[ALGORITHM])
+print(claims["sub"], claims["role"])  # 42 member
+
+expired = make_token(-1)
+try:
+    jwt.decode(expired, SECRET, algorithms=[ALGORITHM])
+except jwt.ExpiredSignatureError:
+    print("expired token rejected")
+
+# The payload is readable without the secret; the signature is what protects it.
+import base64, json
+payload_b64 = good.split(".")[1]
+padding = "=" * (-len(payload_b64) % 4)
+print(json.loads(base64.urlsafe_b64decode(payload_b64 + padding))["role"])  # member
+
+tampered = good[:-1] + ("A" if good[-1] != "A" else "B")
+try:
+    jwt.decode(tampered, SECRET, algorithms=[ALGORITHM])
+except jwt.InvalidSignatureError:
+    print("tampered token rejected")
+
+# A token signed with another algorithm is rejected because only HS256 is allowed:
+other_alg = jwt.encode({"sub": "42", "exp": datetime.now(timezone.utc) + timedelta(minutes=5)}, SECRET, algorithm="HS512")
+try:
+    jwt.decode(other_alg, SECRET, algorithms=[ALGORITHM])
+except jwt.InvalidAlgorithmError:
+    print("unexpected algorithm rejected")</code></pre>
+      <p>Effect: the output lines are <code>42 member</code>, <code>expired token rejected</code>, <code>member</code>, <code>tampered token rejected</code> and <code>unexpected algorithm rejected</code>. The third line shows that the role claim is readable by anyone; it is trustworthy for authorization only after <code>jwt.decode</code> has verified the signature with the secret and the allowed algorithm.</p>
+
+      <h3>3.1 Access tokens and refresh tokens</h3>
+      <ul>
+        <li><strong>Access tokens</strong> are sent with every Application Programming Interface (API) request. Keep their lifetime short (the 15-minute value in the example is a common starting point, not a requirement from FastAPI). A signed JWT cannot be revoked before <code>exp</code> unless the service maintains a deny-list or checks a token version stored server-side.</li>
+        <li><strong>Refresh tokens</strong> are long-lived, stored server-side in hashed form, marked revocable and rotated on use. A refresh token can be exchanged at a dedicated endpoint for a new access token. The <code>type</code> claim keeps the two token kinds separate.</li>
+        <li>For browser clients, a refresh token is usually stored in a cookie with <code>HttpOnly</code>, <code>Secure</code> and <code>SameSite</code> attributes so that page scripts cannot read it. Cookies sent automatically also require cross-site request forgery (CSRF) protection for state-changing requests.</li>
+        <li>All worker processes must share the same signing key and the same server-side token store. A randomly generated key per process makes tokens issued by one worker invalid on the next.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>4. RBAC, OAuth2 scopes and resource ownership</h2>
+      <p><strong>Role-based access control (RBAC)</strong> grants permissions according to roles assigned to an identity. The <code>RoleChecker</code> callable class from lesson 5 checks that a user's role is in an allowed set and raises <code>403</code> otherwise. <strong>Resource ownership checks</strong> go further and restrict each operation to rows the user owns. Missing ownership checks cause <strong>insecure direct object references (IDOR)</strong>, also classified as broken object level authorization: an authenticated user changes an identifier in the URL and reads or modifies another user's data.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Control</th>
+            <th>Question it answers</th>
+            <th>Failure status</th>
+            <th>FastAPI mechanism</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Authentication</td><td>Who is calling?</td><td><code>401</code></td><td><code>OAuth2PasswordBearer</code> plus token verification dependency.</td></tr>
+          <tr><td>RBAC / permission scope</td><td>May this identity perform this kind of action?</td><td><code>403</code></td><td><code>RoleChecker</code> in route or router dependencies; <code>Security(dep, scopes=[...])</code> for OAuth2 scopes.</td></tr>
+          <tr><td>Ownership check</td><td>May this identity access this specific row?</td><td><code>404</code> (to avoid disclosure)</td><td>Add <code>WHERE owner_id = :current_user_id</code> to the query, or compare the loaded row's owner before returning it.</td></tr>
+        </tbody>
+      </table>
+      <p>OAuth2 <strong>scopes</strong> are strings such as <code>invoices:read</code> that limit what a token may do. FastAPI's <code>Security()</code> is a dependency declaration similar to <code>Depends()</code> that also records required scopes and shows them in the documentation. A dependency can receive <code>SecurityScopes</code> to inspect the scopes declared by the current route, and the token endpoint can grant a subset of scopes. Roles and scopes are often combined: roles describe the user's job in the system, scopes describe what a particular token was granted.</p>
+      <pre><code># Scope-aware dependency — add to the example from section 2 and use in place of CurrentUser
+from fastapi import Security
+from fastapi.security import SecurityScopes
+
+async def get_current_user_with_scopes(
+    security_scopes: SecurityScopes,
+    token: Annotated[str, Depends(oauth2_scheme)],
+) -&gt; dict[str, object]:
+    challenge = "Bearer"
+    if security_scopes.scopes:
+        challenge = f'Bearer scope="{security_scopes.scope_str}"'
+    unauthorized = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired credentials",
+        headers={"WWW-Authenticate": challenge},
+    )
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    except jwt.InvalidTokenError:
+        raise unauthorized
+    if payload.get("type") != "access" or not payload.get("sub"):
+        raise unauthorized
+    token_scopes = set(str(payload.get("scopes", "")).split())
+    missing = set(security_scopes.scopes) - token_scopes
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not enough permissions",
+            headers={"WWW-Authenticate": challenge},
+        )
+    return {
+        "user_id": str(payload["sub"]),
+        "role": str(payload.get("role", "member")),
+        "scopes": token_scopes,
+    }
+
+ScopedUser = Annotated[dict[str, object], Security(get_current_user_with_scopes, scopes=["invoices:read"])]
+
+@app.get("/invoices")
+async def list_invoices(user: ScopedUser) -&gt; dict[str, list[int]]:
+    return {"invoice_ids": sorted(INVOICES)}</code></pre>
+      <p>Effect: the route publishes <code>invoices:read</code> as a required scope in OpenAPI documentation. In a full implementation, <code>create_access_token</code> includes a <code>"scopes"</code> claim containing the granted scopes as a space-separated string, for example <code>"invoices:read invoices:write"</code>, and the token endpoint grants only scopes the user is allowed. The dependency reads that claim after signature verification and returns <code>403</code> with a <code>WWW-Authenticate</code> challenge when a required scope is absent. The tokens issued by the section 2 example carry no <code>scopes</code> claim, so with this dependency alone they receive <code>403</code> for the scoped route until scopes are added at issuance. For owned resources such as invoice 10, the ownership condition in the query or handler must still be applied for every role except explicitly authorized administrators, and administrative access should be written to an audit log.</p>
     </section>
 
     <section class="lab-panel">
@@ -127,19 +337,71 @@ async def safe_get_invoice(invoice_id: int, user: CurrentUser, db: SessionDep):
         <h3 class="lab-title">Interactive Lab: JWT + RBAC + Ownership Access Guard</h3>
         <span class="lab-tag">Interactive Exercise</span>
       </div>
+      <p>Select a caller and simulate <code>GET /invoices/10</code>, where invoice 10 belongs to user 42. The output is a fixed illustration of the rules in this lesson.</p>
       <div class="controls">
         <label>Caller Role
           <select id="secRole">
-            <option value="anon">Anonymous (No Token)</option>
-            <option value="expired">Expired JWT Token</option>
-            <option value="member_owner">Member (user_id=42 — Owner of Invoice #10)</option>
-            <option value="member_other">Member (user_id=99 — NOT Owner of Invoice #10)</option>
-            <option value="admin">Admin (user_id=1 — Global Access)</option>
+            <option value="anon">Anonymous (no token)</option>
+            <option value="expired">Expired JWT</option>
+            <option value="member_owner">Member user_id=42 (owner of invoice 10)</option>
+            <option value="member_other">Member user_id=99 (not the owner)</option>
+            <option value="admin">Admin user_id=1 (global read access)</option>
           </select>
         </label>
         <button class="btn" onclick="testAuth()">Send GET /invoices/10</button>
       </div>
       <div id="secOut" class="output-box"></div>
+    </section>
+
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Signing tokens with a weak, hard-coded or per-process key.</strong> A secret committed to source control can be used to forge tokens for any user. A secret generated randomly at startup differs between workers, so a token issued after login on worker 1 is rejected with <code>401</code> when the next request reaches worker 2, and every restart logs all users out. Load one shared secret of at least 32 random bytes for HS256 from the environment or a secret manager, and rotate it deliberately.</li>
+        <li><strong>Trusting the <code>alg</code> header or skipping signature verification.</strong> Decoding with <code>jwt.decode(token, options={"verify_signature": False})</code> or choosing the algorithm from the token header lets an attacker alter claims or present an unsigned token. Always pass an explicit <code>algorithms=[...]</code> list and let verification failure return <code>401</code>.</li>
+        <li><strong>Putting sensitive data inside the JWT.</strong> The payload is Base64URL text that any holder can read. Never include passwords, hashes, API keys, full personal records or internal notes. Store only identifiers and the claims needed for authorization.</li>
+        <li><strong>Using a long-lived access token with no revocation path.</strong> A stolen JWT remains valid until <code>exp</code>. Keep access lifetimes short, store revocable refresh tokens server-side, and support revoking all sessions after a password change or account disable.</li>
+        <li><strong>Checking only whether the user is logged in.</strong> An endpoint such as <code>await db.get(Invoice, invoice_id)</code> returns any row to any authenticated caller (IDOR). Scope the query to the owner or compare the owner after loading, and return <code>404</code> for a resource the caller may not see.</li>
+        <li><strong>Performing role checks only in the frontend.</strong> Hiding a button does not restrict the API. Every protected route must enforce authentication and authorization on the server; front-end checks are only interface guidance.</li>
+        <li><strong>Comparing API keys or webhook signatures with <code>==</code>.</strong> String comparison can return early on the first differing byte, leaking timing information. Use <code>secrets.compare_digest</code> for secret tokens and signature comparisons, and verify official webhook signatures with the provider library.</li>
+        <li><strong>Different error messages for unknown users and wrong passwords.</strong> Distinct responses let an attacker enumerate valid usernames. Return one generic <code>401</code> message for both cases and perform a dummy hash verification for unknown usernames so response time does not reveal existence.</li>
+        <li><strong>Hashing or verifying passwords directly on the event loop.</strong> Argon2 is intentionally expensive. Running <code>password_hash.verify()</code> in an <code>async def</code> endpoint without offloading blocks the event loop for every other request on that worker. Use a plain <code>def</code> dependency or <code>await asyncio.to_thread(...)</code> as in the example.</li>
+        <li><strong>Logging tokens or passwords.</strong> Access logs, error trackers and request bodies can capture the <code>Authorization</code> header or login form. Exclude those fields from logs and never echo credentials in error responses.</li>
+        <li><strong>Using a refresh token as an access token.</strong> Without a <code>type</code> claim check, a long-lived refresh token can be replayed as an access credential for every route. Reject tokens whose <code>type</code> does not match the endpoint's expectation.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/security/" target="_blank" rel="noopener noreferrer">FastAPI — Security (introductory tutorial)</a></li>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/security/oauth2-jwt/" target="_blank" rel="noopener noreferrer">FastAPI — OAuth2 with Password (and hashing), Bearer with JWT tokens</a></li>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/security/simple-oauth2/" target="_blank" rel="noopener noreferrer">FastAPI — Simple OAuth2 with Password and Bearer</a></li>
+        <li><a href="https://fastapi.tiangolo.com/advanced/security/oauth2-scopes/" target="_blank" rel="noopener noreferrer">FastAPI — OAuth2 scopes</a></li>
+        <li><a href="https://fastapi.tiangolo.com/advanced/security/" target="_blank" rel="noopener noreferrer">FastAPI — Advanced Security</a></li>
+        <li><a href="https://pyjwt.readthedocs.io/en/stable/" target="_blank" rel="noopener noreferrer">PyJWT documentation</a></li>
+        <li><a href="https://frankie567.github.io/pwdlib/" target="_blank" rel="noopener noreferrer">pwdlib documentation</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc7519" target="_blank" rel="noopener noreferrer">RFC 7519 — JSON Web Token (JWT)</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc8725" target="_blank" rel="noopener noreferrer">RFC 8725 — JSON Web Token Best Current Practices</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc6749" target="_blank" rel="noopener noreferrer">RFC 6749 — The OAuth 2.0 Authorization Framework</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9106" target="_blank" rel="noopener noreferrer">RFC 9106 — Argon2 Memory-Hard Function for Password Hashing</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">Open Worldwide Application Security Project (OWASP) — Password Storage Cheat Sheet</a></li>
+        <li><a href="https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/" target="_blank" rel="noopener noreferrer">OWASP API Security Top 10 (2023) — API1: Broken Object Level Authorization</a></li>
+        <li><a href="https://pypi.org/project/pwdlib/0.4.2/" target="_blank" rel="noopener noreferrer">PyPI — pwdlib 0.4.2 package metadata</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>Distinguish authentication from authorization and state which status code belongs to each failure.</li>
+        <li>Why does <code>OAuth2PasswordBearer</code> alone not secure a route, and what additional validation must <code>get_current_user</code> perform?</li>
+        <li>Explain why putting a user's e-mail address or an internal API key in a JWT payload is a confidentiality defect even though the token is signed.</li>
+        <li>Which claim does PyJWT validate automatically on decode, and which exception indicates that it failed?</li>
+        <li>Why must <code>jwt.decode</code> be called with an explicit <code>algorithms</code> list instead of the algorithm named in the token header?</li>
+        <li>In the complete example, why does Grace receive <code>404</code> rather than <code>403</code> for invoice 10, and what would returning <code>403</code> disclose?</li>
+        <li>Why does the example run password verification with <code>asyncio.to_thread</code>, and what happens to other requests if it does not?</li>
+        <li>A team generates <code>SECRET_KEY = secrets.token_hex(32)</code> at module import time and runs four Uvicorn workers. Describe the two user-visible failures that result.</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">
@@ -153,11 +415,11 @@ async def safe_get_invoice(invoice_id: int, user: CurrentUser, db: SessionDep):
       const role = document.getElementById("secRole").value;
       const out = document.getElementById("secOut");
       const responses = {
-        anon: "HTTP 401 Unauthorized\nWWW-Authenticate: Bearer\n{ \"detail\": \"Not authenticated\" }\n-> Blocked at OAuth2PasswordBearer dependency before handler ran.",
-        expired: "HTTP 401 Unauthorized\nWWW-Authenticate: Bearer\n{ \"detail\": \"Invalid or expired credentials\" }\n-> PyJWT raised ExpiredSignatureError on `exp` claim.",
-        member_owner: "HTTP 200 OK\n{ \"invoice_id\": 10, \"owner_id\": 42, \"amount_cents\": 4900 }\n-> Authenticated (user 42) AND ownership check (owner_id == 42) passed!",
-        member_other: "HTTP 404 Not Found (or 403 Forbidden)\n{ \"detail\": \"Invoice not found\" }\n-> Authenticated (user 99), but ownership WHERE clause prevented IDOR leak!\nTip: Returning 404 avoids revealing whether Invoice #10 even exists.",
-        admin: "HTTP 200 OK\n{ \"invoice_id\": 10, \"owner_id\": 42, \"amount_cents\": 4900 }\n-> Authenticated (admin) — role policy grants read access; logged in audit trail."
+        anon: "HTTP 401 Unauthorized\nWWW-Authenticate: Bearer\n{ \"detail\": \"Not authenticated\" }\nRejected by the OAuth2PasswordBearer dependency before the handler ran.",
+        expired: "HTTP 401 Unauthorized\nWWW-Authenticate: Bearer\n{ \"detail\": \"Invalid or expired credentials\" }\nPyJWT raised ExpiredSignatureError on the exp claim.",
+        member_owner: "HTTP 200 OK\n{ \"invoice_id\": 10, \"owner_id\": \"42\", \"amount_cents\": 4900 }\nAuthenticated as user 42 and the ownership check (owner_id == 42) passed.",
+        member_other: "HTTP 404 Not Found\n{ \"detail\": \"Invoice not found\" }\nAuthenticated as user 99, but the ownership check failed. Returning 404 avoids revealing whether invoice 10 exists.",
+        admin: "HTTP 200 OK\n{ \"invoice_id\": 10, \"owner_id\": \"42\", \"amount_cents\": 4900 }\nAuthenticated as admin; the role policy grants read access and the access is logged to the audit trail."
       };
       out.textContent = responses[role];
     }

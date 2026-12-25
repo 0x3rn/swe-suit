@@ -18,67 +18,380 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 09 · Asynchronous Background Processing</span>
-      <h1>Queues, Jobs, Batches, Horizon &amp; Task Scheduling</h1>
+      <span class="hero-eyebrow">Lesson 09 · Asynchronous work and scheduled tasks</span>
+      <h1>Queues, jobs, retries, Horizon and task scheduling</h1>
       <p>
-        Keep HTTP requests blazingly fast by pushing emails, PDFs, billing webhooks, and AI pipelines onto Redis-backed
-        <strong>Laravel Queues</strong> supervised by <strong>Laravel Horizon</strong>, and schedule recurring cron jobs cleanly in <code>routes/console.php</code>.
+        Scope: This lesson covers Laravel queues, job classes, model serialization, retries and backoff, idempotent job
+        design, job batches and chains, Laravel Horizon, and the task scheduler in Laravel 13. It assumes Eloquent models
+        from Lesson 05, transactions and after-commit dispatch from Lesson 06, and the job examples in the module lab.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Production-Safe Queued Job (Idempotency, Backoff &amp; Eager Loading)</h2>
+      <h2>1. Queues, connections, jobs and workers</h2>
+      <p>
+        A queue is a store of pending tasks processed outside the HTTP request that created them. A job is a PHP class
+        that represents one unit of queued work. A worker is a long-running process started with
+        <code>php artisan queue:work</code> that takes jobs from a queue and executes them. A queue connection is a
+        backend driver configuration such as <code>database</code>, <code>redis</code>, <code>sqs</code>, or
+        <code>sync</code>.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Term</th><th>Meaning</th><th>Configured in</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Connection</td><td>The backend service and credentials used to store jobs, for example Redis or Amazon Simple Queue Service (SQS).</td><td><code>config/queue.php</code> and <code>.env</code></td></tr>
+          <tr><td>Queue</td><td>A named list within a connection, such as <code>default</code>, <code>emails</code>, or <code>imports</code>.</td><td>Job <code>onQueue()</code> call, connection configuration, or worker command.</td></tr>
+          <tr><td>Job</td><td>A class implementing <code>ShouldQueue</code> whose <code>handle()</code> method performs the work.</td><td><code>app/Jobs</code></td></tr>
+          <tr><td>Worker</td><td>The process that polls a queue and runs jobs.</td><td><code>php artisan queue:work</code> or Horizon</td></tr>
+          <tr><td><code>sync</code> driver</td><td>Executes the job immediately in the same process; used in development and tests.</td><td><code>QUEUE_CONNECTION=sync</code></td></tr>
+          <tr><td><code>failed_jobs</code> table</td><td>Stores jobs that exceeded their allowed attempts, when the database is configured as the failed-job store.</td><td>Migration created by the application skeleton or <code>php artisan make:queue-failed-table</code></td></tr>
+        </tbody>
+      </table>
+      <p>
+        Dispatching a job returns quickly to the caller while a separate worker performs the slow operation later. This
+        boundary matters for reliability: work can take longer than an HTTP timeout, a worker can crash mid-job, and
+        the same job can be delivered more than once.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>2. Defining and dispatching jobs</h2>
+      <p>
+        Generate a job with <code>php artisan make:job SendOrderConfirmation</code>. The class implements
+        <code>ShouldQueue</code> and uses the <code>Queueable</code> trait, which adds dispatching helpers and model
+        serialization support. Dependencies type-hinted on <code>handle()</code> are injected by the service container
+        (Lesson 02).
+      </p>
       <pre><code>&lt;?php
+// app/Jobs/SendOrderConfirmation.php
 namespace App\Jobs;
 
 use App\Models\Order;
-use Illuminate\Contracts\Queue\ShouldBeUnique;
+use App\Services\InvoicePdf;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Attributes\Tries;
+use Illuminate\Queue\Attributes\Backoff;
+use Illuminate\Queue\Attributes\Timeout;
 
-class GenerateInvoicePdf implements ShouldQueue, ShouldBeUnique
+#[Tries(5)]
+#[Backoff([10, 30, 60])]
+#[Timeout(90)]
+class SendOrderConfirmation implements ShouldQueue
 {
     use Queueable;
 
-    public int $tries = 5;
-    public int $timeout = 60;
-    public array $backoff = [10, 30, 120, 300]; // Exponential backoff in seconds!
-    public int $uniqueFor = 300;               // Redis atomic lock prevents duplicate enqueues!
+    public function __construct(
+        public Order $order,
+    ) {}
 
-    public function __construct(public readonly Order $order) {}
-
-    public function uniqueId(): string
+    public function handle(InvoicePdf $pdf): void
     {
-        return (string) $this-&gt;order-&gt;id;
-    }
-
-    public function handle(): void
-    {
-        // Note: SerializesModels re-fetches ONLY the Order row by PK (without eager relations)!
-        // Explicitly load relations inside handle() so preventLazyLoading() stays happy!
-        $this-&gt;order-&gt;load(['customer', 'items']);
-        if ($this-&gt;order-&gt;invoice_pdf_path !== null) {
-            return; // Idempotent guard against duplicate delivery!
+        // Re-run the work only when the order still needs it (idempotency).
+        if ($this->order-&gt;confirmed_at !== null) {
+            return;
         }
-        // Generate &amp; upload PDF...
+
+        $document = $pdf-&gt;render($this-&gt;order);
+
+        $this-&gt;order-&gt;forceFill(['confirmed_at' =&gt; now()])-&gt;save();
     }
 }</code></pre>
+      <pre><code>&lt;?php
+// Dispatching from a controller after a transaction commits (Lesson 06).
+SendOrderConfirmation::dispatch($order)-&gt;afterCommit();
+
+// Delay and queue selection.
+SendOrderConfirmation::dispatch($order)
+    -&gt;delay(now()-&gt;addMinutes(5))
+    -&gt;onQueue('emails');
+
+// Inside a queued job, dispatch another job.
+SendOrderConfirmation::dispatch($this-&gt;order)-&gt;afterCommit();</code></pre>
+      <p>
+        Effect: the job is serialized onto the configured connection and picked up by a worker. Attributes on the class
+        set a maximum of five attempts, wait 10, 30, then 60 seconds between retries, and time out after 90 seconds.
+        The <code>handle()</code> method checks the order state before sending, so a repeated delivery does not send a
+        second confirmation.
+      </p>
+      <h3>2.1 Model serialization in job payloads</h3>
+      <p>
+        When a job accepts an Eloquent model, <code>Queueable</code> serializes only the model identifier into the queue
+        payload and re-retrieves the model from the database when the worker processes the job. Loaded Eloquent
+        relationships are also serialized and re-retrieved. Two consequences follow from the documentation:
+      </p>
+      <ul>
+        <li>Any relationship constraints applied before dispatch are not preserved. A relation loaded with <code>with(['items' =&gt; fn ($q) =&gt; $q-&gt;where('active', true)])</code> is re-retrieved in full when the job runs, so the job must re-apply the filter if it needs only a subset.</li>
+        <li>Large loaded relations increase payload size. Use <code>$order-&gt;withoutRelations()</code>, <code>$order-&gt;withoutRelation('items')</code>, the <code>#[WithoutRelations]</code> parameter or class attribute, or pass scalar identifiers and load the model inside <code>handle()</code>.</li>
+      </ul>
+      <p>
+        Collections or arrays of models do not restore their eager-loaded relations automatically; load the needed
+        relations inside the job. If a model was deleted while the job was waiting, the job fails with a
+        <code>ModelNotFoundException</code> by default. The <code>#[DeleteWhenMissingModels]</code> attribute makes
+        Laravel discard such jobs quietly instead.
+      </p>
     </section>
 
     <section class="card">
-      <h2>2. Laravel Horizon &amp; Modern Scheduling in <code>routes/console.php</code></h2>
+      <h2>3. Retries, backoff, timeouts and failed jobs</h2>
       <p>
-        <strong>Laravel Horizon</strong> gives you auto-scaling Redis queue supervisors, metrics, failed-job retries, and a live dashboard configured in <code>config/horizon.php</code>.
-        For recurring tasks, Laravel 11/12/13 defines schedules right in <code>routes/console.php</code> (driven by one cron entry: <code>* * * * * php artisan schedule:run</code>):
+        An attempt is one execution cycle of a job. By default, Laravel attempts a job once; a job that throws is marked
+        failed unless a higher attempt limit is configured. Retries are essential for transient failures such as a
+        timeout talking to an external service, and dangerous for jobs that are not idempotent (section 4).
+      </p>
+      <table>
+        <thead>
+          <tr><th>Setting</th><th>Where it is defined</th><th>Effect</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>--tries=3</code></td><td><code>queue:work</code> command line</td><td>Default for jobs handled by that worker command. A job that declares its own <code>tries</code> limit or <code>#[Tries]</code> attribute overrides it; the job attribute is the documented per-job setting for Laravel 13.</td></tr>
+          <tr><td><code>#[Tries(5)]</code> or <code>tries()</code> method</td><td>Job class</td><td>Takes precedence over the worker <code>--tries</code> option. <code>--tries=0</code> on the worker retries indefinitely.</td></tr>
+          <tr><td><code>#[Backoff([10, 30, 60])]</code> or <code>backoff()</code> method</td><td>Job class</td><td>Wait time in seconds before each retry. A single value applies to every retry.</td></tr>
+          <tr><td><code>retryUntil()</code></td><td>Job class, returns a <code>DateTime</code></td><td>Stops retrying at a point in time. If both <code>retryUntil()</code> and a tries limit exist, <code>retryUntil()</code> takes precedence.</td></tr>
+          <tr><td><code>#[Timeout(90)]</code> or <code>--timeout=30</code></td><td>Job class or worker command</td><td>The worker terminates a job that runs longer than the limit. The worker default timeout is 60 seconds; the job attribute takes precedence.</td></tr>
+          <tr><td><code>retry_after</code></td><td><code>config/queue.php</code> per connection</td><td>Seconds before an in-flight job is released back to the queue. Keep it several seconds longer than the worker timeout so a frozen job is terminated before it is retried.</td></tr>
+          <tr><td><code>#[MaxExceptions(3)]</code></td><td>Job class</td><td>Allows many attempts but fails the job after a given number of unhandled exceptions.</td></tr>
+          <tr><td><code>failed(?Throwable $e)</code></td><td>Job class method</td><td>Runs when the job finally fails; use it to notify an operator or record the failure.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>&lt;?php
+// app/Jobs/ChargeInvoice.php
+namespace App\Jobs;
+
+use App\Models\Invoice;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Attributes\Backoff;
+use Illuminate\Queue\Attributes\Tries;
+use Throwable;
+
+#[Tries(4)]
+#[Backoff([15, 60, 180])]
+class ChargeInvoice implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public Invoice $invoice) {}
+
+    public function handle(): void
+    {
+        // Payment gateway call, with a gateway idempotency key in the real request.
+    }
+
+    public function failed(?Throwable $exception): void
+    {
+        $this-&gt;invoice-&gt;update(['status' =&gt; 'charge_failed']);
+    }
+}</code></pre>
+      <pre><code># Inspect and manage failed jobs (effect: prints or retries records)
+php artisan queue:failed
+php artisan queue:retry ce7bb17c-cdd8-41f0-a8ec-7b4fef4e5ece
+php artisan queue:retry all
+php artisan queue:forget ce7bb17c-cdd8-41f0-a8ec-7b4fef4e5ece
+php artisan queue:flush</code></pre>
+      <p>
+        Effect: <code>ChargeInvoice</code> is attempted four times with increasing delays and records a failure status
+        when all attempts are exhausted. Failed jobs appear in the failed-job store and can be retried one at a time,
+        by queue, or all at once. The <code>queue:flush</code> command deletes failed job records permanently.
+      </p>
+      <p>
+        A worker restart is required after deploying new job code. <code>php artisan queue:restart</code> signals workers
+        to exit after finishing their current job; a process manager such as Supervisor restarts them with the new code.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Idempotency and duplicate processing</h2>
+      <p>
+        Queue delivery is at least once: a worker may crash after performing side effects but before acknowledging the
+        job, the job may time out while the external call succeeded, or a failed job may be retried manually. Idempotency
+        means that running the same job more than once produces the same final state and the same external effects as
+        running it once.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Job side effect</th><th>Non-idempotent failure on retry</th><th>Idempotent design</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Charge a payment card</td><td>Customer is charged twice after the first attempt succeeded but timed out before acknowledgment.</td><td>Send a stable idempotency key derived from the invoice or order identifier to the payment provider and store the resulting charge identifier before continuing.</td></tr>
+          <tr><td>Send an email or notification</td><td>Customer receives duplicate messages for the same order event.</td><td>Record a notification-sent marker or unique event row before sending; check it at the start of <code>handle()</code>.</td></tr>
+          <tr><td>Insert a derived row</td><td>A unique key violation or duplicate report row on the second attempt.</td><td>Use <code>updateOrCreate()</code>, an upsert, or a unique index on the business key, then let the duplicate fail safely or be skipped.</td></tr>
+          <tr><td>Update a balance</td><td>Increment applied twice.</td><td>Record a ledger entry with a unique reference to the source job or event and apply the balance change in the same transaction only when the ledger insert succeeds.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>&lt;?php
+// Idempotent pattern: a unique ledger reference plus a transaction.
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Facades\DB;
+
+public function handle(): void
+{
+    try {
+        DB::transaction(function (): void {
+            DB::table('ledger_entries')-&gt;insert([
+                'reference'    =&gt; 'invoice:'.$this-&gt;invoice-&gt;uuid,
+                'amount_cents' =&gt; $this-&gt;invoice-&gt;total_cents,
+                'created_at'   =&gt; now(),
+            ]);
+
+            DB::table('accounts')
+                -&gt;where('id', $this-&gt;invoice-&gt;account_id)
+                -&gt;decrement('balance_cents', $this-&gt;invoice-&gt;total_cents);
+        });
+    } catch (UniqueConstraintViolationException) {
+        // The entry already exists: this delivery is a duplicate retry.
+    }
+}</code></pre>
+      <p>
+        Effect: the <code>ledger_entries.reference</code> unique index lets only one delivery insert the entry and
+        decrement the balance. A second delivery hits the unique constraint and exits without changing the balance.
+        The database constraint, not application timing, enforces the guarantee.
+      </p>
+      <p>
+        Unique jobs address a different problem. A job implementing <code>ShouldBeUnique</code> acquires a lock keyed by
+        the job class or a <code>uniqueId()</code> method at dispatch time, so a duplicate job is not placed on the queue
+        while the first is pending. The lock is released when the job completes or fails. This reduces duplicate work
+        but does not make an executing or retried job idempotent. The <code>#[UniqueFor]</code> attribute or
+        <code>uniqueFor</code> property bounds the lock duration, and <code>ShouldBeUniqueUntilProcessing</code> releases
+        the lock before processing starts. A job must not implement both <code>ShouldBeUnique</code> and the debouncing
+        feature at the same time.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Batches, chains, and Horizon</h2>
+      <p>
+        A job chain runs jobs in sequence, moving to the next only if the previous succeeds. A job batch dispatches
+        many jobs that may run in parallel on multiple workers and tracks aggregate progress with completion callbacks.
+      </p>
+      <pre><code>&lt;?php
+use App\Jobs\ImportCsv;
+use Illuminate\Bus\Batch;
+use Illuminate\Support\Facades\Bus;
+use Throwable;
+
+$batch = Bus::batch([
+    new ImportCsv(1, 100),
+    new ImportCsv(101, 200),
+    new ImportCsv(201, 300),
+])-&gt;name('orders-import')
+  -&gt;then(function (Batch $batch): void {
+      // All jobs completed successfully.
+  })
+  -&gt;catch(function (Batch $batch, Throwable $e): void {
+      // A batch job failed.
+  })
+  -&gt;finally(function (Batch $batch): void {
+      // The batch finished, successfully or not.
+  })
+  -&gt;dispatch();
+
+// Chain: executes in order and stops on the first failure.
+Bus::chain([
+    new ImportCsv(1, 100),
+    new ImportCsv(101, 200),
+    new ImportCsv(201, 300),
+])-&gt;dispatch();</code></pre>
+      <p>
+        Effect: the batch jobs are registered in the <code>job_batches</code> table and the batch <code>$batch-&gt;id</code>
+        can be used to query progress. The <code>then()</code> callback runs only after every job succeeds; the
+        <code>catch()</code> callback runs when a job fails; <code>finally()</code> always runs. The chain runs its jobs
+        strictly one after another.
+      </p>
+      <p>
+        Laravel Horizon is a queue dashboard and code-driven worker configuration package for Redis queues. Worker
+        counts, balancing, and queue assignment are declared in <code>config/horizon.php</code>, and the dashboard shows
+        throughput, runtime, and failures. Horizon requires Redis and is not compatible with Redis Cluster. After a
+        deployment that changes job code, run <code>php artisan horizon:terminate</code> so the Horizon processes restart
+        and load the new code. Horizon must run under a process manager such as Supervisor so that the termination and
+        restart are supervised.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>6. Task scheduling</h2>
+      <p>
+        The scheduler defines recurring tasks in code instead of server cron entries. Scheduled tasks are usually
+        declared in <code>routes/console.php</code> using the <code>Schedule</code> facade. A single server cron entry
+        runs <code>php artisan schedule:run</code> every minute; the command evaluates each task's schedule and runs the
+        tasks that are due.
       </p>
       <pre><code>&lt;?php
 // routes/console.php
+use App\Jobs\SyncSubscriptions;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Schedule;
 
 Schedule::command('billing:sync-subscriptions')
     -&gt;everyFiveMinutes()
-    -&gt;withoutOverlapping() // Prevents overlapping runs if one takes &gt;5 min!
-    -&gt;onOneServer();       // Uses Redis lock so 4 web nodes don't all run the job 4 times!</code></pre>
+    -&gt;withoutOverlapping()
+    -&gt;onOneServer();
+
+Schedule::job(new SyncSubscriptions)-&gt;everyTenMinutes()-&gt;onOneServer();
+
+Schedule::call(function (): void {
+    // Short, idempotent task.
+})-&gt;daily()-&gt;name('daily-cleanup')-&gt;onOneServer();</code></pre>
+      <pre><code># Server cron entry: one line, runs every minute (effect: triggers due tasks)
+* * * * * cd /path-to-your-project && php artisan schedule:run &gt;&gt; /dev/null 2&gt;&amp;1
+
+# List scheduled tasks and their next run times
+php artisan schedule:list</code></pre>
+      <table>
+        <thead>
+          <tr><th>Method</th><th>Purpose</th><th>Requirement or caveat</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>withoutOverlapping()</code></td><td>Prevents a new run while the previous run of the same task is still executing.</td><td>Uses a cache lock. The lock expires after 24 hours by default; an integer argument sets the expiry in minutes. Clear stuck locks with <code>php artisan schedule:clear-cache</code>.</td></tr>
+          <tr><td><code>onOneServer()</code></td><td>Runs the task on only one server when the scheduler runs on several servers.</td><td>Requires the <code>database</code>, <code>memcached</code>, <code>dynamodb</code>, or <code>redis</code> cache driver shared by all servers. Scheduled closures without a <code>name()</code> are excluded and run on every server.</td></tr>
+          <tr><td><code>timezone('UTC')</code></td><td>Evaluates the schedule in a specific timezone.</td><td>Otherwise the application timezone applies.</td></tr>
+          <tr><td><code>runInBackground()</code></td><td>Starts the task without waiting for it to finish before running other due tasks.</td><td>Output must be directed to a file or <code>/dev/null</code>; result status is not collected in the same way.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Non-idempotent job retries:</strong> a job that charges a card, sends an email, or increments a balance without a duplicate guard performs the effect again on every retry or manual <code>queue:retry</code>. Add an idempotency key, a unique database constraint, or a state check inside the transaction.</li>
+        <li><strong>Dispatching inside a transaction without after-commit:</strong> a worker can start before the transaction commits and fail to find the row, or run for a transaction that later rolls back. Use <code>-&gt;afterCommit()</code>, the connection's <code>after_commit</code> option, or <code>ShouldDispatchAfterCommit</code> on events (Lesson 06).</li>
+        <li><strong>Worker timeout shorter than job work:</strong> a job killed by the timeout is retried. If its side effect already happened, the retry duplicates it. Keep job timeouts realistic, make jobs idempotent, and keep <code>retry_after</code> longer than the worker timeout.</li>
+        <li><strong>Duplicate scheduled task across servers:</strong> every web or worker server runs cron with <code>schedule:run</code>, so a task without <code>onOneServer()</code> executes once per server. Billing syncs and report generation need <code>onOneServer()</code> and a shared cache store.</li>
+        <li><strong>Closure schedule with <code>onOneServer()</code> but no name:</strong> the scheduler excludes unnamed closures from the single-server lock, so the task still runs on every server. Add <code>-&gt;name('unique-name')</code>.</li>
+        <li><strong>Overlapping runs:</strong> a task that takes longer than its interval starts again before the first run finishes. Add <code>withoutOverlapping()</code> and size the lock expiry to the real maximum runtime.</li>
+        <li><strong>Stale relation state in a job:</strong> a job relaunches with relations re-retrieved in full, ignoring the constraints applied before dispatch. Re-query or re-apply constraints in <code>handle()</code> and avoid serializing large eager-loaded graphs with <code>withoutRelations()</code>.</li>
+        <li><strong>Worker code not reloaded after deploy:</strong> queue workers keep the old PHP classes in memory until restarted. Run <code>php artisan queue:restart</code> for <code>queue:work</code>, or <code>php artisan horizon:terminate</code> for Horizon, in the deployment sequence.</li>
+        <li><strong>Failed-job store disabled or full:</strong> with no failed-job storage, exhausted jobs disappear after the last exception. Confirm the <code>failed_jobs</code> migration and storage configuration, and alert on failure events.</li>
+        <li><strong>Unbounded batch retry:</strong> retrying a failed batch job without checking which chunks succeeded can duplicate imports. Make chunk jobs idempotent per chunk identifier.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://laravel.com/docs/13.x/queues" target="_blank" rel="noopener noreferrer">Laravel 13.x documentation — Queues</a></li>
+        <li><a href="https://laravel.com/docs/13.x/horizon" target="_blank" rel="noopener noreferrer">Laravel 13.x documentation — Laravel Horizon</a></li>
+        <li><a href="https://laravel.com/docs/13.x/scheduling" target="_blank" rel="noopener noreferrer">Laravel 13.x documentation — Task scheduling</a></li>
+        <li><a href="https://laravel.com/docs/13.x/events" target="_blank" rel="noopener noreferrer">Laravel 13.x documentation — Events and queued listeners</a></li>
+        <li><a href="https://laravel.com/docs/13.x/deployment" target="_blank" rel="noopener noreferrer">Laravel 13.x documentation — Deployment and queue worker restarts</a></li>
+        <li><a href="https://laravel.com/docs/13.x/cache" target="_blank" rel="noopener noreferrer">Laravel 13.x documentation — Cache atomic locks</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Distinguish a queue connection, a queue, a job, and a worker, and name where each is configured.</li>
+        <li>What is serialized into the queue payload when a job constructor accepts an Eloquent model with loaded relations, and what happens to relation constraints?</li>
+        <li>By default, how many times does Laravel attempt a failing job, and which setting takes precedence when both <code>retryUntil()</code> and a tries limit are present?</li>
+        <li>Describe one concrete non-idempotent job and how to redesign it so a retry does not duplicate the side effect.</li>
+        <li>What problem does <code>ShouldBeUnique</code> solve, and why does it not replace idempotent job handling?</li>
+        <li>Which methods configure a batch, and when does each callback run?</li>
+        <li>Why does a scheduled task on four servers run four times, and which two methods prevent duplicate and overlapping executions?</li>
+        <li>What command restarts Horizon workers after a deployment, and why is it required?</li>
+      </ol>
     </section>
 
     <section class="lab-panel">

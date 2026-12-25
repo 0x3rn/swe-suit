@@ -18,123 +18,294 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 06 · The #1 FastAPI Production Pitfall</span>
-      <h1><code>async def</code> vs <code>def</code>, Event Loop &amp; Concurrency</h1>
+      <span class="hero-eyebrow">Lesson 06 · Event Loop &amp; Concurrency</span>
+      <h1>Async and synchronous endpoints, the event loop and worker threads</h1>
       <p>
-        Putting <code>async def</code> on an endpoint that calls a synchronous library does NOT make it faster—it
-        <strong>freezes your entire worker process</strong>. Learn the exact rules FastAPI and AnyIO use to schedule routes.
+        Scope: how FastAPI schedules <code>async def</code> and plain <code>def</code> endpoints and dependencies, what the asyncio event loop and the AnyIO threadpool each do, which libraries require which endpoint style, and how blocking calls and central processing unit (CPU)-bound work affect a worker process. The lesson assumes basic Python functions and the endpoint declarations from lessons 1 to 5.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. The Golden Rule of FastAPI Concurrency</h2>
-      <p>FastAPI inspects whether your endpoint (and each dependency!) is defined with <code>async def</code> or regular <code>def</code>:</p>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4><code>async def endpoint()</code></h4>
-          <p>Runs <strong>directly on the single main asyncio event loop</strong>. Blazingly fast for thousands of concurrent I/O waits (<code>await httpx</code>, <code>await async_db</code>), but ANY blocking call freezes every other user!</p>
-        </div>
-        <div class="mini-card">
-          <h4><code>def endpoint()</code> (No <code>async</code>)</h4>
-          <p>FastAPI automatically offloads it to <strong>AnyIO's external threadpool</strong> (default 40 worker threads per process) and awaits the thread without blocking the event loop.</p>
-        </div>
-      </div>
-
-      <div class="analogy">
-        <strong>Concurrency Rule:</strong> <code>async def</code> endpoints execute directly on the event loop and must never call blocking I/O (such as <code>time.sleep()</code> or synchronous <code>requests</code>), which stalls all concurrent requests. Synchronous <code>def</code> routes execute safely inside an AnyIO worker threadpool.
-      </div>
-
+      <h2>1. The execution model for endpoints and dependencies</h2>
+      <p>An <strong>event loop</strong> is a single-threaded scheduler that runs <strong>coroutines</strong>, functions defined with <code>async def</code>. A coroutine runs until it reaches an <code>await</code> expression that suspends it; the event loop then switches to another ready coroutine. When the awaited input/output (I/O) operation completes, the coroutine becomes ready again. Only one piece of Python code runs on the event loop at any moment, so any call that does not suspend blocks every coroutine on that loop until it returns.</p>
+      <p>A <strong>threadpool</strong> is a fixed set of operating-system threads that execute ordinary blocking functions. FastAPI inspects each endpoint and dependency at startup:</p>
       <table>
         <thead>
           <tr>
-            <th>What Your Route Calls</th>
-            <th>Use <code>async def</code> or <code>def</code>?</th>
-            <th>Why?</th>
+            <th>Declaration</th>
+            <th>Where FastAPI runs it</th>
+            <th>Effect of a blocking call inside it</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td><code>httpx.AsyncClient</code>, <code>asyncpg</code>, <code>redis.asyncio</code>, <code>AsyncSession</code></td>
-            <td><strong><code>async def</code></strong></td>
-            <td>True non-blocking I/O—handles thousands of concurrent waits with tiny RAM.</td>
+            <td><code>async def endpoint(...)</code></td>
+            <td>Directly on the asyncio event loop of the worker process.</td>
+            <td>Blocks the event loop: every other request, task and WebSocket message on that worker waits until the call returns.</td>
           </tr>
           <tr>
-            <td><code>requests.get</code>, sync SQLAlchemy/psycopg2, <code>boto3</code>, <code>time.sleep</code></td>
-            <td><strong>Plain <code>def</code></strong> (or <code>await asyncio.to_thread(...)</code>)</td>
-            <td>Runs safely in AnyIO's threadpool without freezing the event loop!</td>
+            <td><code>def endpoint(...)</code> (no <code>async</code>)</td>
+            <td>In the external threadpool that AnyIO provides, called through <code>anyio.to_thread.run_sync</code>; the event loop awaits the thread result and keeps serving other coroutines.</td>
+            <td>Blocks only the worker thread it occupies. The default AnyIO limiter allows 40 such threads per process; further sync requests wait for a free thread.</td>
           </tr>
           <tr>
-            <td>Heavy CPU math (image resizing, PDF generation, ML inference, bcrypt/Argon2)</td>
-            <td><strong>ProcessPoolExecutor / Background Worker Queue</strong></td>
-            <td>Python's GIL (unless running free-threaded 3.13t/3.14t+) limits CPU threads in one process; offload heavy CPU to separate processes or Celery/ARQ workers.</td>
+            <td><code>async def</code> dependency</td>
+            <td>On the event loop, like an async endpoint.</td>
+            <td>Blocks the event loop for every request that uses the dependency.</td>
+          </tr>
+          <tr>
+            <td><code>def</code> dependency</td>
+            <td>In the same AnyIO threadpool.</td>
+            <td>Occupies one thread of the shared 40-thread pool while it runs.</td>
           </tr>
         </tbody>
       </table>
+      <div class="info-box">
+        <strong>AnyIO</strong> is the asynchronous compatibility library that Starlette and FastAPI use to run code on the event loop, manage task groups and offload synchronous functions to threads. Its default thread limiter in Starlette is 40 tokens. The limit is per process, and FastAPI's synchronous endpoints and synchronous dependencies share it with other code that uses the same limiter.
+      </div>
+
+      <h3>1.1 Choosing <code>async def</code> or <code>def</code></h3>
+      <table>
+        <thead>
+          <tr>
+            <th>What the endpoint or dependency calls</th>
+            <th>Declaration</th>
+            <th>Reason</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>httpx.AsyncClient</code>, <code>asyncpg</code>, <code>redis.asyncio</code>, SQLAlchemy <code>AsyncSession</code>, <code>asyncio.sleep</code></td>
+            <td><code>async def</code></td>
+            <td>These libraries suspend at <code>await</code> instead of blocking the thread, so the event loop can serve other requests during each wait.</td>
+          </tr>
+          <tr>
+            <td><code>requests</code>, synchronous SQLAlchemy with psycopg, <code>psycopg2</code>, synchronous boto3 clients, <code>time.sleep</code></td>
+            <td>Plain <code>def</code> (or <code>await asyncio.to_thread(...)</code> from an async function)</td>
+            <td>The library blocks until the operation completes. Running it in the threadpool keeps the event loop free.</td>
+          </tr>
+          <tr>
+            <td>Asynchronous work plus one occasional synchronous call</td>
+            <td><code>async def</code> with <code>await asyncio.to_thread(func, ...)</code></td>
+            <td>Moves only that call to a worker thread while keeping the rest of the endpoint asynchronous.</td>
+          </tr>
+          <tr>
+            <td>Central processing unit (CPU)-heavy work: image resizing, Portable Document Format (PDF) generation, video encoding, large numerical computations, batch inference</td>
+            <td>Separate process pool or background worker process</td>
+            <td>CPU work does not become asynchronous by being awaited. Processes have separate interpreters and can use several CPU cores; a task queue also moves the work out of the request.</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="tip">
+        <strong>Password hashing is CPU-heavy.</strong> Argon2 and bcrypt (lessons 6 and 8) perform deliberate CPU and memory work. Calling verification directly in an <code>async def</code> endpoint or dependency occupies the event loop for each verification. Run it in a plain <code>def</code> or through <code>asyncio.to_thread</code>. Some hashing libraries release the Global Interpreter Lock (GIL) during native computation, but the call still takes CPU time and should not run on the loop.
+      </div>
     </section>
 
     <section class="card">
-      <h2>2. Good vs Catastrophic Code Side-by-Side</h2>
-      <pre><code>import asyncio
+      <h2>2. Correct and incorrect patterns</h2>
+      <p>The following file contains one blocking pattern and three corrected alternatives. Each route returns the same shape of JavaScript Object Notation (JSON); the difference is which thread is blocked while the call waits.</p>
+      <pre><code># patterns.py — complete and runnable with fastapi 0.168.3, httpx 0.29.0, requests 2.x
+import asyncio
 import time
 import httpx
 import requests
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
 app = FastAPI()
 
-# ❌ CATASTROPHIC: Blocking call inside async def freezes ALL concurrent requests!
 @app.get("/bad-blocking")
-async def bad_blocking():
-    res = requests.get("https://api.example.com/slow")  # Blocks event loop!
-    return res.json()
+async def bad_blocking() -&gt; dict[str, object]:
+    # Defect: a synchronous Hypertext Transfer Protocol (HTTP) client blocks the event loop for the whole timeout.
+    try:
+        res = requests.get("https://example.com", timeout=5)
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail="Upstream request failed") from exc
+    return {"status": res.status_code}
 
-# ✅ GOOD (Option 1): Use async-native library inside async def
 @app.get("/good-async")
-async def good_async():
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        res = await client.get("https://api.example.com/slow")
-    return res.json()
+async def good_async() -&gt; dict[str, object]:
+    # Async client: the coroutine suspends at await, so other requests can run.
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            res = await client.get("https://example.com")
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="Upstream request failed") from exc
+    return {"status": res.status_code}
 
-# ✅ GOOD (Option 2): Keep sync library in a plain `def` route (runs in threadpool)
 @app.get("/good-sync")
-def good_sync():
-    res = requests.get("https://api.example.com/slow", timeout=5.0)
-    return res.json()
+def good_sync() -&gt; dict[str, object]:
+    # Plain def: FastAPI runs this function in the AnyIO threadpool.
+    try:
+        res = requests.get("https://example.com", timeout=5)
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail="Upstream request failed") from exc
+    return {"status": res.status_code}
 
-# ✅ GOOD (Option 3): Inside an async def, wrap occasional sync calls with asyncio.to_thread
 @app.get("/good-hybrid")
-async def good_hybrid():
-    data = await asyncio.to_thread(time.sleep, 0.2)
-    return {"done": True}</code></pre>
+async def good_hybrid() -&gt; dict[str, object]:
+    # Occasional blocking call offloaded from the event loop.
+    await asyncio.to_thread(time.sleep, 0.05)
+    return {"slept": True}
 
-      <div class="danger-box">
-        <strong>Hidden Trap — Sync Dependencies Too</strong>
-        The same rule applies to every <code>Depends(...)</code> function. A blocking call inside an <code>async def get_current_user()</code>
-        (for example, calling a synchronous database or synchronous Argon2 verification directly on the event loop) blocks the entire server.
-        Make blocking dependencies plain <code>def</code> or wrap CPU-heavy hashing in <code>await asyncio.to_thread(password_hash.verify, ...)</code>!
-      </div>
+# With network access, GET /good-sync and GET /good-async return {"status": 200}
+# when example.com answers 200. Without network access, the upstream routes
+# return 502 with the stated detail.
+# The offloaded route needs no network and runs in the test client:
+with TestClient(app) as client:
+    print(client.get("/good-hybrid").json())  # {'slept': True}</code></pre>
+      <p>Effect: running the file prints <code>{'slept': True}</code>. <code>/good-async</code> uses an asynchronous client so the event loop can serve other requests while the network call is pending. <code>/good-sync</code> uses the same blocking library inside a plain <code>def</code>, so the event loop remains free and only one threadpool thread waits. <code>/good-hybrid</code> keeps an asynchronous endpoint while moving one blocking call off the loop. <code>/bad-blocking</code> returns the same result as <code>/good-sync</code> in a single-request test, which is why the defect is easy to miss: the problem appears under concurrency.</p>
+
+      <h3>2.1 Measuring the difference with a client</h3>
+      <pre><code># stall.py — complete and runnable; no external network required
+import asyncio
+import time
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+app = FastAPI()
+
+@app.get("/blocking")
+async def blocking() -&gt; dict[str, bool]:
+    time.sleep(0.2)          # defect: blocks the event loop
+    return {"ok": True}
+
+@app.get("/nonblocking")
+async def nonblocking() -&gt; dict[str, bool]:
+    await asyncio.sleep(0.2)  # suspends, releasing the loop
+    return {"ok": True}
+
+async def main() -&gt; None:
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        start = time.perf_counter()
+        await asyncio.gather(client.get("/blocking"), client.get("/blocking"))
+        print(round(time.perf_counter() - start, 2))  # about 0.40: serialized by the blocked loop
+
+        start = time.perf_counter()
+        await asyncio.gather(client.get("/nonblocking"), client.get("/nonblocking"))
+        print(round(time.perf_counter() - start, 2))  # about 0.20: both waits overlap
+
+asyncio.run(main())</code></pre>
+      <p>Effect: two concurrent requests to <code>/blocking</code> take about 0.4 seconds because the first <code>time.sleep</code> prevents the event loop from even starting the second request. Two concurrent requests to <code>/nonblocking</code> take about 0.2 seconds because both coroutines suspend at <code>await</code> and resume when their timers expire. The numbers are illustrative elapsed times with a 0.2-second delay; scheduler overhead adds a small amount.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. The threadpool and CPU-bound work</h2>
+      <p>The AnyIO threadpool lets synchronous libraries run without blocking the event loop, but it does not make those libraries concurrent beyond its fixed number of threads and does not make CPU-bound Python code parallel. Three limits determine behaviour:</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Limit</th>
+            <th>What it means in a FastAPI process</th>
+            <th>Consequence and mitigation</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>40 threadpool tokens by default</td>
+            <td>At most 40 synchronous endpoints or dependencies run at the same time per worker process.</td>
+            <td>A 41st synchronous request waits for a thread. Either use asynchronous libraries for I/O-bound waits or run more worker processes (lesson 12). The limiter is accessible through AnyIO if a different limit is justified and tested.</td>
+          </tr>
+          <tr>
+            <td>GIL in default CPython builds</td>
+            <td>Only one thread executes Python bytecode at a time. Native libraries that release the GIL can overlap their work, but pure-Python loops cannot use several cores through threads.</td>
+            <td>Pure-Python CPU work in <code>def</code> endpoints also occupies the threadpool and competes for the GIL. Offload it to a process pool or a separate worker service.</td>
+          </tr>
+          <tr>
+            <td>One event loop per worker process</td>
+            <td>All asynchronous routes of a worker share one loop.</td>
+            <td>Long blocking work on the loop delays every request in that process. Multiple workers spread the load across processes, but each process still obeys the rule.</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>Free-threaded CPython builds, an optional build variant available in recent Python versions starting with Python 3.13, remove the GIL by default, but they are not the default interpreter and third-party extension compatibility varies. The guidance for this module does not depend on them: keep CPU-bound work out of request handlers and use separate processes or workers. The Python documentation and the FastAPI concurrency documentation describe these behaviours in more detail (section 6).</p>
+      <pre><code># cpu_offload.py — process pool pattern for a blocking CPU-heavy function
+import asyncio
+from concurrent.futures import ProcessPoolExecutor
+
+executor = ProcessPoolExecutor(max_workers=2)
+
+def render_report(payload: dict[str, int]) -&gt; int:
+    # Stand-in for CPU-heavy pure-Python work.
+    total = 0
+    for value in range(payload["rows"]):
+        total += value % 7
+    return total
+
+async def handle(rows: int) -&gt; int:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(executor, render_report, {"rows": rows})
+
+print(asyncio.run(handle(1000)))  # 2997
+# For production, prefer a task queue (lesson 9) so work survives restarts and is retried.</code></pre>
+      <p>Effect: the CPU function runs in a child process, leaving the event loop and the threadpool responsive. The printed <code>2997</code> is <code>sum(i % 7 for i in range(1000))</code>: 142 complete blocks of seven contribute 142 × 21 = 2982, and the remaining six values 0 through 5 contribute 15. A <code>ProcessPoolExecutor</code> created at module level belongs to that worker process; create and shut it down in the application lifespan (lesson 9). For production, prefer a task queue (lesson 9) so work survives restarts and can be retried.</p>
     </section>
 
     <section class="lab-panel">
       <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: Event Loop vs Threadpool Throughput Simulator</h3>
-        <span class="lab-tag">Live Math Simulator</span>
+        <h3 class="lab-title">Interactive Lab: Event Loop vs Threadpool Latency Model</h3>
+        <span class="lab-tag">Browser Model</span>
       </div>
-      <p>Simulate <strong>N concurrent users</strong> hitting an endpoint that waits <strong>200 ms</strong> on an external API.</p>
+      <p>Enter a number of concurrent requests for an endpoint that waits 200 ms on an external service and choose the implementation. The output is an arithmetic model of the scheduling rules in this lesson, not a benchmark measurement.</p>
       <div class="controls">
         <label>Concurrent Requests
           <input id="concN" type="number" value="20" min="1" max="200" />
         </label>
         <label>Endpoint Implementation
           <select id="concMode">
-            <option value="bad">❌ async def + requests.get() (Blocking Event Loop)</option>
-            <option value="sync">✅ plain def + requests.get() (40-Thread AnyIO Pool)</option>
-            <option value="async">🚀 async def + await httpx.AsyncClient() (Non-Blocking)</option>
+            <option value="bad">async def with requests.get() (blocks the event loop)</option>
+            <option value="sync">plain def with requests.get() (AnyIO 40-thread pool)</option>
+            <option value="async">async def with await httpx.AsyncClient() (non-blocking)</option>
           </select>
         </label>
         <button class="btn" onclick="simConc()">Simulate Latency</button>
       </div>
       <div id="concOut" class="output-box"></div>
+    </section>
+
+    <section class="card">
+      <h2>4. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Blocking I/O inside an <code>async def</code> route.</strong> Calling <code>time.sleep</code>, <code>requests.get</code>, a synchronous database driver or a synchronous cloud software development kit (SDK) inside <code>async def</code> stops the event loop until the call returns. During that time no other request, WebSocket message, streaming chunk or background callback on that worker progresses; a slow upstream call can make health checks time out and trigger restarts. Correct options are an asynchronous library with <code>await</code>, a plain <code>def</code> route so the call runs in the threadpool, or <code>await asyncio.to_thread(...)</code> for an occasional blocking call.</li>
+        <li><strong>Calling a blocking dependency from an async endpoint.</strong> The rule covers dependencies as well as endpoints. An <code>async def get_current_user()</code> that verifies an Argon2 hash or performs a synchronous query blocks the loop for every authenticated request. Declare the dependency as <code>def</code> or offload the blocking part.</li>
+        <li><strong>Forgetting <code>await</code> on a coroutine.</strong> Calling <code>res = client.get(...)</code> without <code>await</code> inside an <code>async def</code> creates a coroutine object that never runs. FastAPI then tries to serialize the coroutine or raises a validation error, and Python emits a <code>RuntimeWarning: coroutine ... was never awaited</code>. Enable warnings in tests so this defect fails loudly.</li>
+        <li><strong>Wrapping CPU-bound work in <code>asyncio.to_thread</code>.</strong> Moving pure-Python computation to a thread avoids freezing the event loop for the duration only if the work releases the GIL; under the default GIL the computation still competes with the loop and the threadpool. Use a process pool or a separate worker process for heavy CPU work.</li>
+        <li><strong>Assuming the threadpool is unlimited.</strong> The default AnyIO limiter has 40 tokens per process, shared by synchronous endpoints and dependencies. With 60 simultaneous slow synchronous calls, 20 wait in line. More workers, async clients for I/O-bound waits, or a justified limiter change address the queue.</li>
+        <li><strong>Calling <code>asyncio.run()</code> inside an endpoint.</strong> The event loop is already running, so <code>asyncio.run()</code> raises <code>RuntimeError</code> and the request fails with <code>500</code>. Use <code>await</code> on the coroutine, or run blocking code in a thread with <code>asyncio.to_thread</code>.</li>
+        <li><strong>Starting tasks with <code>asyncio.create_task()</code> and forgetting them.</strong> A fire-and-forget task is not awaited, its exceptions can be lost, and it is cancelled when the worker shuts down. Keep a reference, log failures, or use FastAPI's <code>BackgroundTasks</code> for after-response work and a task queue for work that must survive a restart (lesson 9).</li>
+        <li><strong>Mutating objects shared by threadpool threads without synchronization.</strong> Synchronous endpoints run concurrently in up to 40 threads within one process. A mutable module-level dictionary updated from those endpoints must be protected with a lock or replaced by per-request state; across worker processes, in-memory state is not shared at all (lesson 12).</li>
+        <li><strong>Writing a synchronous route just because it is shorter.</strong> A plain <code>def</code> route that performs asynchronous-style waiting still consumes a thread, and 40 such requests exhaust the pool. Choose the declaration from the library being called, not from convenience.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>5. References</h2>
+      <ul>
+        <li><a href="https://fastapi.tiangolo.com/async/" target="_blank" rel="noopener noreferrer">FastAPI — Concurrency and <code>async</code> / <code>await</code></a></li>
+        <li><a href="https://fastapi.tiangolo.com/async/" target="_blank" rel="noopener noreferrer">FastAPI — <code>async def</code> endpoints</a></li>
+        <li><a href="https://starlette.dev/threadpool/" target="_blank" rel="noopener noreferrer">Starlette — Threadpool (AnyIO limiter and synchronous work)</a></li>
+        <li><a href="https://docs.python.org/3/library/asyncio.html" target="_blank" rel="noopener noreferrer">Python documentation — <code>asyncio</code></a></li>
+        <li><a href="https://docs.python.org/3/library/asyncio-task.html#asyncio.to_thread" target="_blank" rel="noopener noreferrer">Python documentation — <code>asyncio.to_thread</code></a></li>
+        <li><a href="https://docs.python.org/3/library/concurrent.futures.html" target="_blank" rel="noopener noreferrer">Python documentation — <code>concurrent.futures</code></a></li>
+        <li><a href="https://docs.python.org/3/glossary.html#term-global-interpreter-lock" target="_blank" rel="noopener noreferrer">Python documentation — Global Interpreter Lock</a></li>
+        <li><a href="https://anyio.readthedocs.io/en/stable/threads.html" target="_blank" rel="noopener noreferrer">AnyIO documentation — Working with threads and the capacity limiter</a></li>
+        <li><a href="https://www.python-httpx.org/async/" target="_blank" rel="noopener noreferrer">HTTPX documentation — Async Client</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. Review questions</h2>
+      <ol>
+        <li>What does FastAPI do with a plain <code>def</code> endpoint, and why does that keep the event loop free while the function runs?</li>
+        <li>Explain why <code>time.sleep(1)</code> inside an <code>async def</code> route delays other requests handled by the same worker, while <code>await asyncio.sleep(1)</code> does not.</li>
+        <li>Name the three corrected alternatives to calling <code>requests.get()</code> inside an <code>async def</code> endpoint and state when each is appropriate.</li>
+        <li>What is the default size of the AnyIO threadpool limiter used by Starlette, and which two kinds of FastAPI callables share it?</li>
+        <li>Why does <code>asyncio.to_thread()</code> not make pure-Python CPU-bound code use several cores?</li>
+        <li>In the <code>stall.py</code> example, why do two concurrent <code>/blocking</code> requests take about twice as long as one while two <code>/nonblocking</code> requests take about the same time as one?</li>
+        <li>What error occurs when <code>asyncio.run()</code> is called inside an <code>async def</code> endpoint, and how should the work be scheduled instead?</li>
+        <li>Why is a module-level dictionary updated by synchronous endpoints unsafe when several workers are configured?</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">
@@ -154,28 +325,29 @@ async def good_hybrid():
         totalMs = n * ioMs;
         p50 = Math.round((n / 2) * ioMs);
         p99 = totalMs;
-        verdict = "EVENT LOOP FROZEN! Every request waits sequentially in line behind all earlier requests. Health checks time out!";
+        verdict = "EVENT LOOP BLOCKED: requests are handled one after another, and every other route on the worker waits until each blocking call returns.";
       } else if (mode === "sync") {
         const batches = Math.ceil(n / 40);
-        totalMs = batches * ioMs + 15;
-        p50 = ioMs + 10;
+        totalMs = batches * ioMs;
+        p50 = ioMs;
         p99 = totalMs;
         verdict = n <= 40
-          ? "HEALTHY! All " + n + " requests run simultaneously inside AnyIO's 40-thread pool without blocking the event loop."
-          : "QUEUED AT 40 THREADS: Runs in " + batches + " waves of 40 threads. For >40 simultaneous waits, switch to true async I/O.";
+          ? "THREADPOOL: all " + n + " requests wait simultaneously, each occupying one of the 40 AnyIO worker threads."
+          : "THREADPOOL QUEUE: requests run in " + batches + " waves of up to 40 threads. For more than 40 simultaneous waits, use async I/O or more worker processes.";
       } else {
-        totalMs = ioMs + Math.round(n * 0.4);
-        p50 = ioMs + 4;
-        p99 = totalMs;
-        verdict = "OPTIMAL! Single event loop multiplexes all " + n + " sockets concurrently with minimal RAM and ~200 ms latency!";
+        totalMs = ioMs;
+        p50 = ioMs;
+        p99 = ioMs;
+        verdict = "EVENT LOOP CONCURRENT: all " + n + " waits overlap; each request still waits about 200 ms for the upstream response. Model excludes scheduling overhead.";
       }
 
       document.getElementById("concOut").textContent = [
         `Concurrent Requests : ${n}`,
         `Upstream I/O Wait   : ${ioMs} ms`,
-        `Median Latency (p50): ~${p50} ms`,
-        `Total Wall Time     : ~${totalMs} ms`,
-        `Diagnosis           : ${verdict}`
+        `Median Latency (p50, model): ~${p50} ms`,
+        `Slowest Latency (model)    : ~${totalMs} ms`,
+        `Diagnosis           : ${verdict}`,
+        `Note: arithmetic model, not a measured benchmark.`
       ].join("\n");
     }
     simConc();

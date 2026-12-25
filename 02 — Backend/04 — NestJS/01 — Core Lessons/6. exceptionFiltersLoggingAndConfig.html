@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 6: Exception Filters, NestJS 11 JSON Logging &amp; ConfigModule</title>
+  <title>Lesson 6 — Exception filters, JSON logging and configuration | NestJS</title>
   <link rel="stylesheet" href="nestjs-styles.css">
 </head>
 <body>
@@ -18,57 +18,179 @@
 
   <main class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 6 &bull; Clean Errors, Logs &amp; Config</span>
-      <h1>Exception Filters, Native JSON Logging &amp; <code>ConfigModule</code></h1>
-      <p>Format every error consistently, switch on NestJS 11's native JSON logging in 1 line, and validate environment variables before your app ever accepts traffic.</p>
+      <span class="lesson-badge">Lesson 6 &bull; Errors, logging and configuration</span>
+      <h1>Exception filters, structured logging and <code>@nestjs/config</code></h1>
+      <p>Scope: how NestJS converts thrown exceptions into HTTP responses, how to replace the default handling with a global exception filter that logs failures without hiding them, how the built-in <code>ConsoleLogger</code> produces one JSON object per line in v12, and how <code>ConfigModule</code> loads and validates environment variables at startup. The lesson assumes the request lifecycle from lesson 4 and HTTP status codes from lesson 2.</p>
     </header>
 
     <section class="card">
-      <h2>1. Built-In <code>HttpException</code> Classes &amp; Custom Exception Filters</h2>
-      <p>NestJS gives you clean typed exception classes out of the box: <code>BadRequestException</code> (400), <code>UnauthorizedException</code> (401), <code>ForbiddenException</code> (403), <code>NotFoundException</code> (404), <code>ConflictException</code> (409), <code>UnprocessableEntityException</code> (422).</p>
-      <p>For full control (like RFC 9457 Problem Details + mapping Prisma/Postgres error codes cleanly), register a global <strong><code>@Catch()</code> Exception Filter</strong> via <code>APP_FILTER</code> (so it can inject DI services like your Logger!):</p>
-      <pre><code>@Catch()
+      <h2>1. Exception handling and custom exception filters</h2>
+      <p>An <strong>exception</strong> is any value thrown while a request is being handled. NestJS catches exceptions that reach its exception layer and passes them to the matching <strong>exception filter</strong>, a class implementing <code>ExceptionFilter</code> whose <code>catch(exception, host)</code> method inspects the exception and writes a response. Without a custom filter, the built-in filter turns an instance of <code>HttpException</code> into its status code and message, and turns any other thrown value into <code>500 Internal Server Error</code>. NestJS provides one <code>HttpException</code> subclass per common status: <code>BadRequestException</code> (<code>400</code>), <code>UnauthorizedException</code> (<code>401</code>), <code>ForbiddenException</code> (<code>403</code>), <code>NotFoundException</code> (<code>404</code>), <code>ConflictException</code> (<code>409</code>), <code>UnprocessableEntityException</code> (<code>422</code>), <code>InternalServerErrorException</code> (<code>500</code>) and <code>ServiceUnavailableException</code> (<code>503</code>).</p>
+      <p><strong>RFC 9457 Problem Details</strong> is an Internet Engineering Task Force (IETF) standard that defines a machine-readable error response body with fields such as <code>type</code>, <code>title</code>, <code>status</code>, <code>detail</code> and <code>instance</code>. A custom filter can emit that shape consistently for every route. The filter below catches every exception with <code>@Catch()</code>, logs it, and replies through the HTTP adapter so the same code works with Express, Fastify and the Node adapter.</p>
+      <pre><code>// all-exceptions.filter.ts
+import {
+  ArgumentsHost,
+  Catch,
+  ExceptionFilter,
+  HttpAdapterHost,
+  HttpException,
+  HttpStatus,
+  Logger,
+} from '@nestjs/common';
+
+@Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
+  private readonly logger = new Logger(AllExceptionsFilter.name);
+
   constructor(private readonly httpAdapterHost: HttpAdapterHost) {}
 
-  catch(exception: unknown, host: ArgumentsHost) {
+  catch(exception: unknown, host: ArgumentsHost): void {
     const { httpAdapter } = this.httpAdapterHost;
     const ctx = host.switchToHttp();
-    const status = exception instanceof HttpException
+    const request = ctx.getRequest();
+    const path = httpAdapter.getRequestUrl(request);
+
+    const isHttpException = exception instanceof HttpException;
+    const status = isHttpException
       ? exception.getStatus()
       : HttpStatus.INTERNAL_SERVER_ERROR;
 
-    httpAdapter.reply(ctx.getResponse(), {
-      title: exception instanceof HttpException ? exception.message : 'Internal Server Error',
+    if (status >= 500) {
+      this.logger.error(
+        `${request.method} ${path} failed with ${status}`,
+        exception instanceof Error ? exception.stack : String(exception),
+      );
+    } else {
+      this.logger.warn(`${request.method} ${path} rejected with ${status}`);
+    }
+
+    const body = {
+      type: 'about:blank',
+      title: isHttpException ? exception.message : 'Internal Server Error',
       status,
-      path: httpAdapter.getRequestUrl(ctx.getRequest()),
-      timestamp: new Date().toISOString(),
-    }, status);
+      instance: path,
+    };
+
+    httpAdapter.reply(ctx.getResponse(), body, status);
   }
 }</code></pre>
-      <div class="tip">
-        <strong>Why Use <code>HttpAdapterHost</code>?</strong> Using <code>httpAdapter.reply()</code> works identically whether your NestJS app runs on <strong>Express v5</strong> OR <strong>Fastify v5</strong>!
+      <pre><code>// app.module.ts
+@Module({
+  providers: [
+    {
+      provide: APP_FILTER,
+      useClass: AllExceptionsFilter,
+    },
+  ],
+})
+export class AppModule {}</code></pre>
+      <p>Effect: a service that throws <code>new NotFoundException('Order ord_7 not found')</code> produces <code>404</code> with <code>{"type":"about:blank","title":"Order ord_7 not found","status":404,"instance":"/v1/orders/ord_7"}</code>. An unexpected <code>new Error('...')</code> produces <code>500</code> with the generic title <code>Internal Server Error</code>; the message and stack appear only in the server log. <code>APP_FILTER</code> is a provider token from <code>@nestjs/core</code>, so the filter can inject services such as a metrics or alerting client. <code>httpAdapter.reply(response, body, status)</code> sends the body with the given status on the active adapter.</p>
+      <table>
+        <thead>
+          <tr><th>Requirement</th><th>Rule</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Which exceptions are caught</td><td><code>@Catch()</code> with no argument catches every thrown value, including non-<code>Error</code> values. <code>@Catch(HttpException)</code> catches only that class and its subclasses; other exceptions continue to the built-in filter.</td></tr>
+          <tr><td>Where a filter applies</td><td>Global filters handle every route. <code>@UseFilters()</code> binds a filter to a controller or a single handler. Binding has no effect on exceptions thrown by middleware, because no route has been selected at that point.</td></tr>
+          <tr><td>How a filter must behave</td><td>Log or record every unexpected exception, preserve the intended HTTP status, and return a response with a non-success status. A filter must not turn an error into a <code>2xx</code> response or return without replying.</td></tr>
+          <tr><td>Adapter independence</td><td><code>httpAdapter.reply()</code> and <code>httpAdapter.getRequestUrl()</code> work with every HTTP adapter. Calling <code>res.status().json()</code> directly ties the filter to Express.</td></tr>
+          <tr><td>Dependency injection (DI)</td><td><code>APP_FILTER</code> with <code>useClass</code> supports constructor injection. An instance passed to <code>app.useGlobalFilters(new AllExceptionsFilter(...))</code> is created outside the module context and gets no injected dependencies.</td></tr>
+        </tbody>
+      </table>
+      <div class="warn">
+        <strong>Do not swallow errors.</strong> A catch-all filter that returns a generic message and writes no log or metric hides real failures from operators. An internal fault then looks like an ordinary client error and nothing pages anyone. Log unexpected exceptions with the request method, path and stack; keep the client-facing body free of stack traces and internal identifiers.
       </div>
     </section>
 
     <section class="card">
-      <h2>2. New in NestJS 11: Built-In JSON Logging &amp; <code>ConfigModule</code></h2>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4>Native JSON <code>ConsoleLogger</code> (NestJS 11!)</h4>
-          <p>Zero external log-formatters required for Docker/Kubernetes log collectors! Simply boot with:<br>
-          <code>NestFactory.create(AppModule, { logger: new ConsoleLogger({ json: true }) })</code></p>
-        </div>
-        <div class="mini-card">
-          <h4>Fail-Fast <code>@nestjs/config</code></h4>
-          <p>Pass a Zod/Joi <code>validate</code> function into <code>ConfigModule.forRoot({ isGlobal: true, validate })</code> so missing <code>DATABASE_URL</code> crashes at boot instead of mid-request!</p>
-        </div>
-      </div>
+      <h2>2. Built-in logging and JSON output in v12</h2>
+      <p>A <strong>logger</strong> records events that happen while the application runs. NestJS writes framework messages and <code>Logger</code> calls through an implementation of the <code>LoggerService</code> interface; the default implementation is <code>ConsoleLogger</code> from <code>@nestjs/common</code>. <strong>JavaScript Object Notation (JSON)</strong> is a text format for structured data. In v12, constructing <code>new ConsoleLogger({ json: true })</code> emits one valid JSON object per log line, which log collectors and containers can index without a custom formatter.</p>
+      <pre><code>// main.ts
+import { ConsoleLogger } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { AppModule } from './app.module.js';
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule, {
+    logger: new ConsoleLogger({
+      json: process.env.NODE_ENV === 'production',
+      flattenParams: true,
+    }),
+  });
+  await app.listen(process.env.PORT ?? 3000);
+}
+await bootstrap();</code></pre>
+      <p>Effect: with <code>NODE_ENV=production</code>, each log entry is one JSON object on its own line. Setting <code>json: true</code> also defaults <code>colors</code> to <code>false</code> and <code>compact</code> to <code>true</code>; only with those values does the logger serialize the entry with <code>JSON.stringify()</code>. Explicitly enabling colors or disabling compaction renders entries with <code>util.inspect()</code>, which is easier to read but no longer valid JSON.</p>
+      <table>
+        <thead>
+          <tr><th><code>ConsoleLogger</code> option</th><th>Default</th><th>Effect</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>json</code></td><td><code>false</code></td><td>Writes each entry as JSON. Also sets <code>colors: false</code> and <code>compact: true</code> unless those are set explicitly.</td></tr>
+          <tr><td><code>colors</code></td><td><code>true</code>, or <code>false</code> when <code>json</code> or <code>NO_COLOR</code> is set</td><td>Enables terminal color codes in text output.</td></tr>
+          <tr><td><code>compact</code></td><td><code>false</code>, or <code>true</code> when <code>json</code> is set</td><td>Prints an entry on one line instead of spreading objects over several lines.</td></tr>
+          <tr><td><code>structuredParams</code></td><td><code>true</code> in v12</td><td>Plain objects logged after the message are attached to the same entry as params, so <code>logger.log('order created', { orderId })</code> produces one record. Set to <code>false</code> to restore the behavior before v12, where the object is logged as a separate entry.</td></tr>
+          <tr><td><code>flattenParams</code></td><td><code>false</code></td><td>JSON mode only. Spreads structured params into the root of the record instead of nesting them under <code>params</code>. A param whose key collides with a record key such as <code>message</code> or <code>level</code> is dropped.</td></tr>
+        </tbody>
+      </table>
+      <p>Only plain objects count as params: arrays, strings, numbers, class instances and <code>null</code> are still written as separate messages, and a plain object passed as the first argument is treated as the message itself. When <code>json: true</code>, the <code>timestamp</code> field is milliseconds since the Unix epoch regardless of the <code>timestamp</code> option. The log level is controlled by the <code>logger</code> option, a <code>NEST_LOG_LEVEL</code> environment variable or the <code>LogLevel</code> values passed to the logger.</p>
     </section>
 
     <section class="card">
-      <h2>3. Live Demo: Exception Filter &amp; NestJS 11 JSON Log Simulator</h2>
-      <p>Trigger different thrown exceptions inside a NestJS Service to preview the platform-agnostic Exception Filter output + NestJS 11 JSON log line:</p>
+      <h2>3. Configuration and validation with <code>@nestjs/config</code></h2>
+      <p><code>@nestjs/config</code> is the official package that loads environment variables from a <code>.env</code> file with the <code>dotenv</code> library, merges them with <code>process.env</code>, and exposes them through the injectable <code>ConfigService</code>. <code>ConfigModule.forRoot(options)</code> registers that provider and performs optional validation during bootstrap. When a key exists both in the runtime environment and in the <code>.env</code> file, the runtime environment wins unless <code>override: true</code> is set.</p>
+      <pre><code>// app.module.ts
+import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { z } from 'zod';
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({
+      isGlobal: true,
+      cache: true,
+      validationSchema: z.object({
+        NODE_ENV: z
+          .enum(['development', 'production', 'test'])
+          .default('development'),
+        PORT: z.coerce.number().int().positive().default(3000),
+        DATABASE_URL: z.string().min(1),
+      }),
+    }),
+  ],
+})
+export class AppModule {}
+
+// orders.service.ts
+@Injectable()
+export class OrdersService {
+  constructor(private readonly config: ConfigService) {}
+
+  connectionString(): string {
+    return this.config.getOrThrow&lt;string&gt;('DATABASE_URL');
+  }
+}</code></pre>
+      <p>Effect: if <code>DATABASE_URL</code> is missing or empty, NestJS throws during bootstrap and the application never starts listening. If it is present, <code>ConfigService#get('PORT')</code> returns a number, because <code>ConfigService</code> serves the values produced by the schema, including coercions and defaults. <code>isGlobal: true</code> allows every module to inject <code>ConfigService</code> without importing <code>ConfigModule</code> again. <code>cache: true</code> avoids repeated reads of <code>process.env</code> inside <code>ConfigService#get()</code>.</p>
+      <table>
+        <thead>
+          <tr><th><code>ConfigModule.forRoot()</code> option</th><th>Purpose</th><th>Behavior in v12</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>isGlobal</code></td><td>Make <code>ConfigService</code> available to all modules.</td><td>Recommended for the root module; without it, each feature module imports <code>ConfigModule</code>.</td></tr>
+          <tr><td><code>validationSchema</code></td><td>Declare validation rules for environment variables.</td><td>Accepts any Standard Schema, including Zod, Valibot and ArkType, as well as Joi v18 or later. Joi v18 implements Standard Schema; Joi settings such as <code>allowUnknown</code> and <code>abortEarly</code> go under <code>validationOptions.libraryOptions</code>, with the historical defaults <code>allowUnknown: true</code> and <code>abortEarly: false</code> retained for Joi.</td></tr>
+          <tr><td><code>validate</code></td><td>Custom synchronous function that receives the environment object and returns the validated object.</td><td>Still supported. Throwing inside it prevents bootstrap. Use it when validation is not expressible as a schema.</td></tr>
+          <tr><td><code>validationOptions</code></td><td>Options forwarded to schema validation.</td><td>Library-specific settings go under <code>libraryOptions</code> because the option is typed against Standard Schema.</td></tr>
+          <tr><td><code>envFilePath</code></td><td>Location of the <code>.env</code> file or an ordered array of locations.</td><td>The first file that defines a variable wins. <code>ignoreEnvFile: true</code> reads only <code>process.env</code>, for example when Node.js loads the file with <code>--env-file</code>.</td></tr>
+          <tr><td><code>load</code></td><td>Custom configuration files that return nested objects.</td><td>Not validated automatically by <code>validationSchema</code>; validate or transform inside the factory that produces the object.</td></tr>
+          <tr><td><code>cache</code></td><td>Cache environment variable lookups.</td><td>Reduces the cost of repeated <code>ConfigService#get()</code> calls for variables that come from <code>process.env</code>.</td></tr>
+        </tbody>
+      </table>
+      <p>By default, unknown environment variables such as <code>PATH</code> and <code>HOME</code> do not cause validation errors, and every failing variable is reported, one per line in the form <code>PATH: message</code>. Declaring a variable without a default makes it required. <code>ConfigService#getOrThrow()</code> throws at the point of use when a key is absent, while <code>get()</code> returns <code>undefined</code>; prefer <code>getOrThrow()</code> for required values read outside startup.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Demonstration: exception filter and structured log model</h2>
+      <p>The panel is a browser model, not a running NestJS application. It shows three exceptions thrown by a service and the HTTP body and log record that a catch-all exception filter emits for each. The log lines in the panel use an illustrative shape with <code>level</code>, <code>context</code>, <code>message</code> and <code>stack</code> keys. The real <code>ConsoleLogger</code> with <code>json: true</code> writes one JSON object per line and uses its own field names; structured objects passed to <code>logger.error()</code> appear under <code>params</code> unless <code>flattenParams</code> is enabled, as section 2 describes. The 500 case shows why the filter in section 1 logs the details while returning a sanitized response body.</p>
       <div class="demo-box">
         <div class="controls">
           <select id="exSel">
@@ -80,6 +202,55 @@ export class AllExceptionsFilter implements ExceptionFilter {
         </div>
         <div id="exOut" class="output-panel"></div>
       </div>
+    </section>
+
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Exception filters that swallow errors.</strong> A catch-all filter that returns a generic response without logging or rethrowing turns an internal fault into an invisible event. Always log unexpected exceptions with method, path and stack, return a status that reflects the failure, and monitor those logs.</li>
+        <li><strong>Mapping every exception to <code>400</code> or <code>200</code>.</strong> Returning the wrong status breaks retries and monitoring: a database outage reported as <code>400</code> tells clients their request was malformed, and a failure reported as <code>200</code> makes callers treat it as success. Preserve <code>HttpException#getStatus()</code> and map unknown errors to <code>500</code>.</li>
+        <li><strong>Leaking internal details in the response.</strong> Returning <code>exception.message</code> or <code>exception.stack</code> for non-<code>HttpException</code> errors exposes table names, file paths and library versions. Use a generic title for <code>500</code> responses and keep details in the log.</li>
+        <li><strong>Reading <code>httpAdapterHost.httpAdapter</code> too early.</strong> The property is assigned when the application initializes. Code that reads it while building the testing module, before <code>app.init()</code>, receives <code>undefined</code>; keep the access inside <code>catch()</code>, which only runs after initialization.</li>
+        <li><strong>Expecting a custom filter to catch exceptions thrown in middleware.</strong> Middleware runs before a route is selected. Only a global filter registered with <code>APP_FILTER</code> or <code>useGlobalFilters()</code> runs for those exceptions, and only if the HTTP adapter can still write a response.</li>
+        <li><strong>Filter order and chaining.</strong> A route-level filter that catches an exception prevents controller-level and global filters from seeing it, and a filter cannot forward the exception to another filter. Write one filter per concern or a single catch-all filter that decides the mapping itself.</li>
+        <li><strong>Swallowing exceptions in a handler's <code>try/catch</code>.</strong> An exception caught and handled inside a service never reaches any filter. Rethrow it or let it propagate when a consistent error body is required.</li>
+        <li><strong>Assuming <code>json: true</code> is always strict JSON.</strong> Setting <code>colors: true</code> or <code>compact: false</code> alongside <code>json: true</code> switches to <code>util.inspect()</code> formatting, which log parsers cannot parse as JSON.</li>
+        <li><strong>Relying on pre-v12 log shape.</strong> In v12 a plain object passed after the message is attached to the same entry by default. A log pipeline or test that expects a separate entry per argument must set <code>structuredParams: false</code>.</li>
+        <li><strong><code>flattenParams</code> dropping fields.</strong> A structured param named <code>level</code>, <code>message</code> or <code>time</code> is dropped when params are flattened into the root record. Keep field names distinct from the record's own keys.</li>
+        <li><strong>Expecting <code>validationSchema</code> to cover custom configuration files.</strong> The option validates environment variables only. Objects loaded through <code>load</code> reach <code>ConfigService</code> unvalidated unless the factory itself validates them.</li>
+        <li><strong>Expecting a <code>.env</code> value to override the runtime environment.</strong> Runtime variables take precedence by default. Set <code>override: true</code> only when the file must win, and remember that this affects every deployment that uses the file.</li>
+        <li><strong>Validating with Joi below version 18.</strong> In v12 the schema must implement Standard Schema, and Joi support starts at Joi v18. Joi settings belong under <code>validationOptions.libraryOptions</code>, not at the top level.</li>
+        <li><strong>Reading a required variable with <code>get()</code>.</strong> <code>ConfigService#get()</code> returns <code>undefined</code> for a missing key, which then fails later at an unpredictable place. Use <code>getOrThrow()</code> or a schema without a default so the failure happens at startup or at the documented read site.</li>
+        <li><strong>Relying on <code>process.env</code> after validation.</strong> <code>ConfigService</code> serves coerced and defaulted values, while <code>process.env</code> still holds raw strings and lacks schema defaults. Read configuration through <code>ConfigService</code> so every module sees the same values.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://docs.nestjs.com/exception-filters" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Exception filters</a></li>
+        <li><a href="https://docs.nestjs.com/application/logger" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Logger</a></li>
+        <li><a href="https://docs.nestjs.com/application/configuration" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Configuration</a></li>
+        <li><a href="https://docs.nestjs.com/migration-guide" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Migration guide (v11 to v12)</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9457" target="_blank" rel="noopener noreferrer">RFC 9457 &mdash; Problem Details for HTTP APIs</a></li>
+        <li><a href="https://standardschema.dev/" target="_blank" rel="noopener noreferrer">Standard Schema specification</a></li>
+        <li><a href="https://zod.dev/" target="_blank" rel="noopener noreferrer">Zod documentation</a></li>
+        <li><a href="https://github.com/motdotla/dotenv" target="_blank" rel="noopener noreferrer">dotenv repository</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>What does <code>@Catch()</code> with no arguments match, and how does <code>@Catch(HttpException)</code> differ?</li>
+        <li>Why is <code>httpAdapter.reply()</code> preferred over calling <code>res.status().json()</code> inside an exception filter?</li>
+        <li>List three things a catch-all exception filter must do so that it does not hide failures.</li>
+        <li>Which two <code>ConsoleLogger</code> options does <code>json: true</code> change by default, and what happens to the output if <code>colors: true</code> is set at the same time?</li>
+        <li>In v12, what does <code>logger.log('order created', { orderId: 'o1' })</code> produce with default <code>structuredParams</code>, and how does <code>flattenParams: true</code> change it?</li>
+        <li>In the <code>ConfigModule.forRoot()</code> example, what happens when <code>DATABASE_URL</code> is missing, and why does <code>ConfigService#get('PORT')</code> return a number?</li>
+        <li>What is the minimum Joi version accepted by <code>validationSchema</code> in <code>@nestjs/config</code> v12, and where do Joi-specific settings such as <code>allowUnknown</code> go?</li>
+        <li>Why does adding a custom configuration file through <code>load</code> not make its values subject to <code>validationSchema</code>, and where should those values be validated?</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">

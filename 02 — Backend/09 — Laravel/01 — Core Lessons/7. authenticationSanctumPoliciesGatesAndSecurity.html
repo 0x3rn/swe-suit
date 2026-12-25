@@ -18,28 +18,259 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 07 · Authentication &amp; Resource Authorization</span>
-      <h1>Laravel Sanctum, Policies, Gates &amp; Defense-in-Depth</h1>
+      <span class="hero-eyebrow">Lesson 07 · Authentication, authorization and request integrity</span>
+      <h1>Authentication, Sanctum, Passport, policies and CSRF</h1>
       <p>
-        Choose the right Sanctum mode for SPAs vs mobile apps, enforce resource-level ownership via <strong>Policies</strong>
-        to eliminate IDOR bugs, use temporary <strong>Signed URLs</strong>, and harden passwords with Argon2id.
+        Scope: This lesson covers web authentication and authorization, Laravel Sanctum and Passport,
+        Cross-Site Request Forgery (CSRF) protection, policies and gates, signed links, and password hashing in
+        Laravel 13. It assumes routing, Eloquent, and validation from Lessons 03 through 06.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Laravel Sanctum: Two Distinct Auth Modes</h2>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4>Mode A: First-Party SPA Cookie Auth</h4>
-          <p>For your own React/Vue SPA on the same root domain: uses <code>HttpOnly</code> encrypted session cookies + CSRF protection (zero tokens in <code>localStorage</code> vulnerable to XSS!).</p>
-        </div>
-        <div class="mini-card">
-          <h4>Mode B: Personal Access Tokens (Mobile / 3rd-Party API)</h4>
-          <p>Issues SHA-256 hashed Bearer tokens stored in <code>personal_access_tokens</code> with scoped abilities (<code>$user-&gt;createToken('ci', ['orders:read'])</code>) and instant revocation!</p>
-        </div>
-      </div>
+      <h2>1. Authentication, authorization, and password storage</h2>
+      <p>
+        Authentication establishes which user is making a request. Authorization decides whether that user may perform
+        the requested action on a resource. Laravel keeps the two separate: the <code>auth</code> middleware
+        authenticates, while policies and gates authorize.
+      </p>
+      <p>
+        Passwords are stored as one-way hashes. A hash is a deterministic digest produced by a deliberately slow
+        algorithm so that recovering the original password from a database leak requires many guesses. Laravel's
+        <code>Hash</code> facade uses Bcrypt or Argon2id depending on application configuration; the starter kits use
+        Bcrypt by default. A password is never encrypted for storage, because the application must not be able to
+        recover the original value.
+      </p>
+      <pre><code>&lt;?php
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Validation\ValidationException;
 
-      <h3>Enforcing Resource Ownership with Policies (Stopping IDOR!)</h3>
+// Registration: store the hash, never the plain password.
+$user = User::create([
+    'name'     =&gt; $request-&gt;validated('name'),
+    'email'    =&gt; $request-&gt;validated('email'),
+    'password' =&gt; Hash::make($request-&gt;validated('password')),
+]);
+
+// Login: compare the submitted password with the stored hash.
+$user = User::where('email', $request-&gt;validated('email'))-&gt;first();
+
+if (! $user || ! Hash::check($request-&gt;validated('password'), $user-&gt;password)) {
+    throw ValidationException::withMessages([
+        'email' =&gt; 'The provided credentials are incorrect.',
+    ]);
+}</code></pre>
+      <p>
+        Effect: the database column contains a hash string, not the password. <code>Hash::check()</code> returns
+        <code>true</code> or <code>false</code>. Use <code>Hash::needsRehash()</code> when the configured cost or
+        algorithm changes to rehash a user's password after a successful login.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Concern</th><th>Mechanism</th><th>Failure result</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Who is the user</td><td>Session cookie or API token plus an authentication guard.</td><td>HTTP 401 for JSON requests; redirect to login for browser requests.</td></tr>
+          <tr><td>May this user act</td><td>Policy or gate check for the specific model and ability.</td><td>HTTP 403 Forbidden.</td></tr>
+          <tr><td>Is the input safe</td><td>Form Request validation and <code>validated()</code>.</td><td>HTTP 422 for JSON requests; redirect with errors for browser forms.</td></tr>
+          <tr><td>Did a browser send the request</td><td>CSRF token or same-origin check.</td><td>HTTP 419 Page Expired for token mismatch; HTTP 403 in origin-only mode.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. Laravel Sanctum: API tokens and single-page application cookies</h2>
+      <p>
+        Laravel Sanctum is a first-party package for authenticating Application Programming Interface (API) requests
+        and single-page applications (SPAs) — web applications that load one HTML page and then fetch data without full
+        page reloads. Sanctum provides two distinct credential types.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Property</th><th>API token (mobile or third-party client)</th><th>SPA session cookie (first-party SPA)</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Credential</td><td>Random token sent in the <code>Authorization: Bearer &lt;token&gt;</code> header.</td><td>Encrypted, <code>HttpOnly</code> session cookie issued by Laravel.</td></tr>
+          <tr><td>Storage</td><td>SHA-256 (Secure Hash Algorithm 256-bit) hash stored in the <code>personal_access_tokens</code> table. Plain token is shown once.</td><td>Cookie in the browser; session data on the server.</td></tr>
+          <tr><td>CSRF protection</td><td>Not required; browsers do not attach bearer tokens automatically to cross-site requests.</td><td>Required for state-changing requests through <code>PreventRequestForgery</code> and the CSRF token flow.</td></tr>
+          <tr><td>Scoped permissions</td><td>Abilities assigned to each token and checked with <code>tokenCan()</code> or the <code>abilities</code> middleware.</td><td><code>tokenCan()</code> returns <code>true</code> for first-party SPA requests; policies still enforce authorization.</td></tr>
+          <tr><td>Typical use</td><td>Mobile apps, command-line clients, and external integrations.</td><td>A React, Vue, or Svelte SPA served from a subdomain of the same application.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>&lt;?php
+// routes/api.php
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+Route::post('/tokens/create', function (Request $request): array {
+    $request-&gt;validate(['device' =&gt; ['required', 'string', 'max:100']]);
+
+    $token = $request-&gt;user()-&gt;createToken(
+        $request-&gt;validated('device'),
+        ['orders:read'],
+    );
+
+    return ['token' =&gt; $token-&gt;plainTextToken];
+})-&gt;middleware('auth');
+
+Route::middleware(['auth:sanctum', 'abilities:orders:read,orders:write'])-&gt;group(function (): void {
+    Route::get('/orders', [OrderController::class, 'index']);
+});
+
+Route::middleware(['auth:sanctum', 'ability:orders:read,orders:write'])-&gt;group(function (): void {
+    Route::get('/reports', [ReportController::class, 'index']);
+});</code></pre>
+      <p>
+        Effect: <code>createToken('iphone', ['orders:read'])</code> stores only the hash and returns a
+        <code>NewAccessToken</code> whose <code>plainTextToken</code> must be shown to the client immediately. The
+        <code>abilities:orders:read,orders:write</code> middleware requires both abilities; the
+        <code>ability:orders:read,orders:write</code> middleware requires at least one. A token lacking a required
+        ability receives HTTP 403 Forbidden. Tokens can be scoped further inside controllers with
+        <code>$request-&gt;user()-&gt;tokenCan('orders:write')</code> and <code>tokenCant()</code>.
+      </p>
+      <p>
+        For an SPA on a stateful domain, enable <code>$middleware-&gt;statefulApi()</code> in
+        <code>bootstrap/app.php</code>. The SPA first requests <code>GET /sanctum/csrf-cookie</code>, which sets an
+        <code>XSRF-TOKEN</code> cookie; the JavaScript HTTP client sends the URL-decoded value in an
+        <code>X-XSRF-TOKEN</code> header on later requests, with credentials enabled
+        (<code>withCredentials = true</code> and <code>withXSRFToken = true</code> for Axios). Later requests authenticate
+        through the session cookie. Sanctum checks the session cookie first and falls back to the bearer token when no
+        cookie is present. An expired session or stale CSRF token can produce HTTP 401 or 419.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. CSRF protection for state-changing routes</h2>
+      <p>
+        Cross-Site Request Forgery (CSRF) is an attack in which a malicious site causes a visitor's browser to submit an
+        authenticated request to another site. The browser attaches the target site's session cookie automatically, so
+        the target must verify that the request originated from its own pages.
+      </p>
+      <p>
+        Laravel 13 includes <code>Illuminate\Foundation\Http\Middleware\PreventRequestForgery</code> in the
+        <code>web</code> middleware group. It uses two layers. First, it checks the browser's
+        <code>Sec-Fetch-Site</code> request header; when the header reports the same origin, the request is allowed
+        without token verification. If that check does not pass, for example in an older browser or over plain HTTP
+        where the header is not sent, the middleware falls back to comparing the request's CSRF token with the token
+        stored in the session.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Client type</th><th>How Laravel receives the token</th><th>Notes</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Server-rendered Blade form</td><td>Hidden <code>_token</code> field generated by <code>@csrf</code>.</td><td>Required on any form using <code>POST</code>, <code>PUT</code>, <code>PATCH</code>, or <code>DELETE</code>.</td></tr>
+          <tr><td>JavaScript using a meta tag</td><td><code>X-CSRF-TOKEN</code> header set from <code>&lt;meta name="csrf-token" content="{{ csrf_token() }}"&gt;</code>.</td><td>Header value is the raw token.</td></tr>
+          <tr><td>Sanctum SPA</td><td><code>X-XSRF-TOKEN</code> header containing the URL-decoded <code>XSRF-TOKEN</code> cookie.</td><td>Obtain the cookie from <code>/sanctum/csrf-cookie</code>.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>&lt;!-- resources/views/orders/create.blade.php --&gt;
+&lt;form method="POST" action="{{ route('orders.store') }}"&gt;
+    @csrf
+    &lt;label for="sku"&gt;SKU&lt;/label&gt;
+    &lt;input id="sku" name="sku" type="text" required&gt;
+    &lt;button type="submit"&gt;Create order&lt;/button&gt;
+&lt;/form&gt;</code></pre>
+      <p>
+        Effect: the rendered form contains a hidden <code>_token</code> input matching the session token. A request
+        without a valid token and without a same-origin <code>Sec-Fetch-Site</code> header receives HTTP 419 Page
+        Expired. Read-only methods such as <code>GET</code> and <code>HEAD</code> are not checked. Routes outside the
+        <code>web</code> group, such as stateless routes in <code>routes/api.php</code>, do not receive the middleware.
+      </p>
+      <pre><code>&lt;?php
+// bootstrap/app.php
+use Illuminate\Foundation\Configuration\Middleware;
+
+-&gt;withMiddleware(function (Middleware $middleware): void {
+    $middleware-&gt;statefulApi();
+
+    // Exclude only routes that verify their own signature or token.
+    $middleware-&gt;preventRequestForgery(except: [
+        'webhooks/stripe',
+    ]);
+
+    // Optional stricter mode: rely on Sec-Fetch-Site and reject when it is absent.
+    // $middleware-&gt;preventRequestForgery(originOnly: true);
+
+    // Optional: accept requests from sibling subdomains on the same site.
+    // $middleware-&gt;preventRequestForgery(allowSameSite: true);
+})</code></pre>
+      <p>
+        Effect: <code>statefulApi()</code> enables Sanctum's session-cookie middleware for stateful SPA requests.
+        Third-party webhooks that cannot supply a CSRF token must either live outside the <code>web</code> group or be
+        excluded explicitly and verify a provider signature instead. The <code>Sec-Fetch-Site</code> header is only sent
+        over HTTPS connections; over HTTP the middleware always uses token validation.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Sanctum, Passport, OAuth2, and JWT</h2>
+      <p>
+        Open Authorization 2.0 (OAuth2) is an authorization framework that lets users grant third-party applications
+        limited access to their resources without sharing passwords. A JSON Web Token (JWT) is a compact token format
+        with a readable payload and a signature that detects tampering; signing does not encrypt the payload. Laravel
+        Passport is a full OAuth2 server built on the League OAuth2 Server package. Laravel Sanctum does not implement
+        OAuth2.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Option</th><th>What it provides</th><th>Use when</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Sanctum API tokens</td>
+            <td>Opaque random bearer tokens stored as SHA-256 hashes, with string abilities and revocation.</td>
+            <td>First-party mobile apps, simple third-party API clients, and server-to-server integrations that do not need delegated OAuth2 consent.</td>
+          </tr>
+          <tr>
+            <td>Sanctum SPA cookies</td>
+            <td>Session cookie authentication plus CSRF protection for a first-party SPA.</td>
+            <td>A React, Vue, or Svelte frontend served from the same application or a stateful subdomain.</td>
+          </tr>
+          <tr>
+            <td>Passport</td>
+            <td>OAuth2 authorization server with grants, scopes, clients, refresh tokens, and personal access tokens; tokens are signed and encrypted.</td>
+            <td>An application must act as an identity provider for third-party clients requiring OAuth2 flows.</td>
+          </tr>
+          <tr>
+            <td>External JWT issuer</td>
+            <td>Tokens signed by another identity provider; Laravel must verify issuer, audience, signature, and expiry.</td>
+            <td>Enterprise single sign-on or service mesh where another system already mints tokens.</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>
+        The Passport documentation recommends Passport when OAuth2 is required and Sanctum for single-page
+        applications, mobile applications, and simple API tokens. Passport access tokens expire after one year by
+        default. The lifetime is configured in <code>AppServiceProvider::boot()</code>:
+      </p>
+      <pre><code>&lt;?php
+use Carbon\CarbonInterval;
+use Laravel\Passport\Passport;
+
+public function boot(): void
+{
+    Passport::tokensExpireIn(CarbonInterval::days(15));
+    Passport::refreshTokensExpireIn(CarbonInterval::days(30));
+    Passport::personalAccessTokensExpireIn(CarbonInterval::months(6));
+}</code></pre>
+      <p>
+        Effect: OAuth2 access tokens expire after 15 days, refresh tokens after 30 days, and personal access tokens
+        after 6 months. Passport stores expiration inside the signed and encrypted token; the <code>expires_at</code>
+        database columns are informational. Revoking a token invalidates it immediately, while changing the lifetime
+        only affects newly issued tokens. Deployments create or rotate Passport keys with <code>php artisan
+        passport:keys</code> when keys are not stored in version control.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Policies and gates</h2>
+      <p>
+        A gate is a closure that answers one authorization question. A policy is a class that groups authorization
+        methods for one Eloquent model. Laravel discovers a policy automatically when it follows the naming convention
+        <code>App\Models\Order</code> to <code>App\Policies\OrderPolicy</code>. Generate one with
+        <code>php artisan make:policy OrderPolicy --model=Order</code>.
+      </p>
       <pre><code>&lt;?php
 // app/Policies/OrderPolicy.php
 namespace App\Policies;
@@ -49,26 +280,138 @@ use App\Models\User;
 
 class OrderPolicy
 {
+    public function viewAny(User $user): bool
+    {
+        return true;
+    }
+
     public function view(User $user, Order $order): bool
     {
         return $user-&gt;id === $order-&gt;user_id || $user-&gt;is_admin;
     }
 
+    public function create(User $user): bool
+    {
+        return $user-&gt;hasVerifiedEmail();
+    }
+
+    public function update(User $user, Order $order): bool
+    {
+        return $user-&gt;id === $order-&gt;user_id
+            &amp;&amp; $order-&gt;status-&gt;value === 'draft';
+    }
+
     public function delete(User $user, Order $order): bool
     {
-        return $user-&gt;id === $order-&gt;user_id &amp;&amp; $order-&gt;status-&gt;value === 'draft';
+        return $user-&gt;id === $order-&gt;user_id
+            &amp;&amp; $order-&gt;status-&gt;value === 'draft';
     }
-}
+}</code></pre>
+      <p>
+        Effect: <code>Gate::authorize('update', $order)</code> throws an
+        <code>Illuminate\Auth\Access\AuthorizationException</code> when the policy returns <code>false</code>, which
+        Laravel renders as HTTP 403 Forbidden. Calling <code>$user-&gt;can('update', $order)</code> returns a boolean for
+        conditions such as <code>@can</code> directives or conditional redirects.
+      </p>
+      <pre><code>&lt;?php
+// Controller action
+use Illuminate\Support\Facades\Gate;
 
-// In Controller (or route middleware `->can('view', 'order')`):
-public function show(Request $request, Order $order): OrderResource
+public function show(Order $order): OrderResource
 {
-    Gate::authorize('view', $order); // Throws 403 Forbidden if unauthorized!
-    return new OrderResource($order);
+    Gate::authorize('view', $order);
+
+    return new OrderResource($order-&gt;load('items'));
 }
 
-// Tamper-proof expiring download link via Signed URLs:
-$url = URL::temporarySignedRoute('invoices.download', now()-&gt;addMinutes(15), ['order' =&gt; $order-&gt;uuid]);</code></pre>
+// Route middleware: check the policy for the bound {order} model.
+Route::get('/orders/{order}', [OrderController::class, 'show'])
+    -&gt;middleware(['auth', 'can:view,order']);
+
+// Gate for an ability that is not tied to one model.
+Gate::define('view-reports', function (User $user): bool {
+    return $user-&gt;is_admin;
+});
+
+Gate::authorize('view-reports');</code></pre>
+      <p>
+        Effect: the controller authorizes the already-bound order before returning it. The route middleware variant
+        runs the same policy check before the controller method executes. <code>Gate::before()</code> can grant a
+        super-administrator every ability, and <code>Gate::after()</code> can adjust a decision after the policy runs;
+        use <code>before()</code> only with a narrow, explicit role check.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>6. Signed links</h2>
+      <p>
+        A signed Uniform Resource Locator (URL) contains a cryptographic signature that verifies the URL was generated
+        by the application and has not been modified. A temporary signed URL also has an expiration timestamp. Signed
+        URLs are useful for download links, email confirmation links, and password reset links where the user is not
+        required to log in first.
+      </p>
+      <pre><code>&lt;?php
+use Illuminate\Support\Facades\URL;
+
+$url = URL::temporarySignedRoute(
+    'invoices.download',
+    now()-&gt;addMinutes(15),
+    ['order' =&gt; $order-&gt;uuid],
+);
+
+// routes/web.php
+Route::get('/invoices/{order:uuid}/download', [InvoiceController::class, 'download'])
+    -&gt;name('invoices.download')
+    -&gt;middleware('signed');</code></pre>
+      <p>
+        Effect: the generated URL includes an expiration timestamp and a signature query parameter. The
+        <code>signed</code> middleware validates both; a modified URL or an expired link receives HTTP 403 Forbidden.
+        <code>URL::signedRoute()</code> creates a signed URL without an expiration time. A signed URL authorizes that
+        specific action on that specific resource; it does not authenticate the user for other routes.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Missing policy-level authorization:</strong> a route protected only by <code>auth:sanctum</code> or by route model binding verifies that the user is logged in and that the order exists, not that the order belongs to the user. An authenticated user can change the identifier in the URL and read another user's order. Every action that reads or mutates a model needs a policy check or a scoped query constrained to the user.</li>
+        <li><strong>Binding mistaken for authorization:</strong> implicit binding returns HTTP 404 for missing rows, and scoped binding checks parent-child relationships, but neither checks ownership. A policy check remains mandatory.</li>
+        <li><strong>Missing or disabled CSRF protection:</strong> moving a state-changing browser route outside the <code>web</code> group, or adding it to <code>preventRequestForgery(except: [...])</code> without independent signature verification, lets another site submit requests with the victim's session cookie. Do not exclude routes that rely only on the session.</li>
+        <li><strong>CSRF token mismatch:</strong> an SPA that does not call <code>/sanctum/csrf-cookie</code>, does not send <code>X-XSRF-TOKEN</code>, or sends a URL-encoded token receives HTTP 419. Verify the cookie is URL-decoded before setting the header.</li>
+        <li><strong>Over-broad token abilities:</strong> a token created with <code>['*']</code> or a route missing the <code>abilities</code> middleware gives a mobile client every permission the user has. Assign the minimum abilities and check them in addition to the user's policy.</li>
+        <li><strong>Token readable by injected scripts:</strong> a bearer token stored in <code>localStorage</code> can be copied by any Cross-Site Scripting (XSS) injection, a defect that runs attacker JavaScript in the application's origin. A first-party SPA avoids storing a long-lived token by using Sanctum's session cookie flow; XSS can still perform actions as the user, so output escaping remains required.</li>
+        <li><strong>Sanctum used as an OAuth2 server:</strong> Sanctum does not implement OAuth2 grants, authorization screens, or scopes. A requirement for third-party delegated access calls for Passport or an external identity provider.</li>
+        <li><strong>Passport lifetime assumptions:</strong> changing <code>tokensExpireIn()</code> does not shorten already-issued tokens, and editing the <code>expires_at</code> column does not revoke a token. Revoke tokens through Passport's API instead.</li>
+        <li><strong>Unconditional <code>Gate::before()</code>:</strong> returning <code>true</code> from <code>Gate::before()</code> for every user or every ability bypasses all policies. Restrict it to a verified administrator role and return <code>null</code> for everyone else.</li>
+        <li><strong>Mass-assignment escalation:</strong> using <code>$request-&gt;all()</code> with an unguarded model lets a user submit <code>is_admin</code> or <code>user_id</code>. Use Form Request validation and <code>validated()</code>, plus fillable lists (Lessons 04 and 05).</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://laravel.com/docs/13.x/authentication" target="_blank" rel="noopener noreferrer">Laravel 13.x documentation — Authentication</a></li>
+        <li><a href="https://laravel.com/docs/13.x/sanctum" target="_blank" rel="noopener noreferrer">Laravel 13.x documentation — Laravel Sanctum</a></li>
+        <li><a href="https://laravel.com/docs/13.x/passport" target="_blank" rel="noopener noreferrer">Laravel 13.x documentation — Laravel Passport</a></li>
+        <li><a href="https://laravel.com/docs/13.x/authorization" target="_blank" rel="noopener noreferrer">Laravel 13.x documentation — Authorization: gates and policies</a></li>
+        <li><a href="https://laravel.com/docs/13.x/csrf" target="_blank" rel="noopener noreferrer">Laravel 13.x documentation — CSRF protection</a></li>
+        <li><a href="https://laravel.com/docs/13.x/hashing" target="_blank" rel="noopener noreferrer">Laravel 13.x documentation — Hashing</a></li>
+        <li><a href="https://laravel.com/docs/13.x/urls" target="_blank" rel="noopener noreferrer">Laravel 13.x documentation — Signed URLs</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Distinguish authentication from authorization and name the HTTP status returned when each fails.</li>
+        <li>Compare Sanctum API tokens with Sanctum SPA cookie authentication across credential storage, CSRF requirements, and ability checks.</li>
+        <li>Where is a Sanctum API token stored in the database, and what value is returned to the client when the token is created?</li>
+        <li>What is the difference between the <code>abilities</code> and <code>ability</code> middleware, and what status does a failed check return?</li>
+        <li>Describe the two checks performed by <code>PreventRequestForgery</code>, and explain when the CSRF token is required.</li>
+        <li>When should a project choose Passport instead of Sanctum, and why is a JWT's payload not secret?</li>
+        <li>Write a policy method that allows a user to delete an order only when the user owns it and its status is <code>draft</code>, and show how a controller enforces it.</li>
+        <li>A signed download link is modified in the URL or used after its expiration time. What response does Laravel return, and which middleware produces it?</li>
+      </ol>
     </section>
 
     <section class="lab-panel">

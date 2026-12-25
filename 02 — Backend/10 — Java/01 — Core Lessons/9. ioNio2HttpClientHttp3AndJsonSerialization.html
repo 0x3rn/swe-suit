@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 09 — NIO.2 I/O, HttpClient + HTTP/3 (JEP 517) &amp; Jackson JSON</title>
+  <title>Lesson 09 — Files, HTTP clients, HTTP/3 and JSON serialization</title>
   <link rel="stylesheet" href="java-styles.css" />
 </head>
 <body>
@@ -19,101 +19,211 @@
   </header>
 
   <main class="container">
-    <section class="hero">
-      <span class="hero-eyebrow">Lesson 09 · Files, Resilient HTTP/3 Clients &amp; JSON Contracts</span>
-      <h1>NIO.2 File I/O, Standard HttpClient + HTTP/3 (JEP 517) &amp; Jackson JSON</h1>
+<section class="hero">
+      <span class="hero-eyebrow">Lesson 09 · I/O and integration</span>
+      <h1>Files, HTTP clients, HTTP/3 and JSON serialization</h1>
       <p>
-        Backend services constantly read files, call upstream APIs, and parse JSON payloads. Master modern
-        <code>java.nio.file</code> streaming with path-traversal protection, Java's built-in <code>HttpClient</code>
-        (including <strong>Java 26 HTTP/3 support via JEP 517</strong>), and Jackson with immutable Java Records.
+        Scope: the NIO.2 file API, safe path resolution against directory traversal, character encodings, the
+        <code>java.net.http.HttpClient</code> with timeouts and HTTP/3 opt-in, and JSON serialization with Jackson. The
+        lesson assumes streams, exceptions and records.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Modern NIO.2 (<code>Path</code> &amp; <code>Files</code>) + Path Traversal Defense</h2>
+      <h2>1. NIO.2 files and paths</h2>
       <p>
-        Stop using legacy <code>java.io.File</code>. Modern <code>java.nio.file.Path</code> and <code>Files</code> give clean UTF-8 defaults (UTF-8 has been Java's default charset everywhere since Java 18 — JEP 400!), atomic moves, and streaming line readers that never blow up your heap on a 10 GB log file.
+        <strong>NIO.2</strong> is the file and channel API in <code>java.nio.file</code>, introduced in Java 7. A
+        <code>Path</code> is a hierarchical sequence of names that identifies a file or directory; it is a value object
+        and does not imply that the file exists. The <code>Files</code> utility class performs operations such as
+        reading, writing, copying, moving, listing and walking, and throws <code>IOException</code> on failure.
       </p>
-      <pre><code>import java.nio.file.*;
-import java.util.stream.Stream;
+      <table>
+        <thead>
+          <tr><th>Operation</th><th>Method</th><th>Notes</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Read a small text file</td><td><code>Files.readString(path, UTF_8)</code></td><td>Loads the whole file; set an application size limit before using on uploads</td></tr>
+          <tr><td>Write text atomically</td><td><code>Files.writeString(temp, text, UTF_8)</code> then <code>Files.move(temp, target, ATOMIC_MOVE, REPLACE_EXISTING)</code></td><td>Atomic move is supported only within a file system that provides it; otherwise <code>AtomicMoveNotSupportedException</code> is thrown</td></tr>
+          <tr><td>Stream lines</td><td><code>Files.lines(path, UTF_8)</code></td><td>Lazy stream backed by a file handle; must be closed with try-with-resources</td></tr>
+          <tr><td>Walk a tree</td><td><code>Files.walk(root)</code> or <code>Files.find(...)</code></td><td>Returns a stream that must be closed; follows links only when requested</td></tr>
+          <tr><td>Buffered reader or writer</td><td><code>Files.newBufferedReader(path, UTF_8)</code></td><td>Use for large files processed line by line</td></tr>
+          <tr><td>Inspect metadata</td><td><code>Files.exists</code>, <code>size</code>, <code>isDirectory</code>, <code>getLastModifiedTime</code></td><td>Results can be stale immediately after the call; handle races</td></tr>
+        </tbody>
+      </table>
+      <pre><code>Path file = Files.createTempFile("lesson9-", ".txt");
+try {
+    Files.writeString(file, "alpha\nbeta\n", StandardCharsets.UTF_8);
+    try (Stream&lt;String&gt; lines = Files.lines(file, StandardCharsets.UTF_8)) {
+        System.out.println(lines.map(String::toUpperCase).toList());
+    }
+    System.out.println(Files.readString(file, StandardCharsets.UTF_8).replace("\n", "|"));
+} finally {
+    Files.deleteIfExists(file);
+}
+// Output:
+// [ALPHA, BETA]
+// alpha|beta|</code></pre>
 
-// 1. Streaming a huge file lazily (MUST wrap Files.lines in try-with-resources!):
-Path logFile = Path.of("/var/log/app/events.jsonl");
-try (Stream&lt;String&gt; lines = Files.lines(logFile)) {
-    long errors = lines.filter(l -&gt; l.contains("\"level\":\"ERROR\"")).count();
+      <h3>1.1 Character encodings</h3>
+      <p>
+        A <strong>character encoding</strong> maps characters to bytes. Before Java 18, methods that did not take a
+        charset used the platform default, which varied by operating system and locale. JEP 400 made UTF-8 the default
+        charset from Java 18 onward. Code that reads or writes bytes should still pass <code>StandardCharsets.UTF_8</code>
+        explicitly, because correctness should not depend on the runtime default and because data formats may specify a
+        different charset.
+      </p>
+      <pre><code>byte[] bytes = "café".getBytes(StandardCharsets.UTF_8); // explicit
+String text = new String(bytes, StandardCharsets.UTF_8);
+System.out.println(text); // café
+// Avoid: "café".getBytes(), new String(bytes), new InputStreamReader(in),
+// new OutputStreamWriter(out) without a charset argument.</code></pre>
+
+      <h3>1.2 Safe path resolution</h3>
+      <p>
+        A <strong>path traversal</strong> attack supplies input such as <code>../../etc/passwd</code> or an absolute path
+        so that a file operation escapes its intended directory. The guard is to resolve the input against a canonical
+        base directory, normalise the result and verify that it still starts with the base path. The check must account
+        for symbolic links when the file system supports them.
+      </p>
+      <pre><code>static Path resolveUnder(Path baseDirectory, String userInput) throws IOException {
+    Path base = baseDirectory.toAbsolutePath().normalize();
+    Path candidate = base.resolve(userInput).normalize();
+    if (!candidate.startsWith(base)) {
+        throw new IllegalArgumentException("path escapes base directory");
+    }
+    return candidate;
 }
 
-// 2. Defending against Path Traversal (e.g., userId = "../../etc/passwd"):
-public static Path safeResolve(Path baseDir, String userSuppliedName) {
-    Path base = baseDir.toAbsolutePath().normalize();
-    Path target = base.resolve(userSuppliedName).normalize();
-    if (!target.startsWith(base)) {
-        throw new SecurityException("Blocked path traversal attempt: " + userSuppliedName);
-    }
-    return target;
-}</code></pre>
-      <div class="danger-box">
-        <strong>File Handle Leak Trap:</strong> <code>Files.lines(path)</code> and <code>Files.walk(dir)</code> hold open OS file descriptors! Always close them inside <code>try-with-resources</code>, or your container will eventually fail with <code>Too many open files</code>.
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>2. Standard <code>java.net.http.HttpClient</code> + Java 26 HTTP/3 (JEP 517)</h2>
-      <div class="analogy">
-        <strong>Client Reuse Rule:</strong> Instantiating a new <code>HttpClient</code> per request discards connection pools and repeats costly TLS handshakes. Maintain a single shared <code>HttpClient</code> instance across requests with explicit connect and request timeouts.
-      </div>
-      <pre><code>import java.net.URI;
-import java.net.http.*;
-import java.time.Duration;
-
-// Reuse ONE HttpClient instance across requests (thread-safe &amp; pools connections):
-HttpClient client = HttpClient.newBuilder()
-    .version(HttpClient.Version.HTTP_3) // Java 26+ (JEP 517): QUIC/HTTP/3 with graceful fallback to HTTP/2!
-    .connectTimeout(Duration.ofSeconds(3))
-    .followRedirects(HttpClient.Redirect.NEVER) // Prevent SSRF redirect bypasses!
-    .build();
-
-HttpRequest req = HttpRequest.newBuilder()
-    .uri(URI.create("https://api.stripe.com/v1/charges"))
-    .timeout(Duration.ofSeconds(5)) // Per-request hard deadline!
-    .header("Authorization", "Bearer " + apiKey)
-    .header("Accept", "application/json")
-    .GET()
-    .build();
-
-// Runs cleanly on a Virtual Thread — unmounts carrier while awaiting socket I/O!
-HttpResponse&lt;String&gt; res = client.send(req, HttpResponse.BodyHandlers.ofString());
-if (res.statusCode() &lt; 200 || res.statusCode() &gt;= 300) {
-    throw new UpstreamApiException(res.statusCode(), res.body());
-}</code></pre>
-      <div class="success-box">
-        <strong>Java 26 HTTP/3 (JEP 517):</strong> Runs over UDP/QUIC with zero TCP head-of-line blocking, faster 0-RTT/1-RTT TLS 1.3 handshakes, and smooth connection migration — and automatically negotiates back down to HTTP/2 or HTTP/1.1 if the upstream server doesn't advertise HTTP/3.
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>3. JSON Serialization with Jackson &amp; Immutable Records</h2>
+Path base = Path.of("/srv/uploads");
+System.out.println(resolveUnder(base, "reports/2026.csv")); // /srv/uploads/reports/2026.csv
+// resolveUnder(base, "../../etc/passwd"); // IllegalArgumentException
+// resolveUnder(base, "/etc/passwd");       // IllegalArgumentException</code></pre>
       <p>
-        <strong>Jackson</strong> is the universal Java JSON engine (used by Spring Boot, Quarkus, Micronaut, and plain Java services). Modern Jackson natively supports Java <code>record</code>s, <code>java.time</code>, and strict security settings:
+        <code>normalize()</code> is purely lexical: it removes <code>.</code> and <code>..</code> components without
+        touching the file system. If an existing file or an intermediate directory is a symbolic link, the real path may
+        lie outside the base. For existing targets, compare <code>candidate.toRealPath()</code> with
+        <code>base.toRealPath()</code>; for new files, verify the real path of the parent directory. Absolute input passed
+        to <code>resolve</code> replaces the base, and the <code>startsWith</code> check then rejects it.
       </p>
-      <pre><code>import com.fasterxml.jackson.databind.*;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
-import java.time.Instant;
+    </section>
 
-// Reuse ONE configured ObjectMapper (thread-safe after configuration!):
+    <section class="card">
+      <h2>2. The Java HTTP client</h2>
+      <p>
+        <code>java.net.http.HttpClient</code> was added in Java 11 (JEP 321). It is immutable and thread-safe after
+        construction, so an application normally creates one shared client and reuses it. Requests are represented by
+        immutable <code>HttpRequest</code> objects and responses by <code>HttpResponse</code>. The client supports
+        HTTP/1.1 and HTTP/2 by default, and HTTP/3 as an opt-in from JDK 26 (JEP 517).
+      </p>
+      <table>
+        <thead>
+          <tr><th>Setting</th><th>Default</th><th>Recommended practice</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>connectTimeout</code></td><td>No timeout</td><td>Set a bounded TCP/TLS connection timeout on the client</td></tr>
+          <tr><td>Per-request <code>timeout</code></td><td>No timeout</td><td>Set a deadline for the whole exchange; the call fails with <code>HttpTimeoutException</code></td></tr>
+          <tr><td><code>followRedirects</code></td><td><code>Redirect.NEVER</code></td><td>Keep disabled unless redirect targets are validated against an allowlist</td></tr>
+          <tr><td><code>version</code></td><td><code>HTTP_2</code></td><td>Use <code>HTTP_2</code> or opt in to <code>HTTP_3</code> only when the deployment network permits UDP</td></tr>
+          <tr><td>Request body handler</td><td>Chosen per request</td><td><code>ofString</code>, <code>ofByteArray</code>, <code>ofFile</code>, <code>ofInputStream</code>; bound the size for untrusted responses</td></tr>
+          <tr><td>Execution</td><td><code>send</code> blocks, <code>sendAsync</code> returns <code>CompletableFuture</code></td><td>Blocking <code>send</code> is suitable on virtual threads; always handle status and exceptions</td></tr>
+        </tbody>
+      </table>
+      <pre><code>HttpClient client = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(3))
+        .followRedirects(HttpClient.Redirect.NEVER)
+        .version(HttpClient.Version.HTTP_2)
+        .build();
+
+HttpRequest request = HttpRequest.newBuilder(URI.create("https://openjdk.org/"))
+        .timeout(Duration.ofSeconds(5))
+        .header("Accept", "text/html")
+        .GET()
+        .build();
+
+HttpResponse&lt;String&gt; response = client.send(request, HttpResponse.BodyHandlers.ofString());
+if (response.statusCode() / 100 != 2) {
+    throw new IllegalStateException("upstream status " + response.statusCode());
+}
+System.out.println(response.statusCode());
+// Effect: prints 200 when the site is reachable and returns a 2xx status;
+// throws HttpTimeoutException, IOException or InterruptedException otherwise.</code></pre>
+      <p>
+        <code>send</code> declares <code>IOException</code> and <code>InterruptedException</code>. A timeout on connect
+        does not bound a slow response body; the request timeout covers the exchange, and a streaming body consumer needs
+        its own size and time limits. Responses must be checked by status code rather than assuming a 2xx result.
+      </p>
+
+      <h3>2.1 HTTP/3 opt-in</h3>
+      <p>
+        JEP 517, delivered in JDK 26, adds HTTP/3 support to <code>HttpClient</code> as an opt-in protocol version.
+        Setting <code>HttpClient.Version.HTTP_3</code> on the client or on an individual request makes the client prefer
+        HTTP/3, which runs over QUIC on UDP. When the server does not support HTTP/3, the request is transparently
+        downgraded to HTTP/2 or HTTP/1.1. HTTP/3 avoids TCP-level head-of-line blocking between streams, but it depends
+        on UDP being permitted by firewalls and load balancers; the default protocol remains HTTP/2.
+      </p>
+      <pre><code>HttpClient h3 = HttpClient.newBuilder()
+        .version(HttpClient.Version.HTTP_3)
+        .connectTimeout(Duration.ofSeconds(3))
+        .build();
+// Requests sent with h3 prefer HTTP/3 and fall back to HTTP/2 or HTTP/1.1
+// when the server or network path does not support QUIC/UDP.</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>3. JSON serialization with Jackson</h2>
+      <p>
+        <strong>JSON</strong> (JavaScript Object Notation) is a text data-interchange format. The Java standard library
+        does not include a general JSON data-binding API; applications add a library. <strong>Jackson</strong> is a
+        widely used third-party JSON library whose <code>ObjectMapper</code> converts Java objects to JSON and back.
+        An <code>ObjectMapper</code> is thread-safe after configuration, so a shared configured instance is normal.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Concern</th><th>Jackson configuration</th><th>Reason</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>java.time</code> values</td><td>Register <code>JavaTimeModule</code> and disable <code>SerializationFeature.WRITE_DATES_AS_TIMESTAMPS</code></td><td>Produces ISO-8601 strings instead of numeric timestamps</td></tr>
+          <tr><td>Unknown JSON properties</td><td><code>FAIL_ON_UNKNOWN_PROPERTIES</code>, enabled by default</td><td>Disabling it allows older consumers to ignore fields added by newer producers; enabling it catches typos and contract drift</td></tr>
+          <tr><td>Records</td><td>Supported through the canonical constructor</td><td>Deserialization requires component names to match unless annotations are used</td></tr>
+          <tr><td>Input limits</td><td><code>StreamReadConstraints</code> for string length, nesting depth and number length</td><td>Prevents memory or stack exhaustion from hostile input</td></tr>
+          <tr><td>Polymorphic types</td><td>Never enable default typing on untrusted input</td><td>Type identifiers in JSON can instantiate attacker-chosen classes and lead to remote code execution</td></tr>
+        </tbody>
+      </table>
+      <pre><code>// Dependencies: jackson-databind and jackson-datatype-jsr310.
+record Order(String id, BigDecimal total, Instant createdAt) {}
+
 ObjectMapper mapper = JsonMapper.builder()
-    .addModule(new JavaTimeModule())
-    .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS) // ISO-8601 UTC strings!
-    .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES) // Resilient to upstream additions
-    .build();
+        .addModule(new JavaTimeModule())
+        .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
+        .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+        .build();
 
-public record InvoiceDto(String id, long amountCents, Instant issuedAt) {}
+Order order = new Order("ord_1", new BigDecimal("19.99"),
+        Instant.parse("2026-12-22T10:00:00Z"));
+String json = mapper.writeValueAsString(order);
+Order parsed = mapper.readValue(json, Order.class);
+System.out.println(json);
+System.out.println(parsed);
+// Output:
+// {"id":"ord_1","total":19.99,"createdAt":"2026-12-22T10:00:00Z"}
+// Order[id=ord_1, total=19.99, createdAt=2026-12-22T10:00:00Z]</code></pre>
+      <p>
+        Jackson's default typing feature (<code>activateDefaultTyping</code>) and Java's own
+        <code>ObjectInputStream</code> deserialize types named by the input. Neither should be used on untrusted data.
+        For Java serialization, JEP 290 introduced deserialization filters, but avoiding native Java serialization for
+        external input is simpler and safer. JSON payloads should also be bounded before parsing and validated against
+        a schema or explicit constraints.
+      </p>
+    </section>
 
-InvoiceDto dto = mapper.readValue(jsonPayload, InvoiceDto.class);
-String serialized = mapper.writeValueAsString(dto);</code></pre>
-      <div class="warning-box">
-        <strong>Security Warning — Never Enable Default Polymorphic Typing</strong> Calling legacy <code>mapper.enableDefaultTyping()</code> allows untrusted JSON to instantiate arbitrary classes on your classpath (Remote Code Execution!). Never use Java's built-in <code>ObjectInputStream</code> serialization on untrusted data either — use JSON/Protobuf with explicit <code>record</code> schemas.
-      </div>
+    <section class="card">
+      <h2>4. Demonstration: path and client configuration audit</h2>
+      <p>
+        The panel below performs a lexical normalization of a user-supplied path under <code>/srv/uploads</code> and
+        reports whether a bounded HTTP client configuration is present. The path check models the string operations only;
+        a real filesystem guard must also resolve symbolic links as described in section 1.2. The client audit is a
+        checklist, not proof that a service handles every timeout or redirect case.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -134,6 +244,54 @@ String serialized = mapper.writeValueAsString(dto);</code></pre>
         <button class="btn" id="runIoLab" type="button">Audit Path &amp; Client</button>
       </div>
       <div class="output-box" id="ioOut"></div>
+    </section>
+
+<section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Path traversal through <code>..</code>, absolute paths or symlinks.</strong> Concatenating a base directory with user input allows <code>../../etc/passwd</code> and <code>/etc/passwd</code>. Normalise and check <code>startsWith(base)</code>, and verify <code>toRealPath()</code> for existing files so a symbolic link cannot point outside the base.</li>
+        <li><strong>Default charset dependence.</strong> Readers, writers and <code>getBytes()</code> without a charset historically used the platform default. Even though Java 18 made UTF-8 the default (JEP 400), explicit <code>StandardCharsets.UTF_8</code> documents the contract and avoids surprises when a file format or environment specifies another encoding.</li>
+        <li><strong>Unclosed <code>Files.lines</code> or <code>Files.walk</code> streams.</strong> Both hold a file handle or directory handle until closed. Without try-with-resources the descriptor leaks and can exhaust the process limit; <code>Files.readAllLines</code> needs no closing but loads the whole file.</li>
+        <li><strong>Assuming <code>ATOMIC_MOVE</code> always succeeds.</strong> Atomic rename is a file-system capability. Moving across file systems or to a file system without atomic move support throws <code>AtomicMoveNotSupportedException</code>; handle the fallback or fail the operation explicitly.</li>
+        <li><strong>A new <code>HttpClient</code> per request.</strong> Each client owns selector and connection resources. Creating one per call leaks threads and sockets under load; build one shared client and reuse it.</li>
+        <li><strong>Missing timeouts.</strong> A connect timeout alone does not bound a stalled response, and no timeout at all lets one slow upstream hold a request thread indefinitely. Set both client connect timeout and per-request timeout, and cap response size for untrusted endpoints.</li>
+        <li><strong>Following redirects without validation.</strong> Redirects can send a request to an internal address or drop credentials to another host. The default <code>Redirect.NEVER</code> is safer; if redirects are required, validate each target against an allowlist and never forward authorization headers across hosts.</li>
+        <li><strong>Ignoring the response status.</strong> <code>send</code> does not throw for a 4xx or 5xx response. Treat non-2xx statuses as failures according to the upstream contract and parse error bodies defensively.</li>
+        <li><strong>Unbounded response bodies.</strong> <code>BodyHandlers.ofString()</code> reads the entire response into memory. Use a streaming handler with a size limit for large or untrusted responses, and close the stream.</li>
+        <li><strong>Jackson polymorphism on untrusted input.</strong> Enabling default typing allows JSON to specify arbitrary classes; a gadget chain on the classpath can lead to remote code execution. Keep default typing disabled and use explicit, closed polymorphic types when needed, or DTOs with validated fields.</li>
+        <li><strong>Using <code>ObjectInputStream</code> on network data.</strong> Native Java deserialization instantiates classes before validation and has a long history of gadget-chain vulnerabilities. Use JSON or another data format with a bounded schema instead.</li>
+        <li><strong>Reconfiguring a shared <code>ObjectMapper</code> concurrently.</strong> After publishing an <code>ObjectMapper</code>, do not call configuration methods from request threads. Build and configure it once, then reuse it read-only.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.base/java/nio/file/Path.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.nio.file.Path</code></a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.base/java/nio/file/Files.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.nio.file.Files</code></a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.net.http/java/net/http/HttpClient.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.net.http.HttpClient</code></a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.net.http/java/net/http/HttpClient.Version.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>HttpClient.Version</code></a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.net.http/java/net/http/HttpRequest.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.net.http.HttpRequest</code></a></li>
+        <li><a href="https://openjdk.org/jeps/400" target="_blank" rel="noopener noreferrer">JEP 400 — UTF-8 by Default</a></li>
+        <li><a href="https://openjdk.org/jeps/321" target="_blank" rel="noopener noreferrer">JEP 321 — HTTP Client API</a></li>
+        <li><a href="https://openjdk.org/jeps/517" target="_blank" rel="noopener noreferrer">JEP 517 — HTTP/3 for the HTTP Client API</a></li>
+        <li><a href="https://github.com/FasterXML/jackson-docs" target="_blank" rel="noopener noreferrer">Jackson — official documentation repository</a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.base/java/io/ObjectInputFilter.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.io.ObjectInputFilter</code></a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>Why is <code>normalize()</code> plus <code>startsWith(base)</code> not sufficient on its own for an existing file, and what additional check handles symbolic links?</li>
+        <li>Why should code pass <code>StandardCharsets.UTF_8</code> explicitly after JEP 400, and when is another charset required?</li>
+        <li>What resource is held by <code>Files.lines(path)</code>, and how is it released?</li>
+        <li>What is the difference between the client <code>connectTimeout</code> and a request <code>timeout</code> on <code>HttpClient</code>?</li>
+        <li>What must be set to opt in to HTTP/3 on JDK 26 or later, and what happens when the server does not support it?</li>
+        <li>Why is enabling Jackson default typing on request bodies a security defect, and what alternative represents known variants?</li>
+        <li>Why can a single configured <code>ObjectMapper</code> be shared across threads, while reconfiguring it during requests is unsafe?</li>
+        <li>Why does <code>HttpClient.send</code> not throw for an HTTP 500 response, and what should calling code do instead?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">
@@ -165,11 +323,11 @@ String serialized = mapper.writeValueAsString(dto);</code></pre>
         "Base Dir       : " + base + "\n" +
         "User Input     : " + raw + "\n" +
         "Normalized Path: " + resolved + "\n" +
-        "Verdict        : " + (safe ? "ALLOWED (stays inside /srv/uploads)" : "BLOCKED! SecurityException thrown — escaped base directory!") + "\n\n" +
+        "Verdict        : " + (safe ? "ALLOWED by this lexical check (verify symlinks on the real filesystem)" : "BLOCKED by this lexical check (outside /srv/uploads); reject the request") + "\n\n" +
         "=== 2. HttpClient Configuration Audit ===\n" +
         (timeoutMode === "none"
-          ? "CRITICAL BUG: Missing connectTimeout/request timeout! One hung upstream server will tie up threads & sockets indefinitely until your service collapses."
-          : "PASS: Bounded connectTimeout(3s) + per-request timeout(5s) + Redirect.NEVER (SSRF-safe) + HTTP/3 (JEP 517) ready!");
+          ? "DEFECT: no connectTimeout or request timeout is set. A stalled upstream can hold a thread and socket indefinitely; set bounded timeouts."
+          : "OK: bounded connectTimeout and per-request timeout, Redirect.NEVER; HTTP/2 is the default and HTTP/3 is opt-in from JDK 26 (JEP 517) with fallback.");
     }
 
     document.getElementById("runIoLab").addEventListener("click", runIoLab);

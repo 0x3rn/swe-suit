@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 07 — async/await, Task vs ValueTask, .NET 11 Runtime Async &amp; CancellationToken</title>
+  <title>Lesson 07 — async/await, Task and ValueTask, Runtime Async and cancellation</title>
   <link rel="stylesheet" href="csharp-styles.css" />
 </head>
 <body>
@@ -20,68 +20,254 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 07 · Non-Blocking Scalability &amp; .NET 11 Runtime Async</span>
-      <h1><code>async</code>/<code>await</code>, <code>Task</code> vs <code>ValueTask</code>, .NET 11 Runtime Async &amp; Cancellation</h1>
+      <span class="hero-eyebrow">Lesson 07 · Asynchronous programming</span>
+      <h1><code>async</code>/<code>await</code>, <code>Task</code> and <code>ValueTask</code>, Runtime Async and cancellation</h1>
       <p>
-        C# invented modern <code>async</code>/<code>await</code> — and in <strong>.NET 11</strong>, Microsoft took a
-        historic leap forward with <strong>Runtime Async</strong>, moving async suspension directly into CoreCLR for
-        cleaner stack traces and lower overhead! Master the golden rules that prevent thread-pool starvation and deadlocks.
+        Scope: the execution model of <code>async</code> and <code>await</code>, the difference between
+        <code>Task&lt;T&gt;</code> and <code>ValueTask&lt;T&gt;</code>, asynchronous streams with
+        <code>IAsyncEnumerable&lt;T&gt;</code>, cooperative cancellation, and the Runtime Async support added to
+        CoreCLR in .NET 11. The lesson assumes delegates from lesson 6 and basic exception handling.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. How <code>async</code>/<code>await</code> Frees Threads — and .NET 11 Runtime Async</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        When an ASP.NET Core thread calls <code>await db.QueryAsync(ct)</code>, it doesn't stand idle staring at the database socket for 50 ms — it hands the OS I/O completion port a pager and immediately returns to the .NET ThreadPool to serve 100 other HTTP requests! When Postgres replies, any free ThreadPool thread resumes right where you left off.
-      </div>
+      <h2>1. The <code>async</code>/<code>await</code> execution model</h2>
+      <p>
+        <strong><code>async</code>/<code>await</code></strong> is a language feature for writing asynchronous code in a
+        sequential style. Marking a method <code>async</code> allows <code>await</code> inside it and changes the
+        method's return type conventions: an <code>async</code> method can return <code>void</code>, <code>Task</code>,
+        <code>Task&lt;T&gt;</code> or, for streams, <code>IAsyncEnumerable&lt;T&gt;</code>. A
+        <strong><code>Task</code></strong> represents an asynchronous operation and carries its completion state: a
+        result, an exception or cancellation. <strong><code>await</code></strong> suspends the current method until the
+        awaited operation completes, then continues after the <code>await</code>.
+      </p>
       <div class="success-box">
-        <strong>.NET 11 Breakthrough — Runtime Async:</strong> From .NET 4.5 through .NET 10, the C# compiler rewrote every <code>async</code> method into a complex generated state-machine struct/class, producing noisy stack traces and extra overhead. <strong>.NET 11 Runtime Async</strong> teaches CoreCLR itself to suspend and resume async frames natively — delivering cleaner stack traces, lower memory overhead, and smarter JIT optimizations across common <code>await</code> paths!
+        <strong><code>async</code>/<code>await</code> does not create a thread by itself.</strong> An async method runs
+        synchronously on the caller's thread until it hits an <code>await</code> whose operation is not yet complete.
+        At that point the method returns a <code>Task</code> to its caller and releases the thread. When the awaited
+        operation completes, the continuation is scheduled by the awaiter: on the captured synchronization context,
+        on the thread pool, or inline on the completing thread. Starting a thread is a separate action, such as
+        <code>Task.Run</code> for CPU-bound work.
       </div>
-    </section>
 
-    <section class="card">
-      <h2>2. The 4 Commandments of Production <code>async</code> C#</h2>
-      <div class="danger-box">
-        <strong>Commandment 1 — NEVER Block on Async Code (<code>.Result</code> / <code>.Wait()</code>)</strong>
-        Sync-over-async ties up ThreadPool threads waiting on other ThreadPool work — causing classic <strong>ThreadPool Starvation</strong> (your server freezes at 10% CPU!) or instant deadlocks on single-threaded contexts. Always go <code>async</code> all the way up!
-      </div>
-      <ol>
-        <li><strong>Commandment 2 — NEVER Write <code>async void</code></strong> (except top-level UI event handlers). Exceptions thrown in <code>async void</code> bypass <code>try/catch</code> and crash the entire .NET process! Always return <code>Task</code> or <code>ValueTask</code>.</li>
-        <li><strong>Commandment 3 — Plumb <code>CancellationToken ct</code> Everywhere!</strong> Pass <code>ct</code> to EF Core, Dapper, <code>HttpClient</code>, and <code>Task.Delay</code> so when a client aborts an HTTP request or times out, your server immediately cancels the Postgres query instead of wasting CPU.</li>
-        <li><strong>Commandment 4 — Use <code>Task.WhenAll</code> for Concurrent Fan-Out</strong> (and <code>Task.WhenEach</code> in .NET 9+ to process results as each finishes!).</li>
-      </ol>
-      <pre><code>public async Task&lt;DashboardDto&gt; LoadDashboardAsync(Guid userId, CancellationToken ct)
+      <h3>1.1 Suspension, continuation and the thread pool</h3>
+      <p>
+        The <strong>thread pool</strong> is a set of worker threads managed by the runtime that execute queued work.
+        When an <code>await</code> is applied to an incomplete I/O operation, no thread is blocked while the device or
+        network request is in progress. When the operation completes, the runtime schedules the continuation that
+        resumes the method. This is why a small number of threads can serve many concurrent I/O operations. CPU-bound
+        work still occupies a thread for its whole duration; moving it with <code>Task.Run</code> makes it run on a
+        thread-pool thread rather than the caller's thread, but does not make the computation faster or non-blocking for
+        the thread that executes it.
+      </p>
+      <pre><code>using System;
+using System.Threading.Tasks;
+
+Task&lt;int&gt; first = LoadLengthAsync("alpha", 40);
+Task&lt;int&gt; second = LoadLengthAsync("beta", 20);
+
+await Task.WhenAll(first, second);
+Console.WriteLine($"{await first} {await second}"); // output: 5 4
+
+static async Task&lt;int&gt; LoadLengthAsync(string value, int delayMs)
 {
-    var userTask   = users.GetAsync(userId, ct);
-    var ordersTask = orders.GetRecentAsync(userId, ct);
-
-    await Task.WhenAll(userTask, ordersTask); // Both I/O calls run concurrently!
-    return new DashboardDto(await userTask, await ordersTask);
-}
-
-// Streaming huge result sets lazily over HTTP/gRPC:
-public async IAsyncEnumerable&lt;OrderDto&gt; StreamOrdersAsync(
-    [EnumeratorCancellation] CancellationToken ct = default)
-{
-    await foreach (var row in repo.StreamRawAsync(ct))
-        yield return Map(row);
+    await Task.Delay(delayMs); // returns to the caller while the delay is pending
+    return value.Length;
 }</code></pre>
+      <p>
+        Both <code>LoadLengthAsync</code> calls start before <code>Task.WhenAll</code>. Their delays overlap, so the
+        total elapsed time is approximately the longer delay, not the sum. The example prints the lengths; the timing
+        statement describes the effect and is not measured output.
+      </p>
+
+      <h3>1.2 Runtime Async in .NET 11</h3>
+      <p>
+        In .NET versions before 11, the C# compiler rewrote every <code>async</code> method into a generated state-machine
+        type that implemented suspension and resumption. In .NET 11, CoreCLR adds <strong>Runtime Async</strong>, which
+        lets the runtime manage suspension and resumption of async methods. Live stack traces show the real method
+        chain rather than state-machine infrastructure, and the runtime reuses continuation objects and avoids saving
+        unchanged locals. Runtime Async supports JIT, ReadyToRun (R2R) and Native AOT (Ahead-Of-Time) compilation.
+      </p>
+      <pre><code>&lt;!-- In a project that targets net11.0 --&gt;
+&lt;PropertyGroup&gt;
+  &lt;Features&gt;runtime-async=on&lt;/Features&gt;
+&lt;/PropertyGroup&gt;</code></pre>
+      <p>
+        For a project targeting <code>net11.0</code>, enabling Runtime Async no longer requires
+        <code>&lt;EnablePreviewFeatures&gt;true&lt;/EnablePreviewFeatures&gt;</code>. The .NET runtime libraries shipped
+        with .NET 11 are compiled with <code>runtime-async=on</code>. Set
+        <code>&lt;UseRuntimeAsync&gt;false&lt;/UseRuntimeAsync&gt;</code> in a project to opt out. The
+        <code>DOTNET_RuntimeAsync</code> and <code>UNSUPPORTED_RuntimeAsync</code> environment variables from earlier
+        previews were removed.
+      </p>
     </section>
 
     <section class="card">
-      <h2>3. <code>Task&lt;T&gt;</code> vs <code>ValueTask&lt;T&gt;</code> &amp; <code>ConfigureAwait(false)</code></h2>
+      <h2>2. <code>Task&lt;T&gt;</code>, <code>ValueTask&lt;T&gt;</code> and asynchronous streams</h2>
+      <h3>2.1 Task versus ValueTask</h3>
+      <p>
+        <code>Task&lt;T&gt;</code> is a reference type allocated on the managed heap for an operation that produces a
+        result. It can be awaited more than once, stored, combined with <code>Task.WhenAll</code> and inspected after
+        completion. <code>ValueTask&lt;T&gt;</code> is a value type that can wrap either a result, a <code>Task&lt;T&gt;</code>
+        or an <code>IValueTaskSource&lt;T&gt;</code>. It avoids a heap allocation when a method completes synchronously
+        or when the producer uses a pooled source. That optimization has a consumption contract.
+      </p>
       <table>
-        <thead>
-          <tr><th>Type</th><th>When to Use</th><th>Critical Rule</th></tr>
-        </thead>
+        <thead><tr><th>Type</th><th>When to use</th><th>Consumption rule</th></tr></thead>
         <tbody>
-          <tr><td><strong><code>Task&lt;T&gt;</code></strong></td><td><strong>Default for 95% of application code!</strong> Can be awaited multiple times, stored in caches, passed to <code>Task.WhenAll</code>.</td><td>Safe, flexible, standard.</td></tr>
-          <tr><td><strong><code>ValueTask&lt;T&gt;</code></strong></td><td>Hot-path methods that complete <strong>synchronously</strong> 90%+ of the time (e.g., cache hit, buffered socket read) — avoids allocating a <code>Task</code> heap object!</td><td><strong>NEVER await a <code>ValueTask</code> twice</strong>, never call <code>.Result</code> before completion, and convert via <code>.AsTask()</code> if you need <code>Task.WhenAll</code>!</td></tr>
+          <tr><td><code>Task&lt;T&gt;</code></td><td>Default for application code and public APIs that may be awaited more than once, stored or combined.</td><td>Can be awaited multiple times; exceptions are rethrown on every await.</td></tr>
+          <tr><td><code>ValueTask&lt;T&gt;</code></td><td>Hot-path methods that often complete synchronously, such as a cache hit or a buffered read, where the allocation matters.</td><td>Consume once. Do not await twice, do not call <code>.Result</code> before completion, and call <code>.AsTask()</code> if multiple consumers or <code>Task.WhenAll</code> are needed.</td></tr>
+          <tr><td><code>IAsyncEnumerable&lt;T&gt;</code></td><td>Streaming a sequence whose next element is produced asynchronously.</td><td>Enumerate with <code>await foreach</code>; pass the cancellation token through <code>[EnumeratorCancellation]</code>.</td></tr>
         </tbody>
       </table>
       <p>
-        <strong><code>ConfigureAwait(false)</code>:</strong> Reusable NuGet libraries should add <code>.ConfigureAwait(false)</code> so they don't needlessly capture UI SynchronizationContexts. Inside pure ASP.NET Core apps (which have no SynchronizationContext), omitting it is clean and idiomatic.
+        A <code>ValueTask&lt;T&gt;</code> backed by a pooled <code>IValueTaskSource&lt;T&gt;</code> can be returned to its
+        pool as soon as the first await completes. A second await then reads a recycled source or throws
+        <code>InvalidOperationException</code>, depending on the implementation. The behavior is not a valid contract to
+        rely on. Convert with <code>AsTask()</code> when a result must be awaited twice, cached, passed to
+        <code>Task.WhenAll</code> or returned from a public API.
+      </p>
+      <pre><code>using System;
+using System.Threading.Tasks;
+
+public static class CacheExample
+{
+    private static readonly Task&lt;int&gt; Cached = Task.FromResult(42);
+
+    public static ValueTask&lt;int&gt; GetFastAsync(bool fromCache)
+    {
+        if (fromCache)
+        {
+            return new ValueTask&lt;int&gt;(42); // no Task allocation
+        }
+        return new ValueTask&lt;int&gt;(Cached);
+    }
+
+    public static async Task Main()
+    {
+        int first = await GetFastAsync(true);
+        Console.WriteLine(first); // output: 42
+
+        ValueTask&lt;int&gt; pending = GetFastAsync(false);
+        Task&lt;int&gt; asTask = pending.AsTask(); // safe to await more than once
+        Console.WriteLine(await asTask); // output: 42
+        Console.WriteLine(await asTask); // output: 42
+    }
+}</code></pre>
+
+      <h3>2.2 Asynchronous streams</h3>
+      <p>
+        An <strong>asynchronous stream</strong> is a sequence produced with <code>yield return</code> inside an
+        <code>async</code> method that returns <code>IAsyncEnumerable&lt;T&gt;</code>. The consumer reads it with
+        <code>await foreach</code>. The compiler-generated enumerable awaits the producer between elements, so a slow
+        source does not need to buffer the entire result in memory. The <code>[EnumeratorCancellation]</code> attribute
+        on the token parameter makes <code>WithCancellation</code> on the consumer flow into the token used by the
+        iterator.
+      </p>
+      <pre><code>using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
+
+static async IAsyncEnumerable&lt;int&gt; CountAsync(
+    int count,
+    [EnumeratorCancellation] CancellationToken ct = default)
+{
+    for (int i = 1; i &lt;= count; i++)
+    {
+        await Task.Delay(5, ct);
+        yield return i;
+    }
+}
+
+await foreach (int value in CountAsync(3).WithCancellation(CancellationToken.None))
+{
+    Console.WriteLine(value); // output: 1, 2, 3 on separate lines
+}</code></pre>
+      <p>
+        An async stream is normally enumerated once. Its iterator holds mutable state, and a second enumeration starts
+        the producer again only if the method returns a fresh enumerable; implementations that wrap a single-use source
+        can fail on a second pass. Materialize the sequence when it must be read repeatedly and is known to fit in
+        memory.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. Cancellation, fan-out and <code>ConfigureAwait</code></h2>
+      <h3>3.1 Cooperative cancellation</h3>
+      <p>
+        <strong>Cancellation</strong> in .NET is cooperative. A <strong><code>CancellationToken</code></strong> is a
+        lightweight value passed to an operation; the operation observes it at await points and between iterations and
+        throws <code>OperationCanceledException</code> when cancellation is requested. The token comes from a
+        <strong><code>CancellationTokenSource</code></strong>, which is disposable and owns the request. Pass the token
+        to every API that accepts one, including <code>Task.Delay</code>, Entity Framework Core (EF Core) queries,
+        <code>HttpClient</code> calls and <code>Stream</code> reads. A timeout is expressed with
+        <code>CancelAfter</code> or <code>CancellationTokenSource.CreateLinkedTokenSource</code>.
+      </p>
+      <p>
+        Cancellation is not an error condition. When a client disconnects and the request token is cancelled, the
+        operation should propagate the cancellation so the runtime can stop work; logging it as a server failure or
+        converting it into a 500 response produces noise and hides normal behavior. Catch
+        <code>OperationCanceledException</code> only when a cleanup step is required, and check
+        <code>cancellationToken.IsCancellationRequested</code> when a non-throwing cancellation result is needed.
+      </p>
+
+      <h3>3.2 Concurrent fan-out and results as they complete</h3>
+      <p>
+        <code>Task.WhenAll</code> waits for every task in a collection and returns when all have completed. If any
+        task faults, awaiting the <code>WhenAll</code> task throws the first exception; the remaining exceptions are
+        available on the individual tasks or on the returned task's <code>Exception</code> property. Every task must
+        still be observed. .NET 9 adds <code>Task.WhenEach</code>, which returns an <code>IAsyncEnumerable&lt;Task&gt;</code>
+        that yields each task as it completes, allowing results to be processed in completion order without waiting
+        for the slowest task.
+      </p>
+      <pre><code>using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+
+Task&lt;int&gt;[] tasks =
+[
+    WorkAsync(30, 1),
+    WorkAsync(10, 2),
+    WorkAsync(20, 3)
+];
+
+await foreach (Task&lt;int&gt; completed in Task.WhenEach(tasks))
+{
+    Console.WriteLine(await completed);
+}
+
+static async Task&lt;int&gt; WorkAsync(int delayMs, int value)
+{
+    await Task.Delay(delayMs);
+    return value;
+}</code></pre>
+      <p>
+        For the specified delays the loop prints <code>2</code>, <code>3</code>, <code>1</code> in completion order;
+        the exact order depends on timer scheduling under load. If all results are needed together, use
+        <code>await Task.WhenAll(tasks)</code> and then read <code>await task</code> for each task.
+      </p>
+
+      <h3>3.3 <code>ConfigureAwait(false)</code> and synchronization contexts</h3>
+      <p>
+        A <strong>synchronization context</strong> represents where a continuation should run. Desktop user-interface
+        frameworks install a context that marshals continuations to the UI thread; classic ASP.NET (pre-Core) installed
+        a request context; ASP.NET Core does not install one on the normal request path. By default, <code>await</code>
+        captures the current context and posts the continuation back to it. <code>ConfigureAwait(false)</code> tells the
+        awaiter not to capture the context, so the continuation can run on a thread-pool thread. Libraries should use
+        <code>ConfigureAwait(false)</code> unless they need the caller's context; application code in ASP.NET Core
+        usually does not need it. <code>ConfigureAwait(false)</code> does not make blocking on a task safe.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Demonstration: async pattern analyzer model</h2>
+      <p>
+        The panel maps an async pattern to its main risk. The latency values in the preserved panel text (40, 60 and
+        15 milliseconds) are illustrative assumptions for comparing sequential and concurrent fan-out, not measurements.
+        The panel is a static model; it does not execute tasks.
       </p>
     </section>
 
@@ -103,6 +289,50 @@ public async IAsyncEnumerable&lt;OrderDto&gt; StreamOrdersAsync(
         <button class="btn" id="runAsyncLab" type="button">Analyze Pattern</button>
       </div>
       <div class="output-box" id="asyncOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Calling <code>.Result</code> or <code>.Wait()</code> on an incomplete task.</strong> On a thread with a single-threaded synchronization context, the async method captures that context, the blocking call holds the context's thread, and the continuation cannot run: the classic deadlock. In ASP.NET Core there is no request synchronization context, but blocking still holds a thread-pool thread while the continuation needs a thread from the same pool, which can cause thread-pool starvation. Make the call path asynchronous instead of blocking.</li>
+        <li><strong>Starting a task without observing it (fire-and-forget).</strong> A discarded <code>Task</code> from <code>_ = SendAsync()</code> or an unawaited call can fault without a caller seeing the exception, and the process can shut down before it completes. Use a queue or hosted background service with logging and supervision; at minimum, attach a continuation that logs faults and track the task's lifetime.</li>
+        <li><strong>Declaring an <code>async void</code> method.</strong> An <code>async void</code> method has no <code>Task</code> for the caller to await or observe. An exception that escapes the method is raised on the synchronization context or thread pool and typically terminates the process. The only conventional use is an event handler; wrap its body in <code>try/catch</code> and keep the handler minimal.</li>
+        <li><strong>Awaiting a <code>ValueTask&lt;T&gt;</code> twice.</strong> The first await can return a pooled <code>IValueTaskSource&lt;T&gt;</code> to its owner, so the second await reads recycled state or throws <code>InvalidOperationException</code>. Call <code>AsTask()</code> once when multiple awaits, caching or <code>Task.WhenAll</code> are required.</li>
+        <li><strong>Reading <code>ValueTask&lt;T&gt;.Result</code> before completion.</strong> Unlike a completed <code>Task&lt;T&gt;</code>, a <code>ValueTask&lt;T&gt;</code> backed by an incomplete source does not block until the result is available and throws <code>InvalidOperationException</code>. Await it or call <code>AsTask()</code>.</li>
+        <li><strong>Using <code>Task.Run</code> to make I/O asynchronous.</strong> Async I/O APIs already release the thread while the operation is pending. Wrapping a synchronous blocking call in <code>Task.Run</code> only moves the blocked thread to the thread pool and consumes a worker thread; expose a truly asynchronous API or accept the blocking cost explicitly.</li>
+        <li><strong>Ignoring the cancellation token.</strong> A method that accepts a token but never passes it to awaited operations continues work after the caller has released the request. Pass the token through every layer and decide explicitly whether cancellation should propagate.</li>
+        <li><strong>Assuming <code>Task.WhenAll</code> throws every exception.</strong> Awaiting the combined task throws the first exception. Inspect the individual tasks or the combined task's <code>Exception</code> property when all failures must be logged or reported.</li>
+        <li><strong>Using <code>async</code> without an <code>await</code>.</strong> The compiler warns (CS1998) because the method runs synchronously and allocates a completed task wrapper. Remove <code>async</code> and return the task directly when there is nothing to await.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/csharp/asynchronous-programming/" target="_blank" rel="noopener noreferrer">Microsoft Learn — Asynchronous programming with async and await</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/csharp/asynchronous-programming/async-scenarios" target="_blank" rel="noopener noreferrer">Microsoft Learn — Asynchronous programming scenarios</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/whats-new/dotnet-11/runtime#runtime-async" target="_blank" rel="noopener noreferrer">Microsoft Learn — .NET 11 Runtime Async</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/api/system.threading.tasks.valuetask-1" target="_blank" rel="noopener noreferrer">Microsoft Learn — ValueTask&lt;T&gt; structure</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/api/system.collections.generic.iasyncenumerable-1" target="_blank" rel="noopener noreferrer">Microsoft Learn — IAsyncEnumerable&lt;T&gt; interface</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/standard/garbage-collection/" target="_blank" rel="noopener noreferrer">Microsoft Learn — Garbage collection fundamentals</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/api/system.threading.cancellationtoken" target="_blank" rel="noopener noreferrer">Microsoft Learn — CancellationToken structure</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/api/system.threading.tasks.task.wheneach" target="_blank" rel="noopener noreferrer">Microsoft Learn — Task.WhenEach method</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/archive/msdn-magazine/2013/march/async-await-best-practices-in-asynchronous-programming" target="_blank" rel="noopener noreferrer">Microsoft Learn (MSDN Magazine archive) — Async/Await: Best Practices in Asynchronous Programming</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>Why does calling an <code>async</code> method not create a new thread, and when does the method return to its caller?</li>
+        <li>What does <code>Task.Run</code> change about the execution of a CPU-bound method?</li>
+        <li>Explain how <code>.Result</code> or <code>.Wait()</code> can deadlock when a synchronization context is present.</li>
+        <li>Why must a <code>ValueTask&lt;T&gt;</code> not be awaited twice, and which method converts it for multiple consumers?</li>
+        <li>What does <code>await foreach</code> over <code>IAsyncEnumerable&lt;T&gt;</code> do, and how does <code>[EnumeratorCancellation]</code> affect cancellation?</li>
+        <li>What is the difference between <code>Task.WhenAll</code> and <code>Task.WhenEach</code>?</li>
+        <li>Why is <code>async void</code> unsafe outside an event handler, and how should an event handler handle exceptions?</li>
+        <li>What does <code>&lt;Features&gt;runtime-async=on&lt;/Features&gt;</code> enable in a <code>net11.0</code> project?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

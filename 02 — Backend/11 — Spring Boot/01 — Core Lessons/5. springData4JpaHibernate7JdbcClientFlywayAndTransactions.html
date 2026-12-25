@@ -20,111 +20,409 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 05 · Persistence, Transactions &amp; Zero-Surprise SQL (Spring Data 4)</span>
-      <h1>Spring Data 4, JPA/Hibernate 7, Fluent <code>JdbcClient</code>, <code>@Transactional</code> &amp; Flyway</h1>
+      <span class="hero-eyebrow">Lesson 05 · Persistence, transactions and schema changes</span>
+      <h1>Spring Data JPA, JdbcClient, transactions and Flyway</h1>
       <p>
-        Spring Boot 4 ships <strong>Spring Data 4</strong> with <strong>Jakarta Persistence 3.2 / Hibernate 7</strong>
-        and AOT repository compilation. Learn when to pick <code>JdbcClient</code> vs Spring Data JDBC vs JPA, how to
-        crush the N+1 query bug, and the 4 subtle <code>@Transactional</code> traps that catch even experienced devs.
+        Scope: choosing between <code>JdbcClient</code>, Spring Data JDBC and Spring Data JPA, how
+        <code>@Transactional</code> works through proxies, propagation and isolation, lazy loading and the N+1
+        query problem, open-in-view, optimistic locking and schema migrations. The lesson assumes SQL basics
+        and the bean lifecycle from lesson 1.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Choosing the Right Spring Data Tool</h2>
+      <h2>1. Persistence choices and repository boundaries</h2>
+      <p>
+        <strong>Java Database Connectivity (JDBC)</strong> is the Java API for executing Structured Query
+        Language (SQL) statements against a relational database. <strong>Object-relational mapping (ORM)</strong>
+        maps Java objects to tables and rows; <strong>Jakarta Persistence API (JPA)</strong> is the specification
+        for ORM in Jakarta EE, and Hibernate is the implementation managed by Spring Boot 4.2. A JPA
+        <strong>entity</strong> is a persistent class mapped to a table. A <strong>repository</strong> is an
+        interface that exposes data-access operations. A <strong>DTO</strong> (data transfer object) is the
+        boundary shape returned to callers, kept separate from entities.
+      </p>
       <table>
-        <thead>
-          <tr><th>Tool</th><th>Abstraction Level</th><th>Best Production Fit</th></tr>
-        </thead>
+        <thead><tr><th>Tool</th><th>Model</th><th>Strength</th><th>Cost or caution</th></tr></thead>
         <tbody>
-          <tr><td><strong><code>JdbcClient</code></strong> (Spring 6.1 / 7+)</td><td>Fluent parameterized SQL → Java Records</td><td>Complex reporting queries, CTEs, PostgreSQL JSONB, zero ORM overhead, total SQL control.</td></tr>
-          <tr><td><strong>Spring Data JDBC</strong></td><td>Lightweight DDD Aggregate repositories (no lazy loading, no dirty-checking proxy!)</td><td>Clean microservices wanting repository simplicity without Hibernate session complexity.</td></tr>
-          <tr><td><strong>Spring Data JPA (Hibernate 7)</strong></td><td>Full ORM with persistence context, dirty checking, relationships, AOT repos</td><td>Rich transactional domain models with moderate graph updates (always pair with DTO projections &amp; <code>open-in-view=false</code>!).</td></tr>
+          <tr><td><code>JdbcClient</code></td><td>Fluent parameterized SQL mapped to records or scalars.</td><td>Explicit SQL, direct control over queries, joins, reporting and database-specific features.</td><td>Mapping and row composition are manual; no identity map or automatic dirty checking.</td></tr>
+          <tr><td>Spring Data JDBC</td><td>Repository abstraction over aggregate roots with explicit SQL-derived methods.</td><td>Simpler persistence model without lazy proxies or a session; good for aggregate-oriented services.</td><td>No full JPA feature set; aggregate boundaries must match how rows are loaded and saved.</td></tr>
+          <tr><td>Spring Data JPA with Hibernate</td><td>Entity manager, persistence context, derived queries, JPQL and dirty checking.</td><td>Rich object graphs, transactional domain models and broad repository support.</td><td>Hidden queries, lazy-loading errors and proxy behavior require discipline.</td></tr>
         </tbody>
       </table>
-      <pre><code>// Fluent JdbcClient mapping straight into a Java Record (zero boilerplate!):
-public Optional&lt;OrderSummary&gt; findSummary(long orderId) {
-    return jdbcClient.sql("""
-            SELECT o.id, o.total_cents, c.email
-            FROM orders o JOIN customers c ON c.id = o.customer_id
-            WHERE o.id = :id
-            """)
-        .param("id", orderId)
-        .query(OrderSummary.class)
-        .optional();
-}</code></pre>
+      <pre><code>import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+import java.util.Optional;
+
+@Repository
+public class OrderSummaryRepository {
+    private final JdbcClient jdbc;
+
+    public OrderSummaryRepository(JdbcClient jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    public Optional&lt;OrderSummary&gt; findSummary(long orderId) {
+        return jdbc.sql("""
+                SELECT o.id, o.total_cents, c.email
+                FROM orders o
+                JOIN customers c ON c.id = o.customer_id
+                WHERE o.id = :id
+                """)
+            .param("id", orderId)
+            .query(OrderSummary.class)
+            .optional();
+    }
+}
+
+// Effect: executes the named-parameter query once and maps the row to an OrderSummary record.
+// No entity is loaded and no lazy relationship can be triggered later.</code></pre>
+      <p>
+        Use <code>JdbcClient</code> for read models, reports and queries where the SQL is the important artifact.
+        Use JPA when a transactional object graph needs change tracking and relationship management. Keep
+        entities inside the persistence boundary and map to DTOs before returning from a service or controller.
+      </p>
     </section>
 
     <section class="card">
-      <h2>2. Killing N+1 Queries &amp; Disabling Open-Session-in-View (OSIV)</h2>
-      <div class="danger-box">
-        <strong>Production Rule #1 — Set <code>spring.jpa.open-in-view: false</code></strong>
-        By default, Spring Boot leaves the Hibernate session (and JDBC connection!) open during JSON serialization in the controller. That hides lazy-loading N+1 queries and holds scarce HikariCP connections hostage during slow client network writes!
-      </div>
-      <ul>
-        <li><strong>Always make <code>@ManyToOne</code> / <code>@OneToOne</code> <code>FetchType.LAZY</code></strong> (JPA's default for <code>@ManyToOne</code> is EAGER — a notorious N+1 trap!).</li>
-        <li><strong>Use DTO Record Projections</strong> for read endpoints (<code>@Query("SELECT new com.app.OrderDto(o.id, o.total) FROM Order o")</code>) — skips Hibernate dirty-checking snapshots entirely!</li>
-        <li><strong>Use <code>@EntityGraph</code> or <code>JOIN FETCH</code></strong> when you genuinely need a child collection loaded in ONE SQL query.</li>
-      </ul>
+      <h2>2. Transaction boundaries and proxies</h2>
+      <p>
+        A <strong>database transaction</strong> is a group of statements that commits atomically or rolls back
+        together. In Spring, <code>@Transactional</code> declares a transactional boundary.
+        <strong>Aspect-oriented programming (AOP)</strong> separates cross-cutting behavior from business methods;
+        Spring implements declarative transactions with an AOP <strong>proxy</strong>, an interceptor object that
+        wraps the target bean. Calls that enter through the proxy start, join or commit a transaction; calls made
+        directly inside the target object bypass the proxy.
+      </p>
+      <p>
+        <strong>Self-invocation</strong> is a call from one method of a bean to another method of the same bean,
+        such as <code>this.save()</code>. Because the call does not pass through the proxy, a
+        <code>@Transactional</code> annotation on the called method has no effect. Private methods cannot be
+        intercepted by a proxy at all. With Spring's default class-based proxy, protected and package-visible
+        methods can be advised, while interface-based proxies require public methods. A <code>final</code> method
+        cannot be overridden by a class-based proxy and is not intercepted; a <code>final</code> class cannot be
+        subclassed for that proxy.
+      </p>
+      <pre><code>import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class OrderService {
+    private final OrderRepository orders;
+
+    public OrderService(OrderRepository orders) { this.orders = orders; }
+
+    public void place(OrderDraft draft) {
+        // Defect: direct call to this.save() bypasses the transactional proxy.
+        save(draft);
+    }
+
+    @Transactional
+    public void save(OrderDraft draft) {
+        orders.save(OrderEntity.from(draft));
+    }
+}
+
+// Effect: place() calls save() on the target object, so no transaction is opened for save().
+// Fix: move save() to another bean, or annotate the public entry method place() as transactional.</code></pre>
+      <pre><code>@Service
+public class CheckoutService {
+    private final OrderRepository orders;
+    private final PaymentGateway payments;
+
+    public CheckoutService(OrderRepository orders, PaymentGateway payments) {
+        this.orders = orders;
+        this.payments = payments;
+    }
+
+    @Transactional
+    public Receipt checkout(OrderDraft draft) {
+        OrderEntity order = orders.save(OrderEntity.from(draft));
+        // External call inside the transaction keeps row locks and a connection open.
+        payments.charge(order.getId(), draft.totalCents());
+        return new Receipt(order.getId(), order.getVersion());
+    }
+}
+
+// Effect: the insert and the external call share one transaction boundary.
+// If charge() is slow, the open transaction remains open for that whole time.</code></pre>
+      <p>
+        By default, Spring rolls back on unchecked <code>RuntimeException</code> and <code>Error</code>, not
+        on checked exceptions. Use <code>@Transactional(rollbackFor = SomeCheckedException.class)</code> when a
+        checked exception must roll back, or translate it to a runtime exception. For programmatic boundaries,
+        <code>TransactionTemplate</code> executes a callback inside a transaction without relying on a proxy.
+      </p>
+      <table>
+        <thead><tr><th>Call path</th><th>Proxy intercepts</th><th>Transaction behavior</th></tr></thead>
+        <tbody>
+          <tr><td>Controller → public service method</td><td>Yes</td><td>Transaction starts or joins at the proxy.</td></tr>
+          <tr><td><code>this.inner()</code> inside the same bean</td><td>No</td><td>No new transaction and no rollback rule from the inner method.</td></tr>
+          <tr><td>Private method on the bean</td><td>No</td><td>Annotation is ignored; transaction is whatever the caller started.</td></tr>
+          <tr><td>Final method with class-based proxy</td><td>No</td><td>The proxy cannot override the method; annotation is ignored.</td></tr>
+          <tr><td>Protected method with class-based proxy</td><td>Yes</td><td>Advised on the subclass proxy; not exposed through an interface proxy.</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section class="card">
-      <h2>3. The 4 Classic <code>@Transactional</code> Traps</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Spring implements <code>@Transactional</code> by wrapping your bean in a <strong>Proxy</strong> (a security guard standing at the front door). Transactions ONLY start when an <em>external</em> caller enters through the front door proxy — walking directly from Room A to Room B inside the same class (<code>this.saveHelper()</code>) walks right past the guard!
-      </div>
-      <ol>
-        <li><strong>Self-Invocation Trap:</strong> Calling <code>this.innerTransactionalMethod()</code> inside the same class bypasses the Spring proxy — NO transaction starts! Fix by extracting to a separate collaborator bean.</li>
-        <li><strong>Checked Exception Trap:</strong> By default, <code>@Transactional</code> rolls back ONLY on unchecked <code>RuntimeException</code> and <code>Error</code>, NOT checked exceptions like <code>IOException</code>! Specify <code>rollbackFor = Exception.class</code> if checked exceptions should roll back.</li>
-        <li><strong>Read-Only Optimization:</strong> Annotate query-only service methods with <code>@Transactional(readOnly = true)</code> — skips Hibernate dirty-checking flushes and allows routing to PostgreSQL read replicas!</li>
-        <li><strong>Long External Calls Inside Transactions:</strong> Never call Stripe/HTTP APIs inside <code>@Transactional</code> — commit or split into Transactional Outbox (Lesson 08) so DB row locks &amp; HikariCP connections release in milliseconds.</li>
-      </ol>
+      <h2>3. Propagation, isolation and read-only hints</h2>
+      <p>
+        <strong>Propagation</strong> defines what a transactional method does when a transaction already exists.
+        <strong>Isolation</strong> defines which concurrent changes a transaction can observe. The SQL standard
+        names four anomalies: a <strong>dirty read</strong> observes uncommitted data; a <strong>non-repeatable
+        read</strong> sees a row change between two reads; a <strong>phantom read</strong> sees new rows for the
+        same predicate; a <strong>lost update</strong> lets two writers overwrite each other.
+      </p>
+      <table>
+        <thead><tr><th>Propagation</th><th>Behavior when a transaction exists</th><th>Typical use</th></tr></thead>
+        <tbody>
+          <tr><td><code>REQUIRED</code> (default)</td><td>Joins the current transaction; otherwise starts one.</td><td>Normal service methods in one unit of work.</td></tr>
+          <tr><td><code>REQUIRES_NEW</code></td><td>Suspends the current transaction and starts a separate physical transaction on another connection.</td><td>Independent audit or attempt log that must survive a later rollback.</td></tr>
+          <tr><td><code>NESTED</code></td><td>Uses savepoints inside the current physical transaction.</td><td>Partial rollback without committing the outer transaction, where the manager supports savepoints.</td></tr>
+          <tr><td><code>SUPPORTS</code></td><td>Joins if present; otherwise runs without a transaction.</td><td>Read helpers that may be called either way.</td></tr>
+          <tr><td><code>NOT_SUPPORTED</code></td><td>Suspends the current transaction and runs without one.</td><td>Calls that must not hold a database transaction.</td></tr>
+          <tr><td><code>MANDATORY</code></td><td>Throws if no transaction exists.</td><td>Internal methods that require a caller-owned unit of work.</td></tr>
+          <tr><td><code>NEVER</code></td><td>Throws if a transaction exists.</td><td>Assertion that a method runs outside a transaction.</td></tr>
+        </tbody>
+      </table>
+      <table>
+        <thead><tr><th>Isolation level</th><th>Permitted anomalies in the SQL standard</th><th>Database note</th></tr></thead>
+        <tbody>
+          <tr><td><code>DEFAULT</code></td><td>Whatever the database and driver use by default.</td><td>The application does not choose a level.</td></tr>
+          <tr><td><code>READ_UNCOMMITTED</code></td><td>Dirty reads, non-repeatable reads and phantoms.</td><td>PostgreSQL treats it as <code>READ_COMMITTED</code>.</td></tr>
+          <tr><td><code>READ_COMMITTED</code></td><td>Non-repeatable reads and phantoms; no dirty reads.</td><td>PostgreSQL default; a statement sees rows committed before it starts.</td></tr>
+          <tr><td><code>REPEATABLE_READ</code></td><td>Phantoms permitted by the standard; no dirty or non-repeatable reads.</td><td>PostgreSQL implements snapshot isolation here, preventing phantoms but still allowing write skew.</td></tr>
+          <tr><td><code>SERIALIZABLE</code></td><td>No anomalies; transactions behave as a serial order.</td><td>PostgreSQL uses serializable snapshot isolation and may abort a transaction with a serialization error; retry the whole transaction.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>3.1 Read-only transactions</h3>
+      <p>
+        <code>@Transactional(readOnly = true)</code> is a hint. On a new transaction, Spring sets the
+        transaction and Hibernate session to read-only; Hibernate disables dirty checking and flushes in manual
+        mode, so accidental entity changes are not written automatically. It is not an access-control boundary:
+        native SQL and bulk updates can still write, and a read-only inner call joining an existing read-write
+        transaction does not change that transaction's read-write setting. Some databases and drivers can use
+        the hint for replica routing, but routing must be configured explicitly.
+      </p>
+      <p>
+        Spring Data JPA marks inherited repository read methods with <code>readOnly = true</code> and write
+        methods with plain <code>@Transactional</code>. Transaction boundaries normally belong at the service
+        layer, where one use case may call several repositories. <code>REQUIRES_NEW</code> uses a second
+        connection while the outer transaction is suspended; a service holding several such calls can exhaust
+        the connection pool or deadlock with itself.
+      </p>
+      <pre><code>@Transactional(
+    propagation = Propagation.REQUIRES_NEW,
+    isolation = Isolation.READ_COMMITTED,
+    timeout = 5,
+    readOnly = false
+)
+public void recordAttempt(String orderId, String outcome) {
+    auditRepository.insert(orderId, outcome);
+}
+
+// Effect: if a transaction is already active, it is suspended and this method gets a separate
+// physical transaction and connection with a 5-second timeout and READ_COMMITTED isolation.</code></pre>
     </section>
 
     <section class="card">
-      <h2>4. Schema Migrations with Flyway (Never <code>ddl-auto: update</code> in Production!)</h2>
-      <pre><code># application.yaml — Production Safe Schema Strategy:
+      <h2>4. Lazy loading, the N+1 problem and open-in-view</h2>
+      <p>
+        A JPA <strong>persistence context</strong> is the set of managed entities held for one transaction; it
+        tracks changes and resolves associations. <strong>Lazy loading</strong> defers fetching an association
+        until the code accesses it. <strong>Eager loading</strong> fetches it immediately. The
+        <strong>N+1 query problem</strong> occurs when one query loads N parents and each parent access triggers
+        one additional query for its children. Accessing a lazy association after the persistence context closes
+        raises <code>LazyInitializationException</code>.
+      </p>
+      <p>
+        Boot's <code>spring.jpa.open-in-view</code> property defaults to <span><code>true</code></span> and
+        registers an <code>OpenEntityManagerInViewInterceptor</code> that keeps the JPA
+        <code>EntityManager</code> open during view rendering or response serialization. This lets controller
+        code serialize a lazy association without a service transaction, which also hides N+1 queries in
+        serialization. Whether a JDBC connection stays checked out for the entire rendering step depends on the
+        provider and transaction state; the reliable concern is that fetch boundaries are invisible. Set
+        <code>spring.jpa.open-in-view=false</code> and fetch explicitly inside the service boundary.
+      </p>
+      <pre><code>// application.yaml
+spring:
+  jpa:
+    open-in-view: false
+
+// Fetch a parent and its children in one query when the read model needs both.
+import org.springframework.data.jpa.repository.EntityGraph;
+
+public interface OrderRepository extends JpaRepository&lt;OrderEntity, Long&gt; {
+    @EntityGraph(attributePaths = "lines")
+    Optional&lt;OrderEntity&gt; findWithLinesById(Long id);
+}
+
+// Effect with open-in-view=false:
+// serializing an unfetched lazy association outside a transaction raises LazyInitializationException.
+// Using findWithLinesById() inside a service transaction loads the lines eagerly for that query.</code></pre>
+      <p>
+        Declare the fetching strategy explicitly: <code>@ManyToOne</code> and <code>@OneToOne</code> default to
+        eager fetching in JPA, while <code>@OneToMany</code> and <code>@ManyToMany</code> default to lazy
+        fetching. Prefer <code>FetchType.LAZY</code> on single-valued associations and fetch what a use case
+        needs with <code>@EntityGraph</code>, a <code>JOIN FETCH</code> query or a DTO constructor expression.
+        A DTO projection such as <code>select new com.example.OrderDto(o.id, o.total)</code> avoids loading an
+        entity graph altogether. Do not serialize entities directly in controllers: it exposes columns and
+        triggers lazy loading during JSON generation.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Optimistic locking and schema migrations</h2>
+      <p>
+        <strong>Optimistic locking</strong> detects concurrent updates without holding a database lock during
+        the whole read-modify-write period. In JPA, a field annotated with <code>@Version</code> stores a
+        version number or timestamp. Hibernate includes the previous version in the update predicate and
+        increments it; if another transaction already changed the row, the update affects zero rows and the
+        provider throws <code>OptimisticLockException</code>. Spring translates it to
+        <code>ObjectOptimisticLockingFailureException</code> (or the JPA-specific
+        <code>JpaOptimisticLockingFailureException</code>). The failure often surfaces at flush or commit, not
+        at the setter call.
+      </p>
+      <pre><code>import jakarta.persistence.*;
+import org.springframework.web.bind.annotation.*;
+
+@Entity
+public class Account {
+    @Id @GeneratedValue Long id;
+    @Version long version;
+    long balanceCents;
+    // getters and domain methods omitted
+}
+
+@ExceptionHandler(ObjectOptimisticLockingFailureException.class)
+@ResponseStatus(HttpStatus.CONFLICT)
+ProblemDetail handleConflict(ObjectOptimisticLockingFailureException ex) {
+    return ProblemDetail.forStatusAndDetail(
+        HttpStatus.CONFLICT, "The record changed after it was read; reload and retry.");
+}
+
+// Effect: two transactions load version 3 and decrement the balance.
+// The first commits version 4; the second update matches zero rows and receives HTTP 409
+// if the exception reaches this handler.</code></pre>
+      <p>
+        Handle the conflict explicitly: return a defined <code>409</code> response, or retry the whole
+        transaction from a fresh read when the operation is idempotent. Do not reuse the stale entity after the
+        persistence context has failed. Bulk JPQL or SQL updates do not automatically increment or compare
+        <code>@Version</code> unless the statement handles it; pessimistic locks with <code>@Lock</code> are an
+        alternative when conflicts are frequent and waiting is acceptable.
+      </p>
+
+      <h3>5.1 Never use <code>ddl-auto=update</code> in production</h3>
+      <p>
+        An <strong>HBM2DDL</strong> <code>ddl-auto</code> setting tells Hibernate to generate or check schema
+        DDL (data definition language) statements. <code>update</code> attempts incremental schema changes at
+        startup; it cannot safely remove or rename columns, does not record migration history, is not a
+        reviewed SQL change and can race when several replicas start at once. A <strong>migration</strong> is a
+        versioned SQL change applied in order. Flyway is the migration tool Boot integrates by default; it
+        records applied versions in its own schema history table.
+      </p>
+      <pre><code># application.yaml — reviewed migrations, validation at startup
 spring:
   jpa:
     open-in-view: false
     hibernate:
-      ddl-auto: validate # Verify entities match Flyway schema; NEVER 'update' or 'create-drop' in prod!
+      ddl-auto: validate
   flyway:
     enabled: true
-    locations: classpath:db/migration # V1__init_orders.sql, V2__add_idempotency_key.sql</code></pre>
+    locations: classpath:db/migration
+
+# src/main/resources/db/migration/V1__create_orders.sql
+CREATE TABLE orders (
+  id BIGSERIAL PRIMARY KEY,
+  total_cents BIGINT NOT NULL,
+  version BIGINT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+# Effect: Flyway applies V1__create_orders.sql once and records the version;
+# Hibernate validates entity mappings against the migrated schema and fails startup on a mismatch.</code></pre>
     </section>
 
     <section class="lab-panel">
       <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: <code>@Transactional</code> &amp; JPA Behavior Diagnostic</h3>
-        <span class="lab-tag">Trap Detector</span>
+        <h2 class="lab-title">6. Demonstration: transaction and JPA behavior model</h2>
+        <span class="lab-tag">Trap model</span>
       </div>
+      <p>
+        The model explains four common behaviors. It is not a live JPA runtime and does not show SQL logging,
+        provider settings or database-specific routing.
+      </p>
       <div class="controls">
-        <label>Select Code Scenario
+        <label>Select code scenario
           <select id="txScenario">
-            <option value="self_call">public method calls this.privateOrPublicTxMethod() in same @Service</option>
+            <option value="self_call">Public method calls this.privateOrPublicTxMethod() in the same @Service</option>
             <option value="checked_ex">@Transactional method throws checked IOException</option>
-            <option value="osiv">OSIV left at default true + @OneToMany accessed during Jackson serialization</option>
-            <option value="readonly">Read endpoint annotated with @Transactional(readOnly = true) + Record DTO</option>
+            <option value="osiv">open-in-view left at default true + lazy @OneToMany accessed during JSON serialization</option>
+            <option value="readonly">Read endpoint annotated with @Transactional(readOnly = true) + record DTO</option>
           </select>
         </label>
-        <button class="btn" id="runTxLab" type="button">Diagnose Behavior</button>
+        <button class="btn" id="runTxLab" type="button">Diagnose behavior</button>
       </div>
       <div class="output-box" id="txOut"></div>
     </section>
 
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Self-invoked <code>@Transactional</code>.</strong> Calling <code>this.save()</code> or an inner method in the same bean bypasses the proxy, so no transaction or rollback rule applies. Extract the method to another bean or make the public entry method transactional.</li>
+        <li><strong>Private or final transactional method.</strong> A private method cannot be proxied; a final method cannot be overridden by a class-based proxy; a final class cannot be subclassed. The annotation is silently ineffective, so test the actual transaction boundary.</li>
+        <li><strong>Checked exception commits work.</strong> A method throws <code>IOException</code> after a partial write, and the default rollback rule does not roll back. Declare <code>rollbackFor</code> or throw an unchecked exception.</li>
+        <li><strong>Lazy loading outside a transaction.</strong> With <code>open-in-view=false</code>, accessing a lazy association during JSON serialization raises <code>LazyInitializationException</code>. Fetch the graph or project a DTO inside the service transaction.</li>
+        <li><strong>N+1 queries hidden by open-in-view.</strong> Serialization triggers one query per row while the EntityManager remains open. Set <code>open-in-view=false</code> and use an entity graph, <code>JOIN FETCH</code> or DTO projection; assert query counts in tests.</li>
+        <li><strong>Entity leaked into JSON.</strong> Returning an entity exposes internal columns and triggers lazy loading. Map to a response DTO before leaving the service.</li>
+        <li><strong>Read-only treated as a write guard.</strong> <code>readOnly=true</code> is a hint; native SQL and bulk updates can still write. Enforce authorization and avoid write statements in read paths.</li>
+        <li><strong>Long transaction with remote call.</strong> An HTTP call inside <code>@Transactional</code> keeps locks and a connection open while waiting on another service. Move the call outside the transaction or use an outbox for reliable side effects.</li>
+        <li><strong><code>REQUIRES_NEW</code> pool exhaustion.</strong> Each suspended outer transaction holds a connection while the inner transaction takes another. Deep call chains can exhaust the pool or deadlock; keep new transactions shallow and bounded.</li>
+        <li><strong><code>ddl-auto=update</code> in production.</strong> Schema changes are unreviewed, can race between replicas and cannot express renames or data migrations. Use versioned Flyway migrations and <code>validate</code>.</li>
+        <li><strong>Unhandled optimistic lock conflict.</strong> Letting <code>ObjectOptimisticLockingFailureException</code> escape as a generic 500 hides a retryable conflict. Map it to a documented 409 or retry the whole transaction safely.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html" target="_blank" rel="noopener noreferrer">Spring Framework — Declarative transaction management with @Transactional</a></li>
+        <li><a href="https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html" target="_blank" rel="noopener noreferrer">Spring Framework — Transaction propagation</a></li>
+        <li><a href="https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/rolling-back.html" target="_blank" rel="noopener noreferrer">Spring Framework — Rolling back transactions</a></li>
+        <li><a href="https://docs.spring.io/spring-data/jpa/reference/jpa/transactions.html" target="_blank" rel="noopener noreferrer">Spring Data JPA — Transactionality</a></li>
+        <li><a href="https://docs.spring.io/spring-data/jpa/reference/jpa/locking.html" target="_blank" rel="noopener noreferrer">Spring Data JPA — Locking</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/data/sql.html" target="_blank" rel="noopener noreferrer">Spring Boot — SQL data access, JPA and open-in-view</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/how-to/data-access.html" target="_blank" rel="noopener noreferrer">Spring Boot — Data access how-to guides</a></li>
+        <li><a href="https://jakarta.ee/specifications/persistence/3.2/" target="_blank" rel="noopener noreferrer">Jakarta Persistence 3.2 specification</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Compare <code>JdbcClient</code>, Spring Data JDBC and Spring Data JPA by mapping model and failure modes, and name one use case for each.</li>
+        <li>Why does a call to <code>this.save()</code> bypass <code>@Transactional</code> on <code>save()</code>, and what are two ways to fix the boundary?</li>
+        <li>Which method visibilities can Spring's class-based proxy advise, and why is <code>@Transactional</code> on a <code>final</code> method ineffective?</li>
+        <li>State the default rollback rule for checked exceptions and the attribute that changes it.</li>
+        <li>Distinguish <code>REQUIRED</code>, <code>REQUIRES_NEW</code> and <code>NESTED</code> propagation, including the connection behavior of <code>REQUIRES_NEW</code>.</li>
+        <li>What are two limits of <code>@Transactional(readOnly = true)</code>, and why is it not a write guard?</li>
+        <li>Explain the N+1 query problem, the role of <code>spring.jpa.open-in-view</code>, two fixes for a lazy association needed by a response, and two concrete reasons <code>spring.jpa.hibernate.ddl-auto=update</code> is unsafe in production.</li>
+        <li>How does JPA optimistic locking detect a conflict, which exception type reaches Spring callers, and what HTTP response is appropriate?</li>
+      </ol>
+    </section>
+
     <footer class="lesson-footer">
-      <a href="4.%20restClientHttpExchangeSsrfProtectionAndSpringGrpc.html">← Lesson 04: RestClient &amp; Spring gRPC</a>
-      <a href="6.%20springSecurity7FilterChainJwtOauth2MfaAndMethodSecurity.html">Lesson 06: Spring Security 7, OAuth2/JWT &amp; MFA →</a>
+      <a href="4.%20restClientHttpExchangeSsrfProtectionAndSpringGrpc.html">← Lesson 04: RestClient, SSRF protection and gRPC</a>
+      <a href="6.%20springSecurity7FilterChainJwtOauth2MfaAndMethodSecurity.html">Lesson 06: Spring Security filter chain, OAuth2/JWT and method security →</a>
     </footer>
   </main>
 
   <script>
     const txCases = {
-      self_call: "BUG (NO TRANSACTION STARTED!): Calling 'this.method()' bypasses the Spring AOP proxy completely. Fix: move the transactional method into a separate @Service bean (or use TransactionTemplate programmatically).",
-      checked_ex: "SURPRISE COMMIT! Spring @Transactional only auto-rolls back on RuntimeException/Error by default. Fix: throw an unchecked domain exception or add @Transactional(rollbackFor = Exception.class).",
-      osiv: "PRODUCTION DANGER! Open-in-View holds the HikariCP connection open during JSON rendering and fires silent N+1 SQL queries per row! Fix: set spring.jpa.open-in-view=false and fetch explicitly via @EntityGraph or DTO projection.",
-      readonly: "GOLD STANDARD! Hibernate disables dirty-checking snapshots (lower CPU & heap), PostgreSQL can route to read replicas, and immutable Record DTOs serialize cleanly with Jackson 3."
+      self_call: "NO TRANSACTION STARTED: calling this.method() bypasses the Spring AOP proxy. Fix: move the transactional method into another bean or use TransactionTemplate.",
+      checked_ex: "COMMIT UNLESS CONFIGURED OTHERWISE: Spring @Transactional rolls back on RuntimeException and Error by default. A checked IOException commits partial work unless rollbackFor is declared or the exception is translated.",
+      osiv: "HIDDEN FETCH BOUNDARY: open-in-view=true keeps the EntityManager open during JSON rendering, so lazy access can run extra queries instead of failing. Fix: set spring.jpa.open-in-view=false and fetch explicitly with an entity graph, JOIN FETCH or DTO projection.",
+      readonly: "READ-ONLY HINT: Hibernate sets the session read-only, disables dirty checking and uses manual flush mode. The hint does not prevent native SQL writes and does not guarantee read-replica routing. A record DTO keeps the response shape explicit."
     };
     function renderTx() {
       document.getElementById("txOut").textContent = txCases[document.getElementById("txScenario").value];

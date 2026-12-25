@@ -18,91 +18,254 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 05 · FastAPI's advantage</span>
-      <h1>Dependency Injection (<code>Depends</code>), <code>yield</code> &amp; Scopes</h1>
+      <span class="hero-eyebrow">Lesson 05 · Dependency Injection</span>
+      <h1>Dependency injection with Depends, yield and scopes</h1>
       <p>
-        FastAPI's dependency injection system is not an afterthought—it is the backbone for DB sessions,
-        authentication, rate limiting, feature flags, and easy unit testing via <code>dependency_overrides</code>.
+        Scope: how FastAPI's dependency injection system builds a per-request dependency graph, how <code>Depends</code> caches values within one request, how generator dependencies with <code>yield</code> clean up resources in the <code>request</code>, <code>function</code> and <code>lifespan</code> scopes, and how to attach dependencies at router, application and callable-class level. The lesson assumes the routing, validation and exception handling from lessons 1 to 4.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. How <code>Depends()</code> Builds a Per-Request Graph</h2>
-      <p>
-        When a request arrives, FastAPI walks the dependency tree (a DAG—Directed Acyclic Graph).
-        Dependencies can depend on other dependencies, read headers/queries/cookies themselves, and even document
-        their parameters automatically in OpenAPI <code>/docs</code>!
-      </p>
-      <div class="analogy">
-        <strong>Dependency Lifecycle:</strong> FastAPI&rsquo;s <code>Depends()</code> graph resolves database sessions, verifies authentication tokens, and enforces permissions before executing route handlers, while generator dependencies (<code>yield</code>) guarantee resource teardown even on unhandled exceptions.
-      </div>
-      <pre><code>from typing import Annotated
+      <h2>1. Dependency injection and the per-request graph</h2>
+      <p><strong>Dependency injection (DI)</strong> is a pattern in which a framework supplies the objects and values a function needs instead of the function constructing them itself. In FastAPI a <strong>dependency</strong> is any callable declared with <code>Depends(callable)</code> in a parameter annotation or in a route's dependency list. Before the path operation runs, FastAPI inspects the dependency's own parameters, resolves its sub-dependencies, and passes the returned value into the endpoint.</p>
+
+      <h3>1.1 Why dependencies are used</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Concern</th>
+            <th>What the dependency provides</th>
+            <th>Example in this module</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Resource management</td><td>Opens a database session or connection pool, yields it, and releases it after use.</td><td><code>get_db</code> in this lesson; SQLAlchemy sessions in lesson 7.</td></tr>
+          <tr><td>Authentication and authorization</td><td>Reads credentials, validates them once, and returns the current user or rejects the request.</td><td><code>get_current_user</code> here; tokens in lesson 8.</td></tr>
+          <tr><td>Shared request validation</td><td>Reuses headers, pagination parameters or Application Programming Interface (API) key checks across many routes.</td><td>Query and header models in lesson 2; router dependencies in section 4.</td></tr>
+          <tr><td>Testability</td><td>Allows the application to replace the dependency in tests with <code>app.dependency_overrides</code>.</td><td>Lessons 11.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>1.2 The graph is built for each request</h3>
+      <p>A dependency graph is a directed acyclic graph (DAG): each dependency can declare other dependencies, but the declarations must not form a cycle. The graph is resolved from the leaves upward for every request, and a dependency can receive path, query, header, cookie or body parameters exactly like an endpoint. The following example uses a small stand-in session class so that it runs without a database driver; the structure is the same as the SQLAlchemy version in lesson 7.</p>
+      <pre><code># di_basic.py — complete and runnable
+from typing import Annotated
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.testclient import TestClient
 
 app = FastAPI()
 
-async def get_db():
-    session = open_db_session()
+class Session:
+    def __init__(self, session_id: int) -&gt; None:
+        self.session_id = session_id
+        self.closed = False
+
+class SessionFactory:
+    def __init__(self) -&gt; None:
+        self.counter = 0
+
+    def open(self) -&gt; Session:
+        self.counter += 1
+        return Session(self.counter)
+
+factory = SessionFactory()
+
+def get_db():
+    session = factory.open()
     try:
         yield session
     finally:
-        await session.close()
+        session.closed = True
 
-# Reusable Annotated type aliases keep endpoints ultra-clean!
-SessionDep = Annotated[AsyncSession, Depends(get_db)]
+SessionDep = Annotated[Session, Depends(get_db)]
 
 async def get_current_user(
     db: SessionDep,
     authorization: Annotated[str | None, Header()] = None,
-) -&gt; User:
-    if not authorization:
-        raise HTTPException(status_code=401, detail="Missing Authorization header")
-    return await lookup_user_from_token(db, authorization)
+) -&gt; dict[str, str]:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+    return {"id": "42", "name": "Ada"}
 
-CurrentUser = Annotated[User, Depends(get_current_user)]
+CurrentUser = Annotated[dict[str, str], Depends(get_current_user)]
 
 @app.get("/me/orders")
-async def my_orders(db: SessionDep, user: CurrentUser):
-    # Notice: get_db() ran ONLY ONCE even though both get_current_user and my_orders need it!
-    return await fetch_orders(db, user.id)</code></pre>
+async def my_orders(db: SessionDep, user: CurrentUser) -&gt; dict[str, object]:
+    # get_db runs once for this request even though both parameters depend on it.
+    return {"session_id": db.session_id, "user": user["id"]}
 
-      <h3>Per-Request Caching (<code>use_cache=True</code>)</h3>
-      <p>
-        By default, <code>Depends(get_db, use_cache=True)</code> calls <code>get_db()</code> <strong>once per request</strong>
-        and hands the exact same session instance to every sub-dependency and endpoint in that request.
-        Set <code>use_cache=False</code> only if you intentionally want a brand-new instance every time (e.g., generating fresh nonces or independent DB transactions).
-      </p>
+client = TestClient(app)
+ok = client.get("/me/orders", headers={"Authorization": "Bearer demo-token"})
+print(ok.status_code, ok.json())            # 200 {'session_id': 1, 'user': '42'}
+print(client.get("/me/orders").status_code)  # 401</code></pre>
+      <p>Effect: <code>my_orders</code> declares <code>db</code> directly and also receives <code>user</code> from <code>get_current_user</code>, which itself declares <code>db</code>. <code>get_db</code> is called once for the request, and both consumers receive the same <code>Session</code> object with <code>session_id</code> 1. The second request fails in <code>get_current_user</code> with <code>401</code> before the endpoint runs. Type aliases such as <code>SessionDep</code> and <code>CurrentUser</code> keep the annotations short and can be imported by every router module (lesson 11).</p>
+      <div class="tip">
+        <strong>Prefer <code>Annotated</code> for new code.</strong> Older tutorials write <code>db: AsyncSession = Depends(get_db)</code>. That form still works, but <code>db: Annotated[AsyncSession, Depends(get_db)]</code> keeps the default value separate from the metadata, lets type checkers understand the parameter, and allows the alias to be reused. FastAPI 0.167.0 extended the same <code>Annotated</code> support to dependencies passed in the <code>dependencies=[...]</code> list.
+      </div>
     </section>
 
     <section class="card">
-      <h2>2. <code>yield</code> Dependencies &amp; <code>scope="function"</code> vs <code>scope="request"</code></h2>
-      <p>
-        Modern FastAPI lets you control <em>exactly when</em> the cleanup code after <code>yield</code> runs using
-        <code>Depends(dep, scope=...)</code>:
-      </p>
+      <h2>2. Per-request caching and <code>use_cache=False</code></h2>
+      <p>By default FastAPI caches each dependency's result for the duration of one request. The cache key is the dependency callable together with any OAuth2 security scopes; it is not the parameter list of the declaration. Every later declaration of the same callable in the same request receives the cached value instead of calling it again. Passing <code>use_cache=False</code> to <code>Depends()</code> makes that declaration call the dependency each time it is resolved rather than reusing the cached value.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Declaration</th>
+            <th>Number of calls in one request</th>
+            <th>Shared with other declarations of the same callable</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>Depends(get_db)</code> (default <code>use_cache=True</code>)</td><td>Once per request</td><td>Yes. All dependants and the endpoint receive the same object.</td></tr>
+          <tr><td><code>Depends(get_db, use_cache=False)</code></td><td>Once for each declaration with <code>use_cache=False</code></td><td>No for those declarations; they receive fresh values.</td></tr>
+          <tr><td>Two routes in separate requests</td><td>Once per request each</td><td>No. The cache is cleared when the request finishes.</td></tr>
+          <tr><td>Two worker processes</td><td>Once per request in each worker</td><td>No. Each worker has its own memory and event loop (lesson 12).</td></tr>
+        </tbody>
+      </table>
+      <pre><code># caching.py — complete and runnable
+from typing import Annotated
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+
+app = FastAPI()
+counter = 0
+
+def request_nonce() -&gt; str:
+    global counter
+    counter += 1
+    return f"nonce-{counter}"
+
+CachedNonce = Annotated[str, Depends(request_nonce)]
+FreshNonce = Annotated[str, Depends(request_nonce, use_cache=False)]
+
+@app.get("/nonce")
+async def read_nonce(
+    first: CachedNonce,
+    second: CachedNonce,
+    fresh: FreshNonce,
+) -&gt; dict[str, str]:
+    return {"first": first, "second": second, "fresh": fresh}
+
+client = TestClient(app)
+print(client.get("/nonce").json())  # {'first': 'nonce-1', 'second': 'nonce-1', 'fresh': 'nonce-2'}
+print(client.get("/nonce").json())  # {'first': 'nonce-3', 'second': 'nonce-3', 'fresh': 'nonce-4'}</code></pre>
+      <p>Effect: <code>first</code> and <code>second</code> share the cached value from the single cached call, while <code>fresh</code> triggers another call because its declaration sets <code>use_cache=False</code>. The second request starts again at the next counter value; nothing carries over between requests. Use <code>use_cache=False</code> deliberately for values that must differ per consumer, such as independent transaction handles or one-time nonces, and not as a workaround for a dependency that should not have been shared.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. <code>yield</code> dependencies and execution scopes</h2>
+      <p>A <strong>generator dependency</strong> is a dependency function that yields a value and then continues with cleanup code after the <code>yield</code>. FastAPI runs the code before <code>yield</code> while resolving the request and always resumes the generator for cleanup when the scope ends, including when the endpoint raises an exception. A <strong>scope</strong> determines when that cleanup runs and how long the yielded value lives. FastAPI 0.168.3 supports three scopes for dependencies with <code>yield</code>.</p>
+
+      <h3>3.1 The three scopes</h3>
       <table>
         <thead>
           <tr>
             <th>Scope</th>
-            <th>When Exit Code (After <code>yield</code>) Runs</th>
-            <th>Best Used For</th>
+            <th>Lifetime of the yielded value</th>
+            <th>When cleanup after <code>yield</code> runs</th>
+            <th>Typical use</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td><code>scope="request"</code> <em>(default)</em></td>
-            <td><strong>After the HTTP response has been sent</strong> to the client.</td>
-            <td>Streaming responses that still need the DB/client open while yielding chunks, or post-response metrics/logging.</td>
+            <td><code>scope="request"</code> (default for <code>yield</code> dependencies)</td>
+            <td>One request.</td>
+            <td>After the response has been sent to the client. FastAPI 0.118.0 changed the exit code to run after the response is sent.</td>
+            <td>Database sessions, per-request clients and resources that must remain open while a streaming response is sent.</td>
           </tr>
           <tr>
-            <td><code>scope="function"</code></td>
-            <td><strong>Right after the endpoint returns, BEFORE the response is sent</strong> to the client.</td>
-            <td>Committing/rolling back DB transactions or closing locks so any commit error can still return a proper HTTP error before bytes leave the server!</td>
+            <td><code>scope="function"</code> (added in FastAPI 0.121.0)</td>
+            <td>One path operation call.</td>
+            <td>Right after the path operation function returns, before the response is sent.</td>
+            <td>Committing or rolling back a transaction and releasing locks while the status code can still reflect a failure.</td>
+          </tr>
+          <tr>
+            <td><code>scope="lifespan"</code> (added in FastAPI 0.166.0)</td>
+            <td>The whole application lifespan.</td>
+            <td>At application shutdown, after traffic has stopped, in reverse declaration order.</td>
+            <td>Connection pools and Hypertext Transfer Protocol (HTTP) clients shared across requests; created once at startup instead of once per request.</td>
           </tr>
         </tbody>
       </table>
+      <p>A function-scoped dependency can depend on <code>lifespan</code>, <code>request</code> or <code>function</code> scoped dependencies. A request-scoped dependency can use <code>lifespan</code> or <code>request</code> scoped sub-dependencies. A lifespan-scoped dependency can only use other lifespan-scoped dependencies, so a short-lived resource never has to stay alive after a sub-dependency it relies on has been cleaned up.</p>
 
-      <pre><code># Example: Commit DB transaction BEFORE sending HTTP 200 back to client
+      <h3>3.2 Observing request and function cleanup order</h3>
+      <pre><code># scopes.py — complete and runnable
+from typing import Annotated
+from fastapi import Depends, FastAPI
+from fastapi.responses import StreamingResponse
+from fastapi.testclient import TestClient
+
+app = FastAPI()
+events: list[str] = []
+
+def request_scope_dep():
+    events.append("request:enter")
+    try:
+        yield "request-value"
+    finally:
+        events.append("request:cleanup")
+
+RequestValue = Annotated[str, Depends(request_scope_dep)]
+
+def function_scope_dep(value: RequestValue):
+    events.append("function:enter")
+    try:
+        yield f"function-value({value})"
+    finally:
+        events.append("function:cleanup")
+
+FunctionValue = Annotated[str, Depends(function_scope_dep, scope="function")]
+
+@app.get("/stream")
+async def stream(value: FunctionValue) -&gt; StreamingResponse:
+    async def body():
+        events.append("generator:start")
+        yield "chunk-1\n"
+        yield "chunk-2\n"
+    return StreamingResponse(body(), media_type="text/plain")
+
+client = TestClient(app)
+response = client.get("/stream")
+print(response.status_code)  # 200
+print(response.text, end="")  # chunk-1\nchunk-2\n (two lines)
+print(events)
+# ['request:enter', 'function:enter', 'function:cleanup', 'generator:start', 'request:cleanup']</code></pre>
+      <p>Effect: the function-scoped cleanup executes after the endpoint returns the response object but before the first body chunk is generated and sent. The request-scoped cleanup runs only after the entire body has been sent. This ordering matters when cleanup can fail: a transaction commit in a function-scoped dependency can still raise and produce an error response, whereas a failure in request-scoped cleanup happens after the client already has a successful response.</p>
+
+      <h3>3.3 Sharing a resource for the whole lifespan</h3>
+      <pre><code># lifespan_scope.py — complete and runnable
+from typing import Annotated
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+
+events: list[str] = []
+
+def get_pool():
+    events.append("pool:open")
+    try:
+        yield {"name": "primary"}
+    finally:
+        events.append("pool:close")
+
+Pool = Annotated[dict[str, str], Depends(get_pool, scope="lifespan")]
+
+app = FastAPI()
+
+@app.get("/items")
+async def list_items(pool: Pool) -&gt; dict[str, str]:
+    return {"pool": pool["name"]}
+
+with TestClient(app) as client:
+    print(client.get("/items").json())  # {'pool': 'primary'}
+    print(client.get("/items").json())  # {'pool': 'primary'}
+    print(events)                       # ['pool:open'] — opened once, still open
+print(events)                           # ['pool:open', 'pool:close'] — closed at shutdown</code></pre>
+      <p>Effect: with <code>scope="lifespan"</code>, <code>get_pool</code> runs once when the application starts and the same object is shared by all requests. The cleanup runs during shutdown. The <code>with TestClient(app)</code> block is required because the test client runs lifespan events only when used as a context manager (lesson 11). Lifespan-scoped dependencies complement the <code>lifespan</code> context manager covered in lesson 9.</p>
+
+      <h3>3.4 Handling exceptions in cleanup</h3>
+      <p>A generator dependency can use <code>try/except</code> around its <code>yield</code> to inspect exceptions raised by the endpoint and optionally translate them. With a function-scoped dependency the translated exception can still determine the HTTP status; with request scope the response may already have been sent.</p>
+      <pre><code># commit.py — key pattern for transactions (requires a session with commit/rollback)
 async def get_tx_session():
     async with async_session_maker() as session:
         try:
@@ -112,38 +275,65 @@ async def get_tx_session():
             await session.rollback()
             raise
 
-@app.post("/invoices")
-async def create_invoice(
-    session: Annotated[AsyncSession, Depends(get_tx_session, scope="function")],
-):
-    ...</code></pre>
-
-      <div class="warning-box">
-        <strong>Sub-dependency Scope Rule (Official Docs):</strong>
-        A <code>scope="function"</code> dependency may depend on sub-dependencies with either <code>"function"</code> or <code>"request"</code> scope.
-        However, a <code>scope="request"</code> dependency can ONLY depend on sub-dependencies with <code>scope="request"</code> (you cannot keep an outer resource open after an inner dependency it relies on has already closed!).
-      </div>
+# Usage: the commit runs before the response is sent.
+# session: Annotated[AsyncSession, Depends(get_tx_session, scope="function")]</code></pre>
+      <p>Effect: if the endpoint completes, <code>commit()</code> runs before serialization and sending; if <code>commit()</code> raises, FastAPI's exception handling can still return an error status instead of a successful response followed by a broken connection. The <code>async_session_maker</code> and <code>AsyncSession</code> types are configured in lesson 7.</p>
     </section>
 
     <section class="card">
-      <h2>3. Router-Level, App-Level &amp; Callable Class Dependencies</h2>
-      <pre><code># 1. Dependency that doesn't return a value (e.g., API key gate or rate limiter)
+      <h2>4. Router-level, application-level and callable-class dependencies</h2>
+      <p>Not every dependency produces a value that an endpoint needs. A dependency that only validates, logs or enforces a rule can be attached in the <code>dependencies=[...]</code> list of a route, an <code>APIRouter</code>, or the <code>FastAPI</code> application. Such dependencies run for every matching route, and their return values are discarded. A <strong>callable-class dependency</strong> is an instance of a class that implements <code>__call__</code>; it lets a dependency be parameterized once and reused, such as a role checker configured with a set of allowed roles.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Attachment point</th>
+            <th>Runs for</th>
+            <th>Common use</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Parameter <code>Annotated[T, Depends(dep)]</code></td><td>The endpoint or dependency that declares it</td><td>Values the function needs: sessions, current user, pagination.</td></tr>
+          <tr><td>Route decorator <code>dependencies=[Depends(dep)]</code></td><td>That route only</td><td>A permission check or audit action specific to one endpoint.</td></tr>
+          <tr><td><code>APIRouter(dependencies=[...])</code></td><td>Every route on that router</td><td>A blanket requirement for a group of routes, such as an admin prefix.</td></tr>
+          <tr><td><code>FastAPI(dependencies=[...])</code></td><td>Every route in the application</td><td>Global checks such as an API version header or a maintenance gate.</td></tr>
+          <tr><td>Callable class instance</td><td>Wherever the instance is declared</td><td>Parameterized checks such as <code>RoleChecker(["admin", "billing"])</code>.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># rbac_deps.py — complete and runnable; X-Role is an illustrative header, not authentication
+from typing import Annotated
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+from fastapi.testclient import TestClient
+
+class RoleChecker:
+    def __init__(self, allowed_roles: list[str]) -&gt; None:
+        self.allowed_roles = frozenset(allowed_roles)
+
+    def __call__(self, x_role: Annotated[str | None, Header()] = None) -&gt; str:
+        if x_role not in self.allowed_roles:
+            raise HTTPException(status_code=403, detail="Insufficient role")
+        return x_role
+
+def log_admin_access() -&gt; None:
+    print("admin route accessed")
+
+require_billing = RoleChecker(["admin", "billing"])
+
+app = FastAPI()
 router = APIRouter(
     prefix="/admin",
-    dependencies=[Depends(require_admin_role)],  # Runs on EVERY route in this router!
+    dependencies=[Depends(log_admin_access)],
 )
 
-# 2. Parameterized dependency via a callable class
-class RoleChecker:
-    def __init__(self, allowed_roles: list[str]):
-        self.allowed_roles = set(allowed_roles)
+@router.get("/billing", dependencies=[Depends(require_billing)])
+async def billing_report() -&gt; dict[str, str]:
+    return {"report": "monthly"}
 
-    def __call__(self, user: CurrentUser) -&gt; User:
-        if user.role not in self.allowed_roles:
-            raise HTTPException(status_code=403, detail="Insufficient role")
-        return user
+app.include_router(router)
 
-RequireBilling = Depends(RoleChecker(["admin", "billing"]))</code></pre>
+client = TestClient(app)
+print(client.get("/admin/billing").status_code)  # 403 (log line printed first)
+print(client.get("/admin/billing", headers={"X-Role": "billing"}).status_code)  # 200</code></pre>
+      <p>Effect: the router dependency runs for every route under <code>/admin</code>, and the route dependency runs only for <code>/admin/billing</code>. A request without the expected header value fails with <code>403</code> before the endpoint body runs. In a real application the role comes from a verified token (lesson 8), not from a client-supplied header such as <code>X-Role</code>.</p>
     </section>
 
     <section class="lab-panel">
@@ -151,22 +341,67 @@ RequireBilling = Depends(RoleChecker(["admin", "billing"]))</code></pre>
         <h3 class="lab-title">Interactive Lab: DI Caching &amp; <code>yield</code> Scope Timeline</h3>
         <span class="lab-tag">Interactive Exercise</span>
       </div>
+      <p>Choose the cache and scope settings to see a simulated request timeline for <code>GET /me/orders</code>. The lab is a browser model and does not run FastAPI.</p>
       <div class="controls">
         <label>use_cache
           <select id="diCache">
-            <option value="true">True (default — 1 DB session per request)</option>
-            <option value="false">False (new DB session per caller)</option>
+            <option value="true">True (default — one session per request)</option>
+            <option value="false">False (new session per caller)</option>
           </select>
         </label>
         <label>yield scope
           <select id="diScope">
             <option value="request">scope="request" (default)</option>
-            <option value="function">scope="function" (pre-response cleanup)</option>
+            <option value="function">scope="function" (cleanup before response)</option>
           </select>
         </label>
         <button class="btn" onclick="simDI()">Run Request Lifecycle</button>
       </div>
       <div id="diOut" class="output-box"></div>
+    </section>
+
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Raising <code>HTTPException</code> in request-scoped cleanup.</strong> The exit code after <code>yield</code> with <code>scope="request"</code> runs after the response has been sent. If it raises an exception, the client already received the successful status code and the error is logged server-side instead of changing the response. Use <code>scope="function"</code> when a failure must be able to change the status code.</li>
+        <li><strong>Swallowing exceptions in cleanup.</strong> A dependency that catches <code>Exception</code> around <code>yield</code> and does not re-raise hides endpoint failures from FastAPI's exception handlers and from the logs. Catch only the specific exception that must be translated, and re-raise everything else.</li>
+        <li><strong>Building a brand-new client or pool per request.</strong> Creating <code>httpx.AsyncClient()</code> or a database connection pool inside each request wastes connection setup and risk leaking sockets when cleanup fails. Share long-lived clients with <code>scope="lifespan"</code> or the <code>lifespan</code> context manager (lessons 9 and 12); keep only the per-request session in request scope.</li>
+        <li><strong>Mutating a lifespan-shared object per request.</strong> A value yielded by a <code>scope="lifespan"</code> dependency is shared across every request and every concurrent task on that event loop. Storing request-specific data on it, such as the current user, causes one request to read another request's values. Treat shared objects as stateless services and pass per-request state explicitly.</li>
+        <li><strong>Expecting the dependency cache to be global.</strong> Caching lasts for one request and one worker process. A callable with an internal counter or cache does not coordinate across requests, workers or replicas; use an actual shared store such as the database or a cache service when state must be shared.</li>
+        <li><strong>Assuming <code>use_cache=False</code> prevents other declarations from using a cached value.</strong> It only affects the declaration that sets it. Two declarations with the default still share one call; a declaration with <code>use_cache=False</code> makes its own fresh call each time it is resolved.</li>
+        <li><strong>Blocking inside an <code>async def</code> dependency.</strong> The concurrency rule from lesson 6 applies to dependencies as well as endpoints. A synchronous database driver or password-hash verification called directly in an <code>async def</code> dependency blocks the event loop for every request on that worker. Use an asynchronous driver or define the dependency as a plain <code>def</code> so FastAPI runs it in the threadpool.</li>
+        <li><strong>Circular dependencies.</strong> A dependency that injects the endpoint's own type, or two dependencies that declare each other, cannot be resolved. FastAPI fails at application setup or when the route is processed; restructure the graph so shared logic sits in a lower-level dependency.</li>
+        <li><strong>Overriding dependencies through a router or by monkey-patching.</strong> Replacing a dependency by assigning over module globals makes tests depend on import order. FastAPI provides <code>app.dependency_overrides</code> for this purpose, and the overrides must be cleared after each test (lesson 11).</li>
+        <li><strong>Declaring a request-scoped dependency as a sub-dependency of a lifespan dependency.</strong> The scope rules forbid a longer-lived dependency from depending on a shorter-lived one. FastAPI raises an error at startup instead of silently closing the sub-dependency early; invert the relationship or move the resource to the shorter scope.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/dependencies/" target="_blank" rel="noopener noreferrer">FastAPI — Dependencies</a></li>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/dependencies/sub-dependencies/" target="_blank" rel="noopener noreferrer">FastAPI — Sub-dependencies</a></li>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/" target="_blank" rel="noopener noreferrer">FastAPI — Dependencies with <code>yield</code></a></li>
+        <li><a href="https://fastapi.tiangolo.com/advanced/advanced-dependencies/" target="_blank" rel="noopener noreferrer">FastAPI — Advanced Dependencies (callable classes)</a></li>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/#dependencies-with-yield-and-scope" target="_blank" rel="noopener noreferrer">FastAPI — Dependencies with <code>yield</code>, HTTPException, except and Background Tasks (scope details)</a></li>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/dependencies/global-dependencies/" target="_blank" rel="noopener noreferrer">FastAPI — Global Dependencies</a></li>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/bigger-applications/" target="_blank" rel="noopener noreferrer">FastAPI — Bigger Applications (router dependencies)</a></li>
+        <li><a href="https://fastapi.tiangolo.com/release-notes/" target="_blank" rel="noopener noreferrer">FastAPI release notes (0.118.0, 0.121.0, 0.166.0, 0.167.0; checked through 0.168.3)</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>What is dependency injection in FastAPI, and which two annotation forms can declare a dependency?</li>
+        <li>In the <code>my_orders</code> example, how many times is <code>get_db</code> called for one successful request, and why does <code>db</code> have the same <code>session_id</code> for both consumers?</li>
+        <li>What is the cache key for the per-request dependency cache, and what changes when a declaration uses <code>use_cache=False</code>?</li>
+        <li>State when the cleanup code after <code>yield</code> runs for <code>scope="request"</code>, <code>scope="function"</code> and <code>scope="lifespan"</code>, and give the FastAPI version that introduced each explicit scope option.</li>
+        <li>A <code>scope="function"</code> dependency wants a connection pool managed by a dependency. Which scopes may that sub-dependency have? Which scopes may a <code>scope="lifespan"</code> dependency use?</li>
+        <li>Why does the lesson recommend <code>scope="function"</code> for a transaction commit that may fail?</li>
+        <li>Name the three places besides an endpoint parameter where <code>dependencies=[...]</code> can attach dependencies, and state what happens to the dependency's return value.</li>
+        <li>Why is storing the current user on a lifespan-scoped client object a defect under concurrent requests?</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">
@@ -184,19 +419,19 @@ RequireBilling = Depends(RoleChecker(["admin", "billing"]))</code></pre>
       lines.push("2. [DI] Enter get_db() -> opened Session #1");
       lines.push("3. [DI] Enter get_current_user() -> received Session #1");
       if (cache) {
-        lines.push("4. [DI Cache HIT] my_orders() reuses Session #1 (no extra connection!)");
+        lines.push("4. [DI Cache HIT] my_orders() reuses Session #1 (no extra connection)");
       } else {
-        lines.push("4. [DI Cache MISS (use_cache=False)] Enter get_db() AGAIN -> opened Session #2!");
+        lines.push("4. [DI Cache MISS (use_cache=False)] Enter get_db() AGAIN -> opened Session #2");
       }
       lines.push("5. [ENDPOINT] my_orders() executes query and returns Pydantic payload");
       if (scope === "function") {
-        lines.push("6. [YIELD EXIT (scope='function')] get_db() commits & closes Session BEFORE HTTP bytes are sent!");
-        lines.push("   -> If commit fails (e.g. UniqueViolation), FastAPI can still return HTTP 409!");
-        lines.push("7. [HTTP SEND] Serialize response & send HTTP 200 OK to client");
+        lines.push("6. [YIELD EXIT (scope='function')] get_db() commits and closes Session BEFORE HTTP bytes are sent");
+        lines.push("   -> If commit fails (for example UniqueViolation), FastAPI can still return HTTP 409");
+        lines.push("7. [HTTP SEND] Serialize response and send HTTP 200 OK to client");
       } else {
-        lines.push("6. [HTTP SEND] Serialize response & send HTTP 200 OK (or finish streaming chunks) to client");
+        lines.push("6. [HTTP SEND] Serialize response and send HTTP 200 OK (or finish streaming chunks) to client");
         lines.push("7. [YIELD EXIT (scope='request')] get_db() runs finally/cleanup AFTER response is sent");
-        lines.push("   -> Note: Raising HTTPException here is TOO LATE to change HTTP status code!");
+        lines.push("   -> Raising HTTPException here is too late to change the HTTP status code");
       }
       document.getElementById("diOut").textContent = lines.join("\n");
     }

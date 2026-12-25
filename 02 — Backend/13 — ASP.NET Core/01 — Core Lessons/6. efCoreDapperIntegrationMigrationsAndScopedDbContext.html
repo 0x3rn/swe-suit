@@ -21,47 +21,287 @@
   <main class="container">
     <section class="hero">
       <span class="hero-eyebrow">Lesson 06 · Production Persistence Wiring in ASP.NET Core</span>
-      <h1>Data Access: <code>AddDbContextPool</code>, <code>IDbContextFactory</code>, Dapper &amp; Outbox</h1>
+      <h1>Data access with Entity Framework Core, Dapper, migrations and the outbox pattern</h1>
       <p>
-        Wiring your database layer cleanly into ASP.NET Core's DI container makes the difference between easy
-        10,000 req/s scaling and mysterious connection leaks. Learn <code>AddDbContextPool</code>, combining
-        EF Core writes with Dapper reads (CQRS-lite), and safe production migration deployment!
+        Scope: how to register Entity Framework Core (EF Core) and a PostgreSQL data source in the ASP.NET Core
+        dependency injection container, when to pool database contexts, how to combine EF Core writes with
+        Dapper reads, how to apply schema migrations safely across replicas, and how a transactional outbox makes
+        message publishing atomic with database changes. The lesson assumes dependency injection lifetimes from
+        lesson 2 and targets EF Core 10 with .NET 10 LTS or EF Core 11 with .NET 11 (EF Core 11 requires .NET 11).
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Registering EF Core &amp; <code>NpgsqlDataSource</code> Cleanly in <code>Program.cs</code></h2>
-      <pre><code>// 1. Register NpgsqlDataSource as a Singleton (manages connection pool + multiplexing):
-builder.Services.AddNpgsqlDataSource(builder.Configuration.GetConnectionString("OrdersDb")!);
+      <h2>1. Registering a data source and pooled contexts</h2>
+      <p>
+        <strong>Entity Framework Core (EF Core)</strong> is the object-relational mapper (ORM) in the .NET
+        platform: it maps .NET classes to tables and translates Language Integrated Query (LINQ) expressions into
+        Structured Query Language (SQL). <strong>Npgsql</strong> is the PostgreSQL provider for .NET; its
+        <code>NpgsqlDataSource</code> owns the physical connection pool and is registered as a singleton. A
+        request-scoped <code>DbContext</code> borrows connections from that pool only for the duration of a query
+        or transaction.
+      </p>
+      <pre><code>using Microsoft.EntityFrameworkCore;
 
-// 2. Pool EF Core DbContext instances across requests (reduces GC allocations under high QPS!):
-builder.Services.AddDbContextPool&lt;OrdersDbContext&gt;((sp, opt) =&gt;
-    opt.UseNpgsql(sp.GetRequiredService&lt;NpgsqlDataSource&gt;())
-       .UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking)); // Safe default for read-heavy APIs!</code></pre>
-      <div class="warning-box">
-        <strong><code>AddDbContextPool</code> Gotcha:</strong> Pooled <code>DbContext</code> instances are reset and reused between requests, so NEVER store per-request mutable state (like <code>_currentTenantId</code>) directly in a pooled <code>DbContext</code> constructor without resetting it cleanly (or use standard <code>AddDbContext</code> when injecting Scoped tenant context!).
-      </div>
+var builder = WebApplication.CreateBuilder(args);
+
+// NpgsqlDataSource is a singleton that manages the connection pool.
+builder.Services.AddNpgsqlDataSource(
+    builder.Configuration.GetConnectionString("OrdersDb")!);
+
+// Context pooling reuses DbContext instances after resetting them.
+builder.Services.AddDbContextPool&lt;OrdersDbContext&gt;((sp, options) =&gt;
+    options.UseNpgsql(sp.GetRequiredService&lt;NpgsqlDataSource&gt;())
+           .UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking));
+
+builder.Services.AddScoped&lt;IOrderWriteService, OrderWriteService&gt;();
+builder.Services.AddSingleton&lt;IOrderReadRepository, OrderReadRepository&gt;();
+
+var app = builder.Build();
+app.Run();</code></pre>
+      <p>
+        By default an EF Core context tracks the entities it loads so that changes can be detected on
+        <code>SaveChanges</code>. A read-only request rarely needs that tracking; setting
+        <code>QueryTrackingBehavior.NoTracking</code> as the default saves change-tracker work and allocations,
+        and write paths explicitly use <code>AsTracking()</code> or attach entities. Query results can still be
+        projected directly into data transfer objects (DTOs) with <code>Select</code>.
+      </p>
+      <table>
+        <thead><tr><th>Registration</th><th>Instance creation</th><th>Suitable for</th><th>Constraint</th></tr></thead>
+        <tbody>
+          <tr><td><code>AddDbContextPool&lt;TContext&gt;</code></td><td>Context instances are pooled and reset between scopes.</td><td>High-request-rate stateless APIs.</td><td>The context must not capture per-request state in constructor fields or instance properties that pooling does not reset.</td></tr>
+          <tr><td><code>AddDbContext&lt;TContext&gt;</code></td><td>A new context per scope.</td><td>Contexts that inject scoped services such as a tenant provider into the constructor.</td><td>Allocates a context and model-related objects per request.</td></tr>
+          <tr><td><code>AddDbContextFactory&lt;TContext&gt;</code></td><td>A singleton factory creates contexts on demand.</td><td>Singletons such as hosted services that need short-lived contexts.</td><td>Each call must be disposed; do not store a created context in a field.</td></tr>
+          <tr><td><code>AddPooledDbContextFactory&lt;TContext&gt;</code></td><td>A factory that draws from and returns to a context pool.</td><td>Singletons needing pooled contexts for tick-based work.</td><td>Same reset constraints as pooled contexts; no captured scoped state.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>1.1 Pool reset rules</h3>
+      <p>
+        Returning a pooled context clears the change tracker and resets the internal state manager, but fields
+        assigned by the context's constructor are not recomputed. A context that receives a scoped tenant
+        identifier in its constructor and also has a global query filter using that identifier will keep the
+        first tenant's filter when the instance is reused for another request. Options for multi-tenant contexts
+        are: do not pool and use <code>AddDbContext</code>; create contexts through a factory with explicit
+        parameters; or pass the tenant identifier to each query and add the database server's row-level security
+        (RLS) as a backstop.
+      </p>
     </section>
 
     <section class="card">
-      <h2>2. CQRS-Lite Pattern: EF Core for Rich Writes + Dapper for Ultra-Fast Reads</h2>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4>Command Path (Writes)</h4>
-          <p>Use EF Core (<code>.AsTracking()</code>) to enforce domain invariants, optimistic concurrency (<code>xmin</code>/<code>rowversion</code>), and atomic <code>SaveChangesInterceptor</code> Transactional Outbox writes.</p>
-        </div>
-        <div class="mini-card">
-          <h4>Query Path (Reads)</h4>
-          <p>Use Dapper (or EF Core <code>.AsNoTracking().Select(dto)</code>) with keyset pagination and hand-tuned SQL — zero change-tracker overhead and crystal-clear query plans!</p>
-        </div>
-      </div>
+      <h2>2. A connection pool and query strategy</h2>
+      <p>
+        A <strong>connection pool</strong> is a set of open physical connections reused across requests so that
+        each request does not repeat the transport and authentication handshake, which is costly relative to an
+        in-memory lookup. <code>NpgsqlDataSource</code> maintains that pool; EF Core contexts and Dapper share it
+        when both are configured from the same data source. Exhausting the pool makes requests wait for a free
+        connection or fail at the configured timeout.
+      </p>
+      <table>
+        <thead><tr><th>Path</th><th>Recommended tool</th><th>Reason</th></tr></thead>
+        <tbody>
+          <tr><td>Create, update, delete with invariants</td><td>EF Core with tracking and <code>SaveChangesAsync</code></td><td>Change tracking, concurrency tokens, interceptors and navigation fix-up in one unit of work.</td></tr>
+          <tr><td>Read models and reports</td><td>EF Core no-tracking projections or Dapper</td><td>Avoids materializing entities and tracking; Dapper maps a hand-written SQL query directly to a DTO.</td></tr>
+          <tr><td>Bulk statements</td><td>EF Core <code>ExecuteUpdateAsync</code> / <code>ExecuteDeleteAsync</code> or SQL</td><td>Sends a single SQL statement instead of loading rows; bypasses the change tracker, so tracked entities are not updated.</td></tr>
+          <tr><td>Several statements that must commit together</td><td>EF Core transaction with Dapper passed the same transaction</td><td>All statements share one connection and transaction; Dapper otherwise opens its own connection and commits independently.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        <strong>Dapper</strong> is a third-party micro-ORM that maps SQL results to objects and parameters,
+        without change tracking or a query language. It does not replace EF Core for writes with invariants; it
+        is a read-side option. The next example shows a scoped write path and a singleton read repository.
+      </p>
+      <pre><code>// Write path: scoped service, EF Core owns the unit of work.
+public sealed class OrderWriteService(OrdersDbContext db)
+{
+    public async Task&lt;Guid&gt; CreateAsync(CreateOrderRequest request, CancellationToken ct)
+    {
+        var order = new Order
+        {
+            Id = Guid.NewGuid(),
+            CustomerId = request.CustomerId,
+            Sku = request.Sku,
+            Quantity = request.Quantity,
+            Status = OrderStatus.Created
+        };
+
+        db.Orders.Add(order);
+        db.OutboxMessages.Add(OutboxMessage.Create("order.created", order.Id));
+
+        // One SaveChanges call runs both inserts in a single implicit transaction.
+        await db.SaveChangesAsync(ct);
+        return order.Id;
+    }
+}
+
+// Read path with Dapper, using the shared NpgsqlDataSource.
+using Dapper;
+
+public sealed class OrderReadRepository(NpgsqlDataSource dataSource)
+{
+    public async Task&lt;IReadOnlyList&lt;OrderSummary&gt;&gt; ListRecentAsync(
+        Guid customerId, int take, CancellationToken ct)
+    {
+        const string sql = """
+            SELECT id AS Id, sku AS Sku, quantity AS Quantity, status AS Status
+            FROM orders
+            WHERE customer_id = @CustomerId
+            ORDER BY created_at DESC, id DESC
+            LIMIT @Take
+            """;
+
+        await using var connection = await dataSource.OpenConnectionAsync(ct);
+        var command = new CommandDefinition(
+            sql, new { CustomerId = customerId, Take = take }, cancellationToken: ct);
+        var rows = await connection.QueryAsync&lt;OrderSummary&gt;(command);
+        return rows.AsList();
+    }
+}</code></pre>
+
+      <h3>2.1 Mixing EF Core and Dapper in one transaction</h3>
+      <p>
+        When a request must write with EF Core and read or update through Dapper atomically, begin the
+        transaction through the context and pass its database transaction to Dapper. Setting a PostgreSQL
+        session variable for row-level security follows the same rule: call
+        <code>set_config('app.tenant_id', $1, true)</code> inside the transaction so the value is local and
+        discarded at commit or rollback.
+      </p>
+      <pre><code>await using var transaction = await db.Database.BeginTransactionAsync(ct);
+
+await db.Database.ExecuteSqlInterpolatedAsync(
+    $"SELECT set_config('app.tenant_id', {tenantId.ToString()}, true)", ct);
+
+var connection = db.Database.GetDbConnection();
+var items = await connection.QueryAsync&lt;OrderSummary&gt;(
+    new CommandDefinition(sql, new { CustomerId = customerId },
+        transaction: transaction.GetDbTransaction(),
+        cancellationToken: ct));
+
+await transaction.CommitAsync(ct);</code></pre>
+
+      <h3>2.2 N+1 queries and projections</h3>
+      <p>
+        A common query defect is the <strong>N+1 query</strong>: one query loads N parent rows, then a loop
+        issues one query per parent for its children. With EF Core, avoid client-side loops over navigation
+        properties that trigger lazy loading, use <code>Include</code> or eager projections for known graph
+        shapes, and project only the columns a read model needs. <code>AsSplitQuery</code> can avoid joining
+        large collections in one statement, at the cost of multiple round trips and snapshot inconsistency
+        without serializable isolation; choose it per query after measuring the generated SQL.
+      </p>
     </section>
 
     <section class="card">
-      <h2>3. Never Run <code>db.Database.Migrate()</code> Blindly on Multi-Replica Startup</h2>
-      <div class="danger-box">
-        <strong>Multi-Pod Startup Race:</strong> If 10 Kubernetes pods boot simultaneously and all call <code>db.Database.Migrate()</code> in <code>Program.cs</code>, they race on schema locks, crash half the pods, and run DDL with overly privileged app credentials! Instead, run migrations as a dedicated CI/CD step or Kubernetes <strong>Pre-Deploy Job</strong> using <code>dotnet ef migrations bundle</code> (a self-contained migration executable!) with Expand-and-Contract zero-downtime SQL.
-      </div>
+      <h2>3. Migrations and concurrent replicas</h2>
+      <p>
+        An EF Core <strong>migration</strong> is a generated code artifact that describes a schema change in a
+        provider-specific way. Migrations are applied with the <code>dotnet ef</code> tooling, a migration
+        bundle executable, or an idempotent SQL script. Calling <code>Database.Migrate()</code> inside
+        application startup is workable for a single local instance; on a fleet of replicas that start
+        simultaneously, it turns deployment into a race over schema locks.
+      </p>
+      <table>
+        <thead><tr><th>Deployment method</th><th>How it runs</th><th>Use for</th></tr></thead>
+        <tbody>
+          <tr><td><code>dotnet ef database update</code></td><td>Developer tool executes pending migrations with a connection string.</td><td>Local development and test databases.</td></tr>
+          <tr><td><code>dotnet ef migrations bundle</code></td><td>Builds an executable containing the migrations; it runs later without the .NET SDK or source code.</td><td>An automated CI/CD step or a Kubernetes pre-deploy job.</td></tr>
+          <tr><td><code>dotnet ef migrations script --idempotent</code></td><td>Produces a SQL script that applies only missing migrations.</td><td>Review by a database administrator, archival, or environments where executable bundles are not permitted.</td></tr>
+          <tr><td><code>Database.Migrate()</code> at startup</td><td>Each application instance attempts to migrate when it boots.</td><td>Single-instance prototypes only. Concurrent replicas can conflict, and the web process needs schema change privileges it should not hold.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># Build-time: create and apply locally.
+dotnet ef migrations add AddOrderOutboxTable
+dotnet ef database update
+
+# Deployment: build a self-contained bundle during CI.
+dotnet ef migrations bundle --self-contained -r linux-x64 -o ./efbundle
+
+# Deployment: run the bundle as a dedicated job with migration credentials.
+./efbundle --connection "Host=db.internal;Database=orders;Username=migrator;Password=..."
+
+# Or generate an idempotent script for review:
+dotnet ef migrations script --idempotent -o migrate.sql</code></pre>
+      <p>
+        Schema changes must also be compatible with the old application version that keeps serving traffic during
+        a rolling deployment. Expand-and-contract covers that requirement: add nullable columns or new tables
+        first (expand), deploy code that writes both shapes or reads the new one, then remove the old column in a
+        later release (contract). A migration that drops a column in the same release as the code that stops
+        using it breaks instances running the previous version.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Hosted services and the transactional outbox</h2>
+      <p>
+        A singleton <code>BackgroundService</code> cannot inject a scoped <code>DbContext</code> (lesson 2). It
+        injects <code>IDbContextFactory&lt;OrdersDbContext&gt;</code> and creates a fresh context for each unit
+        of work. The transaction below commits a business change and an outbox row in the same database
+        transaction; a separate relay publishes outbox rows to a message broker and marks them delivered.
+      </p>
+      <pre><code>public sealed class OutboxRelayWorker(
+    IDbContextFactory&lt;OrdersDbContext&gt; dbFactory,
+    IMessagePublisher publisher,
+    ILogger&lt;OutboxRelayWorker&gt; logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        while (await timer.WaitForNextTickAsync(stoppingToken))
+        {
+            try
+            {
+                await using var db = await dbFactory.CreateDbContextAsync(stoppingToken);
+                var batch = await db.OutboxMessages
+                    .Where(m =&gt; m.PublishedAt == null)
+                    .OrderBy(m =&gt; m.CreatedAt)
+                    .Take(50)
+                    .ToListAsync(stoppingToken);
+
+                foreach (var message in batch)
+                {
+                    await publisher.PublishAsync(message.Type, message.Payload, stoppingToken);
+                    message.PublishedAt = DateTimeOffset.UtcNow;
+                }
+
+                await db.SaveChangesAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Outbox relay tick failed; the batch will be retried.");
+            }
+        }
+    }
+}</code></pre>
+      <p>
+        This model gives at-least-once delivery: if the process fails after the broker accepts a message but
+        before <code>SaveChangesAsync</code> records <code>PublishedAt</code>, the same message is published
+        again on the next tick. Consumers must therefore be idempotent, either by a business key or by recording
+        processed message identifiers in the same transaction as their side effect. Exactly-once end-to-end
+        delivery requires consumer-side deduplication or idempotent operations; the broker retry alone provides
+        at-least-once. Ordering is guaranteed only per aggregate in this simple model, because parallel relays
+        could reorder messages for the same entity.
+      </p>
+      <table>
+        <thead><tr><th>Concern</th><th>Mechanism</th></tr></thead>
+        <tbody>
+          <tr><td>Atomic write and event</td><td>Both rows are saved in one EF Core <code>SaveChangesAsync</code> transaction, or added through a <code>SaveChangesInterceptor</code> so every write path queues its event automatically.</td></tr>
+          <tr><td>Relay crash after publish</td><td>The row remains unpublished and is retried; consumers deduplicate by message identifier.</td></tr>
+          <tr><td>Outbox table growth</td><td>Delete or archive published rows on a retention schedule; keep an index on the unpublished predicate.</td></tr>
+          <tr><td>Concurrency and races</td><td>Use row-level locking (<code>FOR UPDATE SKIP LOCKED</code> in PostgreSQL) if several relay instances run concurrently, or run a single relay per database.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: data wiring advisor model</h2>
+      <p>
+        The panel maps four architecture scenarios to a recommended registration pattern. It is an illustrative
+        model: it does not start PostgreSQL, execute EF Core or measure throughput, and its script text contains
+        assumptions rather than benchmark results.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -81,6 +321,55 @@ builder.Services.AddDbContextPool&lt;OrdersDbContext&gt;((sp, opt) =&gt;
         <button class="btn" id="runAdLab" type="button">Recommend Wiring</button>
       </div>
       <div class="output-box" id="adOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Capturing scoped state in a pooled context.</strong> A pooled <code>DbContext</code> constructed with a scoped tenant identifier keeps that value after it is reset and reused, serving one tenant's filtered data to another request. Use a non-pooled context, a factory, or per-query tenant parameters.</li>
+        <li><strong>Injecting <code>DbContext</code> into a singleton.</strong> The singleton captures a scoped context for the process lifetime (lesson 2). Factories or <code>IServiceScopeFactory</code> create per-work contexts instead.</li>
+        <li><strong>Calling <code>Database.Migrate()</code> from every replica at startup.</strong> Concurrent instances collide on schema changes; one instance may fail to start or leave a partially applied migration. Run migrations as a separate deployment step.</li>
+        <li><strong>Using application credentials for schema changes.</strong> The runtime user should have data manipulation privileges, not permission to alter or drop tables; migration jobs use separate credentials.</li>
+        <li><strong>Destructive migrations during rolling deployment.</strong> Dropping a column that the previous version still reads causes request failures until every old instance is replaced. Split the change into expand and contract releases.</li>
+        <li><strong>Mixing EF Core and Dapper without a shared transaction.</strong> Dapper opens its own connection and auto-commits its statement while EF Core's transaction is still open or later rolls back, leaving partial state.</li>
+        <li><strong>Using <code>ExecuteUpdateAsync</code> while expecting tracked entities to update.</strong> Bulk SQL bypasses the change tracker; entities already loaded in the context show stale values and a later <code>SaveChanges</code> can overwrite the bulk update.</li>
+        <li><strong>Loops issuing one query per parent row.</strong> The N+1 pattern adds round trips that dominate latency on large collections; project or include the needed child data and measure query counts.</li>
+        <li><strong>Combining <code>NoTracking</code> with a read-modify-write flow.</strong> A no-tracking entity is not attached, so changes are not saved unless it is explicitly marked as tracked or updated.</li>
+        <li><strong>Publishing an outbox message before the transaction commits.</strong> Sending to the broker inside the database transaction creates a message for a change that may roll back. Commit the outbox row with the business change and publish afterwards.</li>
+        <li><strong>Assuming the outbox provides exactly-once delivery.</strong> The relay can publish twice after a crash between publish and mark; consumers must deduplicate by message identifier or business key.</li>
+        <li><strong>Trimming Dapper for Native AOT without source generation.</strong> Dapper's reflection-based materializers rely on dynamic code and need Dapper.AOT or explicit mappings when published with Native AOT.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/" target="_blank" rel="noopener noreferrer">Microsoft Learn — Entity Framework Core documentation</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/dbcontext-configuration/" target="_blank" rel="noopener noreferrer">Microsoft Learn — DbContext configuration</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/performance/advanced-performance-topics" target="_blank" rel="noopener noreferrer">Microsoft Learn — EF Core advanced performance topics (context pooling)</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/managing-schemas/migrations/applying" target="_blank" rel="noopener noreferrer">Microsoft Learn — Applying EF Core migrations</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/saving/transactions" target="_blank" rel="noopener noreferrer">Microsoft Learn — Using transactions in EF Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/logging-events-diagnostics/interceptors" target="_blank" rel="noopener noreferrer">Microsoft Learn — EF Core interceptors</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/what-is-new/ef-core-11.0/whatsnew" target="_blank" rel="noopener noreferrer">Microsoft Learn — What's New in EF Core 11</a></li>
+        <li><a href="https://www.npgsql.org/doc/basic-usage.html" target="_blank" rel="noopener noreferrer">Npgsql documentation — Basic usage and data sources</a></li>
+        <li><a href="https://github.com/DapperLib/Dapper" target="_blank" rel="noopener noreferrer">Dapper — GitHub repository and documentation</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/azure/architecture/patterns/transactional-outbox" target="_blank" rel="noopener noreferrer">Microsoft Learn — Transactional Outbox pattern</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/host/hosted-services?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Background tasks with hosted services in ASP.NET Core</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Why is <code>NpgsqlDataSource</code> registered as a singleton while a pooled <code>DbContext</code> is scoped?</li>
+        <li>What state does returning a pooled context reset, and what constructor-assigned state survives reuse?</li>
+        <li>When should a context be registered with <code>AddDbContext</code> instead of <code>AddDbContextPool</code>?</li>
+        <li>Why must Dapper receive the EF Core transaction object when the two are combined in one operation?</li>
+        <li>Describe how a migration bundle is built and why it is preferred over <code>Database.Migrate()</code> in a multi-replica deployment.</li>
+        <li>What does expand-and-contract require of the first migration in a schema change?</li>
+        <li>Explain why the outbox relay provides at-least-once rather than exactly-once delivery.</li>
+        <li>How does a hosted service obtain a <code>DbContext</code> without creating a captive dependency?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

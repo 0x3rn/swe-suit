@@ -18,110 +18,349 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 11 · Scaling Codebases &amp; Automated Tests</span>
-      <h1>Bigger Applications (<code>APIRouter</code>), Settings &amp; Testing</h1>
+      <span class="hero-eyebrow">Lesson 11 · Application Structure &amp; Automated Tests</span>
+      <h1>Structuring FastAPI applications with APIRouter, settings and isolated tests</h1>
       <p>
-        Move beyond a single <code>main.py</code>. Organize medium-to-large FastAPI codebases by domain,
-        validate environment variables at startup with <code>pydantic-settings</code>, and write fast, isolated tests
-        with <code>TestClient</code>, <code>httpx.AsyncClient</code>, and <code>app.dependency_overrides</code>.
+        Scope: how to split an application into domain modules with <code>APIRouter</code>, how to load and validate configuration with <code>pydantic-settings</code> without committing secrets, and how to test endpoints with <code>TestClient</code> and <code>httpx.AsyncClient</code> while cleaning up dependency overrides. The lesson assumes routing and validation (lessons 2 and 3), dependency injection (lesson 5), background database patterns (lesson 7) and lifespan resources (lesson 9).
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Domain-First Folder Architecture (Beats "All Routers in One Folder")</h2>
-      <p>
-        When apps grow past 15 endpoints, grouping by file type (<code>routers/</code>, <code>schemas/</code>, <code>services/</code>)
-        forces you to jump across 5 folders to change one feature. Group by <strong>business domain</strong> instead:
-      </p>
+      <h2>1. Organizing an application by domain with APIRouter</h2>
+      <p>An <strong>Application Programming Interface (API)</strong> is the contract through which one software component calls another; in this module it is the set of Hypertext Transfer Protocol (HTTP) endpoints, their request and response schemas, status codes and error bodies. An <strong><code>APIRouter</code></strong> is FastAPI's grouping object for related path operations: it accepts <code>prefix</code>, <code>tags</code> (used to group operations in the OpenAPI document), <code>dependencies</code> and response defaults, and is attached to the main <code>FastAPI</code> instance with <code>app.include_router(router)</code>. Grouping routes by business domain keeps the files that change together in one directory, which is easier to navigate than grouping every router, schema and service into separate type-based folders once an application has many endpoints.</p>
+
+      <h3>1.1 A domain-oriented project layout</h3>
       <pre><code>src/
-├── main.py              # FastAPI() factory, lifespan, middleware, router mounting
+├── main.py              # creates FastAPI(), registers lifespan, middleware and routers
 ├── core/
-│   ├── config.py        # pydantic-settings BaseSettings (validated env vars)
-│   ├── database.py      # AsyncEngine, async_sessionmaker, get_db
-│   └── security.py      # pwdlib Argon2, PyJWT helpers, OAuth2PasswordBearer
+│   ├── config.py        # Settings(BaseSettings), get_settings()
+│   ├── database.py      # AsyncEngine, async_sessionmaker, get_db dependency
+│   └── security.py      # pwdlib hashing, PyJWT helpers, OAuth2PasswordBearer
 ├── users/
 │   ├── router.py        # APIRouter(prefix="/users", tags=["users"])
-│   ├── schemas.py       # UserCreate, UserPublic (Pydantic v2)
-│   ├── models.py        # SQLAlchemy User table
-│   └── service.py       # Pure business logic (testable without HTTP!)
+│   ├── schemas.py       # UserCreate, UserPublic (Pydantic models / DTOs)
+│   ├── models.py        # SQLAlchemy User table classes
+│   └── service.py       # business logic that can be tested without HTTP
 └── orders/
     ├── router.py
     ├── schemas.py
     ├── models.py
     └── service.py
 tests/
-├── conftest.py          # Test DB fixture + dependency_overrides
+├── conftest.py          # test settings, test database, dependency_overrides fixtures
 └── test_orders.py</code></pre>
+      <p>The layout is a convention, not a FastAPI requirement. The important separation is between the HTTP layer (routers that parse input, call a service and map results to response schemas), the business rules (service functions that do not depend on the web framework) and the persistence layer (table models and queries). Smaller applications can keep one package per domain and merge <code>core</code> into a handful of modules; very small applications can stay in a single file until the first router split becomes useful.</p>
 
-      <h3>Typed Environment Configuration with <code>pydantic-settings</code></h3>
-      <pre><code>from functools import lru_cache
+      <h3>1.2 Mounting two routers in one runnable example</h3>
+      <p>The following single file defines two routers and mounts them on the application. In a larger project each router would live in its own module and be imported by <code>main.py</code>; the mounting calls stay the same.</p>
+      <pre><code># routers_demo.py — complete and runnable with fastapi 0.168.3
+from typing import Annotated
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+from fastapi.testclient import TestClient
+from pydantic import BaseModel
+
+app = FastAPI(title="Shop API", version="1.0.0")
+
+# --- shared dependency -------------------------------------------------
+def require_api_version(x_api_version: Annotated[str | None, Header()] = None) -> str:
+    if x_api_version != "1":
+        raise HTTPException(status_code=400, detail="X-API-Version: 1 required")
+    return x_api_version
+
+# --- orders domain -----------------------------------------------------
+orders_router = APIRouter(
+    prefix="/orders",
+    tags=["orders"],
+    dependencies=[Depends(require_api_version)],
+)
+
+class OrderCreate(BaseModel):
+    sku: str
+    quantity: int = 1
+
+class OrderPublic(BaseModel):
+    id: int
+    sku: str
+    quantity: int
+
+ORDERS: dict[int, OrderPublic] = {1: OrderPublic(id=1, sku="BOOK-1", quantity=1)}
+
+@orders_router.get("", response_model=list[OrderPublic])
+async def list_orders() -> list[OrderPublic]:
+    return list(ORDERS.values())
+
+@orders_router.post("", response_model=OrderPublic, status_code=201)
+async def create_order(body: OrderCreate) -> OrderPublic:
+    new_id = max(ORDERS, default=0) + 1
+    order = OrderPublic(id=new_id, sku=body.sku, quantity=body.quantity)
+    ORDERS[new_id] = order
+    return order
+
+# --- invoices domain ---------------------------------------------------
+invoices_router = APIRouter(prefix="/invoices", tags=["invoices"])
+
+@invoices_router.get("/{invoice_id}", dependencies=[Depends(require_api_version)])
+async def get_invoice(invoice_id: int) -> dict[str, int]:
+    return {"invoice_id": invoice_id, "amount_cents": 4900}
+
+app.include_router(orders_router)
+app.include_router(invoices_router)
+
+with TestClient(app) as client:
+    print(client.get("/orders").status_code)  # 400: missing X-API-Version header
+    created = client.post(
+        "/orders",
+        headers={"X-API-Version": "1"},
+        json={"sku": "PEN-9", "quantity": 2},
+    )
+    print(created.status_code, created.json()["id"])  # 201 2
+    print(client.get("/orders", headers={"X-API-Version": "1"}).json()[-1]["sku"])  # PEN-9
+    print(client.get("/invoices/7", headers={"X-API-Version": "1"}).json()["invoice_id"])  # 7
+    paths = sorted(path for path in app.openapi()["paths"])
+    print(paths)  # ['/invoices/{invoice_id}', '/orders']</code></pre>
+      <p>Effect: <code>orders_router</code>'s dependency runs for every route on that router, so a request without the expected header returns <code>400</code>. With the header, a new order is created with identifier <code>2</code> and the list contains <code>PEN-9</code>. The invoice route attaches the same dependency at route level and appears under the <code>/invoices</code> prefix. The OpenAPI paths contain no trailing slash for the collection routes because the router prefix is combined with an empty path <code>""</code>; using <code>"/"</code> instead would produce <code>/orders/</code> and redirect <code>/orders</code> to it. The module-level <code>ORDERS</code> dictionary exists only to make the example self-contained; a real store lives in the database (lesson 7).</p>
+      <div class="tip">
+        <strong>Keep shared dependencies out of the per-route code.</strong> Router-level <code>dependencies=[...]</code> and parameter dependencies such as <code>SessionDep</code> compose cleanly when declared with <code>Annotated</code> (lesson 5). Include each router once in the application factory; including the same router twice produces duplicate routes, and FastAPI's OpenAPI generation warns or fails when operation IDs collide.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Typed configuration with <code>pydantic-settings</code></h2>
+      <p><strong>Environment variables</strong> are key-value pairs supplied by the operating system or container runtime, separate from the source code. The <code>pydantic-settings</code> package extends Pydantic so that a <code>BaseSettings</code> class reads its fields from environment variables, an optional <code>.env</code> file or other sources, validates their types at construction and reports all errors together. Values such as database URLs, API keys and signing keys belong in the environment or a secret manager, never in committed code. <code>SecretStr</code> wraps a sensitive string so that converting it to <code>str</code> or printing the settings object shows <code>**********</code>; the real value is only returned by calling <code>get_secret_value()</code> at the point of use.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Setting concern</th>
+            <th>Practice</th>
+            <th>Reason</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Required values</td><td>Declare fields without defaults (<code>database_url: str</code>).</td><td>Application startup fails immediately when a required variable is missing, instead of failing on the first request.</td></tr>
+          <tr><td>Secrets in logs</td><td>Type sensitive fields as <code>SecretStr</code>; log settings with <code>model_dump()</code> only for non-secret fields or accept the masked form.</td><td>Prevents accidental key disclosure through exception messages, repr output or structured logs.</td></tr>
+          <tr><td>Unknown variables in <code>.env</code></td><td><code>extra="ignore"</code> in <code>SettingsConfigDict</code>.</td><td>Allows one <code>.env</code> file shared by development tools while still rejecting typos in declared field names.</td></tr>
+          <tr><td>Environment precedence</td><td>Real environment variables override values from <code>.env</code>.</td><td>Container and continuous integration (CI) secrets replace local defaults without editing files.</td></tr>
+          <tr><td>Repeated access</td><td>Cache the settings object with <code>@lru_cache</code> on <code>get_settings()</code>.</td><td>Parsing the environment and validating fields happens once per process; tests call <code>get_settings.cache_clear()</code> after changing variables.</td></tr>
+          <tr><td>Secret in connection strings</td><td>Keep the Uniform Resource Locator (URL) in <code>SecretStr</code> if it contains a password.</td><td><code>str(settings.database_url)</code> hides credentials in logs.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># settings_demo.py — complete and runnable with pydantic-settings 2.16.4
+import os
+from functools import lru_cache
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     app_env: str = "development"
-    database_url: str
-    jwt_secret: SecretStr  # Masked as ********** in logs &amp; repr()!
+    database_url: SecretStr
+    jwt_secret: SecretStr
     cors_origins: list[str] = ["http://localhost:3000"]
 
 @lru_cache
-def get_settings() -&gt; Settings:
-    return Settings()  # Fails FAST at boot if DATABASE_URL or JWT_SECRET is missing!</code></pre>
+def get_settings() -> Settings:
+    return Settings()
+
+if __name__ == "__main__":
+    os.environ["DATABASE_URL"] = "postgresql+asyncpg://app:secret@localhost:5432/shop"
+    os.environ["JWT_SECRET"] = "example-signing-secret-for-local-demo-only"
+    os.environ["CORS_ORIGINS"] = '["https://app.example.com"]'
+
+    settings = get_settings()
+    print(settings.app_env)  # development
+    print(str(settings.database_url))  # **********
+    print(settings.database_url.get_secret_value())  # postgresql+asyncpg://app:secret@localhost:5432/shop
+    print(settings.cors_origins)  # ['https://app.example.com']
+    print(get_settings() is settings)  # True: the cached instance is reused
+
+    # The real application passes the settings object into database and security code:
+    # engine = create_async_engine(settings.database_url.get_secret_value())
+    # SECRET_KEY = settings.jwt_secret.get_secret_value()</code></pre>
+      <p>Effect: constructing <code>Settings()</code> reads <code>DATABASE_URL</code>, <code>JWT_SECRET</code> and <code>CORS_ORIGINS</code> from the process environment. The two <code>SecretStr</code> fields print as <code>**********</code> and reveal their values only through <code>get_secret_value()</code>. The JavaScript Object Notation (JSON) list string for <code>CORS_ORIGINS</code> is parsed into a Python list. Calling <code>get_settings()</code> again returns the same cached object. If either required variable is missing and no <code>.env</code> supplies it, <code>Settings()</code> raises <code>pydantic.ValidationError</code> before the server starts accepting requests.</p>
+      <p>For deployment, create the settings in the application factory or at the top of <code>main.py</code> so a configuration error stops the worker at startup. Avoid calling <code>get_secret_value()</code> at import time in many modules; pass the settings or narrow values through dependencies (lesson 5) so tests can override them cleanly.</p>
     </section>
 
     <section class="card">
-      <h2>2. Testing FastAPI: <code>TestClient</code> vs <code>httpx.AsyncClient</code></h2>
-      <p>
-        FastAPI's <code>app.dependency_overrides</code> lets you swap your real PostgreSQL session or Stripe client
-        for a fast test double without monkey-patching global imports!
-      </p>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4>Synchronous Tests: <code>with TestClient(app) as client:</code></h4>
-          <p><strong>Always use the <code>with</code> context manager!</strong> Writing bare <code>client = TestClient(app)</code> skips your <code>lifespan</code> startup/shutdown events.</p>
-        </div>
-        <div class="mini-card">
-          <h4>Async Tests: <code>AsyncClient(transport=ASGITransport(app=app))</code></h4>
-          <p>Required when testing async DB fixtures (<code>AsyncSession</code>) in <code>async def test_...</code>. Note: modern <code>httpx &gt;= 0.28</code> removed <code>AsyncClient(app=app)</code>—always pass <code>ASGITransport(app=app)</code>!</p>
-        </div>
-      </div>
+      <h2>3. Testing FastAPI applications: <code>TestClient</code> and <code>httpx.AsyncClient</code></h2>
+      <p>FastAPI's <code>TestClient</code> is a synchronous test client (built on Starlette's test client, <code>httpx</code> and the Asynchronous Server Gateway Interface (ASGI) protocol) that sends requests to the application in-process without opening a network port. With Starlette 1.11.2, using <code>TestClient</code> when only <code>httpx</code> is installed emits a deprecation warning that recommends <code>httpx2</code>; FastAPI's <code>standard</code> extra installs both packages. Used as a context manager (<code>with TestClient(app) as client:</code>), it runs the application's <code>lifespan</code> startup before the first request and shutdown after the block ends. For asynchronous tests that need <code>await</code> with an asynchronous database session or other async fixtures, use <code>httpx.AsyncClient</code> with <code>httpx.ASGITransport(app=app)</code>. Starting with httpx 0.28, the old <code>AsyncClient(app=app)</code> shortcut is removed; the transport must be passed explicitly. <code>ASGITransport</code> does not send lifespan events, so a test that needs lifespan-managed resources must run them itself (for example with <code>asgi-lifespan</code>) or use the synchronous <code>TestClient</code> context manager.</p>
+      <p>The <code>app.dependency_overrides</code> dictionary maps a dependency callable to a replacement callable. FastAPI uses the replacement while resolving requests for that application instance. The override is global to the application object, so every test that sets one must remove it in a <code>finally</code> block or a fixture teardown; otherwise later tests receive the fake value.</p>
 
-      <pre><code>import pytest
+      <h3>3.1 A complete synchronous and asynchronous test script</h3>
+      <pre><code># test_demo.py — complete and runnable with fastapi 0.168.3 and httpx 0.29.0
+import asyncio
+from contextlib import asynccontextmanager
+from typing import Annotated
+from fastapi import Depends, FastAPI, Request
+from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
-from src.main import app
-from src.core.database import get_db
+from pydantic import BaseModel
+
+class OrderCreate(BaseModel):
+    sku: str
+    quantity: int
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.ready = True
+    yield
+    app.state.ready = False
+
+app = FastAPI(lifespan=lifespan)
+
+# The application depends on a dependency that represents an external gateway.
+def get_gateway() -> dict[str, str]:
+    return {"name": "production-gateway"}
+
+@app.get("/proxy-status")
+async def proxy_status(
+    request: Request,
+    gateway: Annotated[dict[str, str], Depends(get_gateway)],
+) -&gt; dict[str, object]:
+    # Direct access to request.app.state.ready would raise AttributeError when
+    # lifespan did not run; getattr makes the missing state visible as False.
+    return {"gateway": gateway["name"], "ready": getattr(request.app.state, "ready", False)}
+
+@app.post("/orders", status_code=201)
+async def create_order(
+    body: OrderCreate,
+    gateway: Annotated[dict[str, str], Depends(get_gateway)],
+) -&gt; dict[str, object]:
+    return {"sku": body.sku, "quantity": body.quantity, "gateway": gateway["name"]}
+
+# Synchronous test style: the context manager runs lifespan startup and shutdown.
+with TestClient(app) as client:
+    print(client.get("/proxy-status").json())
+    # {'gateway': 'production-gateway', 'ready': True}
+
+    app.dependency_overrides[get_gateway] = lambda: {"name": "fake-gateway"}
+    try:
+        replaced = client.post("/orders", json={"sku": "BOOK-1", "quantity": 2})
+        print(replaced.json())
+        # {'sku': 'BOOK-1', 'quantity': 2, 'gateway': 'fake-gateway'}
+    finally:
+        app.dependency_overrides.clear()
+
+    print(client.get("/proxy-status").json()["gateway"])  # production-gateway
+
+# Asynchronous test style: ASGITransport(app=app) does not run lifespan.
+async def async_check() -> None:
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post("/orders", json={"sku": "PEN-9", "quantity": 1})
+        print(response.status_code, response.json()["gateway"])  # 201 production-gateway
+        status = await client.get("/proxy-status")
+        # ASGITransport did not run lifespan, so app.state.ready was never set.
+        print(status.json())
+        # {'gateway': 'production-gateway', 'ready': False}
+
+asyncio.run(async_check())</code></pre>
+      <p>Effect: under <code>TestClient</code>, the lifespan set <code>app.state.ready = True</code>, so <code>/proxy-status</code> returns the production gateway and <code>ready: True</code>. The override changes only the gateway value for requests inside the <code>try</code> block; after <code>finally: app.dependency_overrides.clear()</code>, the endpoint sees <code>production-gateway</code> again. In the asynchronous block, the POST route returns status <code>201</code> with the production gateway, and <code>GET /proxy-status</code> returns <code>ready: False</code> because <code>ASGITransport</code> did not run lifespan startup. The <code>getattr</code> call shows the missing state as <code>False</code>; code that reads <code>request.app.state.http</code> directly would raise <code>AttributeError</code> in the same situation. In a real test suite, either use the <code>TestClient</code> context manager or manage startup and shutdown explicitly around async tests.</p>
+
+      <h3>3.2 A pytest file with an async override fixture</h3>
+      <pre><code># tests/test_orders.py — complete after installing pytest; run with `pytest -q`
+import pytest
+from fastapi import Depends, FastAPI
+from httpx import ASGITransport, AsyncClient
+
+app = FastAPI()
+
+def get_user() -> str:
+    return "real-user"
+
+@app.get("/orders")
+async def list_orders(user: str = Depends(get_user)) -&gt; list[dict[str, str]]:
+    return [{"owner": user}]
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
 
 @pytest.mark.anyio
-async def test_create_order(async_test_session):
-    async def override_get_db():
-        yield async_test_session
-
-    app.dependency_overrides[get_db] = override_get_db
+async def test_orders_use_fake_user() -> None:
+    app.dependency_overrides[get_user] = lambda: "fake-user"
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app),
-            base_url="http://testserver",
-        ) as client:
-            res = await client.post("/orders", json={"sku": "BOOK-1", "quantity": 2})
-        assert res.status_code == 201
-        assert res.json()["sku"] == "BOOK-1"
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await client.get("/orders")
+        assert response.status_code == 200
+        assert response.json() == [{"owner": "fake-user"}]
     finally:
-        app.dependency_overrides.clear()  # ALWAYS clear so overrides never leak into other tests!</code></pre>
+        app.dependency_overrides.clear()
+
+@pytest.mark.anyio
+async def test_override_does_not_leak() -> None:
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.get("/orders")
+    assert response.json() == [{"owner": "real-user"}]</code></pre>
+      <p>Effect: running <code>pytest -q</code> collects two tests and both pass. The first test replaces <code>get_user</code> with a lambda and clears the override in <code>finally</code>; the second test proves that no override remains. The <code>anyio_backend</code> fixture restricts the AnyIO pytest plugin (bundled with AnyIO, a dependency of Starlette) to the asyncio backend, so Trio does not need to be installed. A test that opens an <code>AsyncSession</code> would add an async fixture that creates an engine and wraps each test in a transaction that is rolled back, then override <code>get_db</code> with a dependency that yields that session.</p>
     </section>
 
     <section class="lab-panel">
       <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: Test Pattern &amp; Override Checklist</h3>
-        <span class="lab-tag">Live Diagnostic</span>
+        <h3 class="lab-title">Interactive Lab: Testing Failure Diagnostic</h3>
+        <span class="lab-tag">Interactive Exercise</span>
       </div>
+      <p>Select a question to see the cause and fix for a common FastAPI testing error.</p>
       <div class="controls">
         <button class="btn" onclick="checkTest('lifespan')">Why did app.state.http fail in TestClient?</button>
         <button class="btn btn-secondary" onclick="checkTest('httpx')">Why TypeError: AsyncClient(app=app)?</button>
         <button class="btn btn-secondary" onclick="checkTest('leak')">Why did Test #2 get Test #1's fake user?</button>
       </div>
-      <div id="testOut" class="output-box">Click any common FastAPI testing failure above to see the root cause &amp; exact fix...</div>
+      <div id="testOut" class="output-box"></div>
+    </section>
+
+    <section class="card">
+      <h2>4. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Creating <code>TestClient(app)</code> without a context manager.</strong> A bare client never runs <code>lifespan</code> startup or shutdown, so resources placed on <code>app.state</code> are missing and requests fail with <code>AttributeError</code>, while shutdown cleanup never runs. Use <code>with TestClient(app) as client:</code> and keep every request that relies on lifespan resources inside the block.</li>
+        <li><strong>Passing <code>app=app</code> to <code>httpx.AsyncClient</code>.</strong> httpx 0.28 removed the deprecated <code>AsyncClient(app=app)</code> shortcut and raises <code>TypeError</code> on current versions (checked with httpx 0.29.0). Create <code>transport = ASGITransport(app=app)</code> and pass <code>AsyncClient(transport=transport, base_url="http://testserver")</code>.</li>
+        <li><strong>Expecting <code>ASGITransport</code> to run lifespan.</strong> <code>ASGITransport</code> forwards HTTP requests only; startup and shutdown code in <code>lifespan</code> does not run. Tests that use resources created at startup either use the synchronous <code>TestClient</code> context manager or drive the lifespan explicitly with a helper such as <code>asgi-lifespan</code>.</li>
+        <li><strong>Leaking <code>dependency_overrides</code> between tests.</strong> The overrides dictionary lives on the application object and persists for the whole process. A test that sets an override and does not clear it makes later tests see fake users, fake sessions or fake clocks. Always remove the specific key or call <code>app.dependency_overrides.clear()</code> in a <code>finally</code> block or fixture teardown.</li>
+        <li><strong>Overriding an <code>Annotated</code> alias instead of the original callable.</strong> The key in <code>dependency_overrides</code> must be the original dependency function, such as <code>get_db</code> or <code>get_user</code>, not the alias <code>SessionDep</code> or <code>CurrentUser</code>. Setting <code>app.dependency_overrides[SessionDep] = ...</code> has no effect because FastAPI looks up the underlying callable.</li>
+        <li><strong>Committing secrets or environment-specific values.</strong> Database passwords, JSON Web Token (JWT) signing keys and third-party API keys must not appear in source control or default values in code. Read them from environment variables or a secret manager, type them as <code>SecretStr</code>, and commit only an example file with placeholder names and no real values.</li>
+        <li><strong>Reading environment variables at import time before tests can set them.</strong> A module that calls <code>Settings()</code> at import time makes tests depend on import order and on whichever environment variables are already set. Keep a <code>get_settings()</code> factory (cached with <code>@lru_cache</code>) and call <code>get_settings.cache_clear()</code> in tests that change <code>monkeypatch.setenv</code> values.</li>
+        <li><strong>Forgetting that list values in environment variables need JSON syntax.</strong> pydantic-settings parses complex fields such as <code>list[str]</code> from environment variables as JSON. Setting <code>CORS_ORIGINS=https://app.example.com</code> fails validation; use <code>["https://app.example.com"]</code> or configure a custom source.</li>
+        <li><strong>Mounting routers with mismatched prefixes and trailing slashes.</strong> A router declared with <code>prefix="/orders"</code> and a route path <code>""</code> serves <code>/orders</code>, while a route path <code>"/"</code> serves <code>/orders/</code> and redirects <code>/orders</code> with a <code>307</code>. Choose one convention and test the exact paths clients use; redirects can drop the request body or change the method in some clients.</li>
+        <li><strong>Sharing one test application instance with mutable module state across tests.</strong> The runnable examples keep data in module-level dictionaries, which persist between requests and tests. Test suites should create a fresh application or reset test data per test, and use a transaction rollback or an isolated database schema for persistence tests.</li>
+        <li><strong>Using one async test fixture across event loops.</strong> An async engine or client created in one event loop can fail when reused in another (for example when the test runner starts a new loop per test). Create the engine and client inside the fixture's own loop or configure the plugin for a consistent loop scope, and dispose engines in fixture teardown.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>5. References</h2>
+      <ul>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/bigger-applications/" target="_blank" rel="noopener noreferrer">FastAPI — Bigger Applications (multiple files and <code>APIRouter</code>)</a></li>
+        <li><a href="https://fastapi.tiangolo.com/advanced/settings/" target="_blank" rel="noopener noreferrer">FastAPI — Settings and Environment Variables</a></li>
+        <li><a href="https://docs.pydantic.dev/latest/concepts/pydantic_settings/" target="_blank" rel="noopener noreferrer">Pydantic documentation — Settings Management</a></li>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/testing/" target="_blank" rel="noopener noreferrer">FastAPI — Testing</a></li>
+        <li><a href="https://fastapi.tiangolo.com/advanced/async-tests/" target="_blank" rel="noopener noreferrer">FastAPI — Async Tests</a></li>
+        <li><a href="https://fastapi.tiangolo.com/advanced/testing-events/" target="_blank" rel="noopener noreferrer">FastAPI — Testing Events (lifespan)</a></li>
+        <li><a href="https://fastapi.tiangolo.com/advanced/testing-dependencies/" target="_blank" rel="noopener noreferrer">FastAPI — Testing Dependencies with Overrides</a></li>
+        <li><a href="https://starlette.dev/testclient/" target="_blank" rel="noopener noreferrer">Starlette — TestClient</a></li>
+        <li><a href="https://www.python-httpx.org/advanced/transports/" target="_blank" rel="noopener noreferrer">HTTPX — Transports (ASGI transport)</a></li>
+        <li><a href="https://docs.pydantic.dev/latest/api/types/" target="_blank" rel="noopener noreferrer">Pydantic documentation — Secret Types</a></li>
+        <li><a href="https://pypi.org/project/pydantic-settings/2.16.4/" target="_blank" rel="noopener noreferrer">PyPI — pydantic-settings 2.16.4 package metadata</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. Review questions</h2>
+      <ol>
+        <li>What does <code>APIRouter</code> add on top of a list of route functions, and how are its routes attached to the application?</li>
+        <li>Why can a router with <code>prefix="/orders"</code> and a route path <code>""</code> serve <code>/orders</code>, and what changes when the route path is <code>"/"</code>?</li>
+        <li>What happens when a required <code>BaseSettings</code> field is missing from both the environment and the <code>.env</code> file, and why is that useful at startup?</li>
+        <li>How does <code>SecretStr</code> behave when printed, and which method returns the actual value?</li>
+        <li>Why is <code>get_settings()</code> wrapped in <code>@lru_cache</code>, and what must a test call after changing environment variables?</li>
+        <li>What does <code>with TestClient(app) as client:</code> do that <code>client = TestClient(app)</code> does not?</li>
+        <li>Why does <code>httpx.AsyncClient(app=app)</code> fail on httpx 0.28 and later, and what is the replacement?</li>
+        <li>Explain why the second test in section 3.2 would fail if the first test removed its <code>finally</code> block, and which call prevents that.</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">
@@ -132,9 +371,9 @@ async def test_create_order(async_test_session):
 
   <script>
     const TEST_TIPS = {
-      lifespan: "Root Cause: You wrote `client = TestClient(app)` without a `with` block, so FastAPI NEVER triggered the ASGI `lifespan` startup hook.\n\nFix:\nwith TestClient(app) as client:\n    res = client.get('/proxy-status')\n    assert res.status_code == 200",
-      httpx: "Root Cause: httpx 0.28+ removed the deprecated `app=` shortcut argument from AsyncClient.\n\nFix:\nfrom httpx import ASGITransport, AsyncClient\nasync with AsyncClient(transport=ASGITransport(app=app), base_url='http://testserver') as ac:\n    res = await ac.get('/health')",
-      leak: "Root Cause: Test #1 set `app.dependency_overrides[get_current_user] = fake_admin` and forgot to clear it.\n\nFix: Always clean up in a `finally:` block or pytest fixture teardown:\napp.dependency_overrides.clear()"
+      lifespan: "Cause: TestClient(app) was created without a with block, so FastAPI never ran the ASGI lifespan startup handler.\n\nFix:\nwith TestClient(app) as client:\n    response = client.get('/proxy-status')\n    assert response.status_code == 200",
+      httpx: "Cause: httpx 0.28 removed the deprecated app= shortcut argument from AsyncClient.\n\nFix:\nfrom httpx import ASGITransport, AsyncClient\nasync with AsyncClient(transport=ASGITransport(app=app), base_url='http://testserver') as client:\n    response = await client.get('/health')\n\nNote: ASGITransport does not run lifespan events. Use with TestClient(app) as client when startup resources are needed.",
+      leak: "Cause: Test 1 set app.dependency_overrides[get_current_user] = fake_admin and did not clear it.\n\nFix: Remove the override in a finally block or in pytest fixture teardown:\napp.dependency_overrides.clear()\n\nClear only after restoring or from a fixture so parallel and ordered tests stay isolated."
     };
     function checkTest(k) {
       document.getElementById("testOut").textContent = TEST_TIPS[k];

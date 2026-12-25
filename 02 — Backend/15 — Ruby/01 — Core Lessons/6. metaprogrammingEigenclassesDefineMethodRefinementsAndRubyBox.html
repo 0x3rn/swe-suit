@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 06 — Metaprogramming, Eigenclasses, Refinements &amp; Ruby 4.0 Ruby::Box</title>
+  <title>Lesson 06 — Metaprogramming, Singleton Classes, Refinements and Ruby::Box</title>
   <link rel="stylesheet" href="ruby-styles.css" />
 </head>
 <body>
@@ -20,72 +20,206 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 06 · Responsible Metaprogramming &amp; Ruby 4.0 Isolation</span>
-      <h1>Metaprogramming, Eigenclasses, Refinements &amp; Ruby 4.0 <code>Ruby::Box</code></h1>
-      <p>
-        Metaprogramming is why Ruby on Rails and RSpec have such famously expressive DSLs — and why careless global
-        monkey-patching causes nightmares! Learn clean <code>define_method</code>, safe <code>method_missing</code>,
-        lexical <strong>Refinements</strong>, and Ruby 4.0's brand-new <strong><code>Ruby::Box</code></strong>!
-      </p>
+      <span class="hero-eyebrow">Lesson 06 · Runtime definitions, scoped extensions and experimental isolation</span>
+      <h1>Metaprogramming, singleton classes, refinements and <code>Ruby::Box</code></h1>
+      <p>Scope: how Ruby defines methods and behaviour at runtime through singleton classes, <code>define_method</code>, <code>method_missing</code>, <code>respond_to_missing?</code>, open classes, refinements and the experimental Ruby 4.0 <code>Ruby::Box</code>. The lesson assumes classes, modules and blocks are already familiar.</p>
     </section>
 
     <section class="card">
-      <h2>1. Eigenclasses, <code>define_method</code> &amp; Safe <code>method_missing</code></h2>
+      <h2>1. Singleton classes and <code>define_method</code></h2>
+      <p><strong>Metaprogramming</strong> is code that defines or changes classes, modules and methods while the program runs. In Ruby, a <strong>singleton class</strong> (also called an eigenclass) is a hidden class attached to a single object. Methods defined in that class belong to that object only. For an ordinary object, the singleton class sits between the object and its class in the method lookup path; for a class object, class methods are instance methods of the class object's singleton class.</p>
       <ul>
-        <li><strong>Singleton Class (Eigenclass):</strong> Every Ruby object (and every Class!) has its own hidden <code>singleton_class</code> (<code>class &lt;&lt; self</code>) where class methods live.</li>
-        <li><strong>Prefer <code>define_method</code> Over <code>method_missing</code>:</strong> Methods created with <code>define_method</code> live in the real method table (fast YJIT dispatch, visible to <code>respond_to?</code> and IDE introspection!).</li>
-        <li><strong>Golden <code>method_missing</code> Rule:</strong> If you MUST use <code>method_missing</code>, ALWAYS implement <strong><code>respond_to_missing?</code></strong> AND call <code>super</code> for unknown names!</li>
+        <li><code>obj.singleton_class</code> returns the singleton class of <code>obj</code>. <code>class &lt;&lt; obj ... end</code> opens the same class for ordinary object syntax.</li>
+        <li>Inside a class body, <code>class &lt;&lt; self ... end</code> defines class methods, which is equivalent to writing <code>def self.name</code>.</li>
+        <li><code>define_method(:name) { |args| ... }</code> defines an instance method whose body is a block. <code>define_singleton_method</code> defines a method on one object's singleton class.</li>
       </ul>
-      <pre><code>class FeatureFlags
+      <p><code>define_method</code> is preferred over <code>method_missing</code> when the set of method names is known. The generated method exists in the class's method table, appears in <code>instance_methods</code> and <code>respond_to?</code>, and participates in normal method lookup and visibility rules. Because the body is a closure, it can capture values from the surrounding scope while the method itself executes later.</p>
+      <pre><code># frozen_string_literal: true
+
+class FeatureFlags
   FLAGS = %i[dark_mode instant_payout ai_triage].freeze
+
+  def initialize(enabled = [])
+    @enabled = enabled.map(&amp;:to_sym)
+  end
 
   FLAGS.each do |flag|
     define_method(:"#{flag}?") { @enabled.include?(flag) }
   end
-end</code></pre>
-      <div class="danger-box">
-        <strong>Security Warning — <code>send</code> vs <code>public_send</code>:</strong> <code>obj.send(:secret_private_method)</code> bypasses <code>private</code> access controls! Never pass untrusted user input into <code>send</code> or <code>eval</code> — always validate against an allowlist and use <code>public_send</code>!
-      </div>
+end
+
+flags = FeatureFlags.new(%i[dark_mode])
+p flags.dark_mode?                             # =&gt; true
+p flags.ai_triage?                             # =&gt; false
+p flags.respond_to?(:instant_payout?)          # =&gt; true
+p FeatureFlags.instance_methods(false).sort
+# =&gt; [:ai_triage?, :dark_mode?, :instant_payout?]
+p flags.method(:dark_mode?).arity              # =&gt; 0</code></pre>
+      <p>Methods defined with <code>define_method</code> are public by default when created in a public section of the class body. A later <code>private :dark_mode?</code> or placing the call after <code>private</code> changes their visibility. Defining a singleton method on a frozen object raises <code>FrozenError</code> because the singleton class cannot be modified.</p>
     </section>
 
     <section class="card">
-      <h2>2. Stopping Monkey-Patch Pollution: Refinements &amp; Ruby 4.0 <code>Ruby::Box</code></h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Classic Ruby monkey-patching (reopening <code>String</code> globally) affects EVERY gem in the process and invalidates YJIT caches globally!
-        <strong>Refinements</strong> (<code>refine String do ... end</code> + <code>using MyRefinement</code>) scope patches lexically to ONE file.
-        And <strong>Ruby 4.0's experimental <code>Ruby::Box</code></strong> (enabled via <code>RUBY_BOX=1</code>) goes even further: isolating entire classes, constants, global variables, loaded gems, and monkey patches inside an in-process container — unlocking parallel isolated tests, multi-version gem evaluation, and blue-green reloads inside one Ruby process!
-      </div>
-      <pre><code># Lexical Refinement (zero global pollution):
+      <h2>2. <code>method_missing</code> and <code>respond_to_missing?</code></h2>
+      <p><strong><code>method_missing</code></strong> is a private method inherited from <code>BasicObject</code>. Ruby calls it only when normal method lookup finds no matching method. A class can override it to handle calls whose names are not known when the class is defined, such as dynamic configuration keys. When the name is not handled, the override must call <code>super</code> so Ruby raises the usual <code>NoMethodError</code> with the original name and arguments.</p>
+      <p><strong><code>respond_to_missing?(name, include_private = false)</code></strong> is the hook that <code>respond_to?</code> calls for methods that are not physically defined. Overriding <code>respond_to_missing?</code> keeps <code>respond_to?</code>, conditional dispatch and documentation tools accurate about the dynamic methods. Overriding <code>respond_to?</code> itself is discouraged because it bypasses this protocol.</p>
+      <pre><code># frozen_string_literal: true
+
+class Settings
+  def initialize(values = {})
+    @values = values
+  end
+
+  def method_missing(name, *args)
+    text = name.to_s
+    if text.end_with?("=") &amp;&amp; args.length == 1
+      @values[text.delete_suffix("=").to_sym] = args.first
+    elsif args.empty? &amp;&amp; @values.key?(name)
+      @values[name]
+    else
+      super
+    end
+  end
+
+  def respond_to_missing?(name, include_private = false)
+    name.to_s.end_with?("=") || @values.key?(name) || super
+  end
+end
+
+settings = Settings.new(theme: "dark")
+p settings.theme                      # =&gt; "dark"
+p settings.respond_to?(:theme)        # =&gt; true
+settings.timeout = 30
+p settings.timeout                    # =&gt; 30
+p settings.respond_to?(:missing_key)  # =&gt; false
+# settings.missing_key                # raises NoMethodError</code></pre>
+      <p><code>method_missing</code> carries real costs: every unresolved call reaches it before failing, method lists and IDEs cannot see the dynamic names, and a missing guard turns typos into silent successes. Prefer <code>define_method</code> for a fixed list of names and reserve <code>method_missing</code> for names derived from data, as in the configuration wrapper above.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Open classes, visibility and refinements</h2>
+      <h3>3.1 Open classes and dispatch safety</h3>
+      <p>An <strong>open class</strong> is a class that can be reopened after its first definition to add or replace methods. This is how Ruby implements mixins and how many libraries extend core classes such as <code>String</code>. The change is process-wide: every file and gem that uses that class sees the new method until the process exits. Reopening a core class with commonly used names can collide with a gem's own extension or change behaviour that callers rely on.</p>
+      <p>Two reflection methods are frequently involved in metaprogramming and often confused:</p>
+      <table>
+        <thead><tr><th>Call</th><th>Private methods</th><th>Use</th></tr></thead>
+        <tbody>
+          <tr><td><code>obj.send(:name, *args)</code></td><td>Can call private and protected methods</td><td>Only when the method name is a trusted literal or an allowlisted value.</td></tr>
+          <tr><td><code>obj.public_send(:name, *args)</code></td><td>Raises <code>NoMethodError</code> for private methods</td><td>Preferred when the method name comes from a variable that could be influenced by input.</td></tr>
+          <tr><td><code>obj.respond_to?(:name)</code></td><td>Returns false for private methods unless the second argument is true</td><td>Checking public capability before dispatch.</td></tr>
+          <tr><td><code>eval(string)</code>, <code>class_eval(string)</code></td><td>Evaluates arbitrary Ruby source with full process privileges</td><td>Never with input that is not fully trusted and validated.</td></tr>
+        </tbody>
+      </table>
+      <p>Passing a request parameter directly to <code>send</code> lets a caller invoke every method on the object, including private ones and methods inherited from <code>Object</code> and <code>Kernel</code>. The fix is an explicit allowlist and <code>public_send</code>, or a dispatch table of lambdas; string evaluation with <code>eval</code> has the same problem with a larger surface.</p>
+      <h3>3.2 Refinements scope an extension lexically</h3>
+      <p>A <strong>refinement</strong> is an anonymous module that modifies a class or module only in scopes that activate it. It is created with <code>Module#refine</code> and activated with <code>using</code>. Activation is <strong>lexical</strong>: the refinement applies from the <code>using</code> statement to the end of the current class or module definition, or to the end of the file when used at top level. A method defined in a scope where the refinement is active keeps the refinement when that method is later called, but code defined outside that scope does not see the extension. <code>using</code> is permitted at top level and inside class or module bodies, not inside method bodies.</p>
+      <pre><code># frozen_string_literal: true
+
 module MoneyFormatting
   refine Integer do
-    def to_usd = format("$%.2f", self / 100.0)
+    def to_usd
+      format("$%.2f", self / 100.0)
+    end
   end
 end
 
 class InvoicePresenter
   using MoneyFormatting
-  def label(cents) = cents.to_usd # Works ONLY inside this lexical scope!
-end</code></pre>
+
+  def label(cents)
+    cents.to_usd
+  end
+end
+
+p InvoicePresenter.new.label(2500)   # =&gt; "$25.00"
+p 2500.respond_to?(:to_usd)          # =&gt; false
+# 2500.to_usd                        # raises NoMethodError</code></pre>
+      <p>Refinements reduce the blast radius of core-class extensions but do not make them free. The extension is invisible to callers outside the activated scope, so a method that returns a value transformed under a refinement can surprise a caller that expects the core method. Use refinements for presentation helpers and private extensions inside one file; use an ordinary helper module when the behaviour does not need to modify an existing class.</p>
     </section>
 
-    <section class="lab-panel">
-      <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: Ruby Metaprogramming Safety Advisor</h3>
-        <span class="lab-tag">DSL &amp; Safety Audit</span>
-      </div>
-      <div class="controls">
-        <label>Metaprogramming Pattern to Audit
-          <select id="mpCase">
-            <option value="global_mp">Reopen core class String globally to add helper methods</option>
-            <option value="refine" selected>Scoped Refinement (refine + using) or plain helper module</option>
-            <option value="send_user">controller.send(params[:action_name])</option>
-            <option value="ruby_box">Ruby 4.0 Ruby::Box (RUBY_BOX=1) isolating parallel test suites &amp; plugins</option>
-          </select>
-        </label>
-        <button class="btn" id="runMpLab" type="button">Audit Pattern</button>
-      </div>
-      <div class="output-box" id="mpOut"></div>
+    <section class="card">
+      <h2>4. Experimental <code>Ruby::Box</code> in Ruby 4.0</h2>
+      <p><strong><code>Ruby::Box</code></strong> is an experimental Ruby 4.0 feature that runs code in separated spaces inside one Ruby process. Each box has its own definitions of classes, modules, constants, global variables and monkey patches. Ruby's built-in classes are loaded in the root box and shared, but a box can reopen them and its changes are visible only inside that box. Ruby Box operates per file: one <code>.rb</code> file runs in a single box.</p>
+      <p>The feature must be enabled when the Ruby process starts by setting the environment variable <code>RUBY_BOX</code> to <code>1</code>. Setting it after startup has no effect, and any other value disables the feature. Starting Ruby with <code>RUBY_BOX=1</code> prints an experimental warning unless <code>-W:no-experimental</code> is also passed.</p>
+      <pre><code># lib/slug.rb
+class String
+  def slug
+    downcase.strip.gsub(/[^a-z0-9]+/, "-")
+  end
+end
+
+# app.rb — run with: RUBY_BOX=1 ruby app.rb
+box = Ruby::Box.new
+box.require_relative("lib/slug")
+
+p box.eval('"Hello World".slug')          # =&gt; "hello-world"
+p "Hello World".respond_to?(:slug)        # =&gt; false
+p Ruby::Box.enabled?                      # =&gt; true
+p Ruby::Box.current.equal?(Ruby::Box.main) # =&gt; true</code></pre>
+      <p>The documentation lists known issues for this experimental release. Installing native extensions may fail under <code>RUBY_BOX=1</code> because of stack depth in <code>extconf.rb</code>, and <code>require "active_support/core_ext"</code> may fail. Methods defined in a box may not be reachable from built-in methods written in Ruby, and calls through <code>rb_funcall</code> from C extensions incur a cache-lookup penalty while Ruby Box is enabled. RubyGems, ErrorHighlight, DidYouMean and SyntaxSuggest are loaded separately in each box. These limitations mean <code>Ruby::Box</code> is appropriate for experiments and evaluation, not as a production isolation boundary.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: metaprogramming safety model</h2>
+      <p>The panel is a fixed teaching model, not a Ruby interpreter. It classifies four patterns from this lesson and states the scope and risk of each.</p>
+      <section class="lab-panel">
+        <div class="lab-header">
+          <h3 class="lab-title">Interactive Lab: Ruby Metaprogramming Safety Advisor</h3>
+          <span class="lab-tag">Scope &amp; Safety Audit</span>
+        </div>
+        <div class="controls">
+          <label>Metaprogramming Pattern to Audit
+            <select id="mpCase">
+              <option value="global_mp">Reopen core class String globally to add helper methods</option>
+              <option value="refine" selected>Scoped Refinement (refine + using) or plain helper module</option>
+              <option value="send_user">controller.send(params[:action_name])</option>
+              <option value="ruby_box">Ruby 4.0 Ruby::Box (RUBY_BOX=1) isolating tests and plugins</option>
+            </select>
+          </label>
+          <button class="btn" id="runMpLab" type="button">Audit Pattern</button>
+        </div>
+        <div class="output-box" id="mpOut"></div>
+      </section>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong><code>method_missing</code> without <code>super</code>.</strong> A missing name returns <code>nil</code> or a misleading result instead of raising <code>NoMethodError</code>, hiding typos and breaking callers that rely on exceptions. Call <code>super</code> for every name the method does not handle.</li>
+        <li><strong>Forgetting <code>respond_to_missing?</code>.</strong> Objects handle calls through <code>method_missing</code> but report <code>respond_to?(:name) == false</code>, so feature checks, mocks and serializers behave incorrectly. Implement <code>respond_to_missing?</code> and let it fall through to <code>super</code>.</li>
+        <li><strong>Overriding <code>respond_to?</code> instead of <code>respond_to_missing?</code>.</strong> The override must then reproduce Ruby's private-method and include-all handling. Implement the hook method instead.</li>
+        <li><strong>Feeding untrusted names to <code>send</code> or <code>eval</code>.</strong> <code>send</code> reaches private methods and <code>Kernel</code> methods; <code>eval</code> executes arbitrary Ruby. Use an allowlist with <code>public_send</code> or a hash of lambdas, and never pass input to <code>eval</code>.</li>
+        <li><strong>Global core-class extensions.</strong> Reopening <code>String</code> or <code>Hash</code> without a unique namespace can conflict with gems, change behaviour in distant call sites and make removal difficult. Prefer helper modules or scoped refinements.</li>
+        <li><strong>Expecting a refinement to leak.</strong> A refinement activated with <code>using</code> in one file does not apply in files that require it, and activating it inside a method body is not permitted. Place <code>using</code> at the top of the file or in the class or module body that needs it.</li>
+        <li><strong>Enabling <code>Ruby::Box</code> too late.</strong> <code>RUBY_BOX=1</code> must be present when Ruby boots; setting <code>ENV["RUBY_BOX"] = "1"</code> inside the program does nothing. Also account for the documented failures with native extensions and ActiveSupport.</li>
+        <li><strong>Closure capture in <code>define_method</code>.</strong> The block reads variables at call time, not at definition time. Reassigning a captured local after <code>define_method</code> changes what the method sees; capture a stable value or freeze the bag of state.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/syntax/modules_and_classes_rdoc.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — classes, modules and singleton classes</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/Module.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — class Module, including <code>define_method</code>, <code>refine</code> and <code>using</code></a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/BasicObject.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — class BasicObject, including <code>method_missing</code></a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/Object.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — class Object, including <code>send</code>, <code>public_send</code>, <code>respond_to?</code> and <code>respond_to_missing?</code></a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/syntax/refinements_rdoc.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — refinements</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/Ruby/Box.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — class Ruby::Box (experimental)</a></li>
+        <li><a href="https://www.ruby-lang.org/en/news/2025/12/25/ruby-4-0-0-released/" target="_blank" rel="noopener noreferrer">Ruby 4.0.0 Released — Ruby::Box experimental release notes</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Where does a class method live in the method lookup path, and how does <code>class &lt;&lt; self</code> relate to <code>def self.name</code>?</li>
+        <li>Give two reasons to prefer <code>define_method</code> over <code>method_missing</code> when the method names are known in advance.</li>
+        <li>What happens if <code>method_missing</code> does not call <code>super</code> for an unknown name?</li>
+        <li>Why should a dynamic object implement <code>respond_to_missing?</code> rather than override <code>respond_to?</code>?</li>
+        <li>Explain the difference between <code>send</code> and <code>public_send</code>, and when each is appropriate.</li>
+        <li>From which locations may <code>using</code> activate a refinement, and how long does the activation last?</li>
+        <li>What must be true before <code>Ruby::Box.new</code> can be used, and why is it not recommended as a production isolation boundary in Ruby 4.0?</li>
+        <li>What exception is raised when a singleton method is defined on a frozen object?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">
@@ -96,10 +230,10 @@ end</code></pre>
 
   <script>
     const mpMap = {
-      global_mp: "AVOID IN PRODUCTION: Global monkey-patching collides with gems, surprises teammates, and invalidates YJIT global method caches!",
-      refine: "SAFE & CLEAN: Plain presenter/helper modules (or lexical Refinements) keep core classes untouched and YJIT happy!",
-      send_user: "CRITICAL RCE VULNERABILITY: Object#send bypasses private visibility and lets attackers invoke system/eval/instance_eval! Use an explicit allowlist + public_send.",
-      ruby_box: "RUBY 4.0 EXPERIMENTAL ISOLATION: Ruby::Box sandboxes classes, globals, constants, and monkey patches per box inside one process — zero cross-box pollution!"
+      global_mp: "AVOID FOR GENERAL USE. Reopening String adds the method to every file and gem in the process. Name collisions and changed behaviour in distant callers are hard to trace. Prefer a plain helper module, or a refinement when the extension must apply to the existing class.",
+      refine: "SCOPED. A refinement created with refine and activated with using applies only from the using statement to the end of that file or class/module body. A plain helper module is simpler when the behaviour does not need to modify an existing class.",
+      send_user: "UNSAFE WITH UNTRUSTED INPUT. send bypasses visibility and invokes any method name it receives, including private and Kernel methods. Validate params[:action_name] against an explicit allowlist and call public_send, or dispatch through a hash of lambdas.",
+      ruby_box: "EXPERIMENTAL IN RUBY 4.0. RUBY_BOX=1 separates classes, modules, constants, globals and monkey patches per box in one process. Documented known issues include native extension installation failures, require \"active_support/core_ext\" failures and limited method access from built-in Ruby methods. Evaluate outside production."
     };
     function renderMp() {
       document.getElementById("mpOut").textContent = mpMap[document.getElementById("mpCase").value];

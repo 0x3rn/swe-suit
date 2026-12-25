@@ -1,9 +1,9 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 11 — Containers, Zero-Downtime Deploys &amp; FinOps</title>
+  <title>Lesson 11 - Containers, zero-downtime deployment, scaling, and FinOps</title>
   <link rel="stylesheet" href="polyglot-styles.css" />
 </head>
 <body>
@@ -21,71 +21,178 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 11 · Production Operations &amp; Cloud Economics</span>
-      <h1>Containers, Zero-Downtime Deploys, Graceful Shutdown &amp; FinOps</h1>
+      <span class="hero-eyebrow">Lesson 11 · Production operations and capacity</span>
+      <h1>Containers, zero-downtime deploys, graceful shutdown, and FinOps</h1>
       <p>
-        Shipping code is only half the job — running it cleanly at 3 AM without dropped requests or runaway cloud bills
-        is what separates production engineers from hobbyists. Compare Docker footprints, graceful <code>SIGTERM</code>
-        draining, probes, and deployment platforms across all 7 ecosystems.
+        Scope: This lesson covers container images, health probes, graceful termination, deployment platform options,
+        scaling, and capacity cost management (FinOps) across seven backend stacks. It assumes basic knowledge of Linux
+        processes and HTTP load balancing and deliberately omits universal image-size, cold-start, and memory figures
+        because those must be measured per application and environment.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Five Non-Negotiable Container Rules (Every Language)</h2>
+      <h2>1. Container image rules</h2>
+      <p>
+        A <strong>container</strong> is an isolated process tree built from an <strong>image</strong>, which packages an
+        application and its runtime dependencies. A <strong>multi-stage build</strong> uses separate build stages to
+        compile artifacts and copies only the required outputs into the final stage, reducing image contents. A container
+        running as root has more privileges than needed if compromised; a dedicated unprivileged user limits the impact.
+      </p>
       <ol>
-        <li><strong>Multi-Stage Builds + Non-Root User:</strong> Compile assets/binaries in a builder stage, copy only runtime artifacts into a slim/distroless final image, and run as <code>USER appuser</code> (never UID 0 root!).</li>
-        <li><strong>Separate Liveness vs. Readiness Probes:</strong> <code>/health/live</code> checks that the process isn't deadlocked (do NOT query the DB here, or a brief DB hiccup triggers a restart cascade!). <code>/health/ready</code> verifies DB connectivity so load balancers stop routing traffic until ready.</li>
-        <li><strong>Graceful <code>SIGTERM</code> Draining:</strong> Stop accepting new connections, finish in-flight HTTP requests &amp; active DB transactions (within a 20–30s grace window), flush telemetry, and exit cleanly with code 0.</li>
-        <li><strong>Never Bake Secrets Into Images:</strong> Inject secrets at runtime via ENV, Kamal secrets, Kubernetes Secrets/Vault, or cloud Secret Managers — never <code>COPY .env</code> into a Dockerfile!</li>
-        <li><strong>Set Explicit Memory &amp; CPU Limits:</strong> Match runtime heap limits (<code>NODE_OPTIONS=--max-old-space-size</code>, JVM <code>MaxRAMPercentage</code>, Go <code>GOMEMLIMIT</code>, Puma <code>WEB_CONCURRENCY</code>) to container RAM so OOMKills don't blindside you.</li>
+        <li><strong>Use multi-stage builds and an unprivileged user:</strong> compile or bundle in a builder stage, copy runtime artifacts into a minimal final image, and set a non-root <code>USER</code>.</li>
+        <li><strong>Pin base image versions and track their support window:</strong> a floating tag such as <code>latest</code> changes without review, and an end-of-life base image stops receiving security patches.</li>
+        <li><strong>Inject secrets at runtime:</strong> read secrets from environment injection, orchestration secret objects, or a secret manager; never copy <code>.env</code> files or credentials into an image layer.</li>
+        <li><strong>Match runtime memory settings to the container limit:</strong> Node.js <code>--max-old-space-size</code>, JVM <code>-XX:MaxRAMPercentage</code>, Go <code>GOMEMLIMIT</code>, and Puma worker counts affect memory use. Set them from measured usage under the container limit so the process stays below the limit instead of being terminated as out of memory.</li>
+        <li><strong>Define explicit health endpoints and termination handling:</strong> readiness, liveness, and graceful shutdown are part of the service contract and must be implemented per stack rather than assumed from a framework.</li>
       </ol>
     </section>
 
     <section class="card">
-      <h2>2. Deployment Platforms: Right-Sizing Infrastructure</h2>
+      <h2>2. Probes, zero-downtime deployment, and graceful shutdown</h2>
+      <p>
+        A <strong>liveness probe</strong> checks whether the process is healthy enough to keep running; failing it causes a
+        restart. A <strong>readiness probe</strong> checks whether the instance can serve traffic; failing it removes the
+        instance from load-balancer rotation without restarting it. A liveness endpoint should not depend on a downstream
+        database, because a database outage would otherwise restart every application instance at once. A readiness
+        endpoint may check critical dependencies so traffic is held back until the instance can succeed.
+      </p>
+      <p>
+        <strong>Zero-downtime deployment</strong> replaces running instances without dropping in-flight requests. The load
+        balancer starts new instances, waits for readiness, stops sending new requests to old instances, and waits for
+        in-flight requests and transactions to finish before terminating them. <strong>Graceful shutdown</strong> is the
+        process behavior during that drain window: on <code>SIGTERM</code>, stop accepting new connections, finish active
+        requests and database transactions, close pools, flush telemetry, and exit with status zero. The orchestrator's
+        termination grace period must be longer than the application's drain timeout; the exact duration depends on the
+        maximum request and job duration and is configured, not fixed by this lesson.
+      </p>
+      <p>
+        The complete Node.js program below validates a fleet memory estimate from two arguments. It performs arithmetic
+        only; the arguments must come from measurements taken in the target environment. The example run uses sample
+        arguments to show the output format.
+      </p>
+      <pre><code>// fleet-memory.mjs — run with: node fleet-memory.mjs 256 4
+const perReplicaMiB = Number(process.argv[2]);
+const replicas = Number(process.argv[3]);
+
+if (!(perReplicaMiB &gt; 0) || !Number.isInteger(replicas) || replicas &lt; 1) {
+  console.error("usage: node fleet-memory.mjs &lt;measured-mib-per-replica&gt; &lt;replicas&gt;");
+  process.exit(1);
+}
+
+const headroom = 1.3;
+console.log(JSON.stringify({
+  perReplicaMiB,
+  replicas,
+  totalWithHeadroomMiB: Math.ceil(perReplicaMiB * replicas * headroom)
+}));</code></pre>
+      <p>Expected output for the sample arguments (256 MiB per replica, 4 replicas, 30 percent headroom):</p>
+      <pre><code>{"perReplicaMiB":256,"replicas":4,"totalWithHeadroomMiB":1332}</code></pre>
+      <p>The 256 MiB input is an example argument, not a recommended value for any stack. Measure resident memory under realistic load, including peak concurrency and background jobs, before choosing limits.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Deployment platforms and FinOps</h2>
+      <p>
+        <strong>FinOps</strong> is the practice of making cloud spending visible, attributable, and continuously optimized
+        by engineering, finance, and product teams. It relies on tagging, budgets, alerts, and measuring cost per workload
+        rather than assuming a platform is cheaper.
+      </p>
       <table>
         <thead>
-          <tr><th>Platform Tier</th><th>Examples</th><th>Best Fit</th></tr>
+          <tr><th>Platform tier</th><th>Examples</th><th>Fit and trade-offs</th></tr>
         </thead>
         <tbody>
-          <tr><td><strong>Single-VM Docker Deploy</strong></td><td><strong>Kamal 2</strong> (Hetzner / DigitalOcean / EC2)</td><td>Solo founders &amp; startups — 70–90% cheaper than PaaS with zero vendor lock-in.</td></tr>
-          <tr><td><strong>Serverless / Managed Containers</strong></td><td>Cloud Run, Fly.io, Railway, Render, ECS Fargate</td><td>Small-to-mid teams wanting auto-scaling + managed TLS without managing Linux patches.</td></tr>
-          <tr><td><strong>Kubernetes (EKS / GKE / AKS)</strong></td><td>Helm / ArgoCD / Istio</td><td>Multi-team orgs running 20+ polyglot services needing unified RBAC, service mesh, and GPU pools.</td></tr>
+          <tr><td><strong>Single virtual machine with containers</strong></td><td>Kamal on a cloud VM such as Hetzner, DigitalOcean, or EC2</td><td>Direct control and predictable instance pricing. The team owns operating-system patching, backups, TLS termination, and failover; a single VM is a single failure domain unless replicated.</td></tr>
+          <tr><td><strong>Managed containers or serverless request platforms</strong></td><td>Google Cloud Run, Fly.io, Railway, Render, Amazon ECS Fargate</td><td>Managed TLS, scaling, and base-image patching. Trade-offs include cold starts for scale-to-zero, per-request pricing behavior, and platform limits on execution time and connections. Measure cold starts on the target platform and hardware.</td></tr>
+          <tr><td><strong>Kubernetes</strong></td><td>EKS, GKE, AKS with Helm or GitOps tools</td><td>Unified scheduling, service discovery, and policy for many services and teams. Operational overhead is substantial; a cluster control plane and platform staff are costs that must be justified by service count and compliance needs.</td></tr>
         </tbody>
       </table>
+      <p>
+        Rightsizing starts with measurements: per-replica memory and CPU under load, request concurrency, background worker
+        needs, and database capacity. Horizontal scaling adds replicas behind a load balancer; it requires stateless request
+        handling or shared session and file storage. Autoscaling policies need minimum and maximum bounds so a traffic
+        spike or retry storm does not scale cost without limit. Reserved or committed-use discounts can lower steady-state
+        cost but reduce flexibility; evaluate them only after usage is stable.
+      </p>
     </section>
 
     <section class="lab-panel">
       <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: 7-Stack Container Footprint &amp; Fleet RAM Estimator</h3>
-        <span class="lab-tag">FinOps Lab</span>
+        <h3 class="lab-title">Interactive Lab: Stack tuning and replica planning guide</h3>
+        <span class="lab-tag">Operations guidance</span>
       </div>
-      <p>Estimate container image size, cold-start time, and cluster RAM across replicas for any of the 7 stacks.</p>
+      <p>Select a stack and replica count to view stack-specific runtime settings to measure and configure. The tool returns no image sizes, cold-start times, or per-replica memory claims; those values must be measured in the target environment.</p>
       <div class="controls">
         <label>
-          Backend Stack
+          Backend stack
           <select id="opsStack">
-            <option value="go" selected>Go 1.25 (Distroless Static Binary)</option>
-            <option value="csharp_aot">C# / ASP.NET Core (Native AOT)</option>
-            <option value="node">Node.js 24 (Alpine Slim)</option>
-            <option value="python">Python 3.14 + FastAPI (Uvicorn 2 workers)</option>
-            <option value="laravel">PHP 8.4 + Laravel (FrankenPHP)</option>
-            <option value="rails">Ruby 4.0 + Rails 8 (YJIT + jemalloc + Thruster)</option>
-            <option value="java">Java 25 + Spring Boot 4 (HotSpot JIT)</option>
+            <option value="go" selected>Go 1.27 (static binary image)</option>
+            <option value="csharp_aot">C# / ASP.NET Core on .NET 10 LTS (Native AOT)</option>
+            <option value="node">Node.js 26 LTS (slim image)</option>
+            <option value="python">Python 3.15 + FastAPI (Uvicorn workers)</option>
+            <option value="laravel">PHP 8.6 + Laravel 13 (FrankenPHP)</option>
+            <option value="rails">Ruby 4.0 + Rails 8.1 (YJIT, jemalloc, Thruster)</option>
+            <option value="java">Java 25 + Spring Boot 4.2 (HotSpot JIT)</option>
           </select>
         </label>
         <label>
-          Container Replicas
+          Container replicas
           <input id="repInput" type="number" min="1" max="50" value="4" style="width:90px" />
         </label>
-        <button class="btn" id="estOpsBtn" type="button">Estimate Footprint</button>
+        <button class="btn" id="estOpsBtn" type="button">Show tuning guide</button>
       </div>
       <div class="output-box" id="estOpsOut"></div>
     </section>
 
+    <section class="card">
+      <h2>4. Failure modes and edge cases</h2>
+      <ol>
+        <li><strong>Comparing cold starts measured on different hardware:</strong> a cold-start result from a different CPU class, memory limit, image size, or warm-up procedure says nothing about the target platform; compare on identical instance types with the same image and traffic pattern.</li>
+        <li><strong>Using a liveness probe that checks the database:</strong> a brief database outage fails every liveness probe and restarts all instances simultaneously; keep liveness local to the process and put dependency checks in readiness.</li>
+        <li><strong>Terminating before in-flight work completes:</strong> sending <code>SIGTERM</code> with no drain period or a grace period shorter than the longest request drops responses; stop accepting new work, drain active requests, and align the grace period with measured maximum duration.</li>
+        <li><strong>Setting a container memory limit below the runtime heap:</strong> the runtime tries to use memory the container kernel does not allow, and the process is killed; align runtime heap flags and worker counts with measured usage under the limit.</li>
+        <li><strong>Running as root inside the container:</strong> a compromised process has unnecessary privileges; create an unprivileged user and set ownership of runtime files explicitly.</li>
+        <li><strong>Assuming horizontal scaling requires no shared state:</strong> local sessions, uploaded files on container disk, and in-memory caches break when requests hit different replicas; externalize state or use sticky routing with documented limits.</li>
+        <li><strong>Scaling application replicas past database capacity:</strong> adding application instances increases contention on a saturated database; bound connection pools and scale the bottleneck resource based on measurement.</li>
+        <li><strong>Attributing cost without tags:</strong> untagged resources cannot be assigned to teams or services, so optimization debates rely on guesses; enforce ownership and environment tags and review cost per service regularly.</li>
+        <li><strong>Using end-of-life base images:</strong> an unpinned or unsupported base image stops receiving security fixes; track image digests and base-image support windows in dependency updates.</li>
+      </ol>
+    </section>
+
+    <section class="card">
+      <h2>5. References</h2>
+      <ul>
+        <li><a href="https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/" target="_blank" rel="noopener noreferrer">Kubernetes documentation: liveness, readiness, and startup probes</a></li>
+        <li><a href="https://kubernetes.io/docs/concepts/containers/" target="_blank" rel="noopener noreferrer">Kubernetes documentation: containers</a></li>
+        <li><a href="https://docs.docker.com/build/building/multi-stage/" target="_blank" rel="noopener noreferrer">Docker documentation: multi-stage builds</a></li>
+        <li><a href="https://12factor.net/" target="_blank" rel="noopener noreferrer">The Twelve-Factor App</a></li>
+        <li><a href="https://kamal-deploy.org/" target="_blank" rel="noopener noreferrer">Kamal documentation</a></li>
+        <li><a href="https://cloud.google.com/run/docs" target="_blank" rel="noopener noreferrer">Google Cloud Run documentation</a></li>
+        <li><a href="https://nodejs.org/api/cli.html" target="_blank" rel="noopener noreferrer">Node.js documentation: command-line options</a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/25/" target="_blank" rel="noopener noreferrer">Oracle Java SE 25 documentation</a></li>
+        <li><a href="https://go.dev/doc/gc-guide" target="_blank" rel="noopener noreferrer">Go documentation: garbage collection guide and GOMEMLIMIT</a></li>
+        <li><a href="https://www.finops.org/framework/" target="_blank" rel="noopener noreferrer">FinOps Foundation: FinOps Framework</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. Review questions</h2>
+      <ol>
+        <li>Explain the difference between a liveness probe and a readiness probe and why a database check belongs only in readiness.</li>
+        <li>List the steps of graceful shutdown on <code>SIGTERM</code> and explain how the orchestrator grace period interacts with them.</li>
+        <li>Why is a cold-start comparison between two runtimes measured on different hardware invalid?</li>
+        <li>What does the fleet memory example print for inputs 300 and 3, and what must be true about the 300 input?</li>
+        <li>Why does horizontal scaling require shared session storage or stateless tokens?</li>
+        <li>Name three trade-offs of a managed container platform compared with a single virtual machine.</li>
+        <li>How does multi-stage image building reduce attack surface and image contents?</li>
+        <li>What FinOps practices make cost optimization measurable rather than speculative?</li>
+      </ol>
+    </section>
+
     <div class="lesson-footer">
-      <a href="10.%20testingPyramidsContractTestingTestcontainersAndLocalCi.html">← Lesson 10: Testing &amp; Contract Suites</a>
-      <a href="12.%20polyglotBackendCapstoneLedgerAndOrderPlatformSpec.html">Lesson 12: Polyglot Capstone Spec &amp; Verification →</a>
+      <a href="10.%20testingPyramidsContractTestingTestcontainersAndLocalCi.html">← Lesson 10: Testing and contract suites</a>
+      <a href="12.%20polyglotBackendCapstoneLedgerAndOrderPlatformSpec.html">Lesson 12: Polyglot capstone specification and verification →</a>
     </div>
   </main>
 
@@ -95,28 +202,25 @@
       const rEl = document.getElementById("repInput");
       const out = document.getElementById("estOpsOut");
 
-      const profiles = {
-        go: { img: "18 MB", cold: "15 ms", ram: 45, flag: "GOMEMLIMIT=40MiB" },
-        csharp_aot: { img: "32 MB", cold: "30 ms", ram: 55, flag: "PublishAot=true" },
-        node: { img: "145 MB", cold: "350 ms", ram: 180, flag: "NODE_OPTIONS=--max-old-space-size=256" },
-        python: { img: "170 MB", cold: "600 ms", ram: 220, flag: "uvicorn --workers 2 --limit-max-requests 5000" },
-        laravel: { img: "130 MB", cold: "250 ms", ram: 160, flag: "FrankenPHP worker mode + opcache.enable=1" },
-        rails: { img: "240 MB", cold: "1,400 ms", ram: 380, flag: "RUBY_YJIT_ENABLE=1 + LD_PRELOAD=libjemalloc.so + Thruster" },
-        java: { img: "260 MB", cold: "2,800 ms", ram: 512, flag: "-XX:MaxRAMPercentage=75.0 -Dspring.threads.virtual.enabled=true" }
+      const guidance = {
+        go: "Measure image size and startup with the target binary; use GOMEMLIMIT as a soft memory limit below the container limit and verify GC behavior under load.",
+        csharp_aot: "PublishAot=true removes the JIT and trims unused code. Verify reflection and serialization paths in integration tests before enabling AOT in production.",
+        node: "Set NODE_OPTIONS=--max-old-space-size below the container limit; measure heap and native memory under load, and use clustering or multiple replicas for multiple cores.",
+        python: "Choose Uvicorn worker count per replica from CPU and measured memory; enforce request timeouts and recycle workers if a known memory growth pattern is observed.",
+        laravel: "FrankenPHP worker mode with OPcache enabled changes lifecycle assumptions; audit static state for request leakage and measure worker memory before raising worker counts.",
+        rails: "RUBY_YJIT_ENABLE=1 enables YJIT, jemalloc can reduce allocator fragmentation, and Thruster handles HTTP/2 and TLS. Set WEB_CONCURRENCY from measured per-worker memory and CPU cores.",
+        java: "Set -XX:MaxRAMPercentage based on measured heap and metaspace usage; virtual threads can be enabled where supported by the application's blocking I/O patterns. Verify with load tests."
       };
 
       function calc() {
-        const p = profiles[sEl.value];
         const reps = Math.max(1, Math.min(50, parseInt(rEl.value, 10) || 4));
-        const totalGb = ((p.ram * reps) / 1024).toFixed(2);
         out.textContent = [
           "Stack             : " + sEl.options[sEl.selectedIndex].text,
-          "Docker Image Size : ~" + p.img,
-          "Cold Start Time   : ~" + p.cold,
-          "RAM per Replica   : ~" + p.ram + " MB",
-          "Total Fleet RAM   : ~" + totalGb + " GB across " + reps + " replicas",
-          "Key Tuning Flag   : " + p.flag,
-          "Shutdown Checklist: Handle SIGTERM -> fail /health/ready -> drain active requests -> close DB pool -> exit 0"
+          "Replicas planned  : " + reps,
+          "Tuning guidance   : " + guidance[sEl.value],
+          "Capacity method   : Measure memory, CPU, and startup time per replica in the target environment, then multiply measured per-replica memory by " + reps + " and add headroom.",
+          "Notice            : No universal image size, cold-start time, or RAM per replica is assumed by this tool.",
+          "Shutdown checklist: Handle SIGTERM -> fail readiness probe -> drain active requests -> close database pool -> flush telemetry -> exit 0"
         ].join("\n");
       }
 

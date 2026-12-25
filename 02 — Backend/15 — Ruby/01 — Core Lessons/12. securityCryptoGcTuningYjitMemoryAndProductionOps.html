@@ -20,93 +20,297 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 12 · Hardened Security, Memory Allocators &amp; Fast YJIT Ops</span>
-      <h1>Security, Crypto, <code>jemalloc</code>, GC Compaction &amp; YJIT Production Ops</h1>
-      <p>
-        Operating Ruby in production like Shopify and GitHub comes down to four high-impact habits: zero unsafe
-        deserialization/eval, <strong><code>jemalloc</code></strong> (cutting RSS memory 20–40%!),
-        <strong><code>RUBY_YJIT_ENABLE=1</code></strong>, and <strong><code>GC.compact</code></strong> right before
-        Puma forks workers!
-      </p>
+      <span class="hero-eyebrow">Lesson 12 · Secure defaults, memory behavior and production operations</span>
+      <h1>Security, crypto, garbage collection, <code>jemalloc</code> and YJIT operations</h1>
+      <p>Scope: generating unpredictable tokens with <code>SecureRandom</code>, verifying webhook signatures with constant-time comparison and a Hash-based Message Authentication Code (HMAC), hashing passwords with bcrypt or Argon2, avoiding code execution through deserialization, <code>eval</code> and shell calls, reading garbage collector statistics, evaluating heap compaction and alternative memory allocators, and enabling YJIT with measured flags in a small production container image. The lesson assumes classes, blocks, exceptions, HTTP and Bundler from earlier lessons.</p>
     </section>
 
     <section class="card">
-      <h2>1. Production Ruby Security Rules (Zero RCE, Zero Timing Leaks)</h2>
-      <div class="danger-box">
-        <strong>The 4 Forbidden Functions on Untrusted Input (Instant RCE):</strong>
-        (1) <code>eval</code> / <code>instance_eval</code> / <code>send(user_input)</code>;
-        (2) <code>Marshal.load(untrusted)</code> (arbitrary gadget RCE — use <code>JSON.parse</code>!);
-        (3) <code>YAML.unsafe_load</code> (use <code>YAML.safe_load</code>!);
-        (4) Shell interpolation <code>system("convert #{filename}")</code> (use array args <code>system("convert", filename)</code> to bypass the shell completely!).
-      </div>
-      <pre><code>require "securerandom"
+      <h2>1. Secure randomness, constant-time comparison and password hashing</h2>
+      <p>A <strong>cryptographically secure pseudorandom number generator (CSPRNG)</strong> produces values that an observer cannot predict from earlier outputs. Tokens, session identifiers, password reset codes, salts and nonces must come from a CSPRNG. Ruby's <code>SecureRandom</code> module, in the standard library, reads from the operating system's secure source (OpenSSL, <code>/dev/urandom</code> or the Windows equivalent) and raises <code>NotImplementedError</code> if no secure source is available.</p>
+      <table>
+        <thead>
+          <tr><th>Method</th><th>Source</th><th>Use for secrets</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>SecureRandom.urlsafe_base64(32)</code></td><td>Operating system CSPRNG; URL-safe alphabet without padding.</td><td>Yes. Produces 32 random bytes encoded for URLs and cookies.</td></tr>
+          <tr><td><code>SecureRandom.hex(16)</code></td><td>Operating system CSPRNG.</td><td>Yes. Produces 16 random bytes as 32 hexadecimal characters.</td></tr>
+          <tr><td><code>SecureRandom.uuid</code></td><td>Operating system CSPRNG, version 4 UUID.</td><td>Yes, for identifiers that must not be guessable. A UUID is not a password or a signature.</td></tr>
+          <tr><td><code>Kernel#rand</code>, <code>Random#rand</code>, <code>Array#sample</code></td><td>Ruby's pseudorandom generator, suitable for simulation and games.</td><td>No. Its output is not designed to resist prediction by an attacker.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># frozen_string_literal: true
+require "securerandom"
+
+api_token = SecureRandom.urlsafe_base64(32)
+reset_code = SecureRandom.hex(16)
+request_id = SecureRandom.uuid
+
+p api_token.length          # =&gt; 43
+p reset_code.length         # =&gt; 32
+p request_id.match?(/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/) # =&gt; true</code></pre>
+      <h3>1.1 Constant-time comparison and HMAC verification</h3>
+      <p>An <strong>HMAC</strong> (Hash-based Message Authentication Code) combines a secret key with a message and a hash function, such as SHA-256, to produce a tag that proves the message came from someone holding the key and was not modified. A webhook receiver recomputes the tag over the raw request body and compares it with the tag supplied in a header. A normal <code>==</code> comparison stops at the first differing byte, so the time it takes can reveal how many leading bytes matched. <strong>Constant-time comparison</strong> examines the full value regardless of where the first difference occurs.</p>
+      <table>
+        <thead>
+          <tr><th>Method</th><th>Length rules</th><th>When to use</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>OpenSSL.fixed_length_secure_compare(a, b)</code></td><td>Raises <code>ArgumentError</code> when the two strings have different byte lengths. Returns <code>false</code> for equal-length strings that differ.</td><td>Comparing values known to have equal fixed length, such as two hexadecimal HMAC-SHA256 tags or two raw 32-byte digests. Check <code>a.bytesize == b.bytesize</code> first to return <code>false</code> instead of raising.</td></tr>
+          <tr><td><code>OpenSSL.secure_compare(a, b)</code></td><td>Accepts strings of different lengths. Hashes both inputs with SHA-256 before the constant-time comparison to mask their lengths.</td><td>Comparing secrets whose lengths are unknown or whose length itself is sensitive. Costs two SHA-256 digests.</td></tr>
+          <tr><td><code>a == b</code></td><td>No timing guarantee.</td><td>Non-secret values only.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># frozen_string_literal: true
 require "openssl"
 
-# 1. Cryptographically secure tokens (NEVER rand()!):
-api_token = SecureRandom.urlsafe_base64(32)
+webhook_secret = "test_secret_for_example_only"
+raw_body = '{"event":"invoice.paid","id":42}'
 
-# 2. Constant-time webhook signature verification (prevents timing attacks!):
+# Sender side: compute the signature over the raw body bytes.
+signature = OpenSSL::HMAC.hexdigest("SHA256", webhook_secret, raw_body)
+p signature.length                                      # =&gt; 64
+
+# Receiver side: recompute and compare in constant time.
 expected = OpenSSL::HMAC.hexdigest("SHA256", webhook_secret, raw_body)
-valid = expected.bytesize == provided.bytesize &amp;&amp;
-        OpenSSL.fixed_length_secure_compare(expected, provided)</code></pre>
-      <p>
-        Run <strong><code>bundle audit check --update</code></strong> and <strong><code>brakeman</code></strong> in CI to catch vulnerable gems and injection bugs automatically!
-      </p>
+valid = expected.bytesize == signature.bytesize &amp;&amp;
+        OpenSSL.fixed_length_secure_compare(expected, signature)
+p valid                                                 # =&gt; true
+
+p OpenSSL.fixed_length_secure_compare("abc", "abd")     # =&gt; false
+begin
+  OpenSSL.fixed_length_secure_compare("abc", "abcd")
+rescue ArgumentError =&gt; e
+  p e.message                                            # =&gt; "inputs must be of equal length"
+end
+
+# secure_compare handles different lengths and returns false.
+p OpenSSL.secure_compare("short", "a different length") # =&gt; false</code></pre>
+      <p>Compare the signature over the exact raw body before parsing it as JSON, and limit body size before reading it. Use separate secrets per environment and rotate them when a leak is suspected. Constant-time comparison protects the comparison step only; it does not compensate for a weak or leaked secret.</p>
+      <h3>1.2 Password hashing</h3>
+      <p>A password must never be stored in plaintext or as a fast unsalted hash such as bare SHA-256. Password hashing functions such as <strong>bcrypt</strong> and <strong>Argon2</strong> are deliberately slow and use a random salt per password, which makes bulk guessing and precomputed tables expensive. Both are available as third-party gems (<code>bcrypt</code> and <code>argon2</code>); they are not part of the Ruby standard library.</p>
+      <pre><code># frozen_string_literal: true
+# Gemfile: gem "bcrypt", "~&gt; 3.1"
+require "bcrypt"
+
+digest = BCrypt::Password.create("correct horse battery staple", cost: 12)
+p digest.start_with?("$2a$12$")                              # =&gt; true
+
+stored = BCrypt::Password.new(digest)
+p stored == "correct horse battery staple"                   # =&gt; true
+p stored == "wrong password"                                 # =&gt; false</code></pre>
+      <p>Choose the cost parameter so that one verification takes an acceptable time on the production hardware, and rehash passwords on successful login when the cost is raised. Follow the OWASP Password Storage Cheat Sheet for current algorithm and parameter recommendations.</p>
     </section>
 
     <section class="card">
-      <h2>2. Memory and performance features: <code>jemalloc</code>, <code>GC.compact</code> &amp; YJIT</h2>
-      <div class="grid-3">
-        <div class="mini-card">
-          <h4><code>LD_PRELOAD=libjemalloc.so.2</code></h4>
-          <p>Standard Linux glibc <code>malloc</code> suffers severe arena fragmentation in multi-threaded Ruby apps. Enabling <strong>jemalloc</strong> routinely cuts container RAM by <strong>25–45%</strong>!</p>
-        </div>
-        <div class="mini-card">
-          <h4><code>GC.compact</code> Before Fork</h4>
-          <p>Running <code>GC.compact</code> once after app preload (before Puma forks 4 worker processes) packs live objects onto contiguous pages so Linux Copy-on-Write shares maximum RAM across workers!</p>
-        </div>
-        <div class="mini-card">
-          <h4><code>RUBY_YJIT_ENABLE=1</code></h4>
-          <p>Enables Rust-built YJIT (1.5x–2.5x faster!). Cap JIT executable memory cleanly if needed via <code>--yjit-exec-mem-size=64</code> and inspect live stats with <code>RubyVM::YJIT.runtime_stats</code>.</p>
-        </div>
-      </div>
-      <pre><code># Slim Production Multi-Stage Dockerfile (Ruby 4.0 + jemalloc + YJIT + Non-Root):
-FROM ruby:4.0-slim AS builder
-RUN apt-get update -qq &amp;&amp; apt-get install -y --no-install-recommends build-essential libpq-dev
-WORKDIR /app
-COPY Gemfile Gemfile.lock ./
-RUN bundle config set --local deployment 'true' &amp;&amp; bundle config set --local without 'development test' &amp;&amp; bundle install
+      <h2>2. Unsafe deserialization, dynamic execution and shell calls</h2>
+      <p>Code that turns untrusted input into Ruby objects, method calls or operating-system commands creates an injection risk. The general rule is to pass data as data: parse structured formats with restricted parsers, dispatch method names through explicit allowlists, and pass program arguments as an Array rather than building a shell command string.</p>
+      <table>
+        <thead>
+          <tr><th>Unsafe operation</th><th>Why it is dangerous with untrusted input</th><th>Safer alternative</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>eval(user_string)</code>, <code>instance_eval</code>, <code>class_eval</code> with a string</td><td>Executes arbitrary Ruby code in the current process with the application's privileges.</td><td>Do not evaluate strings. Parse data with a dedicated parser; use a block form only with code written by the developer.</td></tr>
+          <tr><td><code>send(user_string)</code>, <code>public_send(user_string)</code></td><td>A user-chosen method name can call any public method, including dangerous ones exposed by libraries.</td><td>Map input values to explicit allowed method names, or use <code>case</code> with fixed branches.</td></tr>
+          <tr><td><code>Marshal.load(untrusted)</code></td><td>Ruby documentation states that <code>Marshal.load</code> can deserialize almost any class loaded into the process and can lead to remote code execution on untrusted data.</td><td><code>JSON.parse</code> or another format limited to primitive types, plus explicit validation.</td></tr>
+          <tr><td><code>YAML.unsafe_load(untrusted)</code> or allowing arbitrary classes</td><td>Object deserialization can instantiate arbitrary classes and invoke hooks; the YAML module warns against loading untrusted data.</td><td><code>YAML.safe_load</code> with no extra permitted classes, no aliases unless required, and a size limit.</td></tr>
+          <tr><td><code>system("convert #{name} out.png")</code>, backticks, <code>%x{...}</code>, <code>open("|...")</code></td><td>A shell interprets metacharacters such as <code>;</code>, <code>|</code>, <code>$()</code> and backticks inside the interpolated value.</td><td>Array form <code>system("convert", name, "out.png")</code>, or a library application programming interface; still validate arguments.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># frozen_string_literal: true
+require "json"
 
-FROM ruby:4.0-slim
-RUN apt-get update -qq &amp;&amp; apt-get install -y --no-install-recommends libpq5 libjemalloc2 &amp;&amp; rm -rf /var/lib/apt/lists/*
-RUN useradd -m -u 1000 app
-WORKDIR /app
-COPY --from=builder /app/vendor/bundle /app/vendor/bundle
-COPY --chown=app:app . .
-ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
-    RUBY_YJIT_ENABLE=1 \
-    MALLOC_ARENA_MAX=2
-USER app
-CMD ["bundle", "exec", "puma", "-C", "config/puma.rb"]</code></pre>
+# Parsing untrusted JSON returns only basic Ruby types.
+record = JSON.parse('{"id":42,"name":"report","tags":["a","b"]}')
+p record["id"]                                  # =&gt; 42
+p record.keys.sort                              # =&gt; ["id", "name", "tags"]
+
+# Allowlist dispatch instead of send(params[:action]).
+def run_action(name)
+  case name
+  when "refresh" then :refresh
+  when "archive" then :archive
+  else raise ArgumentError, "unknown action"
+  end
+end
+p run_action("refresh")                         # =&gt; :refresh
+p(run_action("exit") rescue $!.message)         # =&gt; "unknown action"
+
+# Array form passes each element as one argument and does not invoke a shell.
+# The program itself may still interpret values: a leading "-" can look like an option,
+# so validate user_path (no leading "-", confined to the upload root) or use a
+# maintained image library when handling hostile files.
+# Example command shape:
+#   system("convert", user_path, "out.png")</code></pre>
+      <h3>2.1 YAML, Marshal and the Ruby 4.0 defaults</h3>
+      <p>In Ruby 4.0, <code>YAML.load</code> (through Psych 4 and later) defaults to safe loading with only <code>Symbol</code> permitted, while <code>YAML.unsafe_load</code> remains available for trusted data. Code that passes <code>permitted_classes</code> containing application or library classes reintroduces the same object-creation risk. Ruby 4.0 also removed the deprecated behavior in which <code>Kernel#open</code> and IO class methods started a process when the path began with <code>|</code>; use <code>IO.popen</code> or <code>Open3</code> explicitly when a subprocess is intended, and never pass untrusted strings to them.</p>
+      <p>Run <code>bundle exec bundle-audit check --update</code> to check the locked gems against the Ruby Advisory Database, and run <code>brakeman</code> for Rails applications to scan for injection and mass-assignment patterns. These tools are third-party gems and should run in continuous integration (CI) alongside tests; a scan that finds nothing does not prove the application is free of vulnerabilities.</p>
     </section>
 
-    <section class="lab-panel">
-      <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: Ruby Production Memory &amp; Security Audit</h3>
-        <span class="lab-tag">Cloud Ops Sizer</span>
-      </div>
-      <div class="controls">
-        <label>Production Issue to Diagnose
-          <select id="rbOpsCase">
-            <option value="rss" selected>Puma container RSS grows steadily to 1.8 GB on Linux glibc despite steady Ruby heap</option>
-            <option value="shell">Running ImageMagick: system("convert #{user_file} out.png")</option>
-            <option value="marshal">Deserializing a session cookie using Marshal.load(Base64.decode64(cookie))</option>
-            <option value="slow">API response times 2x slower than benchmarks on Ruby 4.0</option>
-          </select>
-        </label>
-        <button class="btn" id="runRbOps" type="button">Diagnose &amp; Fix</button>
-      </div>
-      <div class="output-box" id="rbOpsOut"></div>
+    <section class="card">
+      <h2>3. Garbage collection, compaction and memory allocators</h2>
+      <p>Ruby objects are allocated on the heap and reclaimed by a <strong>garbage collector (GC)</strong>. CRuby's collector is mark-and-sweep with generational and incremental behavior. New objects are allocated in a young generation; minor collections reclaim most of them, and objects that survive several collections are promoted to the old generation and scanned less often. Major collections scan both generations. <code>GC.stat</code> exposes counters that describe how often collections run and how many objects and pages are in use.</p>
+      <pre><code># frozen_string_literal: true
+require "json"
+
+snapshot = GC.stat
+p snapshot.slice(:count, :minor_gc_count, :major_gc_count, :heap_allocated_pages, :total_allocated_objects).keys
+# =&gt; [:count, :minor_gc_count, :major_gc_count, :heap_allocated_pages, :total_allocated_objects]
+# The numeric values depend on the Ruby version and on the program that ran before this line.
+
+# Force a collection only for measurement or tests, not in normal request handling.
+GC.start(full_mark: true, immediate_sweep: true)
+p GC.stat(:count) &gt;= 1                             # =&gt; true
+
+stats = GC.stat
+puts JSON.generate({ gc_count: stats[:count], heap_pages: stats[:heap_allocated_pages] })
+# =&gt; {"gc_count":...,"heap_pages":...} (values vary)</code></pre>
+      <p><strong>Heap compaction</strong> moves live objects together so pages can be freed and objects stay close in memory. On CRuby, <code>GC.compact</code> performs a full compaction and returns a Hash describing the objects moved; <code>GC.respond_to?(:compact)</code> reports whether the running build supports it. The Ruby 4.0 reference page for <code>GC</code> lists compaction counters such as <code>:compact_count</code> but does not list the <code>GC.compact</code> method itself; the method is present in CRuby 4.0 and is documented in the Ruby development documentation. Compaction is not free: it pauses the collector, cannot move objects pinned by C extensions that do not mark references as movable, and may not return as many pages to the operating system as a single call suggests. Measure with <code>GC.stat</code> before and after.</p>
+      <pre><code># frozen_string_literal: true
+if GC.respond_to?(:compact)
+  GC.compact
+  p GC.stat(:compact_count) &gt;= 1     # =&gt; true
+else
+  puts "GC.compact is not supported by this Ruby build"
+end</code></pre>
+      <p><strong>jemalloc</strong> is an alternative general-purpose memory allocator library. On Linux, CRuby uses the C library allocator (glibc <code>malloc</code>) by default. In multithreaded processes, glibc creates multiple arenas and can retain freed memory, which raises resident set size (RSS, the memory pages held in physical RAM). Two common mitigations are limiting glibc arenas with <code>MALLOC_ARENA_MAX=2</code> before starting Ruby, or installing <code>jemalloc</code> and preloading it through <code>LD_PRELOAD</code>. Neither setting changes the Ruby heap itself, and the effect on RSS depends on the workload. Treat any change as an experiment: compare RSS, latency and GC pause time under realistic load, and keep the change only if it helps.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. YJIT, ZJIT and production container settings</h2>
+      <p><strong>YJIT</strong> is CRuby's just-in-time compiler, written in Rust and shipped in Ruby 4.0. A <strong>just-in-time (JIT) compiler</strong> translates frequently executed Ruby bytecode into machine code while a process is running. YJIT is disabled by default in Ruby 4.0 and is enabled with the <code>--yjit</code> command-line option, the <code>RUBY_YJIT_ENABLE=1</code> environment variable, or <code>RubyVM::YJIT.enable</code> at run time. Because JIT-compiled code occupies executable memory, YJIT has its own limits and statistics.</p>
+      <table>
+        <thead>
+          <tr><th>Setting</th><th>Meaning</th><th>Default in the Ruby 4.0 YJIT documentation</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>--yjit-mem-size=N</code></td><td>Soft limit on total YJIT memory in MiB, covering compiled code and YJIT metadata.</td><td><code>128</code></td></tr>
+          <tr><td><code>--yjit-exec-mem-size=N</code></td><td>Hard limit on executable memory for compiled code.</td><td>Documented as a separate limit; the unified memory limit is preferred.</td></tr>
+          <tr><td><code>--yjit-call-threshold=N</code></td><td>Number of calls before a method becomes eligible for compilation.</td><td><code>30</code></td></tr>
+          <tr><td><code>--yjit-stats</code></td><td>Collects run-time statistics exposed through <code>RubyVM::YJIT.runtime_stats</code>; adds run-time overhead.</td><td>Off</td></tr>
+          <tr><td><code>RUBY_YJIT_ENABLE=1</code></td><td>Enables YJIT without adding a command-line flag.</td><td>Not set</td></tr>
+        </tbody>
+      </table>
+      <pre><code># frozen_string_literal: true
+if defined?(RubyVM::YJIT)
+  p RubyVM::YJIT.enabled?                 # =&gt; true when started with --yjit or RUBY_YJIT_ENABLE=1
+  stats = RubyVM::YJIT.runtime_stats      # =&gt; nil unless --yjit-stats was passed
+  p stats.nil?                            # =&gt; true in a default run
+else
+  puts "RubyVM::YJIT is not available on this build"
+end
+
+# Enable YJIT at run time after boot, for example in an after-fork hook,
+# and set the unified memory limit in MiB:
+#   RubyVM::YJIT.enable(mem_size: 128)
+
+# Shell examples:
+#   ruby --yjit --yjit-mem-size=128 app.rb
+#   RUBYOPT="--yjit-stats" bundle exec ruby app.rb</code></pre>
+      <p><strong>ZJIT</strong> is a separate just-in-time compiler introduced as an experimental feature in Ruby 4.0 and enabled with <code>--zjit</code>; it requires a Ruby build with Rust 1.85.0 or later. The Ruby 4.0 release notes state that ZJIT is faster than the interpreter but not yet as fast as YJIT and advise against deploying it to production. YJIT is the production JIT for Ruby 4.0; measure its effect on the actual application with <code>--yjit-stats</code> instead of assuming a speedup.</p>
+      <pre><code># Production multi-stage container image (illustrative; not built in this lesson).
+# Debian package and library paths depend on architecture: verify libjemalloc2's
+# path inside the chosen image (dpkg -L libjemalloc2) before copying this file.
+FROM ruby:4.0-slim AS builder
+RUN apt-get update -qq &amp;&amp; \
+    apt-get install -y --no-install-recommends build-essential libpq-dev &amp;&amp; \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY Gemfile Gemfile.lock ./
+RUN bundle config set --local deployment 'true' &amp;&amp; \
+    bundle config set --local without 'development test' &amp;&amp; \
+    bundle config set --local path 'vendor/bundle' &amp;&amp; \
+    bundle install
+
+FROM ruby:4.0-slim
+RUN apt-get update -qq &amp;&amp; \
+    apt-get install -y --no-install-recommends libpq5 libjemalloc2 &amp;&amp; \
+    rm -rf /var/lib/apt/lists/* &amp;&amp; \
+    useradd -m -u 1000 app
+WORKDIR /app
+COPY --from=builder --chown=app:app /app/vendor/bundle /app/vendor/bundle
+COPY --chown=app:app . .
+ENV BUNDLE_PATH=/app/vendor/bundle \
+    BUNDLE_WITHOUT=development:test \
+    BUNDLE_DEPLOYMENT=true \
+    RUBY_YJIT_ENABLE=1 \
+    LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+USER app
+CMD ["bundle", "exec", "puma", "-C", "config/puma.rb"]</code></pre>
+      <p>The builder stage compiles native extensions; the runtime stage copies only <code>vendor/bundle</code> and the application, excludes build headers and runs as the unprivileged <code>app</code> user. <code>BUNDLE_PATH</code>, <code>BUNDLE_WITHOUT</code> and <code>BUNDLE_DEPLOYMENT</code> ensure the runtime finds the bundled gems without development or test groups. The <code>LD_PRELOAD</code> path shown is the Debian <code>amd64</code> location; on another architecture or base image, verify the path before relying on it.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: production issue triage</h2>
+      <p>The panel is a fixed teaching model that maps a symptom or risky code pattern to the checks and first remediation steps described in this lesson. It does not run code, inspect a live process or measure memory.</p>
+      <section class="lab-panel">
+        <div class="lab-header">
+          <h3 class="lab-title">Interactive Lab: Ruby Production Memory &amp; Security Audit</h3>
+          <span class="lab-tag">Cloud Ops Sizer</span>
+        </div>
+        <div class="controls">
+          <label>Production Issue to Diagnose
+            <select id="rbOpsCase">
+              <option value="rss" selected>Puma container RSS grows steadily to 1.8 GB on Linux glibc despite steady Ruby heap</option>
+              <option value="shell">Running ImageMagick: system("convert #{user_file} out.png")</option>
+              <option value="marshal">Deserializing a session cookie using Marshal.load(Base64.decode64(cookie))</option>
+              <option value="slow">API response times slower than expected on Ruby 4.0</option>
+            </select>
+          </label>
+          <button class="btn" id="runRbOps" type="button">Diagnose &amp; Fix</button>
+        </div>
+        <div class="output-box" id="rbOpsOut"></div>
+      </section>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Using <code>rand</code> or <code>Array#sample</code> for tokens or reset codes.</strong> Those methods use a statistical pseudorandom generator. An attacker who can predict the state can predict future values. Use <code>SecureRandom</code>.</li>
+        <li><strong>Comparing secrets with <code>==</code> or calling <code>fixed_length_secure_compare</code> on unequal lengths.</strong> <code>==</code> has no timing guarantee, and <code>fixed_length_secure_compare</code> raises <code>ArgumentError</code> when the lengths differ. Check byte length first when the expected length is fixed; use <code>OpenSSL.secure_compare</code> when lengths vary.</li>
+        <li><strong>Storing passwords with a fast hash or forgetting the salt.</strong> Unsalted SHA-256 or MD5 can be brute-forced quickly. Use bcrypt or Argon2 through a maintained gem and tune the cost for production hardware.</li>
+        <li><strong>Calling <code>Marshal.load</code>, <code>YAML.unsafe_load</code> or <code>eval</code> on user input.</strong> These operations can instantiate arbitrary objects or execute arbitrary code. Parse untrusted data with JSON or <code>YAML.safe_load</code>, and keep an allowlist for any dynamic dispatch.</li>
+        <li><strong>Building shell strings with interpolation.</strong> <code>system("convert #{name} out.png")</code> lets shell metacharacters in <code>name</code> change the command. Pass arguments as separate array elements, validate them, and prefer a library call over spawning an external tool for hostile files.</li>
+        <li><strong>Assuming an array-form command eliminates every risk.</strong> Shell injection is avoided, but the called program may interpret a leading <code>-</code> as an option or mishandle hostile file formats. Insert <code>--</code> where supported, restrict uploads, and keep the external program patched.</li>
+        <li><strong>Calling <code>GC.start</code> or <code>GC.compact</code> on a schedule without measurements.</strong> Forced collections add pauses, compaction can move objects only when extensions allow it, and C extensions that use unmovable references limit what can move. <code>GC.compact</code> is not on the Ruby 4.0 <code>GC</code> reference page, so check <code>GC.respond_to?(:compact)</code> and test against the exact Ruby build.</li>
+        <li><strong>Promising a fixed memory saving from <code>jemalloc</code> or YJIT speedups without measurement.</strong> Allocator behavior and JIT benefit depend on the workload, native extensions, thread counts and request mix. Compare RSS, GC pauses, throughput and error rate before and after in a production-like environment; ZJIT is experimental in Ruby 4.0 and not recommended for production.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/SecureRandom.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — module SecureRandom</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/OpenSSL.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — module OpenSSL, including constant-time comparison methods</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/OpenSSL/HMAC.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — class OpenSSL::HMAC</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Cheat Sheet Series — Password Storage Cheat Sheet</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/Marshal.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — module Marshal, security considerations</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/Psych.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — module Psych, including safe_load and unsafe_load</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/security/command_injection_rdoc.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — command injection</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/security/security_rdoc.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — security</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/GC.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — module GC and GC.stat</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/master/GC.html" target="_blank" rel="noopener noreferrer">Ruby development documentation — module GC, including GC.compact</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/RubyVM/YJIT.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — module RubyVM::YJIT</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/jit/yjit_md.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — YJIT command-line options and runtime statistics</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/jit/zjit_md.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — ZJIT</a></li>
+        <li><a href="https://www.ruby-lang.org/en/news/2025/12/25/ruby-4-0-0-released/" target="_blank" rel="noopener noreferrer">Ruby 4.0.0 Released — ZJIT experimental status, YJIT stats changes and removed Kernel#open process creation</a></li>
+        <li><a href="https://github.com/rubysec/bundler-audit" target="_blank" rel="noopener noreferrer">bundler-audit — patch-level verification for Bundler</a></li>
+        <li><a href="https://github.com/presidentbeef/brakeman" target="_blank" rel="noopener noreferrer">Brakeman — static analysis security scanner for Ruby on Rails</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Which <code>SecureRandom</code> method produces a URL-safe token, and why is <code>Kernel#rand</code> unsuitable for one?</li>
+        <li>How do <code>OpenSSL.fixed_length_secure_compare</code> and <code>OpenSSL.secure_compare</code> differ in their handling of input lengths?</li>
+        <li>Why must an HMAC signature be computed over the raw request body, and which operation should use the secret key?</li>
+        <li>What makes bcrypt and Argon2 suitable for password storage while bare SHA-256 is not?</li>
+        <li>Why is <code>Marshal.load</code> unsafe for untrusted data, and which methods are safer replacements for Ruby objects and YAML?</li>
+        <li>What risk remains after switching from a shell string to the array form of <code>system</code>?</li>
+        <li>What does <code>GC.stat</code> report, and what does <code>GC.compact</code> do? Name one factor that limits compaction.</li>
+        <li>How is YJIT enabled in Ruby 4.0, and what is the documented status of ZJIT?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">
@@ -117,10 +321,10 @@ CMD ["bundle", "exec", "puma", "-C", "config/puma.rb"]</code></pre>
 
   <script>
     const rbOpsMap = {
-      rss: "DIAGNOSIS: Linux glibc malloc arena fragmentation! FIX: Install libjemalloc2 and set LD_PRELOAD=/usr/lib/.../libjemalloc.so.2 (plus call GC.compact before Puma forks workers) -> typically slashes RSS 25–45% immediately!",
-      shell: "CRITICAL COMMAND INJECTION RCE! Passing '; rm -rf /' executes arbitrary shell commands. FIX: Pass arguments as an array: system(\"convert\", user_file, \"out.png\") (bypasses /bin/sh completely!).",
-      marshal: "CRITICAL DESERIALIZATION RCE! Untrusted Marshal.load allows arbitrary Ruby gadget chains to execute shell commands! FIX: Serialize with JSON.parse (or signed/encrypted JSON cookies).",
-      slow: "QUICK WIN: Set RUBY_YJIT_ENABLE=1 (or --yjit) — turns on Rust-built YJIT for an immediate 1.5x–2.5x speedup on typical Rails/Rack web workloads!"
+      rss: "Possible cause: memory retained outside the Ruby heap. Compare GC.stat with process RSS, then test allocator options in a staging environment: limit glibc arenas with MALLOC_ARENA_MAX=2 or preload jemalloc (libjemalloc2 + LD_PRELOAD) and measure RSS, latency and GC pause time. GC.compact, if GC.respond_to?(:compact), may free fragmented pages; check compaction counters and test with C extensions before using it. No fixed percentage is guaranteed.",
+      shell: "Command injection risk: shell metacharacters in user_file are interpreted by the shell. Pass arguments as an array (system(\"convert\", user_file, \"out.png\")) or use an image library, validate input, reject leading dashes or confine uploads to a safe directory, and keep ImageMagick patched. Array form stops shell interpretation, but the program may still treat a leading dash as an option or mishandle hostile file formats.",
+      marshal: "Unsafe deserialization: Marshal.load can instantiate almost any class loaded in the process and Ruby documents that untrusted Marshal data can lead to remote code execution. Do not load session cookies with Marshal.load. Serialize with JSON.parse and validate the fields, and store session data in a signed or encrypted cookie or server-side store.",
+      slow: "Measure first: profile the application and check GC.stat and --yjit-stats on a representative workload. YJIT is available in Ruby 4.0 but disabled by default; enable it with --yjit or RUBY_YJIT_ENABLE=1, and tune --yjit-mem-size (default 128 MiB) only if measurements justify it. ZJIT (--zjit) is experimental in Ruby 4.0, slower than YJIT according to the release notes, and not recommended for production."
     };
     function renderRbOps() {
       document.getElementById("rbOpsOut").textContent = rbOpsMap[document.getElementById("rbOpsCase").value];

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 04 — Associations, N+1 Defense, strict_loading &amp; Query Mastery</title>
+  <title>Lesson 04 — Associations, N+1 queries, and query loading</title>
   <link rel="stylesheet" href="rails-styles.css" />
 </head>
 <body>
@@ -21,123 +21,256 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 04 · Active Record Query Performance</span>
-      <h1>Associations, Killing N+1 Bugs, <code>strict_loading</code> &amp; Query Mastery</h1>
-      <p>
-        The #1 performance killer in Rails apps is accidental N+1 queries. Master <code>preload</code> vs
-        <code>eager_load</code> vs <code>includes</code>, make N+1 bugs crash loudly in dev/test with
-        <code>strict_loading</code>, stream millions of rows safely with <code>find_each</code>, and use composite primary keys.
-      </p>
+      <span class="hero-eyebrow">Lesson 04 · Active Record associations and query performance</span>
+      <h1>Active Record associations, N+1 queries, and query loading</h1>
+      <p>Scope: This lesson defines Active Record associations and the N+1 query problem, compares <code>preload</code>, <code>includes</code>, <code>eager_load</code>, and <code>joins</code>, and covers <code>strict_loading</code>, batch iteration, aggregates, parameterized queries, and composite primary keys.</p>
     </section>
 
     <section class="card">
-      <h2>1. Associations &amp; Always Declaring <code>dependent:</code> + Foreign Keys</h2>
+      <h2>1. Associations declare relationships between models</h2>
+      <p>
+        <strong>Definition.</strong> An <strong>association</strong> is an Active Record declaration such as
+        <code>has_many</code>, <code>belongs_to</code>, or <code>has_many :through</code> that describes how rows in one
+        table relate to rows in another. A <strong>foreign key</strong> is the database column holding the referenced
+        row's primary key. A <strong>polymorphic association</strong> stores a type column and an id column so one
+        association can point to different model classes.
+      </p>
       <pre><code>class Organization &lt; ApplicationRecord
   has_many :memberships, dependent: :destroy
   has_many :users, through: :memberships
-  has_many :invoices, dependent: :restrict_with_exception # Prevent deleting orgs with billing history!
+  has_many :invoices, dependent: :restrict_with_exception
+end
+
+class Membership &lt; ApplicationRecord
+  belongs_to :organization
+  belongs_to :user
+end
+
+class Invoice &lt; ApplicationRecord
+  belongs_to :organization
+  belongs_to :author, class_name: "User"
 end
 
 class Comment &lt; ApplicationRecord
-  belongs_to :author, class_name: "User", counter_cache: true # Avoids COUNT(*) on every page render!
+  belongs_to :author, class_name: "User", counter_cache: true
   belongs_to :commentable, polymorphic: true
 end</code></pre>
-      <div class="warning-box">
-        <strong><code>dependent: :destroy</code> vs <code>dependent: :delete_all</code>:</strong>
-        <code>:destroy</code> instantiates every child Ruby object and runs its callbacks (slow on 100k rows, needed if
-        children own Active Storage files). <code>:delete_all</code> executes a single fast SQL <code>DELETE</code>.
-        For financial records, prefer <code>:restrict_with_exception</code> or soft-archiving.
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>2. The N+1 Problem — and Exactly How <code>preload</code>, <code>eager_load</code> &amp; <code>includes</code> Differ</h2>
       <p>
-        Suppose you fetch 100 <code>Post</code> records and render <code>post.author.name</code> in a loop. Without
-        eager loading, Rails runs <strong>1 query</strong> to get the 100 posts, then <strong>100 extra queries</strong>
-        (one per post) to get each author = <strong>101 database round-trips</strong>!
+        <strong>Output or effect:</strong> <code>Organization#invoices</code> returns the associated invoices. Destroying
+        an organization with invoices raises <code>ActiveRecord::RecordNotDestroyed</code> because of
+        <code>dependent: :restrict_with_exception</code>. With <code>dependent: :destroy</code>, Rails loads and
+        destroys each membership and runs its callbacks. <code>dependent: :delete_all</code> issues direct SQL deletes
+        without loading children or running their callbacks, so it is unsuitable when child callbacks or attached files
+        must be cleaned up. A database foreign key provides the final guarantee against orphaned child rows.
       </p>
       <table>
         <thead>
-          <tr><th>Method</th><th>SQL Generated</th><th>When to Choose It</th></tr>
+          <tr><th><code>dependent:</code> value</th><th>Behavior</th><th>Callback behavior</th></tr>
         </thead>
         <tbody>
-          <tr>
-            <td><code>Post.preload(:author)</code></td>
-            <td>2 clean queries: <code>SELECT * FROM posts</code> + <code>SELECT * FROM users WHERE id IN (...)</code></td>
-            <td>Default best choice when you only display the association (avoids giant Cartesian JOIN rows).</td>
-          </tr>
-          <tr>
-            <td><code>Post.eager_load(:author)</code></td>
-            <td>1 query with <code>LEFT OUTER JOIN users ON ...</code></td>
-            <td>When you ALSO filter or sort by a column on the joined table (<code>.where(users: { verified: true })</code>).</td>
-          </tr>
-          <tr>
-            <td><code>Post.includes(:author)</code></td>
-            <td>Smart default: uses <code>preload</code> unless you reference the association in <code>.where</code>/<code>.order</code>, then switches to <code>eager_load</code>.</td>
-            <td>Convenient general-purpose eager loading; add <code>.references(:users)</code> if using raw SQL strings.</td>
-          </tr>
-          <tr>
-            <td><code>Post.joins(:author)</code></td>
-            <td>1 <code>INNER JOIN</code> query — does <strong>NOT</strong> load <code>author</code> objects into memory!</td>
-            <td>Filtering posts by author attributes when you don't need to access <code>post.author</code> in Ruby.</td>
-          </tr>
+          <tr><td><code>:destroy</code></td><td>Loads each associated record and calls <code>destroy</code>.</td><td>Runs child callbacks; can be expensive for large collections.</td></tr>
+          <tr><td><code>:delete_all</code></td><td>Deletes associated rows directly in SQL.</td><td>Skips child callbacks.</td></tr>
+          <tr><td><code>:restrict_with_exception</code></td><td>Raises an exception if associated records exist.</td><td>Prevents deletion.</td></tr>
+          <tr><td><code>:restrict_with_error</code></td><td>Adds an error to the parent and aborts destruction.</td><td>Allows the caller to inspect errors.</td></tr>
+          <tr><td><code>:nullify</code></td><td>Sets the foreign key to <code>NULL</code>.</td><td>Requires a nullable foreign key column.</td></tr>
         </tbody>
       </table>
     </section>
 
     <section class="card">
-      <h2>3. Making N+1 Bugs Impossible with <code>strict_loading</code></h2>
+      <h2>2. N+1 queries happen when each row triggers another query</h2>
       <p>
-        Don't wait for production latency alerts to notice an N+1 query. Rails's built-in <code>strict_loading</code>
-        raises <code>ActiveRecord::StrictLoadingViolationError</code> immediately whenever code tries to lazily fire an
-        unloaded association query:
+        <strong>Definition.</strong> An <strong>N+1 query</strong> is one initial query that returns N records followed by
+        N additional queries, usually one per record to load an association. <strong>Eager loading</strong> loads
+        associations in advance so rendering does not trigger per-row queries.
       </p>
-      <pre><code># 1. Per-query enforcement:
-@posts = Post.strict_loading.includes(:author).limit(50)
+      <p>
+        Consider 10 books rendered with <code>book.author.name</code>. Without eager loading, Rails executes one query
+        for the books and one query for each author, for 11 queries total. The official query guide documents this
+        pattern and the three main loading methods.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Method</th><th>SQL strategy</th><th>Result and appropriate use</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>Book.preload(:author)</code></td>
+            <td>Separate queries: one for books, then one query with <code>WHERE id IN (...)</code> for authors.</td>
+            <td>Two queries for the collection; authors are loaded into memory. Good default when only displaying the association.</td>
+          </tr>
+          <tr>
+            <td><code>Book.eager_load(:author)</code></td>
+            <td>One query using <code>LEFT OUTER JOIN</code> to the authors table.</td>
+            <td>One query and authors are loaded. Useful when filtering or ordering by an associated table's columns.</td>
+          </tr>
+          <tr>
+            <td><code>Book.includes(:author)</code></td>
+            <td>Chooses <code>preload</code> or <code>eager_load</code> depending on whether the query references the association.</td>
+            <td>Convenient general-purpose eager loading; add <code>references</code> when filtering by association columns in string conditions.</td>
+          </tr>
+          <tr>
+            <td><code>Book.joins(:author)</code></td>
+            <td>One <code>INNER JOIN</code> query.</td>
+            <td>Filters books by author attributes but does <strong>not</strong> load author objects. Accessing <code>book.author</code> afterward triggers per-row queries.</td>
+          </tr>
+        </tbody>
+      </table>
+      <pre><code># Two queries: books, then authors with WHERE id IN (...)
+books = Book.includes(:author).limit(10)
+books.each { |book| puts book.author.name }
 
-# 2. Per-association enforcement:
+# Filtering by association columns: eager_load or references with includes
+active_books = Book.eager_load(:author).where(authors: { active: true })
+
+# joins filters rows but does not hydrate authors; do not access book.author after this.
+book_ids = Book.joins(:author).where(authors: { active: true }).pluck(:id)</code></pre>
+      <p>
+        <strong>Output or effect:</strong> the first query loads books and the second loads all authors for those books;
+        the <code>each</code> loop performs no additional author queries. The <code>eager_load</code> example produces a
+        single joined query. The <code>joins</code> example returns only IDs through <code>pluck</code>, so no author
+        objects are needed. If the page only needs IDs or scalar values, <code>pluck</code> avoids instantiating Active
+        Record objects.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. Strict loading and batch iteration make query problems visible and bounded</h2>
+      <p>
+        <strong>Definition.</strong> <strong>Strict loading</strong> is an Active Record mode that raises
+        <code>ActiveRecord::StrictLoadingViolationError</code> when an unloaded association is accessed lazily.
+        <strong>Batch iteration</strong> processes a relation in chunks instead of loading every row into memory at once.
+      </p>
+      <pre><code># Per-relation strict loading: raises if author was not eager loaded.
+posts = Post.strict_loading.includes(:author).limit(50)
+
+# Per-association strict loading:
 class Project &lt; ApplicationRecord
   has_many :tasks, strict_loading: true
 end
 
-# 3. Global enforcement in config/environments/development.rb &amp; test.rb:
+# Application-wide configuration in config/environments/development.rb:
 config.active_record.strict_loading_by_default = true
-config.active_record.action_on_strict_loading_violation = :raise # or :log in production</code></pre>
+config.active_record.action_on_strict_loading_violation = :raise
+
+# Batch processing: yields records in batches of 1000 by default.
+User.find_each(batch_size: 1000) do |user|
+  user.recalculate_score!
+end
+
+# find_in_batches yields arrays; find_each yields individual records.
+User.where(active: true).find_in_batches(batch_size: 500) do |batch|
+  puts batch.size
+end</code></pre>
+      <p>
+        <strong>Output or effect:</strong> with strict loading, accessing an association that was not preloaded raises
+        <code>ActiveRecord::StrictLoadingViolationError</code> instead of silently issuing a query. With
+        <code>action_on_strict_loading_violation = :log</code> the violation is logged instead. <code>find_each</code>
+        fetches batches ordered by primary key and yields one record at a time; the default batch size is 1000.
+        <code>find_in_batches</code> yields each batch as an array.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Method</th><th>Behavior on a relation</th><th>When to use</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>count</code></td><td>Executes a SQL <code>COUNT</code> query.</td><td>Needs a fresh database count.</td></tr>
+          <tr><td><code>length</code></td><td>Loads the records into memory and returns the array length.</td><td>Records will be used and count is needed in Ruby.</td></tr>
+          <tr><td><code>size</code></td><td>Uses the loaded array length if the relation is already loaded; otherwise runs a count query. On associations with a counter cache, the cached count can be used.</td><td>General-purpose count when the relation may already be loaded.</td></tr>
+          <tr><td><code>pluck</code></td><td>Selects only listed columns directly from SQL.</td><td>Only scalar column values are needed.</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section class="card">
-      <h2>4. Memory-Safe Queries, SQL Injection Defense &amp; Composite Primary Keys</h2>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4><code>find_each</code> &amp; <code>pluck</code></h4>
-          <p>
-            Never run <code>User.all.each</code> on 500,000 rows — it loads 500,000 Ruby objects into RAM and OOM-kills
-            your container. Use <code>User.find_each(batch_size: 1000)</code>. If you only need IDs or emails, use
-            <code>User.active.pluck(:id, :email)</code> to skip instantiating Active Record objects entirely.
-          </p>
-        </div>
-        <div class="mini-card">
-          <h4><code>count</code> vs <code>size</code> vs <code>length</code></h4>
-          <p>
-            <code>.count</code> ALWAYS runs a SQL <code>COUNT(*)</code>. <code>.length</code> loads ALL rows into RAM
-            and counts the Ruby array. <code>.size</code> is the smartest: uses already-loaded array or
-            <code>counter_cache</code> if present, otherwise runs <code>COUNT(*)</code>.
-          </p>
-        </div>
-      </div>
-
-      <pre><code># NEVER interpolate untrusted strings into SQL (SQL Injection!):
-# BAD:  User.where("email = '#{params[:email]}'")
-# GOOD: Parameterized hash or placeholder:
+      <h2>4. Safe queries use placeholders, and composite keys use array values</h2>
+      <p>
+        <strong>Definition.</strong> <strong>SQL injection</strong> occurs when untrusted input changes the structure of a
+        SQL statement. A <strong>binder placeholder</strong> passes input as a separate value so the database does not
+        parse it as SQL. A <strong>composite primary key</strong> is a primary key made of two or more columns.
+      </p>
+      <pre><code># Parameterized conditions:
 User.where(email: params[:email])
-User.where("created_at >= ?", 7.days.ago)
+User.where("created_at &gt;= ?", 7.days.ago)
 
-# Composite Primary Keys (native in modern Rails 7.1/8+ for multi-tenant SaaS):
-class OrderItem &lt; ApplicationRecord
-  self.primary_key = [:tenant_id, :order_number]
-  belongs_to :order, query_constraints: [:tenant_id, :order_number]
-end</code></pre>
+# Unsafe interpolation must never be used with request input:
+# User.where("email = '#{params[:email]}'")
+
+# Composite primary key migration:
+class CreateProducts &lt; ActiveRecord::Migration[8.1]
+  def change
+    create_table :products, primary_key: [:store_id, :sku] do |t|
+      t.integer :store_id
+      t.string  :sku
+      t.text    :description
+    end
+  end
+end
+
+# Model and lookup:
+class Product &lt; ApplicationRecord
+  self.primary_key = [:store_id, :sku]
+end
+
+Product.find([3, "XYZ12345"]) # -&gt; SELECT ... WHERE store_id = 3 AND sku = 'XYZ12345'</code></pre>
+      <p>
+        <strong>Output or effect:</strong> the hash condition produces a parameterized <code>WHERE email = ?</code>
+        query. The placeholder condition binds <code>7.days.ago</code> as a value. <code>Product.find</code> with a
+        composite key requires an array in the same order as the key columns and returns one record or raises
+        <code>ActiveRecord::RecordNotFound</code>.
+      </p>
+      <p>
+        The composite primary keys guide also demonstrates association options for composite keys. A
+        <code>belongs_to</code> with <code>query_constraints: [:organization_id, :note_id]</code> defines the composite
+        foreign-key columns used to query the associated object. The association option is documented in the API and
+        must match the associated model's primary key or query constraints in length.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <p>
+        <strong>Definition.</strong> The following failures are observable as extra SQL queries, exceptions, or wrong
+        counts.
+      </p>
+      <ul>
+        <li><strong>N+1 queries hidden in helpers or serializers.</strong> A view, partial, JSON serializer, or helper that calls an association for each record issues one query per row. Eager load in the controller query and assert query counts in a test.</li>
+        <li><strong>Using <code>joins</code> and then accessing the association.</strong> <code>Book.joins(:author)</code> filters by author but does not hydrate <code>book.author</code>. Accessing it in the loop reintroduces N+1 queries; use <code>includes</code>, <code>preload</code>, or <code>eager_load</code>.</li>
+        <li><strong>Filtering with <code>includes</code> without <code>references</code>.</strong> String conditions that mention the associated table may raise or fail to eager load as intended. Use <code>references</code> or <code>eager_load</code> for association filters.</li>
+        <li><strong>Strict loading enabled in production without eager loading.</strong> A path that works in development can raise <code>StrictLoadingViolationError</code> in production and return 500. Add the missing <code>includes</code> or adjust the action-on-violation setting deliberately.</li>
+        <li><strong>Calling <code>count</code> on a loaded relation.</strong> <code>count</code> runs another SQL query even when the relation was already loaded. Use <code>size</code> or <code>length</code> according to whether a fresh count or the loaded collection is required.</li>
+        <li><strong>Unbounded iteration.</strong> <code>User.all.each</code> loads every row into memory. Use <code>find_each</code> or <code>find_in_batches</code>, and avoid changing the iteration column while batching.</li>
+        <li><strong>Composite key assumptions.</strong> <code>find_by(id: 5)</code> matches an <code>id</code> column, not the full composite primary key. Use <code>find([store_id, sku])</code> or query the key columns explicitly.</li>
+        <li><strong>Interpolated SQL.</strong> <code>where("email = '#{params[:email]}'")</code> permits SQL injection. Use keyword conditions or bind placeholders.</li>
+        <li><strong>Simulator timings are not measurements.</strong> The lab script uses fixed query counts and estimated milliseconds for teaching. It does not connect to a database and is not a benchmark.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <p><strong>Definition.</strong> The official sources below were checked on 2026-12-24.</p>
+      <ul>
+        <li><a href="https://guides.rubyonrails.org/association_basics.html" target="_blank" rel="noopener noreferrer">Rails Guides: Active Record Associations</a></li>
+        <li><a href="https://guides.rubyonrails.org/active_record_querying.html" target="_blank" rel="noopener noreferrer">Rails Guides: Active Record Query Interface</a></li>
+        <li><a href="https://guides.rubyonrails.org/active_record_composite_primary_keys.html" target="_blank" rel="noopener noreferrer">Rails Guides: Composite Primary Keys</a></li>
+        <li><a href="https://api.rubyonrails.org/v8.1.4.1/classes/ActiveRecord/Associations/ClassMethods.html" target="_blank" rel="noopener noreferrer">API: ActiveRecord::Associations::ClassMethods</a></li>
+        <li><a href="https://api.rubyonrails.org/v8.1.4.1/classes/ActiveRecord/Relation.html" target="_blank" rel="noopener noreferrer">API: ActiveRecord::Relation</a></li>
+        <li><a href="https://api.rubyonrails.org/v8.1.4.1/classes/ActiveRecord/QueryMethods.html" target="_blank" rel="noopener noreferrer">API: ActiveRecord::QueryMethods</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>Why does rendering <code>book.author.name</code> for 10 books without eager loading execute 11 queries, and how many queries does <code>Book.preload(:author)</code> use?</li>
+        <li>When does <code>includes</code> choose <code>preload</code> instead of <code>eager_load</code>, and when is <code>eager_load</code> preferable?</li>
+        <li>Why does <code>Book.joins(:author)</code> still risk N+1 queries when the view accesses <code>book.author</code>?</li>
+        <li>What exception does <code>strict_loading</code> raise, and how are <code>strict_loading_by_default</code> and <code>action_on_strict_loading_violation</code> configured?</li>
+        <li>What is the default batch size of <code>find_each</code>, and how does it differ from <code>find_in_batches</code>?</li>
+        <li>How do <code>count</code>, <code>size</code>, <code>length</code>, and <code>pluck</code> differ on a loaded relation?</li>
+        <li>How is a record found with a composite primary key, and why is <code>find_by(id:)</code> unsafe for that model?</li>
+        <li>What association options should be considered for <code>dependent:</code>, and how does each affect callbacks?</li>
+      </ol>
     </section>
 
     <section class="lab-panel">
@@ -145,7 +278,10 @@ end</code></pre>
         <h3 class="lab-title">Interactive Lab: N+1 SQL Query &amp; <code>strict_loading</code> Simulator</h3>
         <span class="lab-tag">Query Profiler</span>
       </div>
-      <p>Adjust the number of posts rendered on a page and compare the SQL queries, latency, and <code>strict_loading</code> behavior across strategies.</p>
+      <p>
+        Adjust the number of posts rendered and compare query counts across strategies. Query counts follow the teaching
+        model; timing values and SQL traces are illustrative and are not measured database results.
+      </p>
       <div class="controls">
         <label>
           Posts on Page (N)
@@ -154,11 +290,11 @@ end</code></pre>
         <label>
           Query Strategy
           <select id="queryStrat">
-            <option value="naive">Naive: Post.limit(N) -> post.author.name</option>
-            <option value="joins">Buggy: Post.joins(:author).limit(N) -> post.author.name</option>
+            <option value="naive">Naive: Post.limit(N) -&gt; post.author.name</option>
+            <option value="joins">Buggy: Post.joins(:author).limit(N) -&gt; post.author.name</option>
             <option value="preload" selected>Fixed: Post.preload(:author).limit(N)</option>
             <option value="eager">Filtered: Post.eager_load(:author).where(users: { active: true })</option>
-            <option value="strict">Protected: Post.strict_loading.limit(N) -> post.author.name</option>
+            <option value="strict">Protected: Post.strict_loading.limit(N) -&gt; post.author.name</option>
           </select>
         </label>
         <button class="btn" id="simQueryBtn" type="button">Simulate Request</button>

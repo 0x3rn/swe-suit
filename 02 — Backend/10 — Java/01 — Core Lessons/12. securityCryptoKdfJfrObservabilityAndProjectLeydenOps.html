@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 12 — Security (KDF/PQ-TLS), JFR Redaction, Project Leyden AOT &amp; Docker Ops</title>
+  <title>Lesson 12 — Security, key derivation, JFR observability and deployment operations</title>
   <link rel="stylesheet" href="java-styles.css" />
 </head>
 <body>
@@ -19,85 +19,276 @@
   </header>
 
   <main class="container">
-    <section class="hero">
-      <span class="hero-eyebrow">Lesson 12 · Production Security, Observability &amp; Fast Cloud Operations</span>
-      <h1>Security (KDF &amp; Post-Quantum TLS), JFR Redaction, Project Leyden AOT &amp; Docker</h1>
+<section class="hero">
+      <span class="hero-eyebrow">Lesson 12 · Security and operations</span>
+      <h1>Security, key derivation, JFR observability and deployment operations</h1>
       <p>
-        Shipping modern Java to production means zero-overhead live profiling with <strong>JDK Flight Recorder (JFR)</strong>,
-        quantum-resistant TLS 1.3 (Java 27 JEP 527), native HKDF key derivation (Java 25 JEP 510),
-        <strong>Project Leyden AOT caching</strong> for fast container cold starts, and slim <code>jlink</code> Docker images.
+        Scope: secure random values, constant-time comparison, the JDK key derivation function (KDF) API, password
+        storage, post-quantum hybrid key exchange in TLS 1.3, JDK Flight Recorder (JFR), ahead-of-time startup caches
+        (Project Leyden), and container deployment concerns. The lesson assumes lessons 7 to 11.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Modern Java Cryptography (Java 25 KDF API &amp; Java 27 Post-Quantum TLS 1.3)</h2>
-      <ul>
-        <li><strong>Secure Randomness:</strong> Always use <code>SecureRandom</code> for tokens, salts, and nonces — NEVER <code>java.util.Random</code> or <code>Math.random()</code> (predictable!).</li>
-        <li><strong>Constant-Time Secret Comparison:</strong> Always verify webhook HMAC signatures and API tokens with <code>MessageDigest.isEqual(expectedBytes, actualBytes)</code> — NEVER <code>String.equals()</code> or <code>Arrays.equals()</code> (vulnerable to timing side-channel attacks!).</li>
-        <li><strong>Java 25 LTS — KDF API (JEP 510 Final):</strong> Standard API for Key Derivation Functions like <strong>HKDF-SHA256</strong>, eliminating hand-rolled crypto plumbing.</li>
-        <li><strong>Java 27 — Post-Quantum Hybrid Key Exchange for TLS 1.3 (JEP 527):</strong> Protects HTTPS traffic against "harvest now, decrypt later" quantum attacks using hybrid ML-KEM + X25519 key exchange smoothly inside standard JSSE TLS 1.3!</li>
-      </ul>
+      <h2>1. Randomness, token comparison and secrets</h2>
+      <p>
+        A <strong>cryptographically secure pseudo-random number generator (CSPRNG)</strong> produces values that an
+        attacker cannot predict from earlier outputs. Java implements one in <code>java.security.SecureRandom</code>.
+        The classes <code>java.util.Random</code> and the <code>Math.random()</code> helper are not suitable for session
+        identifiers, password-reset tokens, API keys, nonces or salts because their output is predictable from a small
+        amount of observed state.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Need</th><th>Correct JDK API</th><th>Do not use</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Session ID, reset token, API key</td><td><code>SecureRandom.nextBytes</code>, then Base64 or hex encoding</td><td><code>Random</code>, <code>Math.random()</code>, timestamps, UUID v4 from a non-secure source (use a CSPRNG-backed UUID if a UUID format is required)</td></tr>
+          <tr><td>Salt for password hashing or KDF</td><td>At least 16 random bytes from <code>SecureRandom</code>, stored with the hash</td><td>A fixed salt, the username, or a counter</td></tr>
+          <tr><td>Comparing a message authentication code (MAC) or token hash</td><td><code>MessageDigest.isEqual</code> on fixed-length byte arrays</td><td><code>String.equals</code>, <code>Arrays.equals</code>, manual byte loop with early exit</td></tr>
+          <tr><td>Generating an encryption key</td><td><code>KeyGenerator</code> or <code>KDF</code>, never a password derived ad hoc</td><td>Hard-coded byte arrays or hashing a password into an AES key without a KDF</td></tr>
+        </tbody>
+      </table>
+      <pre><code>SecureRandom random = new SecureRandom();
+byte[] tokenBytes = new byte[32];
+random.nextBytes(tokenBytes);
+String token = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes);
+System.out.println(token.length()); // 43 characters for 32 random bytes
+
+byte[] expected = {1, 2, 3, 4};
+byte[] provided = {1, 2, 3, 4};
+System.out.println(MessageDigest.isEqual(expected, provided)); // true</code></pre>
+      <p>
+        <code>String.equals</code> and <code>Arrays.equals</code> may stop at the first differing byte, so their
+        execution time leaks how many leading bytes matched. <code>MessageDigest.isEqual</code> is designed to compare
+        equal-length digests or MAC values without that content-dependent early exit. It still depends on the lengths of
+        its arguments; compare MAC values of a fixed length, or hash both values to a fixed length first, rather than
+        comparing raw passwords or variable-length secrets.
+      </p>
+      <p>
+        Secrets such as database passwords, signing keys and API credentials must not be committed to source control or
+        logged. Read them from a secret manager or a restricted file or environment variable at startup, never include
+        them in exception messages, and rotate them through a documented procedure.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>2. Key derivation, password storage and TLS key exchange</h2>
+      <p>
+        A <strong>key derivation function (KDF)</strong> derives one or more keys from input keying material. The KDF
+        API finalised in Java 25 (JEP 510) in <code>javax.crypto</code> supports HKDF (HMAC-based Extract-and-Expand Key
+        Derivation Function, RFC 5869). HKDF turns high-entropy shared secrets or master keys into purpose-specific keys;
+        it is not a password hash function.
+      </p>
       <pre><code>import javax.crypto.KDF;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.HKDFParameterSpec;
-import java.security.MessageDigest;
+import java.security.spec.AlgorithmParameterSpec;
 
-// Java 25 LTS (JEP 510) — Clean, standard HKDF key derivation:
+byte[] inputKeyMaterial = HexFormat.of().parseHex("0102030405060708090a0b0c0d0e0f10");
+byte[] salt = new byte[16]; // In production, generate a random salt and store it with the derived keys.
+byte[] info = "orders-api/v1".getBytes(StandardCharsets.UTF_8);
+
 KDF hkdf = KDF.getInstance("HKDF-SHA256");
-var params = HKDFParameterSpec.ofExtract()
-    .addIKM(initialKeyMaterial)
-    .addSalt(salt)
-    .thenExpand(infoBytes, 32);
-SecretKey aesKey = hkdf.deriveKey("AES", params);
-
-// Timing-safe webhook signature check:
-boolean validSig = MessageDigest.isEqual(expectedMac, providedMac);</code></pre>
-      <div class="danger-box">
-        <strong>Password Hashing Rule:</strong> Never hash user passwords with raw SHA-256 or MD5! Use memory-hard password hashers: <strong>Argon2id</strong> (recommended via BouncyCastle / Spring Security Crypto) or <strong>bcrypt</strong>.
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>2. Zero-Overhead Production Profiling: JDK Flight Recorder (JFR) + Java 27 Redaction</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Most profilers slow production servers down by 20–50% so you only turn them on during an outage. <strong>JFR</strong> is built directly into HotSpot with <strong>&lt; 1% CPU overhead</strong> — leave it running continuously in production like an airplane's black box so you can inspect exact CPU hotspots, lock contention, GC pauses, and allocations after any incident!
-      </div>
-      <pre><code># Start continuous ring-buffer JFR recording (dumps automatically on crash/exit):
-java -XX:StartFlightRecording=disk=true,maxsize=250m,maxage=2h,dumponexit=true,filename=/tmp/flight.jfr -jar app.jar
-
-# Capture a live 60-second profile from a running production pod without restarting:
-jcmd &lt;PID&gt; JFR.start name=incident duration=60s filename=/tmp/incident.jfr</code></pre>
-      <div class="success-box">
-        <strong>Java 25–27 JFR features:</strong> Java 25 added <strong>Cooperative Sampling</strong> (accurate CPU flame graphs without safepoint bias) and <strong>Method Timing &amp; Tracing</strong>; <strong>Java 27 (JEP 536)</strong> adds <strong>In-Process JFR Data Redaction</strong> so PII, secrets, or environment tokens are scrubbed automatically before recordings ever leave your server!
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>3. Project Leyden AOT Caching &amp; Slim <code>jlink</code> Docker Containers</h2>
+AlgorithmParameterSpec params = HKDFParameterSpec.ofExtract()
+        .addIKM(inputKeyMaterial)
+        .addSalt(salt)
+        .thenExpand(info, 32);
+SecretKey derived = hkdf.deriveKey("AES", params);
+System.out.println(derived.getAlgorithm()); // AES
+System.out.println(derived.getEncoded().length); // 32</code></pre>
       <p>
-        Want fast container startup (for Kubernetes autoscaling) without sacrificing HotSpot's C2 JIT peak throughput or fighting GraalVM Native Image reflection limits? Use <strong>Project Leyden AOT Caching (Java 24–25 LTS+)</strong> combined with a multi-stage <code>jlink</code> Docker image:
+        <strong>Password storage</strong> is different: passwords are low-entropy human secrets and must be hashed with a
+        slow, salted, memory-hard password hashing function. The OWASP Password Storage Cheat Sheet recommends
+        Argon2id as the first choice and PBKDF2-HMAC-SHA256 or PBKDF2-HMAC-SHA512 where Argon2id is unavailable, with a
+        unique salt per password and a cost calibrated to the server's login latency budget. Plain SHA-256, SHA-512,
+        MD5 or unsalted hashes are unsuitable, and encryption of passwords is not a substitute for hashing.
       </p>
-      <pre><code># Step 1 (Build/CI training run): record loaded/linked classes &amp; profiles into app.aot
+      <pre><code>import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
+
+static byte[] hashPassword(char[] password, byte[] salt, int iterations) throws Exception {
+    PBEKeySpec spec = new PBEKeySpec(password, salt, iterations, 256);
+    try {
+        return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                .generateSecret(spec)
+                .getEncoded();
+    } finally {
+        spec.clearPassword();
+    }
+}
+
+byte[] salt = new byte[16];
+new SecureRandom().nextBytes(salt);
+byte[] hash = hashPassword("correct horse battery staple".toCharArray(), salt, 600_000);
+System.out.println(hash.length); // 32 bytes; store algorithm, salt, iterations and hash</code></pre>
+      <p>
+        The iteration count in the example follows OWASP's current PBKDF2-HMAC-SHA256 guidance at the time of writing
+        and must be re-checked and calibrated for the deployment hardware. The database record stores the algorithm
+        identifier, salt, iteration count and hash so that parameters can be upgraded on the next successful login.
+        The JDK does not include Argon2id; a maintained third-party library such as BouncyCastle provides it.
+      </p>
+
+      <h3>2.1 Post-quantum hybrid key exchange in TLS 1.3</h3>
+      <p>
+        JDK 27 adds post-quantum hybrid key exchange to its TLS 1.3 implementation (JEP 527). Three named groups combine
+        ML-KEM (Module-Lattice-Based Key-Encapsulation Mechanism) with classical ECDHE (Ephemeral Elliptic-Curve
+        Diffie-Hellman):
+        <code>X25519MLKEM768</code>, <code>SecP256r1MLKEM768</code> and <code>SecP384r1MLKEM1024</code>. The JDK's
+        <code>javax.net.ssl</code> TLS 1.3 implementation prefers <code>X25519MLKEM768</code> by default, so applications
+        using standard TLS sockets receive the hybrid handshake without code changes when both peers support it.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Property</th><th>JEP 527 behaviour</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Scope</td><td>Only the JDK's <code>javax.net.ssl</code> implementation and only TLS 1.3; not other APIs or TLS versions</td></tr>
+          <tr><td>Fallback</td><td>A peer that does not support the hybrid group negotiates a classical group that both peers support</td></tr>
+          <tr><td>Application code</td><td>No mandatory code change for default TLS 1.3 sockets; verify that the TLS terminator and peer support TLS 1.3</td></tr>
+          <tr><td>Limits</td><td>Hybrid key exchange protects against future quantum attacks on key exchange; it does not make authentication, symmetric ciphers or application-level secrets quantum-safe by itself</td></tr>
+        </tbody>
+      </table>
+      <p>
+        A service behind a TLS-terminating proxy or load balancer only benefits when the whole path and the client use a
+        supporting JDK or library. Inventory TLS termination points and test interoperability before making claims about
+        post-quantum readiness.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. Observability with JDK Flight Recorder</h2>
+      <p>
+        <strong>JDK Flight Recorder (JFR)</strong> is a profiling and event-recording framework built into HotSpot. It
+        records timestamped events from the JVM, the operating system and application code into a binary recording file
+        that is inspected with the <code>jfr</code> tool or JDK Mission Control. Recording overhead depends on the
+        number and detail of enabled events, so it must be measured for the application and event configuration rather
+        than assumed to be a fixed percentage.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Use</th><th>Command or API</th><th>Notes</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Continuous recording at startup</td><td><code>-XX:StartFlightRecording=disk=true,maxsize=250m,maxage=2h,dumponexit=true,filename=/tmp/app.jfr</code></td><td>Disk-backed ring buffer prunes old data; <code>dumponexit</code> writes the recording at JVM exit</td></tr>
+          <tr><td>On-demand recording</td><td><code>jcmd &lt;pid&gt; JFR.start name=profile settings=profile duration=60s filename=/tmp/profile.jfr</code></td><td>Starts and stops without restarting the JVM; check overhead before enabling in production</td></tr>
+          <tr><td>Inspect a recording</td><td><code>jfr summary app.jfr</code>, <code>jfr print --events jdk.GarbageCollection app.jfr</code></td><td>Parseable output can feed a metrics pipeline</td></tr>
+          <tr><td>Custom application events</td><td><code>jdk.jfr.Event</code> subclass, registered with <code>FlightRecorder</code></td><td>Record business-relevant timings without logging every request</td></tr>
+        </tbody>
+      </table>
+      <pre><code># JVM arguments: continuous disk-backed recording with a bounded size.
+java -XX:StartFlightRecording=disk=true,maxsize=250m,maxage=2h,dumponexit=true,filename=/tmp/app.jfr \
+     -XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError -jar app.jar
+
+# Runtime: start a 60-second profile recording on a running JVM.
+jcmd &lt;pid&gt; JFR.start name=profile settings=profile duration=60s filename=/tmp/profile.jfr
+
+# Inspect recordings.
+jfr summary /tmp/profile.jfr
+jfr print --events jdk.GarbageCollection /tmp/profile.jfr</code></pre>
+      <p>
+        JDK 25 improved JFR sampling and timing: JEP 518 added cooperative sampling, JEP 520 added method timing and
+        tracing events, and JEP 509 added experimental CPU-time profiling. JDK 27 added in-process data redaction
+        (JEP 536): JFR redacts command-line arguments and the initial values of environment variables and system
+        properties before a recording leaves the process. Redaction is scoped to those metadata sources; application
+        events that record request bodies, headers, tokens or user identifiers are not scrubbed automatically and must
+        avoid or redact sensitive fields at the event site.
+      </p>
+      <p>
+        Recording files are diagnostic data and may contain sensitive environment or application details. Restrict file
+        permissions, bound <code>maxsize</code> and <code>maxage</code> so disk use is capped, and delete recordings after
+        analysis. Metrics and distributed traces complement JFR: the metrics API and JFR show the process's own
+        behaviour, while a metrics system such as OpenTelemetry or Prometheus aggregates across instances.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Project Leyden ahead-of-time caches</h2>
+      <p>
+        <strong>Project Leyden</strong> addresses JVM startup and warm-up by moving class loading, linking and some
+        other work ahead of run time. The mainline feature in JDK 25 is an <strong>ahead-of-time (AOT) cache</strong>:
+        a training run records the classes and profiles the application used, and later JVM starts load that state from
+        the cache. JDK 24 introduced the feature with a two-step workflow (JEP 483); JDK 25 added a single-step training
+        option (JEP 514), and JDK 26 extended object caching to all garbage collectors (JEP 516).
+      </p>
+      <pre><code># Training run: executes the application once and writes the AOT cache.
 java -XX:AOTCacheOutput=app.aot -jar app.jar --smoke-test
 
-# Step 2 (Production container): start 2x–4x faster using pre-linked AOT cache!
+# Production runs: load the cache written by the training run.
 java -XX:AOTCache=app.aot -XX:MaxRAMPercentage=75.0 -jar app.jar</code></pre>
-      <pre><code># Multi-stage Dockerfile with custom jlink runtime (~55 MB instead of 350 MB!) + non-root user:
-FROM eclipse-temurin:25-jdk-alpine AS builder
-WORKDIR /build
-COPY . .
-RUN ./mvnw -B package -DskipTests
-RUN jlink --add-modules java.base,java.logging,java.sql,java.net.http,java.naming,java.management \
-          --strip-debug --no-man-pages --no-header-files --compress=zip-6 \
-          --output /custom-jre
+      <p>
+        The cache must be produced with the same JDK version, platform, classpath and module set as the run that uses
+        it. A changed artifact or JDK invalidates the cache and the JVM ignores an incompatible cache. The cache
+        improves startup and early warm-up; it does not eliminate the JIT compilers or improve peak steady-state
+        throughput by itself. Measure startup and first-request latency before and after, and make the training run part
+        of the build pipeline so the cache matches the deployed artifact.
+      </p>
+      <p>
+        GraalVM Native Image is a separate third-party approach that compiles an application ahead of time into a native
+        executable. It can start without a JVM warm-up, but it uses a closed-world assumption: reflection, dynamic proxy
+        generation, serialization and some libraries need explicit configuration, and peak throughput characteristics
+        differ from HotSpot with JIT. It is an alternative to evaluate, not a drop-in replacement for the JDK.
+      </p>
+    </section>
 
-FROM alpine:3.21
-RUN addgroup -S app &amp;&amp; adduser -S app -G app
-COPY --from=builder /custom-jre /opt/jre
-COPY --from=builder /build/target/app.jar /app/app.jar
-USER app
-ENTRYPOINT ["/opt/jre/bin/java", "-XX:+UseCompactObjectHeaders", "-XX:MaxRAMPercentage=75.0", "-XX:+ExitOnOutOfMemoryError", "-jar", "/app/app.jar"]</code></pre>
+    <section class="card">
+      <h2>5. Container deployment and JVM flags</h2>
+      <p>
+        A production container runs one Java process with an explicit memory budget, a non-root user, a read-only
+        filesystem where possible, and health and termination handling. A multi-stage build compiles the application in
+        an image with a JDK and copies only the runtime, the application JAR and its dependencies into a smaller final
+        image.
+      </p>
+      <pre><code># Build stage: compile and create a custom runtime with jlink.
+FROM eclipse-temurin:25-jdk-jammy AS build
+WORKDIR /app
+COPY . .
+RUN ./mvnw -q -DskipTests package \
+    &amp;&amp; jlink --add-modules java.base,java.net.http,java.sql \
+              --output /runtime --strip-debug --no-man-pages --no-header-files
+
+# Runtime stage: same distribution family so the linked runtime finds its native libraries.
+FROM eclipse-temurin:25-jre-jammy
+RUN useradd --system --uid 10001 appuser
+COPY --from=build /runtime /opt/java
+COPY --from=build /app/target/app.jar /app/app.jar
+WORKDIR /app
+USER 10001
+ENTRYPOINT ["/opt/java/bin/java", "-XX:MaxRAMPercentage=75.0", \
+  "-XX:+ExitOnOutOfMemoryError", "-XX:+HeapDumpOnOutOfMemoryError", \
+  "-XX:HeapDumpPath=/tmp/heapdump.hprof", "-XX:AOTCache=app.aot", "-jar", "/app/app.jar"]</code></pre>
+      <p>
+        The runtime image must match the build image's operating-system family and libraries because the linked
+        <code>jlink</code> runtime contains native launchers and libraries. The application JAR is assumed to be
+        <code>target/app.jar</code> and the AOT cache file <code>app.aot</code> must be copied into the image at the
+        expected path. The container memory limit must cover heap and non-heap memory (lesson 7); a heap dump lets the
+        process exit quickly while producing a diagnostic file, which must be stored on a volume with restricted access
+        because heap dumps can contain secrets.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Flag</th><th>Purpose</th><th>Operational caveat</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>-XX:MaxRAMPercentage=75.0</code></td><td>Sets the maximum heap as a percentage of what the JVM detects as available memory</td><td>Adjust to leave room for metaspace, code cache, stacks and direct buffers; test under the real container limit</td></tr>
+          <tr><td><code>-XX:+ExitOnOutOfMemoryError</code></td><td>Terminates the JVM on an out-of-memory error instead of leaving a damaged process</td><td>The orchestrator must restart failed containers; it is not a fix for a leak</td></tr>
+          <tr><td><code>-XX:+HeapDumpOnOutOfMemoryError</code></td><td>Writes a heap dump before exiting on an out-of-memory error</td><td>Requires writable space and time; the dump contains application data and needs restricted storage</td></tr>
+          <tr><td><code>-XX:+UseCompactObjectHeaders</code></td><td>Enables compact headers on JDK 25</td><td>Default on JDK 27 (JEP 534); some agents need it disabled</td></tr>
+          <tr><td><code>-XX:+UseZGC</code></td><td>Selects the low-pause ZGC collector</td><td>More memory and CPU overhead than G1; choose after measuring latency requirements</td></tr>
+          <tr><td><code>-XX:AOTCache=app.aot</code></td><td>Loads the Leyden AOT cache created by the training run</td><td>Cache is tied to the JDK, platform and exact artifacts</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>6. Demonstration: deployment configuration planner</h2>
+      <p>
+        The panel below prints example configuration plans for a Kubernetes service, a scale-to-zero deployment and a
+        latency-sensitive service. The plans are starting points: overhead, startup times and pause times depend on the
+        workload, configuration and measured environment, so the values are not performance guarantees. JFR overhead
+        depends on enabled events, AOT caches require a matching training run, and GraalVM Native Image is an
+        alternative with different compatibility constraints.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -109,13 +300,67 @@ ENTRYPOINT ["/opt/jre/bin/java", "-XX:+UseCompactObjectHeaders", "-XX:MaxRAMPerc
         <label>Deployment Target
           <select id="deployTarget">
             <option value="k8s_api" selected>Kubernetes Microservice (Java 25 LTS + Leyden AOT)</option>
-            <option value="serverless">Scale-to-Zero Serverless / CLI (Fastest Cold Start)</option>
-            <option value="low_latency_27">Ultra-Low-Latency Payment Switch (Java 27 + ZGC)</option>
+            <option value="serverless">Scale-to-Zero Serverless / CLI (startup-sensitive)</option>
+            <option value="low_latency_27">Low-Latency Service (Java 27 + ZGC)</option>
           </select>
         </label>
         <button class="btn" id="runOpsLab" type="button">Generate Production Config</button>
       </div>
       <div class="output-box" id="opsOut"></div>
+    </section>
+
+<section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Using <code>java.util.Random</code> or <code>Math.random()</code> for security values.</strong> Both are predictable and unsuitable for session identifiers, reset tokens or salts. Use <code>SecureRandom</code> and encode the bytes with Base64 or hex.</li>
+        <li><strong>Comparing secrets with <code>equals</code>.</strong> <code>String.equals</code> and <code>Arrays.equals</code> can return at the first differing byte, leaking content through timing. Compare fixed-length MAC or token-hash byte arrays with <code>MessageDigest.isEqual</code>.</li>
+        <li><strong>Hashing passwords with SHA-256 or MD5.</strong> Fast general-purpose hashes allow offline guessing at high rates. Use Argon2id or PBKDF2 with a per-password random salt and a calibrated cost; never store plaintext or reversibly encrypted passwords.</li>
+        <li><strong>Reusing a KDF output as a password hash.</strong> HKDF is designed for high-entropy key material, not low-entropy passwords. Its speed is appropriate for deriving keys from a master secret and inappropriate for password storage.</li>
+        <li><strong>Hard-coded or logged secrets.</strong> Passwords, keys and tokens in source, configuration files or logs are exposed to everyone with repository or log access. Load them from a secret store, redact logs and never include them in exception messages.</li>
+        <li><strong>Assuming JFR has a fixed overhead.</strong> JFR event settings determine how much work recording adds. Measure overhead for the exact configuration and workload; do not cite a universal percentage. Bound <code>maxsize</code> and <code>maxage</code> so recordings cannot fill the disk.</li>
+        <li><strong>Treating JFR redaction as full privacy scrubbing.</strong> JEP 536 redacts command-line arguments and initial environment variable and system property values, not custom application events. A custom event that records an authorization header or email address still leaks it; design events to omit or redact sensitive fields.</li>
+        <li><strong>Using a stale AOT cache.</strong> A cache built for a different JDK, platform, classpath or JAR is ignored or fails to apply, and a training run that misses important code paths produces little benefit. Build the cache in the same pipeline and from the same artifact as the deployed image.</li>
+        <li><strong>Expecting Native Image to support arbitrary reflection.</strong> GraalVM Native Image uses closed-world analysis; reflective access, dynamic proxies, resources and serialization need configuration or will fail at run time. Test the native build separately rather than assuming JVM behaviour transfers.</li>
+        <li><strong>Running the container as root.</strong> A process compromise with root in the container has more capabilities and complicates host security. Create an unprivileged user in the image and set <code>USER</code>.</li>
+        <li><strong>Heap dumps in a shared volume.</strong> A heap dump contains credentials, tokens and personal data. Write it to a restricted volume, delete it after triage and control access to the storage.</li>
+        <li><strong>Setting heap flags without validating the container limit.</strong> <code>MaxRAMPercentage</code> only affects the heap; a mis-sized container, many platform threads or large direct buffers can still cause an operating-system kill. Load-test with the production limit and monitor memory outside the heap.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.base/java/security/SecureRandom.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.security.SecureRandom</code></a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.base/java/security/MessageDigest.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.security.MessageDigest</code> (<code>isEqual</code>)</a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.base/javax/crypto/KDF.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>javax.crypto.KDF</code></a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.base/javax/crypto/spec/HKDFParameterSpec.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>javax.crypto.spec.HKDFParameterSpec</code></a></li>
+        <li><a href="https://openjdk.org/jeps/510" target="_blank" rel="noopener noreferrer">JEP 510 — Key Derivation Function API</a></li>
+        <li><a href="https://openjdk.org/jeps/527" target="_blank" rel="noopener noreferrer">JEP 527 — Post-Quantum Hybrid Key Exchange for TLS 1.3</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP — Password Storage Cheat Sheet</a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/jfapi/why-use-jfr-api.html" target="_blank" rel="noopener noreferrer">Oracle — JDK 27 Flight Recorder API documentation</a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/jdk.jfr/jdk/jfr/package-summary.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>jdk.jfr</code> package</a></li>
+        <li><a href="https://openjdk.org/jeps/518" target="_blank" rel="noopener noreferrer">JEP 518 — JFR Cooperative Sampling</a></li>
+        <li><a href="https://openjdk.org/jeps/520" target="_blank" rel="noopener noreferrer">JEP 520 — JFR Method Timing and Tracing</a></li>
+        <li><a href="https://openjdk.org/jeps/536" target="_blank" rel="noopener noreferrer">JEP 536 — JFR In-Process Data Redaction</a></li>
+        <li><a href="https://openjdk.org/jeps/514" target="_blank" rel="noopener noreferrer">JEP 514 — Ahead-of-Time Command-Line Ergonomics</a></li>
+        <li><a href="https://openjdk.org/jeps/483" target="_blank" rel="noopener noreferrer">JEP 483 — Ahead-of-Time Class Loading &amp; Linking</a></li>
+        <li><a href="https://openjdk.org/jeps/516" target="_blank" rel="noopener noreferrer">JEP 516 — Ahead-of-Time Object Caching with Any GC</a></li>
+        <li><a href="https://www.graalvm.org/latest/reference-manual/native-image/" target="_blank" rel="noopener noreferrer">GraalVM — Native Image documentation</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Why are <code>java.util.Random</code> and <code>Math.random()</code> unsuitable for session tokens, and which class replaces them?</li>
+        <li>What does <code>MessageDigest.isEqual</code> protect against, and why must the compared values have a fixed length?</li>
+        <li>State the difference between using HKDF to derive an encryption key and hashing a password for storage.</li>
+        <li>Which OWASP-recommended password hashing algorithms should a new Java service use, and what parameters must be stored with each hash?</li>
+        <li>What does JEP 527 enable by default in JDK 27, and for which TLS version and API scope?</li>
+        <li>Why is JFR overhead not a fixed percentage, and which settings bound a continuous recording's size and age?</li>
+        <li>What exactly does JEP 536 redact, and what remains the application's responsibility?</li>
+        <li>What does an ahead-of-time cache improve, and why must it be built by the same pipeline as the deployed artifact?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">
@@ -128,21 +373,21 @@ ENTRYPOINT ["/opt/jre/bin/java", "-XX:+UseCompactObjectHeaders", "-XX:MaxRAMPerc
     const opsPlans = {
       k8s_api:
         "=== Kubernetes Microservice (Java 25 LTS) ===\n" +
-        "Container Base : Multi-stage jlink custom runtime on Alpine/Distroless (non-root USER)\n" +
+        "Container Base : Multi-stage jlink custom runtime (non-root USER); the runtime image must match the build image OS family\n" +
         "Startup Boost  : Project Leyden AOT cache (-XX:AOTCache=app.aot)\n" +
-        "Memory & GC    : G1 GC + -XX:+UseCompactObjectHeaders + -XX:MaxRAMPercentage=75.0\n" +
+        "Memory & GC    : G1 GC + -XX:MaxRAMPercentage=75.0 (compact object headers are on by default in JDK 27, JEP 534)\n" +
         "Crash Safety   : -XX:+ExitOnOutOfMemoryError -XX:+HeapDumpOnOutOfMemoryError\n" +
-        "Observability  : Continuous JFR ring buffer (<1% overhead) + OpenTelemetry metrics/traces",
+        "Observability  : Continuous JFR with bounded maxsize and maxage (measure event overhead); metrics/traces via OpenTelemetry or similar",
       serverless:
         "=== Scale-to-Zero Serverless / Fast CLI ===\n" +
-        "Option A (JVM) : Java 25 LTS + Project Leyden AOT Cache (or CRaC checkpoint/restore) — 100% JVM compatibility.\n" +
-        "Option B (AOT) : GraalVM Native Image — ~20–50 ms cold start, tiny RSS, best when peak C2 JIT throughput is less critical than instant startup.",
+        "Option A (JVM) : Java 25 LTS + Project Leyden AOT Cache (cache must match the JDK, platform and artifacts; measure startup gain).\n" +
+        "Option B (AOT) : GraalVM Native Image - ahead-of-time compiled executable with fast startup; closed-world configuration constraints apply and peak JIT throughput differs. Measure startup and memory.",
       low_latency_27:
-        "=== Ultra-Low-Latency Switch (Java 27) ===\n" +
-        "Memory & GC    : -XX:+UseZGC (Generational ZGC: sub-ms pauses) + Compact Object Headers ON by default (JEP 534)\n" +
-        "Concurrency    : Virtual Threads (JEP 491 zero synchronized pinning) + Scoped Values (JEP 506)\n" +
+        "=== Latency-Sensitive Service (Java 27) ===\n" +
+        "Memory & GC    : -XX:+UseZGC (low-pause collector; pauses are workload-dependent) + Compact Object Headers on by default in JDK 27 (JEP 534)\n" +
+        "Concurrency    : Virtual Threads (JEP 491 removes synchronized pinning for ordinary virtual threads; native pinning remains possible) + Scoped Values (JEP 506)\n" +
         "Security       : Post-Quantum Hybrid TLS 1.3 (JEP 527) + JEP 510 KDF API + MessageDigest.isEqual()\n" +
-        "Observability  : Continuous JFR with Java 27 In-Process Data Redaction (JEP 536)"
+        "Observability  : Continuous JFR with bounded disk use; JEP 536 redacts command-line arguments and initial environment variable and system property values, not custom event fields"
     };
     function renderOps() {
       document.getElementById("opsOut").textContent = opsPlans[document.getElementById("deployTarget").value];

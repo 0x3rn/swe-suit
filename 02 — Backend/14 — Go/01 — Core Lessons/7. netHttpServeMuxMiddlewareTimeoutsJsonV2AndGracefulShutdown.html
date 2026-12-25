@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 07 — Production net/http, ServeMux, Go 1.27 encoding/json/v2 &amp; Graceful Shutdown</title>
+  <title>Lesson 07 — net/http servers, ServeMux patterns, timeouts, JSON v2, and graceful shutdown</title>
   <link rel="stylesheet" href="go-styles.css" />
 </head>
 <body>
@@ -20,89 +20,407 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 07 · Production HTTP APIs With Zero External Frameworks</span>
-      <h1><code>net/http</code>, <code>ServeMux</code>, Server Timeouts, Go 1.27 <code>encoding/json/v2</code> &amp; Graceful Shutdown</h1>
+      <span class="hero-eyebrow">Lesson 07 · HTTP servers, routing, limits, and JSON</span>
+      <h1>HTTP servers, routing, timeouts and JSON</h1>
       <p>
-        Go's standard library <code>net/http</code> is battle-tested at Google scale — you don't even need a heavy web
-        framework! Build hardened production APIs with Go 1.22+ <code>ServeMux</code> routing, mandatory Slowloris
-        timeouts, <strong>Go 1.27's stable <code>encoding/json/v2</code></strong>, and clean SIGTERM draining.
+        Scope: <code>http.Server</code> and <code>http.Handler</code>, middleware, the method and wildcard patterns
+        added to <code>http.ServeMux</code> in Go 1.22, server timeouts and request size limits, JSON encoding with
+        <code>encoding/json</code> and the Go 1.27 <code>encoding/json/v2</code> packages, and graceful shutdown. The
+        lesson assumes the concurrency and error handling from lessons 4 through 6.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Modern <code>net/http.ServeMux</code> Routing + Mandatory <code>http.Server</code> Timeouts</h2>
-      <div class="danger-box">
-        <strong>NEVER Use <code>http.ListenAndServe(":8080", mux)</code> Directly in Production</strong>
-        The default server has <strong>ZERO timeouts</strong> — leaving your server wide open to Slowloris DoS attacks where 100 slow clients hold sockets open forever! Always construct an explicit <code>&amp;http.Server{...}</code> with <code>ReadHeaderTimeout</code>, <code>ReadTimeout</code>, <code>WriteTimeout</code>, and <code>IdleTimeout</code>!
-      </div>
-      <pre><code>mux := http.NewServeMux()
-// Go 1.22+ built-in method + path wildcard routing:
-mux.HandleFunc("GET /api/v1/orders/{id}", handleGetOrder)
-mux.HandleFunc("POST /api/v1/orders", handleCreateOrder)
+      <h2>1. Servers, handlers, and middleware</h2>
+      <p>
+        In <code>net/http</code>, a <strong>handler</strong> is a value implementing the <code>Handler</code> interface,
+        which has one method: <code>ServeHTTP(ResponseWriter, *Request)</code>. A <strong>request</strong> is a
+        <code>*http.Request</code> describing the method, URL, headers, and body; the <strong>response writer</strong>
+        is an <code>http.ResponseWriter</code> to which the handler writes headers and body. The adapter
+        <code>http.HandlerFunc</code> turns an ordinary function with the same signature into a handler. An
+        <code>http.Server</code> accepts connections on an address and dispatches each request to its handler.
+      </p>
+      <pre><code>package main
 
-srv := &amp;http.Server{
-    Addr:              ":8080",
-    Handler:           withRecover(withLogging(mux)), // Composable middleware!
-    ReadHeaderTimeout: 5 * time.Second,  // Defeats Slowloris header attacks
-    ReadTimeout:       15 * time.Second,
-    WriteTimeout:      30 * time.Second,
-    IdleTimeout:       60 * time.Second,
-    MaxHeaderBytes:    1 &lt;&lt; 20,          // 1 MB header cap
+import (
+    "fmt"
+    "net/http"
+    "time"
+)
+
+func logging(next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        start := time.Now()
+        next.ServeHTTP(w, r)
+        fmt.Printf("%s %s took %s\n", r.Method, r.URL.Path, time.Since(start))
+    })
+}
+
+func hello(w http.ResponseWriter, r *http.Request) {
+    w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+    w.WriteHeader(http.StatusOK)
+    fmt.Fprintln(w, "hello from Go")
+}
+
+func main() {
+    mux := http.NewServeMux()
+    mux.HandleFunc("GET /hello", hello)
+
+    srv := &amp;http.Server{
+        Addr:              ":8080",
+        Handler:           logging(mux),
+        ReadHeaderTimeout: 5 * time.Second,
+        ReadTimeout:       10 * time.Second,
+        WriteTimeout:      10 * time.Second,
+        IdleTimeout:       60 * time.Second,
+    }
+    if err := srv.ListenAndServe(); err != nil &amp;&amp; err != http.ErrServerClosed {
+        fmt.Println("server error:", err)
+    }
 }</code></pre>
       <p>
-        <strong>Always Cap Request Body Size:</strong> Wrap <code>r.Body = http.MaxBytesReader(w, r.Body, 1&lt;&lt;20)</code> before decoding JSON so a malicious 500 MB POST body cannot OOM your Go container!
+        Effect: the server listens on port 8080. A request <code>curl -i http://localhost:8080/hello</code> receives
+        status 200 with body <code>hello from Go</code>, and the server prints
+        <code>GET /hello took &lt;duration&gt;</code>. The logging function is <strong>middleware</strong>: a function
+        that takes one handler and returns another, wrapping it to add behavior such as logging, authentication, or
+        recovery around every downstream handler.
+      </p>
+      <p>
+        Middleware composes by nesting: <code>logging(auth(mux))</code> runs logging on the way in and out, with auth
+        inside it. A middleware that short-circuits must not call <code>next.ServeHTTP</code>, and handlers should write
+        the status code before writing the body. Headers must be set before <code>WriteHeader</code> or the first
+        <code>Write</code>, because those send the response headers.
       </p>
     </section>
 
     <section class="card">
-      <h2>2. Go 1.27 Breakthrough: Stable <code>encoding/json/v2</code> &amp; <code>jsontext</code></h2>
+      <h2>2. Routing with ServeMux in Go 1.22 and later</h2>
       <p>
-        For the first time in Go's history, Go 1.27 stabilized a major v2 stdlib package: <strong><code>encoding/json/v2</code></strong> (backed by low-level <code>encoding/json/jsontext</code>):
+        An <strong>http.ServeMux</strong> is a request multiplexer that matches each request's host and path against
+        registered patterns and calls the handler of the most specific matching pattern. Go 1.22 extended the pattern
+        syntax that the standard library <code>ServeMux</code> accepts: a pattern may start with an HTTP method, may
+        contain <code>{name}</code> wildcards that match one path segment, may end with <code>{name...}</code> to match
+        the rest of the path, and may end with <code>{$}</code> to match only the exact path.
       </p>
       <table>
-        <thead>
-          <tr><th>Behavior</th><th>Legacy <code>encoding/json</code> (v1)</th><th>Go 1.27 <code>encoding/json/v2</code></th></tr>
-        </thead>
+        <thead><tr><th>Pattern</th><th>Matches</th><th>Notes</th></tr></thead>
         <tbody>
-          <tr><td>Invalid UTF-8</td><td>Silently replaces with <code>\uFFFD</code></td><td><strong>Rejects with error by default!</strong></td></tr>
-          <tr><td>Duplicate JSON keys</td><td>Last key silently wins (security risk!)</td><td><strong>Rejects duplicate keys by default!</strong></td></tr>
-          <tr><td>Performance</td><td>Baseline</td><td><strong>Multiple times faster unmarshaling</strong> + cleaner streaming via <code>jsontext</code></td></tr>
-          <tr><td><code>omitzero</code> tag</td><td>Added in Go 1.24</td><td>First-class clean zero-value omission (works on <code>time.Time</code> &amp; structs!)</td></tr>
+          <tr><td><code>GET /items/{id}</code></td><td>GET requests whose path has one segment after <code>/items/</code>.</td><td><code>r.PathValue("id")</code> returns that segment. Registering <code>GET</code> also matches <code>HEAD</code>.</td></tr>
+          <tr><td><code>POST /items</code></td><td>POST requests to exactly <code>/items</code>.</td><td>Other methods receive 405 with an <code>Allow</code> header when another method matches the path.</td></tr>
+          <tr><td><code>GET /files/{path...}</code></td><td>GET requests to <code>/files/</code> followed by any remaining path.</td><td>The multi-segment wildcard must be the final segment; <code>r.PathValue("path")</code> returns the remainder without the leading slash.</td></tr>
+          <tr><td><code>GET /{$}</code></td><td>GET requests to the root path exactly.</td><td>Without <code>{$}</code>, the pattern <code>/</code> matches every path as a catch-all.</td></tr>
+          <tr><td><code>/static/</code></td><td>Any request whose path begins with <code>/static/</code>.</td><td>A trailing slash names a subtree; it redirects <code>/static</code> to <code>/static/</code>.</td></tr>
+          <tr><td><code>example.com/status</code></td><td>Requests whose Host matches <code>example.com</code> and path is <code>/status</code>.</td><td>A host may be included at the start of a pattern.</td></tr>
         </tbody>
       </table>
-      <pre><code>import jsonv2 "encoding/json/v2"
+      <pre><code>package main
 
-func handleCreateOrder(w http.ResponseWriter, r *http.Request) {
-    r.Body = http.MaxBytesReader(w, r.Body, 1&lt;&lt;20)
-    var req CreateOrderReq
-    if err := jsonv2.UnmarshalRead(r.Body, &amp;req); err != nil {
-        http.Error(w, "invalid JSON payload", http.StatusBadRequest)
-        return
+import (
+    "encoding/json"
+    "fmt"
+    "net/http"
+)
+
+func main() {
+    mux := http.NewServeMux()
+
+    mux.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) {
+        id := r.PathValue("id")
+        w.Header().Set("Content-Type", "application/json")
+        json.NewEncoder(w).Encode(map[string]string{"id": id})
+    })
+
+    mux.HandleFunc("POST /items", func(w http.ResponseWriter, r *http.Request) {
+        w.WriteHeader(http.StatusCreated)
+        fmt.Fprintln(w, "created")
+    })
+
+    mux.HandleFunc("GET /files/{path...}", func(w http.ResponseWriter, r *http.Request) {
+        fmt.Fprintln(w, "path:", r.PathValue("path"))
+    })
+
+    mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+        fmt.Fprintln(w, "home")
+    })
+
+    if err := http.ListenAndServe(":8080", mux); err != nil {
+        fmt.Println("server error:", err)
     }
-    w.Header().Set("Content-Type", "application/json")
-    w.WriteHeader(http.StatusCreated)
-    _ = jsonv2.MarshalWrite(w, OrderResp{ID: r.PathValue("id"), Status: "created"})
 }</code></pre>
+      <p>Effects with the server running on port 8080:</p>
+      <table>
+        <thead><tr><th>Request</th><th>Response</th></tr></thead>
+        <tbody>
+          <tr><td><code>curl http://localhost:8080/items/42</code></td><td><code>{"id":"42"}</code></td></tr>
+          <tr><td><code>curl -i http://localhost:8080/other</code></td><td>Status 404 Not Found.</td></tr>
+          <tr><td><code>curl -X POST http://localhost:8080/items</code></td><td>Status 201 Created with body <code>created</code>.</td></tr>
+          <tr><td><code>curl http://localhost:8080/files/a/b/c.txt</code></td><td><code>path: a/b/c.txt</code></td></tr>
+          <tr><td><code>curl http://localhost:8080/</code></td><td><code>home</code></td></tr>
+          <tr><td><code>curl -X DELETE http://localhost:8080/items/42</code></td><td>Status 405 Method Not Allowed with <code>Allow: GET, HEAD</code>.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        When two patterns overlap, the more specific one wins: a literal segment is more specific than a wildcard, and
+        a pattern with a method is more specific than one without. Patterns that conflict with each other and cannot be
+        ordered cause <code>ServeMux.Handle</code> to panic at registration time. Routing errors surface at startup,
+        not at request time. Escaped path segments are matched unescaped, and wildcard values are available through
+        <code>PathValue</code> only for the pattern that matched.
+      </p>
     </section>
 
     <section class="card">
-      <h2>3. Zero-Downtime Graceful Shutdown (<code>signal.NotifyContext</code>)</h2>
-      <pre><code>ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-defer stop()
+      <h2>3. Timeouts and request size limits</h2>
+      <p>
+        A zero or negative timeout in <code>http.Server</code> means no timeout for that phase, and
+        <code>http.ListenAndServe</code> uses a server with all timeouts unset. A server that accepts connections from
+        untrusted networks without timeouts and body limits can be held open by slow clients or by large requests until
+        file descriptors or memory are exhausted. Production servers set each timeout explicitly.
+      </p>
+      <table>
+        <thead><tr><th>Field or limit</th><th>What it bounds</th><th>Default when zero</th></tr></thead>
+        <tbody>
+          <tr><td><code>ReadHeaderTimeout</code></td><td>Time allowed to read request headers after the connection is accepted.</td><td>Falls back to <code>ReadTimeout</code>; if that is also zero, no timeout.</td></tr>
+          <tr><td><code>ReadTimeout</code></td><td>Time allowed to read the entire request, including headers and body.</td><td>No timeout.</td></tr>
+          <tr><td><code>WriteTimeout</code></td><td>Time allowed to write the response, measured from the end of request header reading.</td><td>No timeout.</td></tr>
+          <tr><td><code>IdleTimeout</code></td><td>How long a keep-alive connection may sit idle waiting for the next request.</td><td>Falls back to <code>ReadTimeout</code>; if that is also zero, no timeout.</td></tr>
+          <tr><td><code>MaxHeaderBytes</code></td><td>Maximum size of request headers.</td><td><code>http.DefaultMaxHeaderBytes</code>, 1 MiB (<code>1 &lt;&lt; 20</code> bytes).</td></tr>
+          <tr><td><code>http.MaxBytesReader(w, r.Body, n)</code></td><td>Maximum bytes read from a request body.</td><td>No limit unless applied by the handler.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>package main
 
-go func() {
-    if err := srv.ListenAndServe(); err != nil &amp;&amp; !errors.Is(err, http.ErrServerClosed) {
-        slog.Error("server crashed", "error", err)
-        os.Exit(1)
+import (
+    "encoding/json"
+    "errors"
+    "fmt"
+    "io"
+    "net/http"
+    "time"
+)
+
+type CreateItem struct {
+    SKU   string `json:"sku"`
+    Qty   int    `json:"qty"`
+}
+
+func createItem(w http.ResponseWriter, r *http.Request) {
+    r.Body = http.MaxBytesReader(w, r.Body, 1&lt;&lt;20) // 1 MiB
+    defer r.Body.Close()
+
+    dec := json.NewDecoder(r.Body)
+    dec.DisallowUnknownFields()
+
+    var in CreateItem
+    if err := dec.Decode(&amp;in); err != nil {
+        var maxErr *http.MaxBytesError
+        if errors.As(err, &amp;maxErr) {
+            http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+            return
+        }
+        http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+        return
     }
-}()
+    if err := dec.Decode(&amp;struct{}{}); err != io.EOF {
+        http.Error(w, "unexpected data after JSON object", http.StatusBadRequest)
+        return
+    }
 
-&lt;-ctx.Done() // Wait for Kubernetes SIGTERM
-shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-defer cancel()
-if err := srv.Shutdown(shutdownCtx); err != nil {
-    slog.Error("graceful shutdown timed out", "error", err)
+    w.Header().Set("Content-Type", "application/json")
+    w.WriteHeader(http.StatusCreated)
+    json.NewEncoder(w).Encode(map[string]any{"sku": in.SKU, "qty": in.Qty})
+}
+
+func main() {
+    mux := http.NewServeMux()
+    mux.HandleFunc("POST /items", createItem)
+
+    srv := &amp;http.Server{
+        Addr:              ":8080",
+        Handler:           mux,
+        ReadHeaderTimeout: 5 * time.Second,
+        ReadTimeout:       15 * time.Second,
+        WriteTimeout:      15 * time.Second,
+        IdleTimeout:       60 * time.Second,
+        MaxHeaderBytes:    1 &lt;&lt; 20,
+    }
+    if err := srv.ListenAndServe(); err != nil &amp;&amp; err != http.ErrServerClosed {
+        fmt.Println("server error:", err)
+    }
 }</code></pre>
+      <p>
+        Effect: <code>curl -i -X POST -d '{"sku":"KB-42","qty":2}' http://localhost:8080/items</code> returns status 201
+        and <code>{"qty":2,"sku":"KB-42"}</code> (map key order in JSON output is sorted by the encoder). A body larger
+        than 1 MiB returns 413, malformed JSON or an unknown field returns 400, and a body with a second JSON value after
+        the object returns 400. A <code>http.MaxBytesError</code> is inspected with <code>errors.As</code>; when the
+        handler converts it to a 413 response, the oversized request is rejected without buffering the whole body.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. JSON with encoding/json and Go 1.27 json/v2</h2>
+      <p>
+        The standard library's <code>encoding/json</code> package (commonly called <strong>json v1</strong>) marshals Go
+        values to JSON and unmarshals JSON into Go values using struct tags. Go 1.24 added the <code>omitzero</code> tag
+        option, which omits a field when its value is the zero value or when its type implements an <code>IsZero() bool</code>
+        method that reports true. The older <code>omitempty</code> omits fields whose value is empty according to the
+        older definition; <code>omitzero</code> covers types such as <code>time.Time</code> and custom zero tests.
+      </p>
+      <p>
+        Go 1.25 introduced an experimental <code>encoding/json/v2</code> package behind <code>GOEXPERIMENT=jsonv2</code>,
+        and Go 1.27 made <code>encoding/json/v2</code> and <code>encoding/json/jsontext</code> generally available. The
+        v2 package changes several defaults: duplicate object names in an input object are rejected by default, and
+        invalid UTF-8 in input is rejected instead of being replaced with the Unicode replacement character. In Go 1.27
+        the existing <code>encoding/json</code> package keeps its v1 behavior and is backed by the v2 implementation;
+        its error texts can differ from earlier releases. <code>GOEXPERIMENT=nojsonv2</code> disables the v2
+        implementation according to the Go 1.27 release notes.
+      </p>
+      <pre><code>package main
+
+import (
+    "fmt"
+
+    jsonv2 "encoding/json/v2"
+    "encoding/json/jsontext"
+)
+
+type Profile struct {
+    Name  string `json:"name"`
+    Email string `json:"email,omitzero"`
+}
+
+func main() {
+    p := Profile{Name: "Ada"}
+    out, err := jsonv2.Marshal(p)
+    fmt.Println(string(out), err)
+
+    var parsed Profile
+    err = jsonv2.Unmarshal([]byte(`{"name":"Ada","email":"ada@example.com"}`), &amp;parsed)
+    fmt.Println(parsed, err)
+
+    err = jsonv2.Unmarshal([]byte(`{"role":"user","role":"admin"}`), &amp;parsed)
+    fmt.Println("duplicate names rejected:", err != nil)
+
+    err = jsonv2.Unmarshal([]byte(`{"name":"Ada","nickname":"x"}`), &amp;parsed, jsonv2.RejectUnknownMembers(true))
+    fmt.Println("unknown member rejected:", err != nil)
+
+    err = jsonv2.Unmarshal([]byte("{\"name\":\"A\xffB\"}"), &amp;parsed)
+    fmt.Println("invalid UTF-8 rejected:", err != nil)
+
+    err = jsonv2.Unmarshal([]byte(`{"role":"user","role":"admin"}`), &amp;parsed, jsontext.AllowDuplicateNames(true))
+    fmt.Println("duplicate names allowed, err is nil:", err == nil)
+}</code></pre>
+      <p>Output with Go 1.27 (error messages include offsets and type names, so only the boolean checks are shown):</p>
+      <pre><code>{"name":"Ada"} &lt;nil&gt;
+{Ada ada@example.com} &lt;nil&gt;
+duplicate names rejected: true
+unknown member rejected: true
+invalid UTF-8 rejected: true
+duplicate names allowed, err is nil: true</code></pre>
+      <p>
+        The final call passes <code>jsontext.AllowDuplicateNames(true)</code> and not
+        <code>RejectUnknownMembers</code>, so the payload with the repeated <code>role</code> name is accepted. In the
+        default call the same payload is rejected. Note that <code>jsonv2.Unmarshal</code> into the existing
+        <code>parsed</code> value leaves fields absent from the input unchanged, so each check uses its own call.
+      </p>
+      <table>
+        <thead><tr><th>Behavior</th><th><code>encoding/json</code> (v1)</th><th><code>encoding/json/v2</code> (Go 1.27)</th></tr></thead>
+        <tbody>
+          <tr><td>Duplicate object names</td><td>Allowed; later values overwrite earlier ones.</td><td>Rejected by default; <code>jsontext.AllowDuplicateNames(true)</code> permits them.</td></tr>
+          <tr><td>Invalid UTF-8 in strings</td><td>Replaced with U+FFFD.</td><td>Rejected by default; <code>jsontext.AllowInvalidUTF8(true)</code> permits it.</td></tr>
+          <tr><td>Unknown struct fields</td><td>Ignored by default; <code>DisallowUnknownFields</code> on a decoder rejects them.</td><td>Ignored by default; <code>jsonv2.RejectUnknownMembers(true)</code> rejects them.</td></tr>
+          <tr><td>Zero-value omission</td><td><code>omitzero</code> tag (Go 1.24+); <code>omitempty</code> also available.</td><td><code>omitzero</code> tag; <code>jsonv2.OmitZeroStructFields(true)</code> applies it to all struct fields.</td></tr>
+          <tr><td>Case-insensitive field matching</td><td>Matches field names ignoring case when there is no exact match.</td><td>Exact match by default; <code>jsonv2.MatchCaseInsensitiveNames(true)</code> restores case-insensitive matching.</td></tr>
+          <tr><td>Streaming API</td><td><code>json.Decoder</code> and <code>json.Encoder</code>.</td><td><code>jsontext.Decoder</code> and <code>jsontext.Encoder</code>, with <code>UnmarshalRead</code>, <code>MarshalWrite</code>, and related functions.</td></tr>
+        </tbody>
+      </table>
+      <div class="warning-box">
+        <strong>Do not mix v1 and v2 semantics in one API without an explicit boundary.</strong> A service that accepts
+        JSON should state whether duplicate names and invalid UTF-8 are errors. Accepting duplicates can allow a proxy
+        and a backend to read different values from the same document. Rejecting them at the handler boundary with
+        v2 defaults, or with <code>DisallowUnknownFields</code> where appropriate, gives one consistent interpretation.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>5. Graceful shutdown and server operation</h2>
+      <p>
+        <strong>Graceful shutdown</strong> is the process of stopping a server so that in-flight requests finish and
+        idle connections close while new connections are refused. <code>Server.Shutdown(ctx)</code> closes listeners,
+        closes idle connections, and waits for active requests to return or for <code>ctx</code> to be done; it returns
+        <code>ctx.Err()</code> if the deadline expires first, and <code>Server.Close()</code> stops immediately. While a
+        server is shutting down, <code>ListenAndServe</code> returns <code>http.ErrServerClosed</code>.
+      </p>
+      <pre><code>package main
+
+import (
+    "context"
+    "errors"
+    "fmt"
+    "net/http"
+    "os"
+    "os/signal"
+    "syscall"
+    "time"
+)
+
+func main() {
+    mux := http.NewServeMux()
+    mux.HandleFunc("GET /slow", func(w http.ResponseWriter, r *http.Request) {
+        select {
+        case &lt;-time.After(2 * time.Second):
+            fmt.Fprintln(w, "slow response complete")
+        case &lt;-r.Context().Done():
+            fmt.Println("client cancelled while waiting")
+        }
+    })
+
+    srv := &amp;http.Server{
+        Addr:              ":8080",
+        Handler:           mux,
+        ReadHeaderTimeout: 5 * time.Second,
+        WriteTimeout:      10 * time.Second,
+        IdleTimeout:       60 * time.Second,
+    }
+
+    ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    defer stop()
+
+    errCh := make(chan error, 1)
+    go func() {
+        errCh &lt;- srv.ListenAndServe()
+    }()
+
+    &lt;-ctx.Done()
+    fmt.Println("shutdown signal received")
+
+    shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+    defer cancel()
+    if err := srv.Shutdown(shutdownCtx); err != nil {
+        fmt.Println("graceful shutdown failed:", err)
+        _ = srv.Close()
+    }
+
+    err := &lt;-errCh
+    if err != nil &amp;&amp; !errors.Is(err, http.ErrServerClosed) {
+        fmt.Println("server error:", err)
+    }
+    fmt.Println("server stopped")
+}</code></pre>
+      <p>
+        Effect: running the program and pressing Ctrl+C prints <code>shutdown signal received</code>; a request to
+        <code>/slow</code> that is already in flight finishes within the 15-second shutdown timeout and prints
+        <code>slow response complete</code>, then <code>server stopped</code> appears. A request that arrives after
+        shutdown begins is refused by the closed listener. If a handler ignores the request context and runs longer
+        than 15 seconds, <code>Shutdown</code> returns <code>context deadline exceeded</code>, and the explicit
+        <code>Close</code> forces the connection closed.
+      </p>
+      <p>
+        Kubernetes and other orchestrators also need readiness and liveness endpoints. The <code>ReadHeaderTimeout</code>
+        and <code>WriteTimeout</code> values must allow for expected request durations; a streaming or long-poll
+        endpoint needs a longer or disabled <code>WriteTimeout</code> at the handler level, which <code>http.ResponseController</code>
+        can adjust per request. The connection's context is cancelled when the client disconnects, so long handlers
+        should select on <code>r.Context().Done()</code> to stop work early.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -119,14 +437,64 @@ if err := srv.Shutdown(shutdownCtx); err != nil {
         </label>
         <label>JSON Payload Received
           <select id="jsonPayload">
-            <option value="dup" selected>{"role":"user","role":"admin"} (Duplicate Key Attack!)</option>
-            <option value="bad_utf8">Invalid UTF-8 byte sequence 0xFF inside string</option>
+            <option value="dup" selected>{"role":"user","role":"admin"} (duplicate key)</option>
+            <option value="bad_utf8">Invalid UTF-8 byte sequence 0xFF inside a string</option>
             <option value="valid">{"sku":"KB-42","qty":2}</option>
           </select>
         </label>
         <button class="btn" id="runHsLab" type="button">Audit Server &amp; JSON</button>
       </div>
       <div class="output-box" id="hsOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Using <code>http.ListenAndServe</code> without timeouts in production.</strong> The helper server has zero timeouts, so slow header or body writers can hold connections open. Build an explicit <code>http.Server</code> with <code>ReadHeaderTimeout</code>, <code>ReadTimeout</code>, <code>WriteTimeout</code>, and <code>IdleTimeout</code>.</li>
+        <li><strong>Omitting <code>ReadHeaderTimeout</code> while setting only <code>ReadTimeout</code> or nothing.</strong> When <code>ReadHeaderTimeout</code> is zero it falls back to <code>ReadTimeout</code>, which is also zero by default. Set <code>ReadHeaderTimeout</code> explicitly to a short duration.</li>
+        <li><strong>Writing the header before setting headers.</strong> Calling <code>WriteHeader</code> or the first <code>Write</code> sends the header block; a <code>Header().Set</code> after that is ignored or logs a warning. Set <code>Content-Type</code> and other headers first.</li>
+        <li><strong>Not limiting request bodies.</strong> Decoding an unbounded body lets a client force large allocations. Wrap <code>r.Body</code> with <code>http.MaxBytesReader</code> before decoding and map <code>*http.MaxBytesError</code> to 413.</li>
+        <li><strong>Decoding only once and ignoring trailing data.</strong> A body containing two JSON values passes a single <code>Decode</code> call. Decode a second time and require <code>io.EOF</code>, or use a streaming API that enforces one document.</li>
+        <li><strong>Accepting duplicate JSON keys with two parsers behind the same API.</strong> A proxy and the Go service can disagree about which value wins. Prefer rejecting duplicates at the boundary with v2 defaults or reject them explicitly.</li>
+        <li><strong>Assuming <code>GET</code> patterns reject <code>HEAD</code>.</strong> Registering <code>GET</code> in Go 1.22+ also matches <code>HEAD</code> requests. A handler that writes a body for HEAD is handled by the response writer, but logic must not assume the method is always GET.</li>
+        <li><strong>Registering conflicting ServeMux patterns.</strong> Overlapping patterns that are neither more specific than each other panic during registration, which crashes the process at startup if the mux is built in <code>main</code>. Keep route registration in a function exercised by tests.</li>
+        <li><strong>Relying on the catch-all pattern <code>/</code> for the root only.</strong> A pattern <code>/</code> matches every path not matched by a more specific pattern. Register <code>GET /{$}</code> for the root and a separate 404 behavior if unmatched paths should not reach the root handler.</li>
+        <li><strong>Shutting down without waiting for in-flight requests.</strong> Calling <code>os.Exit</code> or <code>Close</code> immediately on a signal drops active responses and produces connection errors for clients. Call <code>Shutdown</code> with a deadline and handle <code>http.ErrServerClosed</code> from <code>ListenAndServe</code> as normal termination.</li>
+        <li><strong>Sharing mutable state between handlers without synchronization.</strong> Handlers run concurrently; a map or counter owned by the server needs a mutex, atomics, or confinement to one goroutine as in lesson 6.</li>
+        <li><strong>Using <code>http.DefaultServeMux</code> implicitly.</strong> Passing <code>nil</code> as the handler registers routes on the process-wide default mux, where any imported package can also register. Construct an explicit <code>http.NewServeMux</code> for each server.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://pkg.go.dev/net/http" target="_blank" rel="noopener noreferrer">Package net/http — Server, ServeMux, Handler, MaxBytesReader, ResponseController</a></li>
+        <li><a href="https://go.dev/doc/go1.22" target="_blank" rel="noopener noreferrer">Go 1.22 Release Notes — ServeMux method and wildcard patterns, PathValue</a></li>
+        <li><a href="https://go.dev/blog/routing-enhancements" target="_blank" rel="noopener noreferrer">Go Blog — Routing Enhancements for Go 1.22</a></li>
+        <li><a href="https://go.dev/doc/go1.24" target="_blank" rel="noopener noreferrer">Go 1.24 Release Notes — omitzero JSON tag</a></li>
+        <li><a href="https://go.dev/doc/go1.25" target="_blank" rel="noopener noreferrer">Go 1.25 Release Notes — experimental encoding/json/v2</a></li>
+        <li><a href="https://go.dev/doc/go1.27" target="_blank" rel="noopener noreferrer">Go 1.27 Release Notes — encoding/json/v2 and jsontext generally available</a></li>
+        <li><a href="https://pkg.go.dev/encoding/json/v2" target="_blank" rel="noopener noreferrer">Package encoding/json/v2</a></li>
+        <li><a href="https://pkg.go.dev/encoding/json/jsontext" target="_blank" rel="noopener noreferrer">Package encoding/json/jsontext — options and streaming API</a></li>
+        <li><a href="https://pkg.go.dev/encoding/json" target="_blank" rel="noopener noreferrer">Package encoding/json — v1 behavior and Decoder.DisallowUnknownFields</a></li>
+        <li><a href="https://go.dev/blog/json" target="_blank" rel="noopener noreferrer">Go Blog — JSON and Go</a></li>
+        <li><a href="https://pkg.go.dev/net/http#Server.Shutdown" target="_blank" rel="noopener noreferrer">net/http — Server.Shutdown</a></li>
+        <li><a href="https://pkg.go.dev/os/signal#NotifyContext" target="_blank" rel="noopener noreferrer">Package os/signal — NotifyContext</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>What method must a type implement to satisfy <code>http.Handler</code>, and what does a middleware function accept and return?</li>
+        <li>In Go 1.22+ <code>ServeMux</code> patterns, what do <code>{id}</code>, <code>{path...}</code>, and <code>{$}</code> match, and which requests does a <code>GET</code> pattern also accept?</li>
+        <li>When do two ServeMux patterns conflict, and when does the conflict surface?</li>
+        <li>Which <code>http.Server</code> timeout bounds reading request headers, and which fields does it fall back to when left zero?</li>
+        <li>How does <code>http.MaxBytesReader</code> signal that a body exceeded the limit, and which status code should the handler return?</li>
+        <li>Name three default behaviors of Go 1.27 <code>encoding/json/v2</code> that differ from <code>encoding/json</code>, and the options that restore the older behavior.</li>
+        <li>What does <code>Server.Shutdown(ctx)</code> do, what does <code>ListenAndServe</code> return while it runs, and when does <code>Shutdown</code> return an error?</li>
+        <li>Why is <code>http.ListenAndServe(":8080", mux)</code> an unsafe production server configuration, and which server fields should be set explicitly?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">
@@ -137,14 +505,14 @@ if err := srv.Shutdown(shutdownCtx); err != nil {
 
   <script>
     const jMap = {
-      dup: "Go 1.27 encoding/json/v2: REJECTED with error! (Prevents duplicate-key privilege escalation where proxy reads key #1 and backend reads key #2!)",
-      bad_utf8: "Go 1.27 encoding/json/v2: REJECTED with error! (Stops silent UTF-8 data corruption.)",
-      valid: "Go 1.27 encoding/json/v2: ACCEPTED & unmarshaled cleanly into typed Go struct!"
+      dup: "Go 1.27 encoding/json/v2 rejects duplicate object names by default. Allowing them requires the jsontext.AllowDuplicateNames(true) option, which most services should not set.",
+      bad_utf8: "Go 1.27 encoding/json/v2 rejects invalid UTF-8 in input by default. Allowing it requires the jsontext.AllowInvalidUTF8(true) option and silently corrupts text.",
+      valid: "Go 1.27 encoding/json/v2 accepts the payload and unmarshals it into the typed destination."
     };
     function renderHs() {
       const srv = document.getElementById("hsMode").value === "hardened"
-        ? "PASS: Protected against Slowloris (ReadHeaderTimeout), memory bombs (MaxBytesReader), and dropped connections on deploy (srv.Shutdown)."
-        : "CRITICAL PRODUCTION RISK: http.ListenAndServe has NO timeouts and NO graceful shutdown — vulnerable to Slowloris DoS and 502 errors during deploys!";
+        ? "Configured: ReadHeaderTimeout, ReadTimeout, WriteTimeout, and IdleTimeout are explicit; MaxBytesReader bounds the request body; srv.Shutdown(ctx) drains in-flight requests."
+        : "Risk: http.ListenAndServe uses a Server with zero timeouts and no graceful shutdown hook. Slow clients can hold connections open, large bodies are unbounded unless the handler limits them, and a deploy terminates in-flight requests.";
       document.getElementById("hsOut").textContent =
         "=== 1. http.Server Audit ===\n  " + srv + "\n\n" +
         "=== 2. Go 1.27 encoding/json/v2 Verdict ===\n  " + jMap[document.getElementById("jsonPayload").value];

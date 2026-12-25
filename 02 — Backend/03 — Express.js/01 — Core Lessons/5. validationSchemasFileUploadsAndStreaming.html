@@ -18,64 +18,188 @@
 
   <main class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 5 &bull; Boundary Defense</span>
-      <h1>Zod Validation Middleware, Safe File Uploads &amp; Streaming</h1>
-      <p>Keep bad input, mass-assignment hacks, and malicious uploads completely outside your Services using reusable Express validation middleware.</p>
+      <span class="lesson-badge">Lesson 5 &bull; Input and output boundaries</span>
+      <h1>Schema validation, file uploads and streaming responses in Express</h1>
+      <p>Scope: validating request bodies, query strings and route parameters with a schema library before domain logic runs, preventing mass assignment, handling file uploads safely with <code>multer</code> or object-storage presigned URLs, and streaming responses with backpressure. The lesson assumes the request properties from lesson 2, the error handler from lesson 4, and basic Node.js streams.</p>
     </header>
 
     <section class="card">
-      <h2>1. Reusable Zod Validation Middleware (Express v5 Safe!)</h2>
-      <p>Remember: in Express v5, <code>req.query</code> is a <strong>read-only getter</strong>! Never try to overwrite <code>req.query = parsed</code>. Instead, store validated, stripped DTOs cleanly in <code>res.locals.validated</code>:</p>
-      <pre><code>export function validate(schemas) {
-  return (req, res, next) => {
+      <h2>1. Validation belongs at the request boundary</h2>
+      <p><strong>Validation</strong> is the act of checking that untrusted input has the expected types, ranges and shape before it reaches domain logic or storage. A <strong>schema</strong> is a declarative description of that expected shape. The validated, narrowed result is often called a <strong>data transfer object</strong> (DTO): a plain object that contains only the fields the handler intends to use. <strong>Mass assignment</strong> is the defect in which a handler passes a whole client-supplied object into a model or database call, so fields the client should not control, such as <code>role</code>, <code>balance</code> or <code>isAdmin</code>, are written along with the intended ones.</p>
+      <p>Three rules follow from the trust boundary described in the backend fundamentals module. The client controls every byte of the body, query string, path and headers. A schema must be an allowlist: every accepted field is declared, and everything else is rejected or removed. The validated DTO, not <code>req.body</code>, is what the handler passes to services. The example uses the <code>Zod</code> schema library; its object schemas strip unrecognised keys by default, which is why the DTO in section 2 omits them.</p>
+      <table>
+        <thead><tr><th>Input source</th><th>Typical schema</th><th>Failure status</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr><td><code>req.body</code> (JSON)</td><td>Object with typed fields and ranges</td><td><code>422</code> for shape, <code>400</code> for malformed JSON</td><td>Requires <code>express.json()</code>; otherwise <code>req.body</code> is <code>undefined</code>.</td></tr>
+          <tr><td><code>req.query</code></td><td>Coerced numbers and enums with defaults</td><td><code>400</code> or <code>422</code></td><td>Values arrive as strings or arrays under the default <code>simple</code> parser.</td></tr>
+          <tr><td><code>req.params</code></td><td>Identifier pattern and range</td><td><code>400</code></td><td>Always strings; never pass a raw parameter to a query.</td></tr>
+          <tr><td>Headers such as <code>Authorization</code> or <code>Idempotency-Key</code></td><td>Presence, length and format</td><td><code>400</code> or <code>401</code></td><td>Header names are case-insensitive; read them with <code>req.get()</code>.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>2. A reusable validation middleware</h2>
+      <p>The middleware below validates any combination of <code>params</code>, <code>query</code> and <code>body</code> against a schema per source. It uses <code>safeParse()</code>, which returns <code>{ success: true, data }</code> or <code>{ success: false, error }</code> instead of throwing. On failure it forwards an <code>AppError</code> with status <code>422</code> and the list of issues; on success it stores the DTOs on <code>res.locals.validated</code>. No request property is overwritten, so the Express 5 read-only <code>req.query</code> getter is never assigned to.</p>
+      <pre><code>// validate.mjs
+import { z } from 'zod';
+import { AppError } from './errors.mjs';
+
+export function validate(schemas) {
+  return function validateRequest(req, res, next) {
     const validated = {};
-    for (const key of ['params', 'query', 'body']) {
-      if (!schemas[key]) continue;
-      const result = schemas[key].safeParse(req[key]);
+    for (const source of ['params', 'query', 'body']) {
+      const schema = schemas[source];
+      if (!schema) continue;
+      const result = schema.safeParse(req[source]);
       if (!result.success) {
-        return next(new AppError(422, 'Validation failed', result.error.issues));
+        const issues = result.error.issues.map((issue) =&gt; ({
+          source,
+          path: issue.path.join('.'),
+          message: issue.message,
+        }));
+        return next(new AppError(422, 'validation_failed', 'Validation failed', issues));
       }
-      validated[key] = result.data; // Unknown extra fields automatically stripped!
+      validated[source] = result.data; // contains only declared keys (Zod strips the rest by default)
     }
     res.locals.validated = validated;
-    next();
+    return next();
   };
-}</code></pre>
-      <div class="tip">
-        <strong>Automatic Mass-Assignment Protection:</strong> Because Zod strips unknown keys by default, even if an attacker sends <code>{ "name": "Ada", "role": "admin" }</code>, <code>res.locals.validated.body</code> contains ONLY <code>{ name: "Ada" }</code>!
-      </div>
+}
+
+// orders.schemas.mjs
+export const CreateOrderSchema = z.object({
+  sku: z.string().min(1).max(64),
+  qty: z.number().int().min(1).max(100),
+}); // { sku: 'PRO-1', qty: 2, role: 'admin' } becomes { sku: 'PRO-1', qty: 2 }; role is removed
+
+export const ListOrdersQuery = z.object({
+  page: z.coerce.number().int().min(1).max(1000).default(1),
+  status: z.enum(['created', 'paid', 'cancelled']).optional(),
+});
+
+// orders.routes.mjs
+ordersRouter.post('/',
+  validate({ body: CreateOrderSchema }),
+  async (req, res) =&gt; {
+    // Read the validated DTO, not req.body.
+    const { sku, qty } = res.locals.validated.body;
+    const order = await orderService.create({ sku, qty, userId: res.locals.auth.userId });
+    res.status(201).json({ data: order });
+  });</code></pre>
+      <p>The default stripping behaviour is a property of <code>z.object()</code>, not a guarantee that every schema is safe. <code>z.object().passthrough()</code> keeps unknown keys, and <code>z.object({ ... }).catchall(...)</code> or nested <code>z.record()</code> fields can admit arbitrary keys. A schema review should confirm that each endpoint's schema is an allowlist and that the handler never passes <code>req.body</code> directly to a repository. Where an unknown key signals a client bug that should be reported rather than ignored, <code>z.strictObject()</code> (or <code>.strict()</code>) returns a validation error for extra keys instead of stripping them.</p>
     </section>
 
     <section class="card">
-      <h2>2. Hardened File Uploads (<code>multer</code> vs. Presigned S3/R2 URLs)</h2>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4>Small Uploads via <code>multer</code></h4>
-          <p>Always enforce: <code>limits: { fileSize: 5 * 1024 * 1024, files: 1 }</code>, generate a random UUID filename (NEVER trust <code>file.originalname</code>!), verify real file magic bytes (not just extension), and store outside public web roots.</p>
-        </div>
-        <div class="mini-card">
-          <h4>Large Files (&gt; 10 MB) &rarr; Presigned URLs</h4>
-          <p>For videos/archives, have Express authenticate the user and return a short-lived S3/R2 Presigned PUT URL so the browser uploads straight to object storage without tying up your Express RAM/bandwidth!</p>
-        </div>
-      </div>
+      <h2>3. File uploads: <code>multer</code> and presigned URLs</h2>
+      <p>A file upload sent as <code>multipart/form-data</code> is a body format in which each part carries its own headers and content. <code>multer</code> is middleware that parses such requests and exposes files on <code>req.file</code> or <code>req.files</code>; it does not process any other content type. Parsing happens before the route handler, so the upload's limits are the first line of defence. Two delivery patterns are common: the application receives the bytes, or the client sends the bytes directly to object storage with a presigned Uniform Resource Locator (URL).</p>
+      <table>
+        <thead><tr><th>Pattern</th><th>When it fits</th><th>Controls the application must enforce</th><th>Main risks</th></tr></thead>
+        <tbody>
+          <tr><td><code>multer</code> with <code>memoryStorage()</code></td><td>Small files processed in memory, such as avatars or CSV imports under a few megabytes</td><td><code>limits.fileSize</code>, <code>limits.files</code>, allowed MIME types and field count, then content inspection before use</td><td>Memory exhaustion if the size limit is missing; spoofed MIME type and extension</td></tr>
+          <tr><td><code>multer</code> with <code>diskStorage()</code></td><td>Files that must be scanned or processed before storage elsewhere</td><td>Random generated file name, private temporary directory outside the web root, size and count limits, deletion after processing or on error</td><td>Path traversal from <code>originalname</code>; uploaded files served or executed from a public directory</td></tr>
+          <tr><td>Presigned URL to object storage</td><td>Large files such as video, archives or exports above the size the application should handle</td><td>Authenticate and authorize first; sign a short expiry, one key, one method, exact bucket and content length or type conditions</td><td>Overly long expiry; unrestricted key or method; bucket left public; no server-side verification after upload</td></tr>
+        </tbody>
+      </table>
+
+      <h3>3.1 Hardening a <code>multer</code> upload</h3>
+      <pre><code>// upload.mjs
+import multer from 'multer';
+import { randomUUID } from 'node:crypto';
+import { AppError } from './errors.mjs';
+
+const ALLOWED = new Map([
+  ['image/png', '.png'],
+  ['image/jpeg', '.jpg'],
+  ['application/pdf', '.pdf'],
+]);
+
+const upload = multer({
+  storage: multer.memoryStorage(),        // bytes held in memory for inspection
+  limits: {
+    fileSize: 5 * 1024 * 1024,            // 5,242,880 bytes
+    files: 1,
+    fields: 10,
+  },
+  fileFilter(_req, file, cb) {
+    if (!ALLOWED.has(file.mimetype)) {
+      return cb(new AppError(415, 'unsupported_file_type', 'Unsupported file type'));
+    }
+    cb(null, true);
+  },
+});
+
+// Route: multer error codes (for example LIMIT_FILE_SIZE) must be mapped in the error handler.
+documentsRouter.post('/import', upload.single('file'), async (req, res) =&gt; {
+  if (!req.file) throw new AppError(400, 'file_missing', 'A file part named "file" is required');
+  // Do not trust req.file.mimetype or originalname alone: check the file signature (magic bytes).
+  const detected = await detectFileType(req.file.buffer); // server-side content inspection
+  if (!ALLOWED.has(detected?.mime)) {
+    throw new AppError(422, 'file_content_mismatch', 'File content does not match an accepted type');
+  }
+  const key = `imports/${randomUUID()}${ALLOWED.get(detected.mime)}`; // never use originalname
+  await objectStorage.putObject({ key, body: req.file.buffer, contentType: detected.mime });
+  res.status(201).json({ key });
+});</code></pre>
+      <p>The MIME type in <code>req.file.mimetype</code> and the extension in <code>req.file.originalname</code> come from the client and can be forged. Content inspection reads the first bytes of the buffer and compares them with the expected file signature; a file whose declared type does not match its bytes is rejected. The stored name is generated with <code>randomUUID()</code> from the Node.js <code>node:crypto</code> module, so the client cannot influence the directory or extension. Multer reports its limit violations as a <code>MulterError</code> with codes such as <code>LIMIT_FILE_SIZE</code>; the centralized error handler should translate them to <code>413</code> or <code>400</code>.</p>
+
+      <h3>3.2 Presigned URLs for large files</h3>
+      <pre><code>// POST /v1/uploads/avatar-url  { contentType: 'image/png', contentLength: 84213 }
+// Express authenticates the user, restricts the key prefix and returns a short-lived signed PUT URL.
+import { PutObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { randomUUID } from 'node:crypto';
+
+uploadsRouter.post('/avatar-url', requireAuth, validate({ body: AvatarUploadSchema }), async (req, res) =&gt; {
+  const { contentType, contentLength } = res.locals.validated.body;
+  const key = `avatars/${res.locals.auth.userId}/${randomUUID()}`;
+  const command = new PutObjectCommand({
+    Bucket: process.env.UPLOADS_BUCKET,
+    Key: key,
+    ContentType: contentType,
+    ContentLength: contentLength,
+  });
+  const uploadUrl = await getSignedUrl(s3, command, { expiresIn: 300 }); // seconds
+  res.status(201).json({ uploadUrl, key, expiresIn: 300 });
+});
+// Effect: the client sends PUT uploadUrl with the exact Content-Type and length; the bucket rejects a different key or method.
+// The bucket stays private; reads go through GET URLs the application signs after authorization.</code></pre>
+      <p>The presigned URL delegates the byte transfer to object storage, not the authorization decision. The application still authenticates the caller, limits the size, type and key prefix, and verifies the stored object (size, type, content) before any other user can read it. The signature covers the method, bucket, key and expiration; conditions such as <code>ContentLength</code> or a POST policy's content-length range restrict what the client can upload. A Time To Live (TTL) of a few minutes limits the window in which a leaked URL can be reused.</p>
     </section>
 
     <section class="card">
-      <h2>3. Streaming Downloads Safely in Express</h2>
-      <pre><code>import { createReadStream } from 'node:fs';
+      <h2>4. Streaming responses and backpressure</h2>
+      <p>A <strong>stream</strong> is a Node.js object that produces or consumes data in chunks instead of holding it all in memory. A <code>Readable</code> produces chunks and a <code>Writable</code> consumes them; an HTTP response is a <code>Writable</code> stream. <strong>Backpressure</strong> is the mechanism that slows a fast producer when a slow consumer's buffer is full. The writable's <code>write()</code> method returns <code>false</code> when its internal buffer has reached its high-water mark; the producer should stop and wait for the <code>'drain'</code> event before writing more. <code>pipeline()</code> from <code>node:stream/promises</code> connects streams, propagates errors, calls <code>destroy()</code> on failure and returns a promise that settles when the transfer finishes.</p>
+      <pre><code>// GET /v1/exports/:id/download — streams a file without buffering it in memory.
+import { createReadStream } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 
-app.get('/v1/exports/:id/download', requireAuth, async (req, res) => {
-  const filePath = await exportService.getSafePath(req.params.id, res.locals.user.id);
-  res.setHeader('Content-Type', 'text/csv');
+exportsRouter.get('/:id/download', requireAuth, async (req, res) =&gt; {
+  // The service proves ownership and returns an absolute path inside the export directory.
+  const filePath = await exportService.getOwnedExportPath(req.params.id, res.locals.auth.userId);
+  if (!filePath) throw new AppError(404, 'export_not_found', 'Export not found');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="export.csv"');
-  await pipeline(createReadStream(filePath), res); // Clean backpressure + auto-cleanup!
+  await pipeline(createReadStream(filePath), res);
+  // Effect: the response completes when the file ends; if the read fails before headers are sent,
+  // the rejected pipeline() is forwarded to the error handler by Express 5.
 });</code></pre>
+      <table>
+        <thead><tr><th>Approach</th><th>Memory use</th><th>Backpressure</th><th>Error handling</th></tr></thead>
+        <tbody>
+          <tr><td><code>readFile()</code> then <code>res.send(buffer)</code></td><td>Entire object in memory plus the response copy</td><td>None</td><td>Error thrown before any write; reaches the error handler with headers unsent</td></tr>
+          <tr><td><code>readable.pipe(res)</code></td><td>Bounded by stream buffers</td><td>Yes</td><td><code>pipe()</code> does not forward source errors to the destination; the source needs an error handler or <code>pipeline()</code></td></tr>
+          <tr><td><code>await pipeline(readable, res)</code></td><td>Bounded by stream buffers</td><td>Yes</td><td>Rejects on failure and destroys both streams; the async handler forwards the rejection</td></tr>
+          <tr><td>Manual <code>res.write(chunk)</code> loop</td><td>Grows if <code>write()</code> is ignored</td><td>Only if the code checks the return value and waits for <code>'drain'</code></td><td>Each write must handle errors and the loop must stop when the client disconnects</td></tr>
+        </tbody>
+      </table>
+      <p>For files already on local disk, <code>res.sendFile()</code> and <code>res.download()</code> use the <code>send</code> library, which adds range requests, <code>ETag</code> and <code>Last-Modified</code> handling and rejects paths outside the configured <code>root</code>. Manual streaming is appropriate when the bytes come from object storage, are generated on the fly, or need transformation. In Express 5 the <code>dotfiles</code> option for <code>res.sendFile()</code> defaults to <code>"ignore"</code>, and the old <code>hidden</code> and <code>from</code> options were removed in favour of <code>dotfiles</code> and <code>root</code>.</p>
+      <p>Once the first chunk has been written, <code>res.headersSent</code> is <code>true</code> and the error handler cannot change the status code. A mid-stream failure can only abort the connection: Express's default handler closes the socket so the client sees an incomplete response, and the application logs the error. This is why a pre-stream ownership or existence check should run before any headers are set.</p>
     </section>
 
     <section class="card">
-      <h2>4. Live Demo: Validation &amp; Mass-Assignment Stripper</h2>
-      <p>Edit the incoming JSON payload below (notice the sneaky <code>"role": "admin"</code> field!) and run it through the Express Zod validator:</p>
+      <h2>5. Demonstration: validation and mass-assignment stripper</h2>
+      <p>The demonstration applies one schema to an editable JSON payload: <code>name</code> must be a string of at least two characters and <code>qty</code> must be an integer from 1 to 100. It models the Zod validator in section 2. A payload that fails returns <code>422</code> with the issue list; a payload that passes shows the DTO and lists the extra keys that were stripped. It is a browser model with fixed rules and does not load Zod.</p>
       <div class="demo-box">
         <div class="controls">
           <input type="text" id="valJson" value='{"name":"Ada Lovelace","qty":2,"role":"admin"}' style="flex:1; min-width:260px;">
@@ -83,6 +207,58 @@ app.get('/v1/exports/:id/download', requireAuth, async (req, res) => {
         </div>
         <div id="valOut" class="output-panel"></div>
       </div>
+      <p>Submitting <code>{"name":"Ada Lovelace","qty":2,"role":"admin"}</code> produces the DTO <code>{"name":"Ada Lovelace","qty":2}</code> and reports <code>role</code> as stripped. Because <code>role</code> is not in the schema, it never reaches <code>res.locals.validated.body</code>; the handler cannot assign it to a user record even if the service accepts a <code>role</code> field.</p>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Validating <code>req.body</code> when no parser ran.</strong> The value is <code>undefined</code> and every schema fails; if the handler reads fields before validating, destructuring throws a <code>TypeError</code>. Mount the parser first and return <code>415</code> when the content type is unsupported.</li>
+        <li><strong>Assigning the parsed result back to <code>req.query</code>.</strong> In Express 5 that property is a read-only getter; the assignment throws in strict mode and has no effect otherwise. Store DTOs on <code>res.locals.validated</code>.</li>
+        <li><strong>Passing <code>req.body</code> to the repository instead of the DTO.</strong> Stripping inside the middleware protects nothing if the handler still uses the original <code>req.body</code>. Only the validated object is safe.</li>
+        <li><strong>Schemas that are not allowlists.</strong> <code>.passthrough()</code>, <code>.catchall()</code> or bare <code>z.record()</code> fields admit arbitrary keys. Review schemas for extra keys; use <code>z.strictObject()</code> where extra keys should fail instead of being stripped.</li>
+        <li><strong>Validation failures forwarded as 500.</strong> A schema failure is an expected <code>422</code> (or <code>400</code>) with a field list, not an unhandled error. Forward a typed <code>AppError</code> from the middleware.</li>
+        <li><strong><code>multer</code> without limits.</strong> Omitted <code>limits.fileSize</code> and <code>limits.files</code> allow a client to exhaust memory or disk. Size, file count and field count need explicit values, and the error handler must map <code>LIMIT_FILE_SIZE</code> to <code>413</code>.</li>
+        <li><strong>Trusting <code>originalname</code> or the declared MIME type.</strong> The file name can contain path separators or a double extension, and the MIME type is supplied by the client. Generate the stored name with <code>randomUUID()</code> and verify the content signature.</li>
+        <li><strong>Saving uploads inside a publicly served directory.</strong> A file under the web root can be requested directly, and an active format such as HTML or SVG can execute script in the site's origin. Store uploads privately and serve them only through an authorized handler with fixed content types and <code>Content-Disposition: attachment</code> where appropriate.</li>
+        <li><strong>Temporary files left behind after a failed request.</strong> When validation or a database write fails after <code>diskStorage</code> or an object-storage upload, the partial file remains. Clean up in a <code>finally</code> or a compensating step.</li>
+        <li><strong>Presigned URLs without constraints.</strong> A URL signed for any key, any content type or an hour-long expiry lets a user overwrite other objects or distribute a public upload link. Sign one key, one method, a short TTL and size or type conditions; keep the bucket private.</li>
+        <li><strong>Unhandled stream errors.</strong> A <code>Readable</code> that emits <code>'error'</code> without a listener throws an uncaught exception. <code>pipe()</code> does not forward source errors to the destination; use <code>pipeline()</code> or attach an error handler.</li>
+        <li><strong>Ignoring the return value of <code>res.write()</code>.</strong> A loop that keeps writing while <code>write()</code> returns <code>false</code> grows the response buffer in memory when the client is slow, and it keeps reading the source at full speed. Wait for <code>'drain'</code> or use <code>pipeline()</code>.</li>
+        <li><strong>Writing a JSON error after streaming has started.</strong> <code>res.headersSent</code> is <code>true</code> after the first chunk, so the error handler must delegate to <code>next(err)</code> instead of writing a second response.</li>
+        <li><strong>Forgetting multipart content types.</strong> <code>multer</code> ignores requests that are not <code>multipart/form-data</code>; a JSON body sent to an upload route leaves <code>req.file</code> undefined. Check for the expected part and return <code>400</code>.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://expressjs.com/en/5x/api/request/" target="_blank" rel="noopener noreferrer">Express 5.x API — Request (<code>req.body</code>, <code>req.query</code>, <code>req.params</code>)</a></li>
+        <li><a href="https://expressjs.com/en/5x/api/response/" target="_blank" rel="noopener noreferrer">Express 5.x API — Response (<code>res.sendFile</code>, <code>res.download</code>, <code>res.headersSent</code>)</a></li>
+        <li><a href="https://expressjs.com/en/guide/migrating-5.html" target="_blank" rel="noopener noreferrer">Express guide — Moving to Express 5 (<code>res.sendFile</code> options, <code>req.query</code>)</a></li>
+        <li><a href="https://github.com/expressjs/multer" target="_blank" rel="noopener noreferrer">multer — Readme (storage engines, <code>limits</code>, error handling)</a></li>
+        <li><a href="https://zod.dev/" target="_blank" rel="noopener noreferrer">Zod documentation (object schemas, <code>safeParse</code>, issues, unknown key handling)</a></li>
+        <li><a href="https://nodejs.org/api/stream.html" target="_blank" rel="noopener noreferrer">Node.js documentation — Stream (backpressure, <code>pipeline</code>, <code>drain</code>)</a></li>
+        <li><a href="https://nodejs.org/api/stream.html#streampipelinesource-transforms-destination-callback" target="_blank" rel="noopener noreferrer">Node.js documentation — <code>stream.pipeline()</code></a></li>
+        <li><a href="https://nodejs.org/api/crypto.html" target="_blank" rel="noopener noreferrer">Node.js documentation — <code>node:crypto</code> (<code>randomUUID()</code>)</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110" target="_blank" rel="noopener noreferrer">RFC 9110 — HTTP Semantics (status codes and content negotiation)</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Cheat Sheet Series — File Upload Cheat Sheet</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Mass_Assignment_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Cheat Sheet Series — Mass Assignment Cheat Sheet</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Explain why validating into a new DTO and then reading only that DTO is safer than mutating <code>req.body</code> in place.</li>
+        <li>What does <code>z.object()</code> do with unknown keys by default, and which schema constructs disable that stripping?</li>
+        <li>Why does the validation middleware store results on <code>res.locals.validated</code> instead of assigning <code>req.query = result.data</code>?</li>
+        <li>Name four controls that a <code>multer</code> upload route must enforce, and explain why the declared MIME type is not one of the checks that can be trusted.</li>
+        <li>In the presigned URL pattern, which decisions remain the Express application's responsibility, and what does the signature restrict?</li>
+        <li>Define backpressure and state what <code>res.write()</code> returns when the destination buffer is full.</li>
+        <li>Why is <code>pipeline(createReadStream(path), res)</code> preferred over <code>createReadStream(path).pipe(res)</code> inside an Express 5 async handler?</li>
+        <li>After the first chunk of a streamed response is written, what can the centralized error handler still do?</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">

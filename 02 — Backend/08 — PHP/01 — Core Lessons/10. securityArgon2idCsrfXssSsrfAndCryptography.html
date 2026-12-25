@@ -18,74 +18,253 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 10 · Cryptographic &amp; Web Defense</span>
-      <h1>Security: <code>PASSWORD_ARGON2ID</code>, CSRF, XSS, SSRF &amp; <code>libsodium</code></h1>
+      <span class="hero-eyebrow">Lesson 10 · Password, web and cryptographic defenses</span>
+      <h1>Security: password hashing, XSS, CSRF, SSRF and cryptography</h1>
       <p>
-        Modern PHP actually ships some of the cleanest built-in cryptography and security primitives of any backend language—including
-        native <code>PASSWORD_ARGON2ID</code>, constant-time <code>hash_equals()</code>, CSPRNG <code>random_bytes()</code>, and core <code>libsodium</code>!
+        Scope: password storage with the PHP password hashing functions, output escaping against cross-site scripting (XSS), cross-site request forgery (CSRF) tokens, unsafe deserialization, file upload handling, server-side request forgery (SSRF), production error configuration, and authenticated encryption with the Sodium extension. The lesson assumes HTTP sessions from lesson 8, SQL from lesson 9, and basic cryptographic terminology.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Password Hashing With Smooth Future Upgrades</h2>
+      <h2>1. Password storage</h2>
+      <p>A password hash is a one-way transformation of a password that is stored so that the original password cannot be recovered directly from the stored value. A salt is a random value generated per password and stored alongside the hash so that identical passwords produce different stored hashes and precomputed tables cannot be reused. A work factor is the cost parameter that controls how much computation a single hash requires; it is stored inside the hash string by PHP's password functions so that verification uses the original parameters. The <code>password_hash()</code> function creates a hash, <code>password_verify()</code> checks a plaintext password against it, and <code>password_needs_rehash()</code> reports whether a stored hash uses outdated algorithm or cost settings.</p>
+      <table>
+        <thead>
+          <tr><th>Algorithm constant</th><th>Current meaning</th><th>Suitable use</th><th>Limits and notes</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>PASSWORD_DEFAULT</code></td><td>Alias for <code>PASSWORD_BCRYPT</code> in current PHP releases; intended to change in future releases when stronger defaults are adopted</td><td>Default choice for new passwords; store at least 255 bytes per hash because the length can change</td><td>bcrypt truncates passwords after 72 bytes; the default cost was raised from 10 to 12 in PHP 8.4</td></tr>
+          <tr><td><code>PASSWORD_BCRYPT</code></td><td>bcrypt with a 128-bit salt and cost parameter</td><td>Explicit bcrypt selection</td><td>72-byte password truncation; maximum input length must be documented</td></tr>
+          <tr><td><code>PASSWORD_ARGON2ID</code></td><td>Argon2id, a memory-hard password hashing function</td><td>Selected when the build provides Argon2id and a memory-hard configuration is required</td><td>Available when PHP is built with libargon2 or libsodium support; memory, time, and thread costs must be tuned to the host</td></tr>
+        </tbody>
+      </table>
       <pre><code>&lt;?php
 declare(strict_types=1);
 
-// 1. Hashing at registration (NEVER use md5, sha1, or raw sha256!)
-$hash = password_hash($plainPassword, PASSWORD_ARGON2ID, [
-    'memory_cost' =&gt; 65536, // 64 MiB
-    'time_cost'   =&gt; 4,
-    'threads'     =&gt; 2,
-]);
+$plainPassword = 'correct horse battery staple';
+$userId = 42;
 
-// 2. Verifying at login + transparent rehashing when cost parameters increase!
-if (password_verify($submittedPassword, $storedHash)) {
-    if (password_needs_rehash($storedHash, PASSWORD_ARGON2ID, ['memory_cost' =&gt; 65536])) {
-        $newHash = password_hash($submittedPassword, PASSWORD_ARGON2ID, ['memory_cost' =&gt; 65536]);
-        saveUpdatedHash($userId, $newHash);
-    }
-}</code></pre>
+// Registration: one random salt is generated per call and embedded in the hash.
+$storedHash = password_hash($plainPassword, PASSWORD_DEFAULT);
+var_dump($storedHash !== $plainPassword); // bool(true)
+
+// Login: verify the submitted password against the stored hash.
+$submittedPassword = 'correct horse battery staple';
+$isValid = password_verify($submittedPassword, $storedHash);
+var_dump($isValid); // bool(true)
+
+// If the algorithm or cost has changed, rehash after successful verification.
+if ($isValid &amp;&amp; password_needs_rehash($storedHash, PASSWORD_DEFAULT)) {
+    $newHash = password_hash($submittedPassword, PASSWORD_DEFAULT);
+    // Persist $newHash for $userId in the user record.
+}
+
+// Negative checks.
+var_dump(password_verify('wrong password', $storedHash)); // bool(false)
+var_dump(password_get_info($storedHash)['algoName']);     // "bcrypt" on current PHP releases</code></pre>
+      <p><strong>Output:</strong></p>
+      <pre><code>bool(true)
+bool(true)
+bool(false)
+string(6) "bcrypt"</code></pre>
+      <p>The hash string returned by <code>password_hash()</code> contains the algorithm identifier, cost or parameters, salt, and derived key, so no separate salt column is needed. Two hashes of the same password differ because each call generates a fresh random salt. <code>password_verify()</code> is documented as safe against timing attacks; application code must not compare stored hashes with <code>==</code>, <code>===</code>, or a fast digest. Rehashing occurs only after a successful verification of the plaintext, because the plaintext is not available otherwise and unverified input must not overwrite a stored credential.</p>
+      <p>Password hashing differs from general-purpose hashing. Fast functions such as MD5, SHA-1, and plain SHA-256 are designed for speed and are unsuitable for passwords because an attacker with a copy of the hashes can test large numbers of guesses quickly. Rate limiting, multi-factor authentication, breached-password checks, and never logging passwords or reset tokens complement hashing; they do not replace it. Password reset tokens and session identifiers also require the cryptographically secure random generator described in section 5.</p>
     </section>
 
     <section class="card">
-      <h2>2. Essential Built-In Security Primitives</h2>
+      <h2>2. Output escaping and cross-site scripting</h2>
+      <p>Cross-site scripting (XSS) is a vulnerability in which untrusted data is emitted into a Hypertext Markup Language (HTML) document or another browser-interpreted context without escaping, so the browser executes attacker-controlled script. Escaping converts characters that have special meaning in the target context into representations that are displayed as data. The required escaping function depends on the context: HTML text, a quoted HTML attribute, a JavaScript string, a Cascading Style Sheets (CSS) value, and a Uniform Resource Locator (URL) have different syntax rules.</p>
       <table>
         <thead>
-          <tr><th>Threat</th><th>Wrong Legacy PHP</th><th>Modern Safe PHP</th></tr>
+          <tr><th>Output context</th><th>Safe handling</th><th>Unsafe example</th></tr>
         </thead>
         <tbody>
-          <tr>
-            <td><strong>XSS in HTML Output</strong></td>
-            <td><code>echo $userName;</code></td>
-            <td><code>echo htmlspecialchars($userName, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');</code> (or Twig/Blade auto-escaping)</td>
-          </tr>
-          <tr>
-            <td><strong>Token / CSRF / HMAC Check</strong></td>
-            <td><code>$a == $b</code> or <code>$a === $b</code></td>
-            <td><code>hash_equals($expected, $provided)</code> (constant-time!)</td>
-          </tr>
-          <tr>
-            <td><strong>Random Tokens / CSRF</strong></td>
-            <td><code>rand()</code>, <code>mt_rand()</code>, <code>uniqid()</code></td>
-            <td><code>bin2hex(random_bytes(32))</code> (cryptographically secure OS CSPRNG!)</td>
-          </tr>
-          <tr>
-            <td><strong>Symmetric Encryption</strong></td>
-            <td>Homegrown OpenSSL AES-CBC without MAC</td>
-            <td>Core <strong><code>libsodium</code></strong> AEAD: <code>sodium_crypto_aead_xchacha20poly1305_ietf_encrypt()</code> with unique 24-byte <code>random_bytes()</code> nonce!</td>
-          </tr>
-          <tr>
-            <td><strong>File Upload Path Traversal</strong></td>
-            <td><code>move_uploaded_file(..., $_FILES['f']['name'])</code></td>
-            <td>Inspect MIME magic bytes (`finfo`), enforce byte size limit, rename to UUID, store outside `public/` webroot!</td>
-          </tr>
+          <tr><td>HTML element content</td><td><code>htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')</code></td><td><code>echo $value;</code>; raw HTML from a user field</td></tr>
+          <tr><td>Quoted HTML attribute</td><td>Escape with <code>htmlspecialchars(..., ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')</code> and keep the attribute quoted</td><td>Unquoted attributes or values that break out of the quote</td></tr>
+          <tr><td>JavaScript data embedded in HTML</td><td><code>json_encode($value, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_THROW_ON_ERROR)</code>, or pass data in a non-executable JSON element</td><td>String interpolation into a <code>&lt;script&gt;</code> block</td></tr>
+          <tr><td>URL query or path component</td><td><code>rawurlencode()</code> after scheme and host validation</td><td>Concatenating user input into <code>href</code> without protocol checks</td></tr>
+          <tr><td>Rich HTML from users</td><td>An allow-list HTML sanitizer that outputs safe markup</td><td><code>strip_tags()</code> alone or regex-based filtering</td></tr>
         </tbody>
       </table>
+      <pre><code>&lt;?php
+declare(strict_types=1);
+
+$name = 'Ada &lt;script&gt;alert("xss")&lt;/script&gt; Lovelace';
+$title = 'Invoice "42" &amp; receipt';
+
+$safeName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+$safeTitle = htmlspecialchars($title, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+
+echo '&lt;p&gt;', $safeName, '&lt;/p&gt;', PHP_EOL;
+echo '&lt;a title="', $safeTitle, '"&gt;Open&lt;/a&gt;', PHP_EOL;
+
+$json = json_encode(
+    ['name' =&gt; $name, 'close' =&gt; '&lt;/script&gt;'],
+    JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_THROW_ON_ERROR
+);
+echo $json, PHP_EOL;</code></pre>
+      <p><strong>Output:</strong></p>
+      <pre><code>&lt;p&gt;Ada &amp;lt;script&amp;gt;alert(&amp;quot;xss&amp;quot;)&amp;lt;/script&amp;gt; Lovelace&lt;/p&gt;
+&lt;a title="Invoice &amp;quot;42&amp;quot; &amp;amp; receipt"&gt;Open&lt;/a&gt;
+{"name":"Ada \u003Cscript\u003Ealert(\u0022xss\u0022)\u003C\/script\u003E Lovelace","close":"\u003C\/script\u003E"}</code></pre>
+      <p>The HTML output contains entity references instead of executable tags or attribute-breaking quotes. The JSON output contains Unicode escape sequences for angle brackets, ampersands, apostrophes, and quotes, so the encoded value cannot terminate a surrounding script element. The flags <code>ENT_QUOTES</code> escape both single and double quotes, <code>ENT_SUBSTITUTE</code> replaces invalid code unit sequences with the Unicode replacement character instead of returning an empty string, and the explicit <code>'UTF-8'</code> encoding aligns escaping with the document encoding. PHP 8.1 and later default to <code>ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401</code>, but passing the flags explicitly keeps the policy visible and independent of configuration.</p>
+      <p>Escaping must happen at output, not only at input. Storing an escaped value in the database corrupts the original data and causes double escaping when a different context needs the raw value. Template engines such as Twig and Blade escape HTML by default, but their raw or unescaped output operators disable the protection; every such use requires a context review. Content Security Policy (CSP) headers can reduce the impact of an XSS defect, but CSP is a defense-in-depth control and does not replace correct escaping.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Cross-site request forgery and tokens</h2>
+      <p>Cross-site request forgery (CSRF) is an attack in which a browser is induced to send a state-changing request to a site where the user is authenticated, causing the site to perform an action with the user's session credentials. The synchronizer token pattern defends against CSRF by requiring a random token that the attacker cannot read: the server stores a token in the user's session, embeds the same token in each state-changing form, and compares the submitted token with the session token before processing the request. The token must be unpredictable, tied to the session, and checked with a timing-safe string comparison.</p>
+      <pre><code>&lt;?php
+declare(strict_types=1);
+
+session_set_cookie_params([
+    'lifetime' =&gt; 0,
+    'path' =&gt; '/',
+    'secure' =&gt; true,
+    'httponly' =&gt; true,
+    'samesite' =&gt; 'Lax',
+]);
+ini_set('session.use_strict_mode', '1');
+session_start();
+
+function csrfToken(): string
+{
+    if (!isset($_SESSION['csrf_token']) || !is_string($_SESSION['csrf_token'])) {
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+    }
+    return $_SESSION['csrf_token'];
+}
+
+function verifyCsrfToken(mixed $submitted): bool
+{
+    if (!isset($_SESSION['csrf_token']) || !is_string($_SESSION['csrf_token'])) {
+        return false;
+    }
+    if (!is_string($submitted) || $submitted === '') {
+        return false;
+    }
+    return hash_equals($_SESSION['csrf_token'], $submitted);
+}
+
+$token = csrfToken();
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+
+if ($method === 'POST') {
+    if (!verifyCsrfToken($_POST['csrf_token'] ?? null)) {
+        http_response_code(403);
+        echo 'Invalid CSRF token', PHP_EOL;
+        exit;
+    }
+    echo 'State change accepted', PHP_EOL;
+    exit;
+}
+
+echo '&lt;form method="post"&gt;', PHP_EOL;
+echo '&lt;input type="hidden" name="csrf_token" value="',
+    htmlspecialchars($token, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '"&gt;', PHP_EOL;
+echo '&lt;button type="submit"&gt;Submit&lt;/button&gt;', PHP_EOL;
+echo '&lt;/form&gt;', PHP_EOL;</code></pre>
+      <p><strong>Effect:</strong> a GET request prints a form containing a hidden input with the session token; a POST request with the matching token prints <code>State change accepted</code>; a POST request with a missing, non-string, or different token returns status 403 and prints <code>Invalid CSRF token</code>. The token is generated with <code>random_bytes(32)</code>, encoded as 64 hexadecimal characters, and compared with <code>hash_equals()</code>. <code>hash_equals()</code> checks string equality without leaking the position of the first difference through execution time; its first argument is the known secret and its second argument is the user-supplied value.</p>
+      <p>Session cookie attributes contribute to CSRF resistance but do not replace tokens. <code>SameSite=Lax</code> prevents the cookie from being sent on most cross-site subrequests and cross-site POST requests, while top-level navigation and browser-specific behavior still warrant explicit request validation. <code>SameSite=Strict</code> is stricter but can break inbound links, and <code>SameSite=None</code> requires <code>Secure</code> and allows cross-site sending. State-changing operations must not be performed on GET requests. An <code>Origin</code> or <code>Referer</code> check can be added as defense in depth, with careful handling of proxies, but it does not replace a per-session token. CSRF protection is required when credentials are sent automatically by the browser, such as session cookies; APIs authenticated only by an explicit <code>Authorization</code> header have different exposure and still require their own authorization and token-theft controls.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Deserialization, file uploads, SSRF and production errors</h2>
+      <p>Deserialization is the reconstruction of PHP values or objects from a stored or transmitted representation. PHP's <code>unserialize()</code> reconstructs objects and invokes lifecycle methods such as <code>__wakeup()</code> or <code>__unserialize()</code> and, later, <code>__destruct()</code>; a crafted payload can trigger application code and autoloading. Object injection is the resulting class of vulnerabilities in which attacker-controlled serialized data instantiates unexpected classes or sets unexpected properties. Server-side request forgery (SSRF) is a vulnerability in which an application fetches a URL chosen or influenced by an attacker, allowing access to internal services, loopback interfaces, link-local addresses, or cloud metadata endpoints.</p>
+      <table>
+        <thead>
+          <tr><th>Risk</th><th>Unsafe pattern</th><th>Required control</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Untrusted deserialization</td><td><code>unserialize($_COOKIE['prefs'])</code></td><td>Use JSON for untrusted data; if legacy serialized data must be read, authenticate it with <code>hash_hmac()</code> using a secret key before deserialization and treat it as trusted input</td></tr>
+          <tr><td>File uploads</td><td><code>move_uploaded_file($tmp, 'public/uploads/' . $_FILES['f']['name'])</code></td><td>Check upload status and size, verify MIME from file content with <code>finfo</code>, generate a random stored name, store outside the webroot, and serve through an authorized handler</td></tr>
+          <tr><td>SSRF</td><td>Server fetches <code>$_GET['url']</code> without network restrictions</td><td>Allow-list schemes and hosts if possible, resolve and reject loopback, private, link-local, and reserved addresses, revalidate redirects, and apply egress firewall rules</td></tr>
+          <tr><td>Production error disclosure</td><td><code>display_errors = On</code> in production</td><td><code>display_errors = Off</code>, <code>display_startup_errors = Off</code>, <code>log_errors = On</code>, and generic client responses with a correlation identifier</td></tr>
+        </tbody>
+      </table>
+      <pre><code># Development and production differ in where errors are displayed.
+
+# Development (php.ini or -d flags): display errors for the developer.
+display_errors = On
+display_startup_errors = On
+error_reporting = E_ALL
+
+# Production: send errors to the server log, never to the HTTP response.
+display_errors = Off
+display_startup_errors = Off
+log_errors = On
+error_reporting = E_ALL
+expose_php = Off</code></pre>
+      <p><strong>Effect:</strong> with the production settings, PHP writes errors to the configured error log destination and returns an empty body or the application's generic error page to the client; stack traces, absolute file paths, SQL fragments, and configuration values are not sent to the browser. The <code>expose_php = Off</code> setting removes the <code>X-Powered-By</code> response header. These settings do not catch exceptions by themselves: the application still needs a top-level exception handler that logs the full exception with a correlation identifier and returns a sanitized response.</p>
+      <p>For deserialization, the PHP manual warns that <code>unserialize()</code> must not receive untrusted input regardless of the <code>allowed_classes</code> option. Passing <code>['allowed_classes' =&gt; false]</code> prevents object instantiation for many payloads, but it does not make untrusted input safe because resource and scalar behaviors and application assumptions still matter; the documented boundary is to use JSON and authenticate stored serialized data with a keyed hash such as HMAC (Hash-based Message Authentication Code, <code>hash_hmac()</code>). For uploads, the client-provided <code>$_FILES['f']['type']</code> is an untrusted header value and the original file name can contain path separators or executable extensions. A stored file outside the document root avoids direct execution and path traversal; when files must be served, an application endpoint checks authorization and sets a safe <code>Content-Type</code>, <code>Content-Disposition</code>, and <code>X-Content-Type-Options: nosniff</code>.</p>
+      <p>SSRF defenses must operate on the resolved network destination, not only on the textual URL. A parser such as <code>Uri\Rfc3986\Uri</code> or <code>Uri\WhatWg\Url</code> from lesson 8 checks syntax and normalizes components, but it does not classify an address as private or public. The HTTP client must block non-HTTP schemes, loopback addresses (<code>127.0.0.0/8</code>, <code>::1</code>), private ranges, link-local ranges including <code>169.254.169.254</code>, and other reserved ranges; it must also revalidate every redirect because an allowed public URL can redirect to an internal address. DNS rebinding, where a name resolves first to a public address and later to a private one, requires pinning the validated address or enforcing network egress policy.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Randomness, authenticated encryption and secrets</h2>
+      <p>A cryptographically secure pseudorandom number generator (CSPRNG) is an algorithm that produces random values suitable for keys, tokens, nonces, and salts, where the output is not predictable from earlier output. PHP provides <code>random_bytes()</code> and <code>random_int()</code> for this purpose; they use the operating system's CSPRNG. Functions such as <code>rand()</code>, <code>mt_rand()</code>, and <code>uniqid()</code> are not suitable for security tokens because their outputs are predictable or based on time. Authenticated encryption with associated data (AEAD) is an encryption mode that produces ciphertext and an authentication tag, detects tampering or wrong associated data, and optionally authenticates additional data that is not encrypted. A nonce is a value used once with a key in an AEAD mode; reusing a nonce with the same key destroys the security guarantees of the mode.</p>
+      <table>
+        <thead>
+          <tr><th>Need</th><th>Recommended primitive</th><th>Reason and caveat</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Random token, key, or nonce</td><td><code>random_bytes()</code></td><td>Uses the operating system CSPRNG; encode with <code>bin2hex()</code> or a base64 variant when text is required</td></tr>
+          <tr><td>Uniform random integer in a range</td><td><code>random_int($min, $max)</code></td><td>Unbiased and CSPRNG-backed; throws <code>Random\RandomException</code> on failure</td></tr>
+          <tr><td>Timing-safe comparison of secrets</td><td><code>hash_equals($known, $user)</code></td><td>Compares strings without leaking the first differing position; both arguments must be strings</td></tr>
+          <tr><td>Reversible encryption with integrity</td><td><code>sodium_crypto_aead_xchacha20poly1305_ietf_encrypt()</code> and the matching decrypt function</td><td>Uses a 32-byte key and 24-byte nonce; returns the plaintext on success or <code>false</code> on authentication failure</td></tr>
+          <tr><td>Password verification</td><td><code>password_hash()</code> and <code>password_verify()</code></td><td>One-way, salted, and deliberately slow; never use reversible encryption for passwords</td></tr>
+        </tbody>
+      </table>
+      <pre><code>&lt;?php
+declare(strict_types=1);
+
+$key = random_bytes(SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_KEYBYTES);
+$nonce = random_bytes(SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES);
+$plaintext = 'card on file: 4242';
+$associatedData = 'tenant:42';
+
+$ciphertext = sodium_crypto_aead_xchacha20poly1305_ietf_encrypt(
+    $plaintext,
+    $associatedData,
+    $nonce,
+    $key,
+);
+
+$decrypted = sodium_crypto_aead_xchacha20poly1305_ietf_decrypt(
+    $ciphertext,
+    $associatedData,
+    $nonce,
+    $key,
+);
+
+var_dump($decrypted === $plaintext); // bool(true)
+
+$tampered = $ciphertext;
+$tampered[0] = chr(ord($tampered[0]) ^ 1);
+
+$result = sodium_crypto_aead_xchacha20poly1305_ietf_decrypt(
+    $tampered,
+    $associatedData,
+    $nonce,
+    $key,
+);
+
+var_dump($result); // bool(false)
+
+$token = bin2hex(random_bytes(32));
+echo strlen($token), PHP_EOL; // 64</code></pre>
+      <p><strong>Output:</strong></p>
+      <pre><code>bool(true)
+bool(false)
+64</code></pre>
+      <p>The first decrypt returns the original plaintext because the ciphertext, associated data, nonce, and key match. Flipping one bit of the ciphertext makes the authentication tag check fail, so the decrypt function returns <code>false</code> instead of unauthenticated plaintext. The function does not throw an exception on authentication failure; callers must check <code>=== false</code> before using the result. The associated data is authenticated but not included in the ciphertext output, so the application must store or reconstruct it consistently, for example a tenant identifier or record version. A unique random nonce must be generated for every encryption under the same key; the nonce does not need to be secret but must be stored with the ciphertext and must never repeat for the same key.</p>
+      <p>Encryption keys belong in a secret manager, hardware security module, or environment configuration that is not committed to source control, with rotation and access control appropriate to the data classification. Hashing is not encryption: a password hash cannot be decrypted, while AEAD ciphertext can be decrypted by anyone holding the key. Transport Layer Security (TLS) protects data in transit between client and server; AEAD protects data at rest or in an application-level envelope after TLS termination. <code>hash_hmac()</code> with SHA-256 is appropriate for message authentication and signed cookies when the secret key is strong and stored outside the code; it must not be used for password storage.</p>
     </section>
 
     <section class="lab-panel">
       <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: PHP Security Anti-Pattern Auditor</h3>
+        <h3 class="lab-title">Interactive Lab: PHP security anti-pattern auditor</h3>
         <span class="lab-tag">Security Scanner</span>
       </div>
       <div class="controls">
@@ -102,18 +281,77 @@ if (password_verify($submittedPassword, $storedHash)) {
       <div id="phpSecOut" class="output-box"></div>
     </section>
 
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Fast hashes used for passwords.</strong> MD5, SHA-1, and plain SHA-256 are general-purpose fast hashes and are unsuitable for password storage. Passwords require <code>password_hash()</code> with <code>PASSWORD_DEFAULT</code> or a vetted password hashing algorithm and a rehash policy.</li>
+        <li><strong>bcrypt input truncation.</strong> bcrypt truncates passwords after 72 bytes. Two long passphrases that share the first 72 bytes verify against the same hash. Documentation should state the limit, or an Argon2id configuration should be selected when long passphrases are required and the extension is available.</li>
+        <li><strong>Storing a fixed-width hash column.</strong> <code>PASSWORD_DEFAULT</code> can change algorithm, cost, and output length across PHP versions. A column or field that cannot hold at least 255 bytes will truncate or reject a future hash and lock users out.</li>
+        <li><strong>Comparing password hashes or tokens directly.</strong> Loose <code>==</code> performs type juggling, so distinct numeric strings can compare equal, and neither <code>==</code> nor <code>===</code> is documented as timing-safe for secret comparison. <code>password_verify()</code> handles password hashes, and <code>hash_equals()</code> handles token and signature strings.</li>
+        <li><strong>Missing or context-wrong escaping.</strong> Echoing user input without <code>htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')</code> allows script injection in HTML text and quoted attributes. The same function does not protect a JavaScript string, CSS value, or URL scheme; each context needs its own encoding.</li>
+        <li><strong>Double escaping or input-only escaping.</strong> Escaping before storage turns an apostrophe into an entity permanently and causes double-encoded output later. Raw values belong in storage; escaping belongs at each output boundary.</li>
+        <li><strong>CSRF checks with loose comparison or GET requests.</strong> Using <code>$_POST['csrf'] == $_SESSION['csrf']</code> combines type juggling with a non-timing-safe check, and accepting a token on a GET URL leaks it through history and logs. Tokens belong in request bodies or headers for state-changing methods and must be compared with <code>hash_equals()</code>.</li>
+        <li><strong>Relying on <code>SameSite</code> alone.</strong> <code>SameSite=Lax</code> reduces CSRF exposure but is not a complete CSRF defense across browsers, top-level navigations, and subdomains. A synchronizer token or equivalent request-forgery validation remains required for cookie-authenticated state changes.</li>
+        <li><strong>Predictable tokens from <code>uniqid()</code> or <code>rand()</code>.</strong> <code>uniqid()</code> derives from the current time and <code>rand()</code> or <code>mt_rand()</code> are not CSPRNGs. Reset tokens, CSRF tokens, session identifiers, and encryption nonces must use <code>random_bytes()</code> or the session handler's secure generator.</li>
+        <li><strong>Deserializing untrusted input.</strong> Passing a cookie, form field, queue message, or cache value from an untrusted source to <code>unserialize()</code> enables object injection, autoloading, and lifecycle-method execution. JSON is the interchange format for untrusted data; serialized stored data requires a keyed HMAC check before deserialization.</li>
+        <li><strong>Uploading to a public path with the original name.</strong> <code>move_uploaded_file()</code> with <code>$_FILES['f']['name']</code> permits <code>../</code> traversal and executable file names under the webroot, and the client-supplied MIME type is not trustworthy. Validate size and content, generate a random name, store outside the public directory, and serve through an authorized endpoint.</li>
+        <li><strong>SSRF checks based only on the URL string.</strong> Blocking the text <code>localhost</code> does not block equivalent representations, IPv6 loopback, private ranges, or a public URL that redirects inward. Resolve and validate the destination address, block reserved networks, revalidate redirects, and restrict outbound network access.</li>
+        <li><strong><code>display_errors</code> enabled in production.</strong> Error messages reveal absolute paths, SQL, credentials, and stack traces to clients. Production must disable display and startup error output, write errors to the log, and return a generic response with a correlation identifier.</li>
+        <li><strong>Nonce reuse or ignoring authentication failure.</strong> Reusing a nonce with the same AEAD key, or treating <code>false</code> from the decrypt function as a valid plaintext, breaks confidentiality or accepts tampered data. Generate a fresh nonce per encryption and treat <code>=== false</code> as an authentication failure.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://www.php.net/manual/en/book.password.php" target="_blank" rel="noopener noreferrer">PHP Manual — Password Hashing</a></li>
+        <li><a href="https://www.php.net/manual/en/password.constants.php" target="_blank" rel="noopener noreferrer">PHP Manual — Password hashing constants and PASSWORD_DEFAULT</a></li>
+        <li><a href="https://www.php.net/manual/en/function.password-hash.php" target="_blank" rel="noopener noreferrer">PHP Manual — password_hash()</a></li>
+        <li><a href="https://www.php.net/manual/en/function.password-verify.php" target="_blank" rel="noopener noreferrer">PHP Manual — password_verify()</a></li>
+        <li><a href="https://www.php.net/manual/en/function.password-needs-rehash.php" target="_blank" rel="noopener noreferrer">PHP Manual — password_needs_rehash()</a></li>
+        <li><a href="https://www.php.net/manual/en/function.htmlspecialchars.php" target="_blank" rel="noopener noreferrer">PHP Manual — htmlspecialchars()</a></li>
+        <li><a href="https://www.php.net/manual/en/function.hash-equals.php" target="_blank" rel="noopener noreferrer">PHP Manual — hash_equals()</a></li>
+        <li><a href="https://www.php.net/manual/en/function.random-bytes.php" target="_blank" rel="noopener noreferrer">PHP Manual — random_bytes()</a></li>
+        <li><a href="https://www.php.net/manual/en/function.random-int.php" target="_blank" rel="noopener noreferrer">PHP Manual — random_int()</a></li>
+        <li><a href="https://www.php.net/manual/en/function.unserialize.php" target="_blank" rel="noopener noreferrer">PHP Manual — unserialize() security warning</a></li>
+        <li><a href="https://www.php.net/manual/en/function.sodium-crypto-aead-xchacha20poly1305-ietf-encrypt.php" target="_blank" rel="noopener noreferrer">PHP Manual — sodium_crypto_aead_xchacha20poly1305_ietf_encrypt()</a></li>
+        <li><a href="https://www.php.net/manual/en/function.sodium-crypto-aead-xchacha20poly1305-ietf-decrypt.php" target="_blank" rel="noopener noreferrer">PHP Manual — sodium_crypto_aead_xchacha20poly1305_ietf_decrypt()</a></li>
+        <li><a href="https://www.php.net/manual/en/errorfunc.configuration.php" target="_blank" rel="noopener noreferrer">PHP Manual — Error handling configuration (display_errors, log_errors)</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Cheat Sheet Series — Password Storage</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Cheat Sheet Series — Cross Site Scripting Prevention</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Cheat Sheet Series — Cross-Site Request Forgery Prevention</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Cheat Sheet Series — Server Side Request Forgery Prevention</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Cheat Sheet Series — File Upload</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9106" target="_blank" rel="noopener noreferrer">RFC 9106 — Argon2 Memory-Hard Function for Password Hashing</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Explain why MD5 and SHA-256 are unsuitable for password storage even when a salt is added, and state which PHP functions should be used instead.</li>
+        <li>Why must a column or field that stores the output of <code>password_hash(..., PASSWORD_DEFAULT)</code> be able to hold at least 255 bytes?</li>
+        <li>What does <code>password_needs_rehash()</code> check, and why is it called only after <code>password_verify()</code> succeeds?</li>
+        <li>Write the PHP expression that safely escapes <code>$comment</code> for HTML element content and a quoted HTML attribute using UTF-8 and both quote styles.</li>
+        <li>Explain the synchronizer token pattern for CSRF, including where the token is stored, where it is submitted, and how it is compared. State what <code>SameSite=Lax</code> adds and what it does not replace.</li>
+        <li>Why does the PHP manual prohibit passing untrusted input to <code>unserialize()</code> even with <code>allowed_classes =&gt; false</code>, and what alternative format and integrity check are recommended?</li>
+        <li>Describe three controls that reduce SSRF risk when an application must fetch a user-supplied URL.</li>
+        <li>In the Sodium AEAD example, what does each of the key, nonce, ciphertext, and associated data contribute, and what happens when the ciphertext is modified?</li>
+      </ol>
+    </section>
+
     <nav class="lesson-footer">
       <a href="9.%20databasesPdoPreparedStatementsAndTransactions.html">← Lesson 09</a>
-      <a href="11.%20staticAnalysisPhpstanTestingPhpunitAndDebugging.html">Next: Lesson 11 — PHPStan &amp; PHPUnit →</a>
+      <a href="11.%20staticAnalysisPhpstanTestingPhpunitAndDebugging.html">Next: Lesson 11 — PHPStan, PHPUnit &amp; Duration →</a>
     </nav>
   </main>
 
   <script>
     const SEC_AUDITS = {
-      md5: "❌ CRITICAL: MD5 is broken and crackable at billions of hashes/sec on GPUs.\n✅ Fix: password_hash($password, PASSWORD_ARGON2ID) + password_verify().",
-      csrf: "❌ CRITICAL: Loose `==` allows magic-hash bypass AND leaks timing differences!\n✅ Fix: hash_equals($_SESSION['csrf'], (string) ($_POST['csrf'] ?? ''))",
-      uniqid: "❌ CRITICAL: `uniqid()` is just the current microsecond timestamp — trivially predictable!\n✅ Fix: bin2hex(random_bytes(32)) (256 bits of CSPRNG entropy!).",
-      upload: "❌ CRITICAL: Attackers can upload `shell.php` inside `public/uploads/` and execute arbitrary PHP code (RCE) or use `../../` path traversal!\n✅ Fix: Validate MIME via `finfo`, save with random UUID filename OUTSIDE `public/` (or in S3/R2)."
+      md5: "Critical: MD5 is a fast general-purpose hash and is unsuitable for password storage.\nFix: password_hash($password, PASSWORD_DEFAULT) plus password_verify(), with password_needs_rehash() after successful login.",
+      csrf: "Critical: Loose == performs type juggling and no timing-safe comparison is used for the token.\nFix: hash_equals((string) ($_SESSION['csrf'] ?? ''), (string) ($_POST['csrf'] ?? '')) and reject missing tokens.",
+      uniqid: "Critical: uniqid() is based on the current time and is predictable for security tokens.\nFix: bin2hex(random_bytes(32)) for a 256-bit CSPRNG token.",
+      upload: "Critical: The original file name can contain ../ path traversal and executable PHP files can be placed under public/uploads/ when that directory is served and executed.\nFix: Validate size and MIME from file content with finfo, store with a random generated name outside the public webroot, and serve through a controlled handler."
     };
     function auditPhpSec() { document.getElementById("phpSecOut").textContent = SEC_AUDITS[document.getElementById("secPick").value]; }
     auditPhpSec();

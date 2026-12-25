@@ -21,66 +21,218 @@
   <main class="container">
     <section class="hero">
       <span class="hero-eyebrow">Lesson 02 · Built-In DI Container &amp; Fail-Fast Configuration</span>
-      <h1>DI Lifetimes, Captive Dependencies, Keyed Services &amp; Validated Options</h1>
+      <h1>Dependency injection lifetimes, captive dependencies, keyed services and options validation</h1>
       <p>
-        Dependency Injection is wired into the core of ASP.NET Core from line one. Master the three lifetimes
-        (<code>Singleton</code>, <code>Scoped</code>, <code>Transient</code>), avoid the deadly
-        <strong>Captive Dependency</strong> bug, use <strong>Keyed Services</strong>, and validate configuration at
-        startup with <strong><code>ValidateOnStart()</code></strong>.
+        Scope: how the built-in ASP.NET Core dependency injection (DI) container creates and disposes services,
+        the three lifetimes, the captive dependency defect, keyed service registrations, and strongly typed
+        configuration through the options pattern with startup validation. The lesson assumes basic C#
+        constructors and describes ASP.NET Core 10 and 11 behavior unless a version is named.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. The 3 Service Lifetimes (And the Captive Dependency Trap)</h2>
+      <h2>1. Service lifetimes</h2>
+      <p>
+        <strong>Dependency injection</strong> is a pattern in which a class receives its collaborators through
+        constructor parameters instead of creating them. A <strong>service container</strong> resolves those
+        parameters from registrations made on <code>builder.Services</code>. Each registration declares a
+        <strong>lifetime</strong>, which determines when an instance is created, how long it is shared, and when it
+        is disposed.
+      </p>
       <table>
         <thead>
-          <tr><th>Lifetime</th><th>Created When</th><th>Ideal Examples</th></tr>
+          <tr><th>Lifetime</th><th>Creation and sharing</th><th>Disposal</th><th>Typical examples</th></tr>
         </thead>
         <tbody>
-          <tr><td><strong><code>Singleton</code></strong></td><td>Once for the entire app lifetime (shared across ALL threads!)</td><td><code>TimeProvider</code>, <code>NpgsqlDataSource</code>, <code>HybridCache</code>, stateless validators, <code>FrozenDictionary</code> caches.</td></tr>
-          <tr><td><strong><code>Scoped</code></strong></td><td>Once per incoming HTTP request (disposed when request finishes!)</td><td>EF Core <code>DbContext</code>, Unit of Work, per-request <code>TenantContext</code>, business services using DB.</td></tr>
-          <tr><td><strong><code>Transient</code></strong></td><td>Fresh instance every single time it is requested</td><td>Lightweight stateless helpers, Typed <code>HttpClient</code> wrappers (managed by <code>IHttpClientFactory</code>).</td></tr>
+          <tr><td><code>Singleton</code></td><td>One instance per service container, shared by every request and thread.</td><td>Disposed when the root container is disposed at application shutdown.</td><td><code>TimeProvider</code>, a shared data source, a cache, stateless configuration, a hosted service.</td></tr>
+          <tr><td><code>Scoped</code></td><td>One instance per DI scope. In a web application the request pipeline creates one scope per request.</td><td>Disposed when the request scope ends.</td><td>Entity Framework Core <code>DbContext</code>, per-request tenant or unit-of-work services.</td></tr>
+          <tr><td><code>Transient</code></td><td>A new instance every time the service is requested.</td><td>Disposed at the end of the consuming scope when tracked by it. A transient resolved from the root provider lives until the container is disposed.</td><td>Lightweight stateless helpers and small value-like services.</td></tr>
         </tbody>
       </table>
-      <div class="danger-box">
-        <strong>The Captive Dependency Bug:</strong> NEVER inject a <code>Scoped</code> service (like <code>AppDbContext</code>) directly into a <code>Singleton</code> service! That traps the request-scoped <code>DbContext</code> alive forever inside the Singleton, causing concurrent thread crashes and memory leaks! (Enable <code>ValidateScopes = true</code> and <code>ValidateOnBuild = true</code> — on by default in Development — to catch it immediately!)
-      </div>
-      <pre><code>// Keyed Services (.NET 8+): clean multi-provider DI without factory boilerplate!
-builder.Services.AddKeyedSingleton&lt;IPaymentGateway, StripeGateway&gt;("stripe");
-builder.Services.AddKeyedSingleton&lt;IPaymentGateway, AdyenGateway&gt;("adyen");
+      <pre><code>var builder = WebApplication.CreateBuilder(args);
 
-app.MapPost("/pay/stripe", ([FromKeyedServices("stripe")] IPaymentGateway gw) =&gt; gw.ChargeAsync());</code></pre>
+builder.Services.AddSingleton&lt;IClock, SystemClock&gt;();
+builder.Services.AddScoped&lt;IOrderService, OrderService&gt;();
+builder.Services.AddTransient&lt;IOrderValidator, OrderValidator&gt;();
+
+var app = builder.Build();
+
+app.MapGet("/orders/{id:guid}", (Guid id, IOrderService orders, CancellationToken ct) =&gt;
+    orders.FindAsync(id, ct));
+
+app.Run();</code></pre>
+      <p>
+        A service registered as <code>Scoped</code> cannot safely be resolved from the root provider because no
+        request scope exists. When scope validation is enabled, such a resolution throws
+        <code>InvalidOperationException</code>.
+      </p>
+
+      <h3>1.1 Scope validation and build validation</h3>
+      <p>
+        <code>WebApplication.CreateBuilder</code> enables <code>ValidateScopes</code> and
+        <code>ValidateOnBuild</code> in the Development environment and disables them in other environments by
+        default. <code>ValidateScopes</code> rejects resolving a scoped service from the root provider.
+        <code>ValidateOnBuild</code> creates every registered service once while the container is built, which
+        surfaces missing constructor registrations at startup. Both checks add startup work, which is why the
+        defaults apply only to Development.
+      </p>
+      <pre><code>// Explicit configuration, for example for a staging environment:
+builder.Host.UseDefaultServiceProvider(options =&gt;
+{
+    options.ValidateScopes = true;
+    options.ValidateOnBuild = true;
+});</code></pre>
     </section>
 
     <section class="card">
-      <h2>2. Strongly Typed Configuration &amp; Fail-Fast <code>ValidateOnStart()</code></h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Reading raw <code>config["Stripe:Key"]</code> deep inside a controller means you only discover a missing production env var when the first paying customer hits checkout at 2 AM! Binding an Options class with <code>ValidateDataAnnotations().ValidateOnStart()</code> fails loudly during container startup before Kubernetes ever routes traffic to the pod!
-      </div>
-      <pre><code>public sealed class StripeOptions
+      <h2>2. Captive dependencies</h2>
+      <p>
+        A <strong>captive dependency</strong> exists when a longer-lived service takes a direct constructor
+        dependency on a shorter-lived service. The most common form is a <code>Singleton</code> service that
+        injects a <code>Scoped</code> service such as a <code>DbContext</code>. The container resolves the scoped
+        instance once, from the root scope, and keeps it alive for the lifetime of the singleton. Every request
+        then shares one non-thread-safe context, and entities and change-tracker state leak between requests.
+      </p>
+      <table>
+        <thead><tr><th>Consumer lifetime</th><th>Dependency lifetime</th><th>Result</th></tr></thead>
+        <tbody>
+          <tr><td>Singleton</td><td>Singleton</td><td>Valid; one shared instance.</td></tr>
+          <tr><td>Singleton</td><td>Scoped</td><td>Captive dependency. Rejected by scope validation; otherwise the scoped instance lives for the process lifetime.</td></tr>
+          <tr><td>Singleton</td><td>Transient</td><td>Allowed, but the transient instance effectively becomes a singleton and must be thread-safe.</td></tr>
+          <tr><td>Scoped</td><td>Singleton or Scoped or Transient</td><td>Valid. The scoped instance is created inside a request scope.</td></tr>
+          <tr><td>Transient</td><td>Singleton or Scoped or Transient</td><td>Valid; the transient inherits the scope of whoever resolves it.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>2.1 Resolving scoped services from a singleton</h3>
+      <p>
+        A singleton that processes work on behalf of individual requests, such as a hosted service or an event
+        handler, injects <code>IServiceScopeFactory</code> and creates a scope for each unit of work. Services
+        resolved from that scope are disposed when the scope ends.
+      </p>
+      <pre><code>public sealed class OutboxRelayWorker(IServiceScopeFactory scopeFactory) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            await using (var scope = scopeFactory.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService&lt;OrdersDbContext&gt;();
+                var pending = await db.OutboxMessages
+                    .Where(m =&gt; m.PublishedAt == null)
+                    .Take(50)
+                    .ToListAsync(stoppingToken);
+                // Process and mark messages in this scope.
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+        }
+    }
+}</code></pre>
+      <p>
+        Lesson 6 applies the same rule to Entity Framework Core through <code>IDbContextFactory&lt;TContext&gt;</code>,
+        and lesson 9 covers hosted service error handling and shutdown.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. Keyed services</h2>
+      <p>
+        <strong>Keyed services</strong>, introduced in .NET 8, register multiple implementations of one service
+        type under distinct keys. They replace factory delegates or separate marker interfaces when a consumer
+        needs a specific provider, for example one payment gateway among several.
+      </p>
+      <pre><code>builder.Services.AddKeyedSingleton&lt;IPaymentGateway, StripeGateway&gt;("stripe");
+builder.Services.AddKeyedSingleton&lt;IPaymentGateway, AdyenGateway&gt;("adyen");
+
+// Minimal API parameter injection:
+app.MapPost("/payments/stripe", async (
+    [FromKeyedServices("stripe")] IPaymentGateway gateway,
+    PaymentRequest request,
+    CancellationToken ct) =&gt; await gateway.ChargeAsync(request, ct));
+
+// Resolution in code:
+var gateway = app.Services.GetRequiredKeyedService&lt;IPaymentGateway&gt;("adyen");</code></pre>
+      <p>
+        The <code>[FromKeyedServices]</code> attribute works in Minimal API handlers and controller action
+        parameters. The <code>KeyedService.AnyKey</code> constant resolves any registered key, and
+        <code>IKeyedServiceProvider</code> exposes <code>GetRequiredKeyedService</code> for use inside factories or
+        other services.
+      </p>
+
+      <h3>3.1 Registration selection rules</h3>
+      <ul>
+        <li>Registering several implementations for the same unkeyed service type makes a single-service resolution return the last registration; enumerable resolution (<code>IEnumerable&lt;T&gt;</code>) returns all of them.</li>
+        <li>A key that was never registered throws <code>InvalidOperationException</code> from <code>GetRequiredKeyedService</code>; it does not fall back to an unkeyed registration.</li>
+        <li>Keys are compared with <code>Equals</code>; constants or an enum avoid typos that only fail at run time.</li>
+        <li>A keyed registration has the same lifetime rules as an unkeyed one, including captive dependency rules.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>4. Strongly typed configuration and startup validation</h2>
+      <p>
+        An <strong>options class</strong> is a plain class that represents a section of configuration. The options
+        pattern binds configuration sources (appsettings files, environment variables, command-line arguments and
+        secret stores) to that class, and validation attributes check the bound values. Reading raw configuration
+        keys inside services defers missing or malformed values until the feature is first used.
+      </p>
+      <pre><code>using System.ComponentModel.DataAnnotations;
+
+public sealed class StripeOptions
 {
     public const string SectionName = "Stripe";
-    [Required, Url] public required string BaseUrl { get; init; }
-    [Required, MinLength(16)] public required string SecretKey { get; init; }
-    [Range(1, 30)] public int TimeoutSeconds { get; init; } = 5;
+
+    [Required, Url]
+    public required string BaseUrl { get; init; }
+
+    [Required, MinLength(16)]
+    public required string SecretKey { get; init; }
+
+    [Range(1, 30)]
+    public int TimeoutSeconds { get; init; } = 5;
 }
 
-// Program.cs — fails FAST at startup if Stripe__SecretKey is missing or invalid!
 builder.Services.AddOptions&lt;StripeOptions&gt;()
     .BindConfiguration(StripeOptions.SectionName)
     .ValidateDataAnnotations()
-    .ValidateOnStart();</code></pre>
+    .ValidateOnStart();
+
+// Consumption:
+app.MapGet("/billing/config-check", (IOptions&lt;StripeOptions&gt; options) =&gt;
+    Results.Ok(new { options.Value.BaseUrl, options.Value.TimeoutSeconds }));</code></pre>
+      <p>
+        <code>ValidateDataAnnotations()</code> evaluates DataAnnotations attributes when the options instance is
+        created. <code>ValidateOnStart()</code> runs that validation as the host starts, so an invalid section
+        fails startup instead of failing the first request that reads the options.
+      </p>
       <table>
         <thead>
-          <tr><th>Options Interface</th><th>Lifetime</th><th>Live Reload on File/Secret Change?</th></tr>
+          <tr><th>Interface</th><th>Lifetime</th><th>Reload behavior</th><th>Use when</th></tr>
         </thead>
         <tbody>
-          <tr><td><code>IOptions&lt;T&gt;</code></td><td>Singleton</td><td>No (fastest, read once on startup)</td></tr>
-          <tr><td><code>IOptionsSnapshot&lt;T&gt;</code></td><td>Scoped</td><td>Yes — reloads fresh per HTTP request</td></tr>
-          <tr><td><code>IOptionsMonitor&lt;T&gt;</code></td><td>Singleton</td><td>Yes — live <code>CurrentValue</code> + <code>OnChange</code> callbacks</td></tr>
+          <tr><td><code>IOptions&lt;T&gt;</code></td><td>Singleton</td><td>Read once; no automatic reload.</td><td>Values are fixed for the process lifetime.</td></tr>
+          <tr><td><code>IOptionsSnapshot&lt;T&gt;</code></td><td>Scoped</td><td>Computed once per scope, so a long-lived scope does not see changes.</td><td>Per-request configuration in a request scope.</td></tr>
+          <tr><td><code>IOptionsMonitor&lt;T&gt;</code></td><td>Singleton</td><td><code>CurrentValue</code> updates and <code>OnChange</code> callbacks fire when the configuration source changes.</td><td>Singleton services that must observe reloaded values.</td></tr>
+          <tr><td><code>IOptionsFactory&lt;T&gt;</code></td><td>Transient</td><td>Creates new options instances on demand.</td><td>Custom creation logic.</td></tr>
         </tbody>
       </table>
+      <p>
+        Injecting <code>IOptionsSnapshot&lt;T&gt;</code> into a singleton is a captive dependency because the
+        snapshot is scoped. Singletons that need reloadable options use <code>IOptionsMonitor&lt;T&gt;</code>.
+        Named options (<code>IOptionsMonitor&lt;T&gt;.Get("name")</code>) allow several instances of one options
+        type.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: lifetime checker model</h2>
+      <p>
+        The panel classifies a consumer lifetime against a dependency lifetime by lookup. It is an illustrative
+        model: it does not create a container, does not test thread safety, and its script values are assumptions
+        rather than measurements.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -106,6 +258,50 @@ builder.Services.AddOptions&lt;StripeOptions&gt;()
         <button class="btn" id="runDiLab" type="button">Check Lifetime Safety</button>
       </div>
       <div class="output-box" id="diOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Scoped service captured by a singleton.</strong> A singleton that injects a scoped <code>DbContext</code> either fails scope validation at resolution or shares one context across all requests, causing threading exceptions and cross-request data leaks.</li>
+        <li><strong>Mutable state in a singleton.</strong> Singleton instances are shared across threads; unsynchronized collections or fields produce lost updates and corrupted state.</li>
+        <li><strong>Disposable transient resolved from a singleton or the root provider.</strong> The container tracks the instance until the root scope is disposed at shutdown, so resources are held for the process lifetime.</li>
+        <li><strong>Assuming <code>ValidateScopes</code> and <code>ValidateOnBuild</code> are always on.</strong> They default to enabled only in Development. A captive dependency that is caught locally can reach production silently.</li>
+        <li><strong>Reading configuration keys directly in a service.</strong> Missing or invalid values surface on first use, often in a request handler, instead of during deployment.</li>
+        <li><strong>Options validation without <code>ValidateOnStart</code>.</strong> DataAnnotations validation still runs, but only when the options instance is first resolved.</li>
+        <li><strong>Using <code>IOptionsSnapshot&lt;T&gt;</code> in a singleton.</strong> The snapshot is scoped, so the registration is invalid under scope validation; use <code>IOptionsMonitor&lt;T&gt;</code> for reloadable singleton access.</li>
+        <li><strong>Expecting <code>IOptions&lt;T&gt;</code> to reload.</strong> The singleton value is computed once and does not change when the underlying configuration source changes.</li>
+        <li><strong>Resolving an unregistered keyed service.</strong> <code>GetRequiredKeyedService</code> throws for an unknown key; keyed registrations do not satisfy unkeyed resolutions.</li>
+        <li><strong>Disposing a scoped service manually.</strong> The container owns disposal of services it creates; disposing a resolved context inside a handler usually leaves the scope with an already disposed instance.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/dependency-injection?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Dependency injection in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/extensions/dependency-injection" target="_blank" rel="noopener noreferrer">Microsoft Learn — Dependency injection in .NET</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/extensions/dependency-injection#keyed-services" target="_blank" rel="noopener noreferrer">Microsoft Learn — Keyed services</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/configuration/options?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Options pattern in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/extensions/options" target="_blank" rel="noopener noreferrer">Microsoft Learn — Options pattern in .NET</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/dbcontext-configuration/" target="_blank" rel="noopener noreferrer">Microsoft Learn — DbContext configuration and lifetime</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/http-requests?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — IHttpClientFactory with .NET</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/host/hosted-services?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Background tasks with hosted services in ASP.NET Core</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>State the three service lifetimes and identify when a scoped instance is created and disposed in a web application.</li>
+        <li>Explain why injecting a scoped <code>DbContext</code> into a singleton is unsafe even when scope validation is disabled.</li>
+        <li>Which container options detect captive dependencies and missing registrations, and what are their Development defaults?</li>
+        <li>How does a hosted service resolve a scoped service for each unit of work without capturing it?</li>
+        <li>What happens when several implementations are registered for one unkeyed service type, and how are keyed registrations resolved instead?</li>
+        <li>Distinguish <code>IOptions&lt;T&gt;</code>, <code>IOptionsSnapshot&lt;T&gt;</code> and <code>IOptionsMonitor&lt;T&gt;</code> by lifetime and reload behavior.</li>
+        <li>What does <code>ValidateOnStart()</code> change compared with resolving options only at first use?</li>
+        <li>A singleton reads <code>IOptionsSnapshot&lt;T&gt;</code>. Identify the defect and the type that should replace it.</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

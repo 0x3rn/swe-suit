@@ -20,50 +20,109 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 07 · High-Throughput Concurrency &amp; Built-In Resilience (Framework 7 / Boot 4.1)</span>
-      <h1>Virtual Threads, Native <code>@Retryable</code>, <code>@ConcurrencyLimit</code> &amp; <code>@Async</code></h1>
+      <span class="hero-eyebrow">Lesson 07 · Virtual threads, resilience annotations and asynchronous execution</span>
+      <h1>Virtual threads, retryable methods, concurrency limits and asynchronous execution</h1>
       <p>
-        One property enables Java Virtual Threads across Tomcat, Spring MVC, and schedulers. Pair that with
-        <strong>Spring Framework 7's built-in <code>@Retryable</code> and <code>@ConcurrencyLimit</code></strong>
-        (no extra Spring Retry dependency!) and <strong>Spring Boot 4.1's automatic <code>@Async</code> trace propagation</strong>.
+        Scope: how Spring Boot enables Java virtual threads, how Spring Framework 7's <code>@Retryable</code> and
+        <code>@ConcurrencyLimit</code> annotations execute through proxies, and how <code>@Async</code> and
+        <code>@Scheduled</code> methods behave in single-instance and multi-replica deployments. The lesson assumes
+        Java concurrency basics, the Spring bean and proxy model from lesson 1, and the outbound client behavior
+        from lesson 4.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. One-Line Virtual Threads in Spring Boot 4 (Best on Java 25 LTS!)</h2>
+      <h2>1. Virtual threads and application task execution</h2>
+      <p>
+        A <strong>thread</strong> is the unit of execution scheduled by the operating system. A
+        <strong>virtual thread</strong> is a lightweight thread scheduled by the Java runtime onto a smaller number
+        of operating-system <strong>carrier threads</strong>; when a virtual thread blocks on supported I/O, the
+        runtime can unmount it and reuse the carrier thread for another virtual thread. Virtual threads became a
+        final Java feature in Java 21 through JEP 444 (Java Enhancement Proposal 444) and are supported by Spring
+        Boot 4.2 on Java 21 and later; Spring Boot 4.2 itself supports Java 17 through Java 27, so virtual threads
+        are an opt-in runtime choice.
+      </p>
+      <p>
+        Setting <code>spring.threads.virtual.enabled=true</code> enables virtual threads for supported
+        auto-configured executors and supported embedded web servers. A <strong>long-term support (LTS)</strong>
+        Java release such as Java 25 is a common production baseline, but the property does not require Java 25.
+        Custom <code>Executor</code> beans can replace the auto-configured executors, so the property does not
+        control thread creation inside a custom pool, a third-party client or an explicit
+        <code>Thread</code>/<code>ExecutorService</code>.
+      </p>
       <pre><code># application.yaml
 spring:
   threads:
     virtual:
-      enabled: true # Switches Tomcat, @Async, and @Scheduled executors to Virtual Threads!</code></pre>
-      <div class="success-box">
-        <strong>Why Spring Boot 4 + Java 25 LTS Is a Dream Match:</strong> With Java 25 LTS (JEP 491), Virtual Threads no longer pin carrier threads inside <code>synchronized</code> blocks in older JDBC drivers or logging libraries — so simple, synchronous Spring MVC + <code>RestClient</code> + <code>JdbcClient</code> code achieves WebFlux-class concurrency without reactive complexity!
-      </div>
+      enabled: true
+
+# Effect with a supporting Java runtime:
+# - auto-configured task execution uses virtual threads;
+# - the embedded Tomcat request executor uses virtual threads;
+# - @Async and @Scheduled use the auto-configured executors when no custom Executor overrides them.
+# A custom Executor bean or a library-owned thread pool is not changed by this property.</code></pre>
+
+      <h3>1.1 Pinning and bounded downstream resources</h3>
+      <p>
+        <strong>Pinning</strong> occurs when a virtual thread cannot unmount from its carrier thread, which reduces
+        the benefit of virtual threads. Before Java 24, a virtual thread executing inside a
+        <code>synchronized</code> block or method could pin its carrier thread. JEP 491, delivered in Java 24,
+        removes that main cause; native frames, class initializers and some library or runtime operations can still
+        pin a carrier thread. Profiling with Java Flight Recorder (JFR) or the Java Development Kit (JDK)'s
+        virtual-thread diagnostics is required to confirm behavior in a specific application.
+      </p>
+      <p>
+        Virtual threads increase the number of concurrent requests a process can wait on; they do not increase the
+        capacity of a database connection pool, an upstream HTTP service or a message broker. Concurrency must
+        still be bounded at those resources with pool sizes, timeouts and bulkheads such as
+        <code>@ConcurrencyLimit</code>. <code>ThreadLocal</code> values and context propagation also remain the
+        application's responsibility, because having many live virtual threads makes retained per-thread state
+        more expensive.
+      </p>
+      <table>
+        <thead><tr><th>Resource</th><th>Effect of enabling virtual threads</th><th>Required control</th></tr></thead>
+        <tbody>
+          <tr><td>Servlet request handling</td><td>Each request can run on a virtual thread instead of a fixed platform-thread pool.</td><td>Bound database, HTTP and central processing unit (CPU) work; test for pinning.</td></tr>
+          <tr><td>Database connection pool</td><td>Unchanged pool technology; more requests may wait for a connection.</td><td>Pool size, acquisition timeout, statement timeout, bounded transactions.</td></tr>
+          <tr><td>Outbound HTTP service</td><td>More calls can be in flight at once and exhaust the remote service or local sockets.</td><td>Connect and read timeouts, bounded concurrency, retry limits, overall deadline.</td></tr>
+          <tr><td>Asynchronous tasks</td><td>Auto-configured executor can use virtual threads; custom executors may not.</td><td>Explicit executor configuration, rejection handling, context propagation.</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section class="card">
-      <h2>2. Spring Framework 7 Built-In Resilience: <code>@Retryable</code> &amp; <code>@ConcurrencyLimit</code></h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Virtual Threads let 50,000 guests walk up to your service simultaneously — which can accidentally DDoS a fragile third-party API or payment processor! Spring Framework 7's native <strong><code>@ConcurrencyLimit</code></strong> puts a clean velvet rope (bulkhead semaphore) in front of any method, while <strong><code>@Retryable</code></strong> retries transient blips with exponential backoff + jitter — built straight into <code>spring-context</code>!
-      </div>
+      <h2>2. Built-in resilience with <code>@Retryable</code> and <code>@ConcurrencyLimit</code></h2>
+      <p>
+        <strong>Resilience</strong> here means limiting the effect of transient failures and resource exhaustion.
+        Spring Framework 7 includes two method-level annotations in the core framework: <code>@Retryable</code>,
+        which re-invokes a proxied method after selected failures, and <code>@ConcurrencyLimit</code>, which limits
+        how many invocations of a proxied method may execute at the same time. Both are enabled by
+        <code>@EnableResilientMethods</code> on a configuration class and both use Spring's
+        <strong>proxy</strong> mechanism: an external caller invokes a wrapper that applies the advice before
+        delegating to the target bean.
+      </p>
       <pre><code>import org.springframework.context.annotation.Configuration;
-import org.springframework.resilience.annotation.*;
+import org.springframework.resilience.annotation.EnableResilientMethods;
+import org.springframework.resilience.annotation.ConcurrencyLimit;
+import org.springframework.resilience.annotation.Retryable;
 import org.springframework.stereotype.Service;
 
 @Configuration
-@EnableResilientMethods // Built into Spring Framework 7!
+@EnableResilientMethods
 public class ResilienceConfig {}
 
 @Service
 public class ShippingRatesService {
+    private final CarrierClient carrierClient;
 
-    // Allow at most 20 concurrent outbound calls (protects upstream under Virtual Threads)
-    // and retry ONLY transient upstream failures with exponential backoff + jitter:
+    public ShippingRatesService(CarrierClient carrierClient) {
+        this.carrierClient = carrierClient;
+    }
+
     @ConcurrencyLimit(20)
     @Retryable(
-        includes = { UpstreamTemporaryException.class },
-        maxAttempts = 4,
+        includes = UpstreamTemporaryException.class,
+        maxRetries = 4,
         delay = 100,
         multiplier = 2,
         maxDelay = 1000,
@@ -72,27 +131,131 @@ public class ShippingRatesService {
     public ShippingQuote fetchQuote(String zipCode) {
         return carrierClient.getQuote(zipCode);
     }
-}</code></pre>
+}
+
+// Effect for a proxied call to fetchQuote:
+// - one initial attempt plus at most four retry attempts (five attempts total);
+// - only UpstreamTemporaryException and its nested causes are retried;
+// - waits grow from 100 ms by a factor of 2, capped by maxDelay of 1000 ms;
+// - jitter perturbs the computed delay and is bounded by maxDelay;
+// - at most 20 concurrent executions run on this application instance, with additional callers
+//   waiting under the default blocking behavior (a rejection policy can be configured instead).</code></pre>
+
+      <h3>2.1 Retry attributes and defaults</h3>
+      <table>
+        <thead><tr><th>Attribute</th><th>Meaning</th><th>Default or caution</th></tr></thead>
+        <tbody>
+          <tr><td><code>maxRetries</code></td><td>Number of retry attempts after the initial failure.</td><td>Default 3; total attempts are <code>1 + maxRetries</code>, not <code>maxRetries</code>.</td></tr>
+          <tr><td><code>includes</code>, <code>excludes</code></td><td>Exception types that enable or suppress retry; nested causes are matched.</td><td>Without narrowing, any exception is eligible, including permanent failures.</td></tr>
+          <tr><td><code>delay</code>, <code>multiplier</code>, <code>maxDelay</code></td><td>Initial delay in milliseconds, exponential factor and upper bound.</td><td>Default delay is 1 second; properties use the typed values shown in the code.</td></tr>
+          <tr><td><code>jitter</code></td><td>Perturbation added to the computed delay to spread retry bursts.</td><td>Bounded by <code>maxDelay</code>; with <code>delay = 0</code> and positive jitter, the wait is random from 0 to <code>min(jitter, maxDelay)</code>.</td></tr>
+          <tr><td><code>predicate</code></td><td>Custom programmatic decision applied after includes and excludes.</td><td>Useful when retry depends on status code or message content.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Retry is appropriate for transient failures such as a temporary connection error or a rate-limit response
+        from an idempotent read. It is not appropriate for validation errors, authentication failures or any
+        operation whose duplicate execution changes money, inventory or another irreversible state. A retry also
+        needs a caller deadline shorter than the HTTP request timeout, because the retry sleeps and the final
+        attempt consume time inside the same call.
+      </p>
+
+      <h3>2.2 Proxy boundaries and transaction interaction</h3>
+      <p>
+        Both annotations apply only when the call enters through a Spring proxy. A call from one method of a bean
+        to another method of the same bean (<code>this.fetchQuote()</code>) bypasses the proxy, as does a private
+        method or a final method that a class-based proxy cannot override. The same proxy limitations described
+        for <code>@Transactional</code> in lesson 5 apply here.
+      </p>
+      <p>
+        When <code>@Retryable</code> and <code>@Transactional</code> are placed on the same method, Spring orders
+        the advice as retry outside, transaction inside, target method. Each retry attempt therefore starts a
+        fresh transaction. A commit reply can still be lost after the database has committed, producing a
+        <code>TransactionSystemException</code>; retrying that exception can repeat an already committed
+        mutation. Transactional mutations need an idempotency key or an outbox, and transaction exceptions should
+        be excluded from blind retry.
+      </p>
       <div class="danger-box">
-        <strong>Never Retry Non-Idempotent Mutations Blindly</strong> Retrying <code>POST /charge</code> without an <code>Idempotency-Key</code> can double-charge a customer's credit card! Only retry safe reads or idempotent endpoints, and NEVER retry permanent 4xx errors (400/401/403/422).
+        <strong>Concurrency limits are local to one application instance.</strong> A limit of 20 on five replicas
+        permits up to 100 concurrent calls across the deployment. The annotation also does not coordinate calls
+        made inside the bean or by code that does not pass through the proxy. A cluster-wide limit requires a
+        shared mechanism such as a broker, a rate limiter or a database advisory lock.
       </div>
     </section>
 
     <section class="card">
-      <h2>3. <code>@Async</code> (With Boot 4.1 Auto Context Propagation) &amp; Distributed <code>@Scheduled</code></h2>
-      <ul>
-        <li><strong>Spring Boot 4.1 <code>@Async</code> Context Propagation:</strong> Previously, offloading work to an <code>@Async</code> method broke your OpenTelemetry <code>traceId</code> unless you wired custom <code>TaskDecorator</code>s. Spring Boot 4.1 automatically propagates Micrometer/OTel tracing context across <code>@Async</code> threads!</li>
-        <li><strong>Multi-Replica <code>@Scheduled</code> Trap:</strong> If you deploy 5 Kubernetes pods with <code>@Scheduled(cron = "0 0 * * * *")</code>, ALL 5 pods run the billing job simultaneously! Protect scheduled jobs with a distributed lock like <strong>ShedLock</strong> (backed by Postgres/Redis) or a dedicated queue/cron runner.</li>
-      </ul>
+      <h2>3. Asynchronous and scheduled methods</h2>
+      <p>
+        <strong><code>@Async</code></strong> executes a proxied method on a separate task executor and returns
+        control to the caller. <code>@EnableAsync</code> enables the annotation, and Spring Boot auto-configures a
+        task executor that uses virtual threads when <code>spring.threads.virtual.enabled=true</code>. The method
+        should return <code>void</code>, <code>Future</code> or <code>CompletableFuture</code>; a <code>void</code>
+        async method cannot report an exception to the caller, so failures must be logged or handled inside the
+        method. Self-invocation and private methods bypass the proxy and run synchronously.
+      </p>
+      <pre><code>import java.util.concurrent.CompletableFuture;
+import org.springframework.scheduling.annotation.Async;
+import org.springframework.scheduling.annotation.EnableAsync;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.stereotype.Service;
+
+@Configuration
+@EnableAsync
+public class AsyncConfig {}
+
+@Service
+public class ReportJobs {
+    private final ReportRepository reports;
+
+    public ReportJobs(ReportRepository reports) {
+        this.reports = reports;
+    }
+
+    @Async
+    public CompletableFuture&lt;ReportSummary&gt; buildSummary(long accountId) {
+        return CompletableFuture.completedFuture(reports.summarize(accountId));
+    }
+
+    @Scheduled(cron = "0 0 2 * * *", zone = "UTC")
+    public void expireStaleReports() {
+        reports.expireOlderThan(java.time.Instant.now().minusSeconds(86_400));
+    }
+}
+
+// Effect: callers receive a CompletableFuture immediately and observe failures through it.
+// expireStaleReports() runs on the scheduler at 02:00 UTC in every running application instance.</code></pre>
+      <p>
+        Spring Boot 4.1 added context propagation for <code>@Async</code> methods so that observation context can
+        be carried to the async thread. Thread-local state from Spring Security or arbitrary libraries is not
+        automatically preserved by that mechanism; configure a <code>TaskDecorator</code> or a security-aware
+        executor when those values are required. An <code>@Async</code> executor must also be bounded or based on
+        virtual threads deliberately, because queued tasks can hold memory and database work can outlive the
+        request that scheduled it.
+      </p>
+      <p>
+        <strong><code>@Scheduled</code></strong> runs a method on a schedule controlled by Spring's task
+        scheduler; <code>@EnableScheduling</code> enables it. The schedule is local to each running process. If
+        five replicas start the same application, all five execute the same scheduled method unless deployment
+        prevents it. Use a single external scheduler, a queue with idempotent consumers, or a distributed lock
+        with a fencing token such as ShedLock when one execution is required. Scheduled jobs must assume they can
+        run twice, arrive late or be interrupted during shutdown.
+      </p>
     </section>
 
     <section class="lab-panel">
       <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: Framework 7 <code>@Retryable</code> Backoff + Jitter Timeline</h3>
-        <span class="lab-tag">Resilience Calculator</span>
+        <h2 class="lab-title">4. Demonstration: retry schedule model</h2>
+        <span class="lab-tag">Resilience model</span>
       </div>
+      <p>
+        The model shows the timing of one initial attempt plus the configured retry attempts for the attributes in
+        section 2. It is an illustrative calculation: Spring's jitter perturbs the computed delay and is bounded
+        by <code>maxDelay</code>, while this model displays a base plus or minus jitter window and does not apply
+        the cap. The model does not execute a real retry interceptor.
+      </p>
       <div class="controls">
-        <label><code>maxAttempts</code>
+        <label>Total attempts (<code>1 + maxRetries</code>)
           <input id="rMax" type="number" min="1" max="7" value="4" />
         </label>
         <label>Initial <code>delay</code> (ms)
@@ -101,30 +264,78 @@ public class ShippingRatesService {
         <label><code>multiplier</code>
           <input id="rMult" type="number" min="1" max="4" step="0.5" value="2" />
         </label>
-        <label><code>jitter</code> (±ms)
+        <label><code>jitter</code> (ms)
           <input id="rJitter" type="number" min="0" max="500" value="40" />
         </label>
-        <button class="btn" id="runRetryLab" type="button">Simulate Retry Schedule</button>
+        <button class="btn" id="runRetryLab" type="button">Calculate retry schedule</button>
       </div>
       <div class="output-box" id="retryOut"></div>
     </section>
 
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Virtual threads exhaust a bounded dependency.</strong> Enabling virtual threads permits many more concurrent requests, but a database pool or upstream service still has a fixed capacity. Without timeouts and concurrency limits, requests wait longer or fail with pool exhaustion.</li>
+        <li><strong>Pinning persists.</strong> Java 24 removed synchronized-block pinning, but native frames, class initializers and library code can still pin carrier threads. Upgrade the runtime and libraries, and profile the real workload instead of assuming every blocking call unmounts.</li>
+        <li><strong>Retry or concurrency limit bypassed by self-invocation.</strong> A call to <code>this.fetchQuote()</code>, a private method or a final method does not pass through the proxy, so neither annotation takes effect. Move the method to another bean or annotate the public entry point.</li>
+        <li><strong>Non-idempotent retry duplicates a side effect.</strong> Retrying <code>POST /charge</code> or a transactional mutation after a timeout can charge twice when the first request committed but its response was lost. Retry only idempotent operations or use a server-enforced idempotency key or outbox.</li>
+        <li><strong>Permanent failures are retried.</strong> A broad retry rule without <code>includes</code> or <code>excludes</code> retries validation errors, authentication failures and other permanent 4xx responses. Narrow the exception types or add a predicate.</li>
+        <li><strong>Retry sleeps exceed the caller deadline.</strong> Three retries with a 1 second default delay already add seconds before the final attempt, and exponential backoff with a large <code>maxDelay</code> can add much more. Bound retry attributes and keep the total below the request timeout.</li>
+        <li><strong>Retry inside an existing transaction.</strong> A nested call that joins an outer transaction may roll back the outer transaction before an outer retry boundary sees the exception, or may retry after a commit reply was lost. Keep retries outside transaction boundaries and make mutations idempotent.</li>
+        <li><strong>Concurrency limit assumed to be global.</strong> The annotation limits concurrent calls per application instance and per proxy, not across replicas or internal calls. Use a shared limiter when the upstream capacity is cluster-wide.</li>
+        <li><strong>Async failure is invisible.</strong> A <code>void</code> <code>@Async</code> method logs an exception on the executor rather than returning it to the caller, and self-invocation runs synchronously. Return <code>CompletableFuture</code> or handle and log failures inside the method.</li>
+        <li><strong>Async context is lost.</strong> Security identity, tenant identifiers and custom Mapped Diagnostic Context (MDC) values held in thread-local state do not automatically cross to an async thread unless the executor or a decorator propagates them. Verify traces and authorization in async work explicitly.</li>
+        <li><strong>Scheduled job runs once per replica.</strong> Multiple replicas execute the same <code>@Scheduled</code> method at the same time, causing duplicate emails or double billing. Use a single scheduler, a queue or a distributed lock, and make the job idempotent.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://docs.spring.io/spring-framework/reference/core/resilience.html" target="_blank" rel="noopener noreferrer">Spring Framework — Resilience features: @Retryable and @ConcurrencyLimit</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/features/task-execution-and-scheduling.html" target="_blank" rel="noopener noreferrer">Spring Boot — Task execution and scheduling</a></li>
+        <li><a href="https://docs.spring.io/spring-framework/reference/integration/scheduling.html" target="_blank" rel="noopener noreferrer">Spring Framework — Task execution and scheduling annotations</a></li>
+        <li><a href="https://openjdk.org/jeps/444" target="_blank" rel="noopener noreferrer">JEP 444 — Virtual Threads</a></li>
+        <li><a href="https://openjdk.org/jeps/491" target="_blank" rel="noopener noreferrer">JEP 491 — Synchronize Virtual Threads without Pinning</a></li>
+        <li><a href="https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-4.1-Release-Notes" target="_blank" rel="noopener noreferrer">Spring Boot 4.1 release notes — context propagation for @Async methods</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/appendix/application-properties/index.html" target="_blank" rel="noopener noreferrer">Spring Boot — Application properties reference: threads, tasks and scheduling</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>Define a virtual thread and state which Spring Boot property enables virtual threads for supported auto-configured executors.</li>
+        <li>Why does enabling virtual threads not remove the need for a database connection pool limit or an outbound concurrency limit?</li>
+        <li>What did JEP 491 change, and which pinning causes can remain after that change?</li>
+        <li>With <code>maxRetries = 4</code>, how many total attempts can <code>@Retryable</code> make, and how does the default compare with that setting?</li>
+        <li>Explain the roles of <code>includes</code>, <code>delay</code>, <code>multiplier</code>, <code>maxDelay</code> and <code>jitter</code> in a retry policy.</li>
+        <li>Why does <code>this.fetchQuote()</code> bypass <code>@Retryable</code> and <code>@ConcurrencyLimit</code>, and how is the boundary corrected?</li>
+        <li>Why is retrying a transactional mutation after a commit reply is lost unsafe, and which mechanism makes the retry safe?</li>
+        <li>Describe two defects that appear when an <code>@Async</code> method fails or depends on thread-local state, and one defect of running <code>@Scheduled</code> in a multi-replica deployment.</li>
+      </ol>
+    </section>
+
     <footer class="lesson-footer">
       <a href="6.%20springSecurity7FilterChainJwtOauth2MfaAndMethodSecurity.html">← Lesson 06: Spring Security 7</a>
-      <a href="8.%20cachingEventsMessagingKafkaRabbitAndTransactionalOutbox.html">Lesson 08: Caching, Events, Kafka &amp; Outbox →</a>
+      <a href="8.%20cachingEventsMessagingKafkaRabbitAndTransactionalOutbox.html">Lesson 08: Caching, events, Kafka and outbox →</a>
     </footer>
   </main>
 
   <script>
     function runRetryLab() {
-      const max = Math.max(1, Math.min(7, parseInt(document.getElementById("rMax").value, 10) || 4));
+      const totalAttempts = Math.max(1, Math.min(7, parseInt(document.getElementById("rMax").value, 10) || 4));
+      const maxRetries = totalAttempts - 1;
       const base = Math.max(10, parseInt(document.getElementById("rDelay").value, 10) || 100);
       const mult = Math.max(1, parseFloat(document.getElementById("rMult").value) || 2);
       const jitter = Math.max(0, parseInt(document.getElementById("rJitter").value, 10) || 0);
 
-      const lines = ["=== Spring Framework 7 @Retryable Execution Schedule ==="];
+      const lines = [
+        "=== Spring Framework 7 @Retryable execution schedule model ===",
+        "Total attempts: " + totalAttempts + " (1 initial attempt + " + maxRetries + " retries)"
+      ];
       let totalMin = 0, totalMax = 0;
-      for (let attempt = 1; attempt <= max; attempt++) {
+      for (let attempt = 1; attempt <= totalAttempts; attempt++) {
         if (attempt === 1) {
           lines.push("Attempt 1: executes immediately (t = 0 ms)");
         } else {
@@ -133,12 +344,13 @@ public class ShippingRatesService {
           const hi = rawWait + jitter;
           totalMin += lo;
           totalMax += hi;
-          lines.push("Attempt " + attempt + ": waits " + lo + "–" + hi + " ms (base " + rawWait + " ms ± " + jitter + " ms jitter)");
+          lines.push("Attempt " + attempt + ": modeled wait " + lo + "–" + hi + " ms (base " + rawWait + " ms ± " + jitter + " ms jitter window)");
         }
       }
       lines.push("");
-      lines.push("Worst-case retry sleep overhead: " + totalMin + "–" + totalMax + " ms (keep below your HTTP caller timeout!).");
-      lines.push("Pair with @ConcurrencyLimit(N) to prevent Virtual Thread bursts from overwhelming downstream APIs.");
+      lines.push("Modeled total retry wait: " + totalMin + "–" + totalMax + " ms. Keep this below the caller timeout.");
+      lines.push("Model limitation: jitter is approximated as a window; Spring caps delay with maxDelay and does not execute this model.");
+      lines.push("Use @ConcurrencyLimit to bound concurrent calls; the limit is per application instance, not cluster-wide.");
       document.getElementById("retryOut").textContent = lines.join("\n");
     }
     document.getElementById("runRetryLab").addEventListener("click", runRetryLab);

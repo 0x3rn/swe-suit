@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 3: Providers, Dependency Injection &amp; Scopes (NestJS 11)</title>
+  <title>Lesson 3 — Dependency injection, provider scopes and dynamic modules | NestJS</title>
   <link rel="stylesheet" href="nestjs-styles.css">
 </head>
 <body>
@@ -18,52 +18,225 @@
 
   <main class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 3 &bull; NestJS IoC Container</span>
-      <h1>Dependency Injection, Custom Providers &amp; Scopes</h1>
-      <p>Master how NestJS automatically constructs, wires, and shares services—including <code>useFactory</code>, Singleton vs. Request scope performance traps, and NestJS 11 dynamic modules.</p>
+      <span class="lesson-badge">Lesson 3 &bull; DI container and scopes</span>
+      <h1>Dependency injection, provider scopes and dynamic modules</h1>
+      <p>Scope: how the NestJS inversion of control container resolves providers, the four custom provider forms, the three provider scopes and their cost, dynamic module identity in v12, and circular dependencies with <code>forwardRef()</code>. The lesson assumes the module and controller concepts from lessons 1 and 2; it does not assume prior experience with a dependency injection framework.</p>
     </header>
 
     <section class="card">
-      <h2>1. How NestJS Dependency Injection Works</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong><br>
-        Instead of manually writing <code>new OrdersController(new OrdersService(new OrdersRepo(pool), new Mailer(cfg)))</code> everywhere, you mark classes <code>@Injectable()</code> and list what each class needs in its <code>constructor</code>. At startup, NestJS's IoC Container walks the dependency graph, instantiates each singleton ONCE, and hands them into every constructor automatically!
-      </div>
+      <h2>1. Providers and the dependency injection container</h2>
+      <p>A <strong>provider</strong> is any value registered in a module's <code>providers</code> array that the NestJS container can supply to other classes. Most providers are service classes marked with <code>@Injectable()</code>, but a provider can also be a constant, a configuration object, or the result of a factory function. <strong>Dependency injection (DI)</strong> is the pattern in which a class receives its dependencies through its constructor instead of creating them itself; the <strong>inversion of control (IoC) container</strong> constructs each provider, resolves its constructor parameters, and reuses the resulting instance according to its scope.</p>
+      <p>By default, the token that identifies a class provider is the class itself. NestJS resolves a constructor parameter by its declared class type. TypeScript erases interfaces and union types at compile time, so a parameter typed as an interface, a string, or a <code>Symbol</code> needs an explicit token and the <code>@Inject()</code> decorator. The <code>@Optional()</code> decorator marks a parameter as optional; if no provider exists for that token, the parameter receives <code>undefined</code>.</p>
+      <pre><code>export const MAILER = Symbol('MAILER');
 
-      <h3>The 4 Custom Provider Styles</h3>
+@Injectable()
+export class OrdersService {
+  constructor(
+    private readonly repo: OrdersRepo,
+    @Inject(MAILER) private readonly mailer: Mailer,
+    @Optional() @Inject('FEATURE_FLAGS') private readonly flags?: FeatureFlags,
+  ) {}
+}
+
+@Module({
+  providers: [
+    OrdersService,
+    OrdersRepo,
+    { provide: MAILER, useClass: SmtpMailer },
+  ],
+  exports: [OrdersService],
+})
+export class OrdersModule {}</code></pre>
+      <p>Effect: at bootstrap the container creates one <code>OrdersRepo</code>, one <code>SmtpMailer</code>, and one <code>OrdersService</code> per <code>OrdersModule</code> instance, and passes the first two into the third. Because no provider exists for <code>'FEATURE_FLAGS'</code>, the third constructor argument is <code>undefined</code> and startup succeeds. <code>OrdersService</code> can be injected into any module that imports <code>OrdersModule</code>.</p>
       <table>
         <thead>
-          <tr><th>Provider Type</th><th>When to Use</th><th>Example</th></tr>
+          <tr><th>Dependency declared in the constructor</th><th>Resolution without a custom token</th></tr>
         </thead>
         <tbody>
-          <tr><td><code>useClass</code></td><td>Swap real vs mock class by environment</td><td><code>{ provide: Mailer, useClass: isDev ? FakeMailer : ResendMailer }</code></td></tr>
-          <tr><td><code>useValue</code></td><td>Inject constant config object or test mock</td><td><code>{ provide: 'API_CONFIG', useValue: { timeoutMs: 5000 } }</code></td></tr>
-          <tr><td><code>useFactory</code></td><td>Async setup or reading <code>ConfigService</code> dynamically</td><td><code>{ provide: 'REDIS', inject: [ConfigService], useFactory: (cfg) =&gt; new Redis(cfg.get('REDIS_URL')) }</code></td></tr>
-          <tr><td><code>useExisting</code></td><td>Create an alias pointing to an existing singleton</td><td><code>{ provide: 'LoggerAlias', useExisting: AppLogger }</code></td></tr>
+          <tr><td>A class such as <code>OrdersRepo</code></td><td>Resolved by the class token <code>OrdersRepo</code>.</td></tr>
+          <tr><td>An interface such as <code>Mailer</code></td><td>Not available at runtime. Use a string or <code>Symbol</code> token with <code>@Inject()</code>, or bind the interface name as a token through <code>useClass</code>/<code>useFactory</code>.</td></tr>
+          <tr><td>A string or <code>Symbol</code> token</td><td>Requires <code>@Inject(token)</code>; the container cannot infer the token from the TypeScript type.</td></tr>
+          <tr><td>A parameter marked <code>@Optional()</code></td><td>Resolves to the provider if registered, otherwise <code>undefined</code>.</td></tr>
         </tbody>
       </table>
     </section>
 
     <section class="card">
-      <h2>2. Provider Scopes &amp; the <code>Scope.REQUEST</code> Warning</h2>
-      <ul>
-        <li><strong><code>Scope.DEFAULT</code> (Singleton &mdash; 99% of providers!):</strong> Created ONCE at startup and shared across all requests. Maximum speed and minimal GC pressure.</li>
-        <li><strong><code>Scope.TRANSIENT</code>:</strong> Brand-new private instance for each consumer that injects it.</li>
-        <li><strong><code>Scope.REQUEST</code>:</strong> Brand-new instance created on EVERY incoming HTTP request—and <strong>bubbles upward</strong>, turning every controller and service that injects it into request-scoped too (hurting throughput by ~5–15%!). For request-scoped trace IDs or tenant context, prefer <strong>Singleton + Node's <code>AsyncLocalStorage</code></strong> (<code>nestjs-cls</code>)!</li>
-      </ul>
+      <h2>2. Custom providers</h2>
+      <p>A <strong>custom provider</strong> is a provider definition object that maps a token to a class, a value, a factory or an existing provider. Custom providers decouple the consumer's token from the way the value is produced, which is what makes configuration objects, third-party clients and test doubles injectable without changing consumers.</p>
+      <table>
+        <thead>
+          <tr><th>Form</th><th>Meaning</th><th>Behavior and notes</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>useClass</code></td><td>Instantiate the listed class for the token.</td><td>Selected at module definition time; commonly used to choose an implementation per environment.</td></tr>
+          <tr><td><code>useValue</code></td><td>Supply a literal value or object.</td><td>The container returns the same object reference on every injection.</td></tr>
+          <tr><td><code>useFactory</code></td><td>Compute the value in a function, optionally with <code>inject</code> dependencies.</td><td>Runs once per module instance for singleton scope; the function may be <code>async</code> and the container awaits its promise.</td></tr>
+          <tr><td><code>useExisting</code></td><td>Create an alias token that resolves to an existing provider.</td><td>Both tokens return the same instance. Use <code>useClass</code> instead to create a second, independent instance.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>export const MAILER = Symbol('MAILER');
+export const ORDER_LIMIT = Symbol('ORDER_LIMIT');
+
+@Module({
+  imports: [ConfigModule],
+  providers: [
+    OrdersService,
+    AuditService,
+    { provide: 'AuditLogger', useExisting: AuditService },
+    { provide: ORDER_LIMIT, useValue: 100 },
+    {
+      provide: Logger,
+      useClass: process.env.NODE_ENV === 'production' ? JsonLogger : PrettyLogger,
+    },
+    {
+      provide: MAILER,
+      inject: [ConfigService],
+      useFactory: async (config: ConfigService) => {
+        const mailer = createMailer(config.getOrThrow('SMTP_URL'));
+        await mailer.verify();
+        return mailer;
+      },
+    },
+  ],
+})
+export class OrdersModule {}</code></pre>
+      <p>Effect: startup awaits the asynchronous factory once, and every consumer of <code>MAILER</code> receives the verified mailer instance. <code>'AuditLogger'</code> and <code>AuditService</code> resolve to the same object, while <code>Logger</code> resolves to one implementation according to <code>NODE_ENV</code>. If <code>SMTP_URL</code> is missing, <code>getOrThrow()</code> rejects during bootstrap and the process fails to start instead of failing on the first email.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Provider scopes and their cost</h2>
+      <p>A <strong>scope</strong> controls how long a provider instance lives and how many instances the container creates. NestJS offers three scopes, declared with the <code>scope</code> option of <code>@Injectable()</code> or in a custom provider definition, using the <code>Scope</code> enumeration from <code>@nestjs/common</code>.</p>
+      <table>
+        <thead>
+          <tr><th>Scope</th><th>Instances created</th><th>Bubbles up the injection chain</th><th>Typical use</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>Scope.DEFAULT</code> (singleton, the default)</td>
+            <td>One per module instance, created during bootstrap.</td>
+            <td>Not applicable.</td>
+            <td>Stateless services, repositories, configuration wrappers; the normal choice.</td>
+          </tr>
+          <tr>
+            <td><code>Scope.REQUEST</code></td>
+            <td>One per incoming request, created when the request is handled and garbage-collected afterwards.</td>
+            <td>Yes. A controller or provider that injects a request-scoped provider becomes request-scoped itself.</td>
+            <td>State tied to one request, such as the current tenant; usually replaceable by <code>AsyncLocalStorage</code> (asynchronous local storage, a Node.js API for per-call context).</td>
+          </tr>
+          <tr>
+            <td><code>Scope.TRANSIENT</code></td>
+            <td>One per consumer that injects it, created during bootstrap for singleton consumers.</td>
+            <td>No. A singleton consumer stays a singleton and keeps its private transient instance.</td>
+            <td>Short-lived helper objects that must not be shared between two consumers.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>3.1 Request scope and bubbling</h3>
+      <p>A request-scoped provider can inject the <code>REQUEST</code> token exported by <code>@nestjs/core</code>; the token is itself request-scoped. The scope <strong>bubbles</strong>: if an <code>OrdersService</code> injects a request-scoped <code>TenantContext</code>, then <code>OrdersService</code> becomes request-scoped, and a controller that injects <code>OrdersService</code> becomes request-scoped as well. Every request then instantiates the whole chain, which adds allocation and garbage-collection (GC) work per request. The NestJS documentation states that a properly designed application using request-scoped providers should not see a latency increase of more than about 5 percent; that statement is a design expectation from the documentation, not a guarantee for every graph.</p>
+      <pre><code>import { Inject, Injectable } from '@nestjs/common';
+import { REQUEST } from '@nestjs/core';
+import type { Request } from 'express';
+
+@Injectable()
+export class TenantContext {
+  constructor(@Inject(REQUEST) private readonly request: Request) {}
+
+  get tenantId(): string {
+    return this.request.headers['x-tenant-id'] as string;
+  }
+}
+
+// Any provider that injects TenantContext becomes request-scoped too.
+@Injectable()
+export class InvoicesService {
+  constructor(private readonly tenant: TenantContext) {}
+}</code></pre>
+      <p>Effect: <code>InvoicesService</code> is instantiated once per request even though its own decorator declares no scope. For a value such as the authenticated user, tenant or locale, the NestJS documentation recommends a singleton provider that reads a per-request store created with Node.js <code>AsyncLocalStorage</code> (asynchronous local storage), exposed for example by the <code>nestjs-cls</code> package. That keeps every provider a singleton while each request still reads its own value.</p>
+      <div class="warn">
+        <strong>Cost of request scope:</strong> a request-scoped provider does not only affect its own class. Scope bubbles through every consumer up to the controller, so each request creates and discards the whole affected sub-graph. Request-scoped providers are also not usable as the default for high-traffic paths without measuring the result. Durable providers (<code>durable: true</code> with a custom <code>ContextIdStrategy</code>) let NestJS reuse request-scoped sub-trees for repeated keys such as a tenant, but they require registering and reasoning about that strategy.
+      </div>
+
+      <h3>3.2 Transient scope and controllers</h3>
+      <p>A transient provider produces a separate instance for every consumer that injects it. If a singleton <code>OrdersService</code> injects a transient <code>IdGenerator</code>, <code>OrdersService</code> stays a singleton and receives one private <code>IdGenerator</code>; another singleton consumer receives a different one. Transient scope does not mean per request. Controllers support only <code>DEFAULT</code> and <code>REQUEST</code> scope: no other class injects a controller, so a controller declared <code>Scope.TRANSIENT</code> is never constructed, and starting with v12.7 NestJS logs a warning about it at startup.</p>
+      <p>Request-scoped gateways are supported starting with v12: the request scope is tied to one connected socket and lives until the socket disconnects, as lesson 10 describes. Each HTTP route runs in its own asynchronous scope in v12.7, and gateway messages and microservice messages have their own per-message scopes from v12.7.4 and v12.7.5 respectively; code that relied on one shared sub-tree across such calls must be reviewed.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Dynamic modules and their identity</h2>
+      <p>A <strong>dynamic module</strong> is a module whose metadata is produced at runtime by a static method on the module class. That method returns a <code>DynamicModule</code>: an object with the usual module metadata plus a <code>module</code> property that names the class. The NestJS ecosystem follows three naming conventions: <code>register()</code> configures a module for one calling module, <code>forRoot()</code> configures one shared instance for the application, and <code>forFeature()</code> derives feature-specific configuration from a <code>forRoot()</code> setup. Each has an asynchronous counterpart (<code>registerAsync()</code>, <code>forRootAsync()</code>, <code>forFeatureAsync()</code>) that resolves options through DI.</p>
+      <pre><code>export const ID_PREFIX = Symbol('ID_PREFIX');
+
+@Module({})
+export class IdGeneratorModule {
+  static register(prefix: string): DynamicModule {
+    return {
+      module: IdGeneratorModule,
+      providers: [
+        { provide: ID_PREFIX, useValue: prefix },
+        IdGenerator,
+      ],
+      exports: [IdGenerator],
+    };
+  }
+}
+
+// Two different configurations produce two separate module instances.
+@Module({ imports: [IdGeneratorModule.register('usr')] })
+export class UsersModule {}
+
+@Module({ imports: [IdGeneratorModule.register('ord')] })
+export class OrdersModule {}</code></pre>
+      <p>Effect: <code>UsersModule</code> and <code>OrdersModule</code> each receive their own <code>IdGenerator</code> instance configured with a different prefix. In v12, dynamic module identity is determined by object reference by default. Calling <code>IdGeneratorModule.register({ prefix: 'usr' })</code> in two different modules produces two distinct objects, so NestJS creates two module instances even when the options are identical. To share one instance, assign the result to a constant and import that same object in both places, or re-export the module that owns it. The <code>moduleIdGeneratorAlgorithm: 'deep-hash'</code> option on <code>NestFactory.create()</code> or <code>Test.createTestingModule()</code> makes NestJS serialize and hash module definitions so that identical definitions share an instance; serialization adds startup overhead, and definitions that cannot be serialized fall back to reference identity. <code>overrideModule()</code> in tests always matches by reference regardless of that option.</p>
       <div class="tip">
-        <strong>NestJS 11 Dynamic Module Update:</strong> NestJS 11 switched Dynamic Modules from slow object-hashing to fast <strong>object-reference identity</strong>! If two modules call <code>ConfigModule.forFeature(x)</code> inline separately, NestJS 11 creates two instances—assign a shared dynamic module to a <code>const sharedMod = MyModule.register(...)</code> variable when you want one shared singleton!
+        <strong>ConfigurableModuleBuilder:</strong> manual dynamic modules with asynchronous methods contain repetitive code. The <code>ConfigurableModuleBuilder</code> class from <code>@nestjs/common</code> generates the options token, <code>register()</code> and <code>registerAsync()</code> (or <code>forRoot()</code>/<code>forRootAsync()</code>) from a small definition and is the recommended way to build reusable configurable modules.
       </div>
     </section>
 
     <section class="card">
-      <h2>3. Avoiding Circular Dependencies</h2>
-      <p>If <code>UsersModule</code> imports <code>OrdersModule</code> and <code>OrdersModule</code> imports <code>UsersModule</code>, NestJS throws a circular dependency error. While <code>forwardRef(() =&gt; UsersModule)</code> exists as an emergency escape hatch, the <strong>clean architectural fix</strong> is extracting the shared data/logic into a lower 3rd module or decoupling via <code>EventEmitter2</code> events!</p>
+      <h2>5. Circular dependencies and <code>forwardRef()</code></h2>
+      <p>A <strong>circular dependency</strong> exists when provider or module A needs B and B also needs A. NestJS cannot construct either side first, because the metadata needed to resolve one is not complete until the other is defined. The <code>forwardRef()</code> function from <code>@nestjs/common</code> defers the reference to a callback that NestJS evaluates later; it must wrap both sides of the relationship.</p>
+      <pre><code>// providers: both sides use @Inject(forwardRef(...))
+@Injectable()
+export class CatsService {
+  constructor(
+    @Inject(forwardRef(() => CommonService))
+    private readonly common: CommonService,
+  ) {}
+}
+
+@Injectable()
+export class CommonService {
+  constructor(
+    @Inject(forwardRef(() => CatsService))
+    private readonly cats: CatsService,
+  ) {}
+}
+
+// modules: both sides use forwardRef(...)
+@Module({
+  imports: [forwardRef(() => CommonModule)],
+  providers: [CatsService],
+  exports: [CatsService],
+})
+export class CatsModule {}
+
+@Module({
+  imports: [forwardRef(() => CatsModule)],
+  providers: [CommonService],
+  exports: [CommonService],
+})
+export class CommonModule {}</code></pre>
+      <p>Effect: the application boots and each provider receives the other. The alternatives are usually better: extract the shared logic into a third module that both original modules import, or break the constructor cycle with <code>ModuleRef</code> by looking up the provider lazily with <code>moduleRef.get(CommonService, { strict: false })</code>, or communicate through events with the <code>@nestjs/event-emitter</code> package. With <code>forwardRef()</code>, the order in which the two providers are instantiated is not guaranteed, and a request-scoped circular relationship can deliver <code>undefined</code> for one side.</p>
+      <div class="warn">
+        <strong>Placeholder behavior:</strong> NestJS resolves part of a forward reference with a placeholder that later receives the real instance. Properties assigned in a constructor are copied to the final object, but ECMAScript private fields (<code>#field</code>) are not, and a reference to <code>this</code> captured inside the constructor still points to the placeholder. A provider involved in a <code>forwardRef()</code> cycle should not start work in its constructor.
+      </div>
     </section>
 
     <section class="card">
-      <h2>4. Live Demo: DI Scope &amp; Bubbling Performance Visualizer</h2>
-      <p>Pick a scope for a low-level <code>TenantContext</code> provider to see how NestJS allocates instances across 1,000 incoming requests:</p>
+      <h2>6. Demonstration: scope and bubbling model</h2>
+      <p>The panel is a browser model, not a running NestJS application or a benchmark. It applies the scope rules from section 3 to three classes over a hypothetical 1,000 requests: in the request-scope case the total counts the instances the model assumes are bubbled, and in the transient case the count depends on the number of consumers. Real instance counts depend on the actual injection graph. The wording of the verdict in the panel is part of the illustrative output; the lesson's statements about cost and <code>AsyncLocalStorage</code> are in section 3.</p>
       <div class="demo-box">
         <div class="controls">
           <select id="scopeSel">
@@ -75,6 +248,50 @@
         </div>
         <div id="scopeOut" class="output-panel"></div>
       </div>
+    </section>
+
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Request-scoped providers on a hot path.</strong> Every request instantiates the provider and every consumer in its injection chain. The typical symptoms are extra allocation and GC pressure under load. Prefer singleton providers with an <code>AsyncLocalStorage</code> per-request store for values such as user, tenant or locale.</li>
+        <li><strong>Forgetting that request scope bubbles.</strong> Declaring <code>Scope.REQUEST</code> on a low-level provider silently makes its consumers, up to and including the controller, request-scoped. Check the full chain before adding the scope.</li>
+        <li><strong>Expecting per-request state from <code>Scope.TRANSIENT</code>.</strong> Transient means one instance per consumer, not per request. A singleton consumer receives one private instance for its whole lifetime.</li>
+        <li><strong><code>Scope.TRANSIENT</code> on a controller.</strong> Controllers support only <code>DEFAULT</code> and <code>REQUEST</code>. A transient controller is never constructed, and v12.7 and later log a warning at startup.</li>
+        <li><strong>Two inline dynamic module calls.</strong> In v12, each call returns a new object and creates a separate module instance with separate providers. Assign the dynamic module to a shared constant or re-export the owning module; do not assume identical options merge.</li>
+        <li><strong>Relying on <code>'deep-hash'</code> to fix identity globally.</strong> The algorithm serializes module definitions at startup and falls back to reference identity when a definition cannot be serialized. It does not change how <code>overrideModule()</code> matches modules in tests.</li>
+        <li><strong><code>useExisting</code> used where a separate instance is intended.</strong> <code>useExisting</code> creates an alias to the same object. Changing the aliased provider's state is visible through both tokens.</li>
+        <li><strong>Wrapping only one side of a cycle with <code>forwardRef()</code>.</strong> Both providers and both module imports need it. Even then, instantiation order is not guaranteed, request-scoped cycles may see <code>undefined</code>, and constructor work on a placeholder can fail or see the wrong object.</li>
+        <li><strong>Barrel files creating import cycles.</strong> An <code>index.ts</code> that re-exports files from the same directory can make a file import the barrel that is still importing it. Import provider and module classes directly.</li>
+        <li><strong>Missing <code>@Inject()</code> for a non-class token.</strong> An interface, string or <code>Symbol</code> token cannot be inferred from TypeScript type metadata. Without <code>@Inject(token)</code> the parameter resolves as <code>undefined</code> or fails during bootstrap.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://docs.nestjs.com/fundamentals/dependency-injection" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Dependency injection</a></li>
+        <li><a href="https://docs.nestjs.com/fundamentals/provider-scopes" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Provider scopes</a></li>
+        <li><a href="https://docs.nestjs.com/fundamentals/dynamic-modules" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Dynamic modules</a></li>
+        <li><a href="https://docs.nestjs.com/fundamentals/circular-dependency" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Circular dependency</a></li>
+        <li><a href="https://docs.nestjs.com/fundamentals/module-reference" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Module reference</a></li>
+        <li><a href="https://docs.nestjs.com/recipes/async-local-storage" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Async local storage</a></li>
+        <li><a href="https://docs.nestjs.com/migration-guide" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Migration guide (v11 to v12)</a></li>
+        <li><a href="https://nodejs.org/api/async_context.html" target="_blank" rel="noopener noreferrer">Node.js documentation &mdash; Async context (<code>AsyncLocalStorage</code>)</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Why does an interface-typed constructor parameter need <code>@Inject()</code>, while a class-typed parameter does not?</li>
+        <li>State the difference between <code>useClass</code> and <code>useExisting</code> for the same token, and give one consequence of each.</li>
+        <li>List the three NestJS provider scopes, the number of instances each creates, and whether each bubbles up the injection chain.</li>
+        <li>A controller injects a service that injects a request-scoped provider. Which of the three classes are request-scoped, and why does that affect performance?</li>
+        <li>What does the NestJS documentation recommend instead of request-scoped providers for reading the current tenant in many services?</li>
+        <li>Two modules each write <code>imports: [IdGeneratorModule.register('usr')]</code>. How many module instances exist in v12 by default, and how is one shared instance created?</li>
+        <li>Which option makes identical dynamic module definitions share an instance, and what cost does the documentation associate with it?</li>
+        <li>What must be done to both sides of a provider cycle and both sides of a module cycle, and name one risk that remains after doing so.</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">

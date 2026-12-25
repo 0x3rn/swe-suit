@@ -20,31 +20,52 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 08 · Decoupled, High-Speed Event-Driven Architecture</span>
-      <h1>Caching (Caffeine &amp; Redis), Transactional Events, Kafka, <code>JmsClient</code> &amp; Outbox</h1>
+      <span class="hero-eyebrow">Lesson 08 · Caching, domain events, messaging and the transactional outbox</span>
+      <h1>Caching, transactional events, messaging and the transactional outbox</h1>
       <p>
-        Scaling Spring Boot beyond one database means caching hot reads safely, firing domain events ONLY after
-        database commits succeed, and publishing reliable async messages via Spring Kafka, AMQP, Spring Boot 4's
-        new <strong><code>JmsClient</code></strong>, and the <strong>Transactional Outbox Pattern</strong>.
+        Scope: Spring's cache abstraction with local and shared providers, in-process application events and their
+        relationship to database transactions, Spring Kafka and the JMS (Jakarta Messaging) client, and the
+        transactional outbox pattern for reliable message publication. The lesson assumes the transaction model
+        from lesson 5, the proxy model from lesson 1 and basic message-broker concepts.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Spring Cache Abstraction: Caffeine (Local) vs Redis (Distributed)</h2>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4>Caffeine (In-Process L1 Cache)</h4>
-          <p>Sub-microsecond reads, zero network hop, automatic <code>maximumSize</code> &amp; <code>expireAfterWrite</code>, built-in stampede protection (<code>sync = true</code>). Ideal for feature flags, exchange rates, static catalogs.</p>
-        </div>
-        <div class="mini-card">
-          <h4>Redis (Shared L2 Cache)</h4>
-          <p>Shared across all Kubernetes replicas — updating an item invalidates it for every pod immediately. Ideal for user sessions, rate-limit buckets, and shared query caches.</p>
-        </div>
-      </div>
-      <pre><code>@Service
-public class ProductCatalogService {
+      <h2>1. Spring's cache abstraction and cache backends</h2>
+      <p>
+        A <strong>cache</strong> stores the result of an expensive operation so that a later request can read the
+        stored value without repeating the work. A <strong>cache hit</strong> returns a stored value, a
+        <strong>cache miss</strong> computes or loads the value, and a <strong>time to live (TTL)</strong> bounds
+        how long an entry may remain valid. <strong>Cache stampede</strong> (also called the thundering-herd
+        problem) occurs when many concurrent requests miss the same key and all perform the same expensive load.
+      </p>
+      <p>
+        Spring's <strong>cache abstraction</strong> is a set of annotations and a <code>CacheManager</code>
+        interface that decouple application methods from a specific cache provider. <code>@EnableCaching</code>
+        activates annotation processing. <code>@Cacheable</code> returns a cached result when a key is present and
+        invokes the method on a miss; <code>@CachePut</code> always invokes the method and updates the cache;
+        <code>@CacheEvict</code> removes one or more entries. The default key is derived from method parameters,
+        or an explicit Spring Expression Language (SpEL) expression can select a key such as
+        <code>#sku</code>. The annotations use a proxy, so a call from within the same bean bypasses them.
+      </p>
+      <pre><code>import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.Cacheable;
+import org.springframework.cache.annotation.EnableCaching;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.stereotype.Service;
 
-    // sync = true prevents Cache Stampede: only ONE thread computes on miss!
+@Configuration
+@EnableCaching
+public class CacheConfig {}
+
+@Service
+public class ProductCatalogService {
+    private final ProductRepository repo;
+
+    public ProductCatalogService(ProductRepository repo) {
+        this.repo = repo;
+    }
+
     @Cacheable(cacheNames = "products", key = "#sku", sync = true)
     public ProductDto getBySku(String sku) {
         return repo.findBySku(sku).orElseThrow();
@@ -54,76 +75,272 @@ public class ProductCatalogService {
     public void updatePrice(String sku, long newCents) {
         repo.updatePrice(sku, newCents);
     }
-}</code></pre>
-      <div class="warning-box">
-        <strong>Never Use Default Unbounded <code>ConcurrentMapCacheManager</code> in Production</strong> Spring's default cache has NO TTL and NO size limit — it will grow forever until <code>OutOfMemoryError</code>. Always configure Caffeine or Redis with explicit TTL and max entries.
-      </div>
+}
+
+// Effect: with a cache manager that supports synchronous loading, concurrent misses for the same
+// sku compute once in this application instance and the result is cached.
+// updatePrice() evicts the entry after a successful method return; the database update and the
+// eviction are not one atomic operation across separate stores.</code></pre>
+
+      <h3>1.1 Local and shared caches</h3>
+      <table>
+        <thead><tr><th>Provider style</th><th>Examples</th><th>Advantages</th><th>Costs and failure modes</th></tr></thead>
+        <tbody>
+          <tr><td>Local in-process cache</td><td>Caffeine, Ehcache in local mode</td><td>No network round trip; supports size and TTL policies; simple per-instance operation.</td><td>Each replica has a separate view; an update on one replica does not invalidate the others; process memory is the capacity limit.</td></tr>
+          <tr><td>Shared distributed cache</td><td>Redis, a clustered cache server</td><td>All replicas read the same entries; central invalidation and TTL control.</td><td>Network latency and availability become part of the request path; serialization and cache key design must be managed; Redis persistence is not the same as database durability.</td></tr>
+          <tr><td>Spring's default simple manager</td><td><code>ConcurrentMapCacheManager</code></td><td>Convenient for tests and small prototypes.</td><td>No TTL and no size-based eviction by default; long-running processes can grow until memory is exhausted.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        A cache is a performance and availability optimization, not a source of truth. Entries must include every
+        dimension that changes the result, especially tenant or user identifiers when data is partitioned. A
+        database update followed by a cache eviction is a <strong>dual-write</strong> sequence: a crash or race
+        between the two operations can leave a stale entry. Use a transaction-aware eviction strategy, a short TTL
+        as a safety bound, or a cache-aside design that tolerates stale reads, and decide whether serving stale data
+        during a cache outage is acceptable.
+      </p>
     </section>
 
     <section class="card">
-      <h2>2. In-Process Domain Events &amp; <code>@TransactionalEventListener</code></h2>
+      <h2>2. In-process domain events and transaction-aware listeners</h2>
       <p>
-        Use <code>ApplicationEventPublisher</code> to decouple modules cleanly (e.g., <code>OrderService</code> publishes <code>OrderPaidEvent</code>, and <code>EmailListener</code> reacts without tight coupling).
+        A <strong>domain event</strong> is an immutable record describing something that happened in the domain,
+        such as an order being paid. Spring's <strong>application event</strong> mechanism lets a publisher send
+        such an object through <code>ApplicationEventPublisher</code> to listener beans in the same application
+        context. By default, <code>@EventListener</code> runs synchronously on the publisher's thread and directly
+        during publication; it is not queued and it does not wait for a transaction to commit.
       </p>
-      <div class="danger-box">
-        <strong>The Phantom Email Bug:</strong> A plain <code>@EventListener</code> runs BEFORE the database transaction commits — if the transaction later rolls back, you already emailed the customer "Order Confirmed!" Always use <strong><code>@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)</code></strong>!
-      </div>
-      <pre><code>@Component
-public class OrderNotificationListener {
+      <p>
+        A <strong><code>@TransactionalEventListener</code></strong> binds a listener to a transaction phase.
+        Its default phase is <code>AFTER_COMMIT</code>, so the listener runs after the transaction commits and is
+        skipped when the transaction rolls back. The phases are <code>BEFORE_COMMIT</code>,
+        <code>AFTER_COMMIT</code>, <code>AFTER_ROLLBACK</code> and <code>AFTER_COMPLETION</code>. If no transaction
+        is active, the listener is not invoked unless <code>fallbackExecution = true</code> is set.
+      </p>
+      <pre><code>import org.springframework.scheduling.annotation.Async;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
 
-    @Async // Runs asynchronously with automatic Boot 4.1 trace propagation
+@Component
+public class OrderNotificationListener {
+    private final EmailService emailService;
+
+    public OrderNotificationListener(EmailService emailService) {
+        this.emailService = emailService;
+    }
+
+    @Async
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void onOrderPaid(OrderPaidEvent event) {
         emailService.sendReceipt(event.orderId(), event.customerEmail());
     }
-}</code></pre>
+}
+
+// Effect: if the order transaction rolls back, onOrderPaid() is not invoked.
+// If it commits, the listener is submitted to the async executor after commit.
+// A failure inside this listener occurs after the database commit; the order remains committed,
+// and the failure must be logged or retried by a durable delivery mechanism.</code></pre>
+      <table>
+        <thead><tr><th>Mechanism</th><th>Runs when</th><th>Sees publisher transaction?</th><th>Failure consequence</th></tr></thead>
+        <tbody>
+          <tr><td>Plain <code>@EventListener</code></td><td>Synchronously during <code>publishEvent()</code>.</td><td>Yes, inside the caller's transaction if one exists.</td><td>Exception can propagate to the publisher and roll back an outer transaction; a rollback later leaves any external side effect already performed.</td></tr>
+          <tr><td><code>@TransactionalEventListener(AFTER_COMMIT)</code></td><td>After the transaction commits.</td><td>No active transaction by default unless the listener opens a new one.</td><td>External side effect happens only after commit, but a listener failure cannot roll back the committed transaction.</td></tr>
+          <tr><td><code>@TransactionalEventListener(fallbackExecution = true)</code></td><td>After commit when a transaction exists, otherwise directly.</td><td>Conditionally.</td><td>Changes the no-transaction behavior; tests must cover both paths.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        An <code>AFTER_COMMIT</code> listener solves the problem of notifying an external system before a rollback,
+        but it does not guarantee delivery. The process can crash after the commit and before the email or message
+        is sent. Combine the listener with a durable outbox row when delivery must survive a crash, and make the
+        listener idempotent because it can be retried.
+      </p>
     </section>
 
     <section class="card">
-      <h2>3. Messaging (Kafka, RabbitMQ, Boot 4 <code>JmsClient</code>) &amp; Transactional Outbox</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Suppose your code saves an order to Postgres and then sends a Kafka message. If the pod crashes right between those two lines, the order exists in Postgres forever while Kafka never heard about it!
-        The <strong>Transactional Outbox Pattern</strong> writes the order AND an <code>outbox_events</code> row inside the <strong>exact same Postgres transaction</strong> — a relay worker (or Debezium CDC) then publishes pending rows to Kafka/RabbitMQ with guaranteed at-least-once delivery, and consumers deduplicate via an idempotent <code>event_id</code> table!
+      <h2>3. Messaging with Kafka, JMS and the transactional outbox</h2>
+      <p>
+        <strong>Asynchronous messaging</strong> decouples a producer from a consumer through a broker that stores
+        messages until delivery. <strong>Apache Kafka</strong> is a distributed, partitioned event log: a
+        <strong>topic</strong> is divided into <strong>partitions</strong>, a <strong>consumer group</strong>
+        coordinates consumers so each partition is processed by one member at a time, and a consumer's
+        <strong>offset</strong> records its position in a partition. <strong>RabbitMQ</strong> is a message broker
+        that routes messages through exchanges and queues using protocols including the Advanced Message Queuing
+        Protocol (AMQP). <strong>Jakarta Messaging</strong>, historically called Java Message Service (JMS), is the
+        Java API for messaging systems such as ActiveMQ Artemis.
+      </p>
+      <p>
+        Spring Boot auto-configures a Spring Kafka <code>KafkaTemplate</code> and listener infrastructure when
+        Spring Kafka is present, and supports RabbitMQ through Spring AMQP. Spring Boot also auto-configures
+        Spring's fluent <code>JmsClient</code> when JMS infrastructure is present; it is an alternative to the
+        older <code>JmsTemplate</code> for sending and receiving messages.
+      </p>
+      <pre><code>import org.springframework.jms.core.JmsClient;
+import org.springframework.stereotype.Service;
+
+@Service
+public class NotificationPublisher {
+    private final JmsClient jmsClient;
+
+    public NotificationPublisher(JmsClient jmsClient) {
+        this.jmsClient = jmsClient;
+    }
+
+    public void sendWelcome(String queueName, String payload) {
+        jmsClient.destination(queueName).send(payload);
+    }
+}
+
+// Effect: the auto-configured JmsClient sends one message to the named destination through the
+// configured JMS connection factory. The send is outside any database transaction unless a
+// JMS transaction or a transactional outbox is used.</code></pre>
+
+      <h3>3.1 Retries and dead-letter handling in Kafka consumers</h3>
+      <p>
+        A <strong>dead-letter topic (DLT)</strong> is a destination for messages that cannot be processed after
+        configured retries. Spring Kafka's <code>@RetryableTopic</code> creates retry topics with a backoff
+        schedule and forwards exhausted messages to a DLT instead of blocking the original partition while
+        retrying. The application must still monitor and process the DLT, decide whether a message is malformed
+        permanently or retryable, and keep consumer handlers idempotent because redelivery is possible.
+      </p>
+      <h3>3.2 The transactional outbox pattern</h3>
+      <p>
+        A <strong>dual-write</strong> is a sequence of two independent writes, such as committing a database
+        transaction and then publishing a broker message. If the process fails between them, the database state
+        and the broker state disagree. The <strong>transactional outbox</strong> pattern writes the domain change
+        and an outbox record into the same local database transaction. A separate relay process reads uncommitted
+        or unsent outbox rows and publishes them to the broker.
+      </p>
+      <pre><code>import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class OrderPlacementService {
+    private final OrderRepository orders;
+    private final OutboxRepository outbox;
+
+    public OrderPlacementService(OrderRepository orders, OutboxRepository outbox) {
+        this.orders = orders;
+        this.outbox = outbox;
+    }
+
+    @Transactional
+    public void placeOrder(OrderDraft draft) {
+        OrderEntity order = orders.save(OrderEntity.from(draft));
+        outbox.save(OutboxEvent.orderPlaced(order.getId(), order.toPayload()));
+    }
+}
+
+// Effect: either both the order and its outbox row commit, or neither commits.
+// A relay reading committed outbox rows can publish the event even if the process fails after commit.
+// Delivery is at-least-once: a relay crash after sending but before marking the row sent causes a resend.</code></pre>
+      <p>
+        The outbox removes the gap between the local transaction and broker publication, but it does not create
+        exactly-once delivery. The relay can publish a message more than once, and a consumer can crash after
+        processing a message but before committing its offset. Consumers must deduplicate by a stable event
+        identifier, for example with a unique database constraint or an inbox table. A relay can poll the outbox
+        table with row locking and a retry policy, or a change data capture (CDC) tool such as Debezium can read
+        the database log. At-least-once delivery, retention of outbox rows and monitoring of relay lag are part of
+        the design. <strong>Spring Modulith</strong> is a separate Spring project that provides an event publication
+        registry for outbox-style event externalization; applications using it must still configure completion,
+        retention and idempotent consumers.
+      </p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <h4>Local cache</h4>
+          <p>Caffeine or another in-process provider. Bound entries and TTL, include tenant keys, and accept that invalidation does not cross replicas.</p>
+        </div>
+        <div class="mini-card">
+          <h4>Shared cache</h4>
+          <p>Redis or a similar cache server. Share entries across replicas, but account for network failures, serialization and stale data during outages.</p>
+        </div>
       </div>
-      <ul>
-        <li><strong>Spring Kafka:</strong> Partitioned high-throughput event streams, consumer groups, Dead Letter Topics (<code>@RetryableTopic</code>).</li>
-        <li><strong>Spring Boot 4 <code>JmsClient</code>:</strong> Modern fluent replacement for verbose <code>JmsTemplate</code> when integrating with Artemis/ActiveMQ/enterprise JMS brokers.</li>
-        <li><strong>Spring Modulith:</strong> Built-in Event Publication Registry implementing the Transactional Outbox automatically for Spring Boot apps!</li>
-      </ul>
     </section>
 
     <section class="lab-panel">
       <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: Caching &amp; Messaging Architecture Picker</h3>
-        <span class="lab-tag">System Design</span>
+        <h2 class="lab-title">4. Demonstration: cache, event and delivery pattern selection</h2>
+        <span class="lab-tag">Design model</span>
       </div>
+      <p>
+        The model maps an engineering requirement to a Spring pattern and its main trade-off. It is a design aid,
+        not a live cache, broker or database simulation; cache sizes, TTL values and broker settings must be chosen
+        from measured workload and operational constraints.
+      </p>
       <div class="controls">
-        <label>Engineering Requirement
+        <label>Engineering requirement
           <select id="msgNeed">
-            <option value="hot_read">Read-heavy product catalog (10,000 req/s, changes hourly)</option>
-            <option value="after_commit">Send welcome email only if user DB signup commits</option>
-            <option value="guaranteed_kafka">Save payment in Postgres AND guarantee Kafka event even if pod crashes</option>
-            <option value="dlq">Kafka consumer keeps failing on one poisoned malformed JSON message</option>
+            <option value="hot_read">Read-heavy product catalog that changes hourly</option>
+            <option value="after_commit">Send a welcome email only after the user signup commits</option>
+            <option value="guaranteed_kafka">Save a payment in PostgreSQL and publish a Kafka event despite a process crash</option>
+            <option value="dlq">Kafka consumer repeatedly fails on one malformed JSON message</option>
           </select>
         </label>
-        <button class="btn" id="runMsgLab" type="button">Recommend Spring Pattern</button>
+        <button class="btn" id="runMsgLab" type="button">Select pattern and trade-off</button>
       </div>
       <div class="output-box" id="msgOut"></div>
     </section>
 
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Unbounded default cache.</strong> Leaving the default <code>ConcurrentMapCacheManager</code> in a long-running service provides no TTL or size eviction. Configure a bounded provider such as Caffeine or a shared cache with explicit limits.</li>
+        <li><strong>Cache key omits tenant.</strong> Caching by <code>sku</code> or <code>userId</code> without a tenant dimension lets one tenant read another tenant's entry. Include the tenant identifier in every key that protects partitioned data.</li>
+        <li><strong>Cache annotation bypassed.</strong> A call from one method of a bean to another method of the same bean does not pass through the cache proxy. Extract the cached method to another bean or call through a proxy boundary.</li>
+        <li><strong>Eviction and database commit diverge.</strong> Evicting before a transaction commits allows another request to reload stale data; a crash between the database write and eviction leaves a stale entry. Use transaction-aware eviction, a short TTL or a cache-aside design with an explicit consistency bound.</li>
+        <li><strong>Cache stampede across replicas.</strong> <code>sync = true</code> coordinates misses within one provider and application instance. A shared cache still needs locking, request coalescing or probabilistic early expiration to protect the database across replicas.</li>
+        <li><strong>Listener runs before commit.</strong> A plain <code>@EventListener</code> can send an email or publish a message before the transaction commits; a later rollback leaves an external side effect with no corresponding database state. Use <code>AFTER_COMMIT</code> for post-commit side effects.</li>
+        <li><strong>AFTER_COMMIT failure is irreversible.</strong> The listener runs after commit, so an exception cannot roll back the transaction. Log the failure, schedule a retry and make the handler idempotent; use an outbox when delivery must survive a crash.</li>
+        <li><strong>Transactional listener never runs.</strong> A <code>@TransactionalEventListener</code> without an active transaction is skipped unless <code>fallbackExecution = true</code>. Unit tests must cover the no-transaction path when fallback is expected.</li>
+        <li><strong>Two writes lose an event.</strong> Saving an order and sending a Kafka message in separate operations can lose the message or create an order with no event when the process crashes between them. Write an outbox row in the same transaction.</li>
+        <li><strong>Outbox relay duplicates messages.</strong> A crash after sending but before marking an outbox row sent causes a resend. Consumers need an idempotency key or a unique event-id constraint; the relay also needs locking so two workers do not publish the same row concurrently.</li>
+        <li><strong>Poison message blocks a partition.</strong> A handler that throws on the same malformed record can stall a partition indefinitely under repeated retries. Configure retry topics and a dead-letter topic, alert on DLT depth and keep malformed messages out of the main path.</li>
+        <li><strong>JMS send outside a transaction.</strong> A <code>JmsClient</code> send inside a database transaction is not part of that database transaction unless a specific transactional integration is configured. A database rollback can leave a sent message, and a database commit can leave no message if the send fails.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://docs.spring.io/spring-framework/reference/integration/cache.html" target="_blank" rel="noopener noreferrer">Spring Framework — Cache abstraction</a></li>
+        <li><a href="https://docs.spring.io/spring-framework/reference/integration/cache/annotations.html" target="_blank" rel="noopener noreferrer">Spring Framework — Declarative cache annotations</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/io/caching.html" target="_blank" rel="noopener noreferrer">Spring Boot — Caching and supported cache providers</a></li>
+        <li><a href="https://docs.spring.io/spring-framework/reference/core/beans/context-introduction.html" target="_blank" rel="noopener noreferrer">Spring Framework — Application events and @EventListener</a></li>
+        <li><a href="https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html" target="_blank" rel="noopener noreferrer">Spring Framework — Transaction-bound events</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/messaging/kafka.html" target="_blank" rel="noopener noreferrer">Spring Boot — Apache Kafka support</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/messaging/jms.html" target="_blank" rel="noopener noreferrer">Spring Boot — JMS and JmsClient support</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/messaging/amqp.html" target="_blank" rel="noopener noreferrer">Spring Boot — AMQP and RabbitMQ support</a></li>
+        <li><a href="https://docs.spring.io/spring-kafka/reference/retrytopic.html" target="_blank" rel="noopener noreferrer">Spring Kafka — Non-blocking retries and dead-letter topics</a></li>
+        <li><a href="https://docs.spring.io/spring-modulith/reference/events.html" target="_blank" rel="noopener noreferrer">Spring Modulith — Event publication registry</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>Define cache hit, cache miss, TTL and cache stampede, and explain which of these <code>sync = true</code> addresses.</li>
+        <li>Compare a local Caffeine cache with a shared Redis cache for a multi-replica service, including invalidation and outage behavior.</li>
+        <li>Why does a call from one method of a bean to another bypass <code>@Cacheable</code>, and how is that corrected?</li>
+        <li>Distinguish <code>@EventListener</code> from <code>@TransactionalEventListener</code> by execution timing, transaction visibility and failure consequence.</li>
+        <li>Why can an <code>AFTER_COMMIT</code> email listener still fail to deliver an email after a successful commit, and what pattern makes delivery durable?</li>
+        <li>What problem does the transactional outbox solve, and why does it still require idempotent consumers?</li>
+        <li>How does a Kafka dead-letter topic help with a malformed record, and what operational work remains after configuring one?</li>
+        <li>What does Spring Boot auto-configure for JMS, and why is a <code>JmsClient</code> send inside a database transaction not automatically atomic with the database commit?</li>
+      </ol>
+    </section>
+
     <footer class="lesson-footer">
-      <a href="7.%20virtualThreadsResilienceRetryableConcurrencyLimitAndAsync.html">← Lesson 07: Virtual Threads &amp; Resilience</a>
-      <a href="9.%20springAi2ChatClientStructuredOutputToolsAndRag.html">Lesson 09: Spring AI 2.0 (ChatClient, Tools &amp; RAG) →</a>
+      <a href="7.%20virtualThreadsResilienceRetryableConcurrencyLimitAndAsync.html">← Lesson 07: Virtual threads and resilience</a>
+      <a href="9.%20springAi2ChatClientStructuredOutputToolsAndRag.html">Lesson 09: Spring AI 2.0 (ChatClient, tools and RAG) →</a>
     </footer>
   </main>
 
   <script>
     const msgGuide = {
-      hot_read: "Pattern: @Cacheable(cacheNames=\"catalog\", sync=true) backed by Caffeine (local L1, 5m TTL, maxSize=10_000) or Redis (shared L2) + @CacheEvict on updates.",
-      after_commit: "Pattern: Publish an immutable record event via ApplicationEventPublisher, handle in @Async @TransactionalEventListener(phase = AFTER_COMMIT) so rollbacks never send phantom emails.",
-      guaranteed_kafka: "Pattern: Transactional Outbox (or Spring Modulith Event Publication Registry) — insert domain row + outbox row in ONE Postgres transaction, relay to Kafka, and deduplicate by eventId in consumers.",
-      dlq: "Pattern: Spring Kafka @RetryableTopic (non-blocking backoff retry topics -> Dead Letter Topic '.dlt') so one poison message never blocks the partition for healthy orders!"
+      hot_read: "Pattern: @Cacheable(cacheNames=\"catalog\", key=\"#sku\", sync=true) backed by Caffeine (local per instance) or Redis (shared). Configure explicit TTL and maximum size, include tenant in the key, and decide how updates propagate invalidation. Trade-off: local caches are fast but per replica; a shared cache adds a network dependency.",
+      after_commit: "Pattern: publish an immutable event through ApplicationEventPublisher and handle it with @TransactionalEventListener(phase = AFTER_COMMIT), optionally with @Async. A rollback skips the listener. Trade-off: a failure after commit cannot roll back the transaction, so log and retry delivery or use an outbox for durability.",
+      guaranteed_kafka: "Pattern: transactional outbox (or an equivalent event publication registry). Insert the domain row and outbox row in one local database transaction, then let a relay publish committed rows to Kafka. Trade-off: delivery is at-least-once; consumers must deduplicate by a stable eventId, and the relay must lock rows and monitor lag.",
+      dlq: "Pattern: Spring Kafka @RetryableTopic with retry topics and a dead-letter topic (DLT), plus an alert and a process for inspecting or replaying DLT records. Trade-off: a poison record no longer blocks the original partition indefinitely, but retries still consume resources and ordering or duplicate delivery must be handled."
     };
     function renderMsg() {
       document.getElementById("msgOut").textContent = msgGuide[document.getElementById("msgNeed").value];

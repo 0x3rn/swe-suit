@@ -20,19 +20,81 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 09 · Reliable Background Processing &amp; Zero-Data-Loss Shutdown</span>
-      <h1><code>BackgroundService</code>, <code>Channel&lt;T&gt;</code> Workers, <code>IServiceScopeFactory</code> &amp; Graceful Shutdown</h1>
+      <span class="hero-eyebrow">Lesson 09 · Reliable Background Processing &amp; Graceful Shutdown</span>
+      <h1><code>BackgroundService</code>, bounded channels, <code>IServiceScopeFactory</code> and graceful shutdown</h1>
       <p>
-        Never use fire-and-forget <code>_ = Task.Run(...)</code> inside an HTTP endpoint (it crashes silently, drops
-        work on pod restart, and uses disposed Scoped services!). Use <strong><code>BackgroundService</code></strong>,
-        bounded <code>Channel&lt;T&gt;</code> queues, and durable brokers properly.
+        Scope: how ASP.NET Core runs background work through hosted services and <code>BackgroundService</code>,
+        why a hosted service is a singleton and how it creates scopes for scoped dependencies, how bounded
+        <code>Channel&lt;T&gt;</code> queues and <code>PeriodicTimer</code> coordinate work inside a worker, when
+        durable storage or a message broker is required instead of an in-memory queue, and how host shutdown,
+        worker exceptions and the 30-second shutdown timeout interact with Kubernetes termination. The lesson
+        builds on dependency injection lifetimes (lesson 2), EF Core factories and the outbox table (lesson 6)
+        and resilience (lesson 7). Its code is not compiled on this host.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Writing a Bulletproof <code>BackgroundService</code> with <code>IServiceScopeFactory</code></h2>
+      <h2>1. Hosted services and the <code>BackgroundService</code> lifetime</h2>
       <p>
-        A <code>BackgroundService</code> is registered as a <strong>Singleton</strong>. To safely use Scoped services (like EF Core <code>DbContext</code>) inside each job or tick, inject <code>IServiceScopeFactory</code> and create a fresh scope per unit of work:
+        A <strong>hosted service</strong> is a class implementing <code>IHostedService</code> that the generic
+        host starts when the application starts and stops when it shuts down. <code>BackgroundService</code> is
+        an abstract base class implementing <code>IHostedService</code> for long-running work: it exposes a single
+        abstract method, <code>ExecuteAsync(CancellationToken stoppingToken)</code>, and cancels that token when
+        shutdown begins. A worker is registered with <code>builder.Services.AddHostedService&lt;TWorker&gt;()</code>.
+      </p>
+      <pre><code>using Microsoft.Extensions.Hosting;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddHostedService&lt;OrderStatusRefreshWorker&gt;();
+
+var app = builder.Build();
+app.Run();
+
+public sealed class OrderStatusRefreshWorker(
+    IOrderStatusRefresher refresher,
+    ILogger&lt;OrderStatusRefreshWorker&gt; logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        // Yield before heavy synchronous work so startup is not blocked.
+        await Task.Yield();
+
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+        while (await timer.WaitForNextTickAsync(stoppingToken))
+        {
+            try
+            {
+                await refresher.RefreshAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Order status refresh tick failed; retrying on the next tick.");
+            }
+        }
+    }
+}</code></pre>
+      <ul>
+        <li><strong>Registration and lifetime:</strong> <code>AddHostedService&lt;T&gt;()</code> registers the worker as a singleton <code>IHostedService</code>. It is constructed once and lives for the process.</li>
+        <li><strong>Startup:</strong> the host calls <code>StartAsync</code> on registered hosted services; hosted services start sequentially unless <code>HostOptions.ServicesStartConcurrently</code> is enabled. Work that runs synchronously before the first <code>await</code> in <code>ExecuteAsync</code> delays startup, so long initialization belongs after an asynchronous yield or in <code>IHostedService.StartAsync</code> only when the host must wait for it.</li>
+        <li><strong>Cancellation:</strong> <code>stoppingToken</code> is signalled when shutdown starts or the host's shutdown timeout expires. All awaits in the worker should take that token (or a linked token that also honours per-operation timeouts).</li>
+        <li><strong>Exception handling:</strong> the worker's own loop should catch exceptions it can recover from. An exception that escapes <code>ExecuteAsync</code> is handled by the host according to <code>HostOptions.BackgroundServiceExceptionBehavior</code> (section 5).</li>
+        <li><strong>Do not schedule request-scoped work with <code>Task.Run</code>:</strong> a task started from an HTTP handler that uses the request's scoped services races with the end of the request, when those services are disposed. Durable work must be handed to a worker or a queue before the response completes.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>2. Singleton workers and scoped dependencies</h2>
+      <p>
+        Because a hosted service is a singleton, injecting a scoped service such as an EF Core
+        <code>DbContext</code> into its constructor creates a <strong>captive dependency</strong>: the scoped
+        object is created once with the singleton and used for the lifetime of the process. A pooled or scoped
+        context used concurrently by multiple operations is not thread-safe and its change tracker accumulates
+        state. The worker must instead create a new scope, or a new context from a factory, for each unit of work.
       </p>
       <pre><code>public sealed class OutboxRelayWorker(
     IServiceScopeFactory scopeFactory,
@@ -51,26 +113,180 @@
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
-                break; // Clean SIGTERM shutdown!
+                break;
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "Outbox tick failed; will retry next tick");
+                logger.LogError(ex, "Outbox tick failed; pending messages remain for the next tick.");
             }
         }
     }
 }</code></pre>
-      <div class="danger-box">
-        <strong>In-Memory <code>Channel&lt;T&gt;</code> vs Durable Queue:</strong> An in-memory <code>Channel&lt;T&gt;</code> is great for non-critical work (metrics flushing, thumbnail cache warmups) that can be safely lost if a pod dies. For payments, emails, or order fulfillment that MUST NEVER be lost, persist to a <strong>Transactional Outbox</strong> or durable queue (RabbitMQ, Kafka, Azure Service Bus, Hangfire/MassTransit)!
-      </div>
+      <table>
+        <thead><tr><th>Option</th><th>When to use</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr><td><code>IServiceScopeFactory</code> / <code>CreateAsyncScope()</code></td><td>The worker needs several scoped services that belong to one unit of work, including a <code>DbContext</code> and repositories that share it.</td><td>The async scope disposes <code>IAsyncDisposable</code> services. Resolve scoped services only from the created scope, not from the root provider or the constructor.</td></tr>
+          <tr><td><code>IDbContextFactory&lt;TContext&gt;</code></td><td>The unit of work is only database access, as in lesson 6.</td><td>Call <code>CreateDbContextAsync</code> per job and dispose the context. Registered with <code>AddDbContextFactory</code> or <code>AddPooledDbContextFactory</code>.</td></tr>
+          <tr><td>Singleton dependencies</td><td>Stateless services such as <code>HttpClient</code> from <code>IHttpClientFactory</code>, caches, options, loggers.</td><td>Safe to inject into the worker constructor.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Scope validation catches captive dependencies only when it is enabled. The Development environment
+        enables <code>ValidateScopes</code> and <code>ValidateOnBuild</code> by default for
+        <code>WebApplicationBuilder</code>, but in Production the container does not throw when a singleton
+        resolves a scoped service unless those options are explicitly set. A worker that injects a
+        <code>DbContext</code> can therefore start without error in production and fail under load. Set
+        <code>builder.Host.UseDefaultServiceProvider(options =&gt; { options.ValidateScopes = true; options.ValidateOnBuild = true; })</code>
+        in tests, or configure the worker correctly as shown above.
+      </p>
     </section>
 
     <section class="card">
-      <h2>2. Graceful Shutdown &amp; Unhandled Worker Exceptions</h2>
-      <ul>
-        <li><strong><code>HostOptions.BackgroundServiceExceptionBehavior</code>:</strong> By default in .NET 6+, an uncaught exception escaping <code>ExecuteAsync</code> <strong>stops the entire host</strong> so Kubernetes restarts the unhealthy pod cleanly (instead of silently running a zombie server with a dead worker!).</li>
-        <li><strong><code>HostOptions.ShutdownTimeout</code>:</strong> Defaults to 30 seconds — ensure your Kubernetes <code>terminationGracePeriodSeconds</code> (e.g., 45s) is larger than <code>preStop</code> + <code>ShutdownTimeout</code> so Kestrel and workers finish draining cleanly!</li>
-      </ul>
+      <h2>3. Channels, backpressure and <code>PeriodicTimer</code></h2>
+      <p>
+        The <code>System.Threading.Channels</code> library provides asynchronous producer/consumer queues inside a
+        process. An unbounded channel grows without limit when producers run faster than the consumer and can
+        exhaust memory. A <strong>bounded channel</strong> applies <strong>backpressure</strong>: when the queue
+        is full, <code>WriteAsync</code> does not complete until a slot frees up (the default
+        <code>BoundedChannelFullMode.Wait</code>), so the producer slows down or must choose a dropping mode.
+      </p>
+      <pre><code>using System.Threading.Channels;
+using Microsoft.Extensions.Hosting;
+
+public sealed class ExportQueue
+{
+    private readonly Channel&lt;ExportJob&gt; _channel =
+        Channel.CreateBounded&lt;ExportJob&gt;(new BoundedChannelOptions(capacity: 100)
+        {
+            FullMode = BoundedChannelFullMode.Wait,
+            SingleReader = true,
+            SingleWriter = false
+        });
+
+    public ValueTask EnqueueAsync(ExportJob job, CancellationToken ct) =&gt;
+        _channel.Writer.WriteAsync(job, ct);
+
+    public IAsyncEnumerable&lt;ExportJob&gt; ReadAllAsync(CancellationToken ct) =&gt;
+        _channel.Reader.ReadAllAsync(ct);
+}
+
+public sealed class ExportWorker(
+    ExportQueue queue,
+    IServiceScopeFactory scopeFactory,
+    ILogger&lt;ExportWorker&gt; logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await foreach (var job in queue.ReadAllAsync(stoppingToken))
+        {
+            try
+            {
+                await using var scope = scopeFactory.CreateAsyncScope();
+                var exporter = scope.ServiceProvider.GetRequiredService&lt;IExportRunner&gt;();
+                await exporter.RunAsync(job, stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Export job {JobId} failed.", job.Id);
+            }
+        }
+    }
+}</code></pre>
+      <table>
+        <thead><tr><th>Element</th><th>Behavior</th></tr></thead>
+        <tbody>
+          <tr><td>Bounded capacity</td><td>Limits queued items; with <code>FullMode = Wait</code>, producers wait asynchronously and request threads are not blocked.</td></tr>
+          <tr><td><code>BoundedChannelFullMode.DropWrite</code> / <code>DropOldest</code></td><td>Producers never wait; new or oldest items are dropped silently. Suitable only for loss-tolerant data such as metrics samples, and the dropped-item count should be observable.</td></tr>
+          <tr><td><code>SingleReader</code> / <code>SingleWriter</code></td><td>Performance hints that also assert the access pattern; a second concurrent reader or writer is unsupported when set.</td></tr>
+          <tr><td>Completion</td><td><code>Writer.Complete()</code> ends the sequence after queued items are drained; <code>ReadAllAsync</code> then completes. On shutdown the worker can stop accepting new items, complete the writer and drain within the shutdown timeout.</td></tr>
+          <tr><td>Registration</td><td>Register <code>ExportQueue</code> as a singleton and <code>ExportWorker</code> with <code>AddHostedService</code>; the same singleton instance is injected into both producers and the worker.</td></tr>
+          <tr><td><code>PeriodicTimer</code></td><td><code>WaitForNextTickAsync(token)</code> returns once per interval and is awaited in a loop, so one tick is processed at a time. Long ticks delay subsequent iterations; do not start overlapping work unless a concurrency guard allows it.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        An HTTP endpoint enqueuing to an in-memory channel should await <code>WriteAsync</code> with the request
+        cancellation token so a full queue backpressures the request. If the endpoint returns success after
+        enqueuing, it has promised only to attempt the work in this process; the item disappears if the process
+        restarts before it is processed.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. In-memory queue or durable work?</h2>
+      <p>
+        An in-memory channel has no persistence and no cross-instance visibility. Work queued on one Kubernetes
+        pod is invisible to other pods, and every queued or in-progress item is lost when that pod is replaced,
+        evicted or rescheduled. That is acceptable for best-effort activity such as refreshing a warm cache or
+        batching analytics counters, and unacceptable for anything a caller was told completed.
+      </p>
+      <table>
+        <thead><tr><th>Mechanism</th><th>Survives process failure</th><th>Shares across instances</th><th>Typical use</th></tr></thead>
+        <tbody>
+          <tr><td>Bounded <code>Channel&lt;T&gt;</code> + <code>BackgroundService</code></td><td>No</td><td>No</td><td>Loss-tolerant, non-critical work in one process.</td></tr>
+          <tr><td>Transactional outbox table (lesson 6)</td><td>Yes, if the database is durable</td><td>Yes, with row locking or a single relay</td><td>Work that must commit atomically with a database change, such as publishing an order event or sending an email after payment.</td></tr>
+          <tr><td>Message broker queue or topic</td><td>Depends on broker durability settings</td><td>Yes</td><td>High-volume distribution, competing consumers, delayed delivery and dead-letter handling.</td></tr>
+          <tr><td>Scheduler library with persistent store</td><td>Depends on its storage</td><td>Yes</td><td>Recurring jobs with retries and dashboards, for example a background job library backed by the application database.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Durable delivery is normally <strong>at-least-once</strong>: the broker or outbox may redeliver after a
+        crash between processing and acknowledgement. Consumers therefore need to be <strong>idempotent</strong>,
+        either by recording processed message identifiers in the same transaction as the side effect or by using
+        naturally idempotent operations such as upserts. A queue does not by itself prevent duplicate side
+        effects such as double charges or duplicate emails.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Graceful shutdown and unhandled worker exceptions</h2>
+      <p>
+        The generic host exposes two relevant settings on <code>HostOptions</code>. Their defaults shape what a
+        deployed application does when a worker fails or a pod is terminated.
+      </p>
+      <table>
+        <thead><tr><th>Setting</th><th>Default</th><th>Effect</th></tr></thead>
+        <tbody>
+          <tr><td><code>BackgroundServiceExceptionBehavior</code></td><td><code>StopHost</code></td><td>An exception escaping a <code>BackgroundService</code> that was unhandled by the worker stops the whole host (the exception is logged). In Kubernetes, the process exits and the pod restarts. <code>Ignore</code> logs the exception and continues running with the worker dead; this hides failures and is rarely appropriate.</td></tr>
+          <tr><td><code>ShutdownTimeout</code></td><td>30 seconds</td><td>On shutdown the host cancels the stopping token passed to hosted services and waits up to this timeout for <code>StopAsync</code> to complete. If the timeout expires, the host logs that shutdown is still in progress and exits without waiting for remaining work.</td></tr>
+          <tr><td><code>ServicesStartConcurrently</code></td><td><code>false</code></td><td>Hosted services start sequentially; a slow <code>StartAsync</code> delays the next service and application start.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Kubernetes sends <code>SIGTERM</code> to a pod unless a <code>preStop</code> hook delays it, and after
+        <code>terminationGracePeriodSeconds</code> sends <code>SIGKILL</code>. When ASP.NET Core receives
+        <code>SIGTERM</code>, the host stops accepting new requests (if graceful shutdown is honoured), cancels
+        the stopping token and waits up to <code>ShutdownTimeout</code> for workers. To let in-flight requests and
+        workers finish, the pod's grace period must exceed the sum of any <code>preStop</code> delay and the
+        application's <code>ShutdownTimeout</code>. During shutdown the readiness probe should start failing or
+        the pod endpoint should be removed from load balancing before the process stops, so clients are not
+        routed to a shutting-down instance; <code>IHostApplicationLifetime.ApplicationStopping</code> is the
+        in-process signal that shutdown has begun.
+      </p>
+      <pre><code>builder.Services.Configure&lt;HostOptions&gt;(options =&gt;
+{
+    options.ShutdownTimeout = TimeSpan.FromSeconds(30);
+    options.BackgroundServiceExceptionBehavior = BackgroundServiceExceptionBehavior.StopHost;
+});</code></pre>
+      <p>
+        Graceful shutdown is cooperative: the worker must observe <code>stoppingToken</code> and return
+        promptly. A loop that ignores the token, blocks on synchronous I/O or retries indefinitely keeps running
+        until the host abandons it at the timeout, and the queued in-memory work is lost. For worker completion,
+        catch <code>OperationCanceledException</code> only when the stopping token is the cause, so unrelated
+        cancellations are not mistaken for shutdown.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>6. Demonstration: worker reliability classifier model</h2>
+      <p>
+        The panel maps four worker patterns to a fixed classification. It is an illustrative model: it does not
+        host a worker, create scopes or run a Kubernetes pod, and its text describes failure mechanisms rather
+        than observed incidents or measurements.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -90,6 +306,55 @@
         <button class="btn" id="runBgLab" type="button">Audit Worker Pattern</button>
       </div>
       <div class="output-box" id="bgOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Captive <code>DbContext</code> in a worker constructor.</strong> The singleton holds one scoped context for the process; concurrent operations on the same context throw or corrupt tracked state, and the context never resets between jobs.</li>
+        <li><strong>Assuming scope validation runs in Production.</strong> Without explicit validation options, resolving a scoped service from a singleton can succeed at startup and fail only when two requests or ticks overlap.</li>
+        <li><strong>Fire-and-forget <code>Task.Run</code> from a request handler.</strong> The response may complete and dispose the request scope while the task still uses its scoped services, producing <code>ObjectDisposedException</code> or silently lost work on shutdown.</li>
+        <li><strong>Disposing the scope before the awaited work finishes.</strong> Services resolved from a scope must not be captured past the <code>using</code> block that owns the scope; await the full operation inside the scope.</li>
+        <li><strong>Unbounded channel under load.</strong> Producers outrun the consumer and memory grows until the process is killed; bounded capacity with <code>Wait</code>, drop policies or load shedding protects the host.</li>
+        <li><strong>Silent item loss with dropping modes.</strong> <code>DropWrite</code> and <code>DropOldest</code> discard work without notifying producers; use them only for loss-tolerant data and count dropped items.</li>
+        <li><strong>Treating an in-memory queue as durable.</strong> Items queued on a pod that is rescheduled or evicted are lost, and other replicas cannot see them. Use an outbox or broker when work must survive.</li>
+        <li><strong>Returning success before durable persistence.</strong> An endpoint that enqueues in memory and returns <code>202 Accepted</code> promises work that may never run; persist the work first or document the loss window.</li>
+        <li><strong>Worker ignores <code>stoppingToken</code>.</strong> The host waits until <code>ShutdownTimeout</code>, then abandons the worker; Kubernetes <code>SIGKILL</code> follows and in-flight or queued items are lost.</li>
+        <li><strong>Grace period shorter than shutdown work.</strong> If <code>terminationGracePeriodSeconds</code> is shorter than <code>preStop</code> plus <code>ShutdownTimeout</code>, Kubernetes kills the process before the host finishes draining.</li>
+        <li><strong>Unhandled exception in <code>ExecuteAsync</code> with default settings.</strong> The default <code>StopHost</code> stops the entire application, so one transient error in a worker loop can restart a pod that was otherwise healthy. Catch expected transient failures inside the loop and let truly fatal failures stop the host.</li>
+        <li><strong>Choosing <code>BackgroundServiceExceptionBehavior.Ignore</code>.</strong> The process keeps serving traffic with a dead worker and no restart signal; only use it when another mechanism detects and recovers the stopped worker.</li>
+        <li><strong>Catching all <code>OperationCanceledException</code>.</strong> Treating every cancellation as shutdown hides timeouts and client cancellations and may loop when a cancellation was expected to end the operation.</li>
+        <li><strong>Assuming at-least-once delivery is exactly-once.</strong> Redelivery after a crash duplicates side effects unless consumers deduplicate or operations are idempotent.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/host/hosted-services?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Background tasks with hosted services in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/extensions/channels" target="_blank" rel="noopener noreferrer">Microsoft Learn — System.Threading.Channels library</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/extensions/workers" target="_blank" rel="noopener noreferrer">Microsoft Learn — Worker Services in .NET</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/extensions/dependency-injection" target="_blank" rel="noopener noreferrer">Microsoft Learn — Dependency injection in .NET</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/dbcontext-configuration/" target="_blank" rel="noopener noreferrer">Microsoft Learn — EF Core DbContext configuration</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/host/generic-host?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — .NET Generic Host in ASP.NET Core</a></li>
+        <li><a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/" target="_blank" rel="noopener noreferrer">Kubernetes Documentation — Pod Lifecycle</a></li>
+        <li><a href="https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/" target="_blank" rel="noopener noreferrer">Kubernetes Documentation — Configure Liveness, Readiness and Startup Probes</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/performance/rate-limit?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Rate limiting middleware in ASP.NET Core</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Why is a <code>BackgroundService</code> registered as a singleton, and why can it not inject a scoped <code>DbContext</code>?</li>
+        <li>How does a worker use <code>IServiceScopeFactory</code> for one unit of work, and why must the work stay inside the scope?</li>
+        <li>When are <code>ValidateScopes</code> and <code>ValidateOnBuild</code> enabled by default, and what can happen when they are not?</li>
+        <li>What does a bounded channel with <code>BoundedChannelFullMode.Wait</code> do when full, and which modes drop items instead?</li>
+        <li>Give one kind of background work suitable for an in-memory channel and one that requires an outbox or broker, with the reason for each.</li>
+        <li>What are the default values of <code>HostOptions.ShutdownTimeout</code> and <code>BackgroundServiceExceptionBehavior</code>?</li>
+        <li>Describe the sequence from Kubernetes <code>SIGTERM</code> to <code>SIGKILL</code> and how a worker can finish in-flight work before the timeout.</li>
+        <li>Why does at-least-once delivery require idempotent consumers, and how is idempotence commonly implemented?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

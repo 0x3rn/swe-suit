@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 07 — Exceptions (StandardError vs Exception), ensure, retry &amp; Result Objects</title>
+  <title>Lesson 07 — Exceptions, rescue, ensure, retry and Result Objects</title>
   <link rel="stylesheet" href="ruby-styles.css" />
 </head>
 <body>
@@ -20,83 +20,311 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 07 · Clean Failure Boundaries in Production Ruby</span>
-      <h1>Exceptions (<code>StandardError</code> vs <code>Exception</code>), <code>ensure</code> &amp; Result Objects</h1>
-      <p>
-        One of the easiest ways to break a Ruby server is writing <code>rescue Exception</code> (which traps
-        <code>SIGTERM</code>, <code>Ctrl-C</code>, and <code>NoMemoryError</code>!). Master Ruby's exception tree,
-        <code>ensure</code> cleanup, bounded <code>retry</code>, and immutable <code>Data.define</code> Result contracts.
-      </p>
+      <span class="hero-eyebrow">Lesson 07 · Exception hierarchy, cleanup control flow and result values</span>
+      <h1>Exceptions, <code>rescue</code>, <code>ensure</code>, <code>retry</code> and Result objects</h1>
+      <p>Scope: Ruby's exception hierarchy, the difference between <code>StandardError</code> and <code>Exception</code>, the <code>begin</code>/<code>rescue</code>/<code>else</code>/<code>ensure</code> control-flow contract, bounded retries, and immutable result objects built with <code>Data.define</code>. The lesson assumes methods, blocks and modules have been covered.</p>
     </section>
 
     <section class="card">
-      <h2>1. The Sacred Rule: ALWAYS Inherit From &amp; Rescue <code>StandardError</code></h2>
-      <div class="danger-box">
-        <strong>NEVER Write <code>rescue Exception</code></strong>
-        In Ruby, <code>Exception</code> is the root of <strong>system signals</strong> (<code>SignalException</code> / <code>Interrupt</code> / <code>SystemExit</code>), <code>NoMemoryError</code>, and <code>SyntaxError</code>! Rescuing <code>Exception</code> stops Kubernetes from shutting down your pod and hides fatal OOM crashes. Bare <code>rescue =&gt; e</code> safely defaults to <strong><code>StandardError</code></strong>!
-      </div>
-      <pre><code>class PaymentError &lt; StandardError; end
+      <h2>1. The exception hierarchy and what <code>rescue</code> matches</h2>
+      <p>An <strong>exception</strong> is an object that represents an error or other abnormal event. Raising an exception transfers control to the nearest matching <code>rescue</code> clause, unwinding method calls and running any pending <code>ensure</code> blocks along the way. If no clause matches, the exception terminates the thread or process and Ruby prints its class, message and backtrace.</p>
+      <p>Ruby's exception classes form a tree rooted at <code>Exception</code>. A <code>rescue</code> clause matches an exception when the raised exception is an instance of the listed class or one of its subclasses. Rescue clauses are tried from top to bottom, and a raised exception is handled by the first matching clause only. A bare <code>rescue</code> or <code>rescue =&gt; e</code> is shorthand for <code>rescue StandardError =&gt; e</code>.</p>
+      <table>
+        <thead>
+          <tr><th>Class</th><th>Parent</th><th>Typical cause</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>Exception</code></td><td><code>Object</code></td><td>Root of all exceptions; not normally raised or rescued directly.</td></tr>
+          <tr><td><code>StandardError</code></td><td><code>Exception</code></td><td>Parent of ordinary application and library errors.</td></tr>
+          <tr><td><code>ArgumentError</code>, <code>TypeError</code>, <code>NameError</code>, <code>NoMethodError</code>, <code>ZeroDivisionError</code>, <code>RuntimeError</code>, <code>KeyError</code>, <code>IOError</code></td><td><code>StandardError</code></td><td>Wrong arguments, wrong types, missing names, failed I/O and other recoverable runtime errors.</td></tr>
+          <tr><td><code>SystemCallError</code>, <code>Errno::ENOENT</code>, <code>Errno::EACCES</code></td><td><code>StandardError</code></td><td>Failed operating-system calls such as opening a missing file.</td></tr>
+          <tr><td><code>Interrupt</code></td><td><code>SignalException</code>, then <code>Exception</code></td><td>The user's interrupt signal, commonly Ctrl-C.</td></tr>
+          <tr><td><code>SystemExit</code></td><td><code>Exception</code></td><td>Raised by <code>exit</code> to request process termination.</td></tr>
+          <tr><td><code>NoMemoryError</code></td><td><code>Exception</code></td><td>The interpreter cannot allocate required memory.</td></tr>
+          <tr><td><code>ScriptError</code>, <code>SyntaxError</code>, <code>LoadError</code>, <code>NotImplementedError</code></td><td><code>ScriptError</code>, then <code>Exception</code></td><td>Failed loading or compilation, or a platform-specific feature that is not implemented.</td></tr>
+          <tr><td><code>SystemStackError</code></td><td><code>Exception</code></td><td>Stack overflow, often from runaway recursion.</td></tr>
+        </tbody>
+      </table>
+      <p>Because only <code>StandardError</code> and its subclasses are normal application errors, a bare <code>rescue</code> is the correct default. Writing <code>rescue Exception</code> also intercepts <code>Interrupt</code>, <code>SystemExit</code>, <code>NoMemoryError</code>, <code>ScriptError</code> and <code>SystemStackError</code>. A broad handler that does not re-raise these conditions prevents Ctrl-C from interrupting work, turns an explicit <code>exit</code> into a normal return, or hides fatal interpreter conditions. Rescue <code>Exception</code> only at a deliberate boundary such as a top-level error reporter or a job runner that logs and re-raises.</p>
+      <pre><code># frozen_string_literal: true
+
+class PaymentError &lt; StandardError; end
+class TransientGatewayError &lt; PaymentError; end
+class InvalidCardError &lt; PaymentError; end
+
+def failure_kind(error)
+  case error
+  when InvalidCardError
+    :invalid_card
+  when TransientGatewayError
+    :transient
+  when PaymentError
+    :payment
+  when StandardError
+    :standard
+  else
+    :fatal
+  end
+end
+
+p failure_kind(InvalidCardError.new("expired"))       # =&gt; :invalid_card
+p failure_kind(TransientGatewayError.new("timeout"))   # =&gt; :transient
+p failure_kind(ArgumentError.new("bad argument"))      # =&gt; :standard
+p failure_kind(SystemStackError.new("stack too deep")) # =&gt; :fatal</code></pre>
+      <h3>1.1 Raising exceptions correctly</h3>
+      <p><code>raise</code> without arguments, inside a <code>rescue</code> clause, re-raises the current exception. <code>raise SomeClass, "message"</code> raises a new exception, and <code>raise SomeClass.new("message")</code> raises a prepared instance. Raising a string creates a <code>RuntimeError</code>. Each custom error class should inherit from <code>StandardError</code> or from a more specific application error class so that bare <code>rescue</code> and callers' handlers continue to work.</p>
+      <pre><code># frozen_string_literal: true
+
+def withdraw(balance, amount)
+  raise ArgumentError, "amount must be positive" unless amount.positive?
+  raise PaymentError, "insufficient funds" if amount &gt; balance
+
+  balance - amount
+end
+
+p withdraw(100, 40)          # =&gt; 60
+# withdraw(100, -5)          # raises ArgumentError: amount must be positive
+
+begin
+  withdraw(10, 50)
+rescue PaymentError =&gt; e
+  p [e.class, e.message]     # =&gt; [PaymentError, "insufficient funds"]
+  raise
+end
+# The bare raise re-raises the same PaymentError after logging in a real handler.</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. <code>begin</code>, <code>rescue</code>, <code>else</code>, <code>ensure</code> and method-level rescue</h2>
+      <p>The <code>begin ... end</code> form groups statements that may raise and attaches handlers. A method, block, class or module body can also carry <code>rescue</code> and <code>ensure</code> clauses directly without an explicit <code>begin</code>, which rescues exceptions raised in that body. The clauses run in a fixed order: the body first; <code>rescue</code> only when a matching exception was raised; <code>else</code> only when the body finished without raising; and <code>ensure</code> in every case, after the body, rescue or else completes.</p>
+      <table>
+        <thead>
+          <tr><th>Clause</th><th>Runs when</th><th>Contribution to the expression value</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>begin</code> body</td><td>Always, first.</td><td>Its last expression is the value unless a rescue or else clause replaces it.</td></tr>
+          <tr><td><code>rescue</code></td><td>A raised exception matches the listed class. Clauses are checked top to bottom; only the first match runs.</td><td>Its last expression becomes the value of the whole expression.</td></tr>
+          <tr><td><code>else</code></td><td>The body completed without any exception; it does not run if a rescue clause handled an exception.</td><td>Its last expression becomes the value of the whole expression.</td></tr>
+          <tr><td><code>ensure</code></td><td>Always, including when an exception propagates.</td><td>None. Its value is discarded; it does not implicitly return or replace the result.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># frozen_string_literal: true
+
+def parse_quantity(text)
+  begin
+    quantity = Integer(text, 10)
+  rescue ArgumentError
+    :invalid
+  else
+    [:ok, quantity]
+  ensure
+    # Cleanup would go here. The final expression is ignored.
+    text
+  end
+end
+
+p parse_quantity("42")     # =&gt; [:ok, 42]
+p parse_quantity("4x")     # =&gt; :invalid
+
+def parse_quantity_without_begin(text)
+  quantity = Integer(text, 10)
+  [:ok, quantity]
+rescue ArgumentError
+  :invalid
+end
+
+p parse_quantity_without_begin("7")   # =&gt; [:ok, 7]
+p parse_quantity_without_begin("x")   # =&gt; :invalid</code></pre>
+      <p>An <code>ensure</code> block does not swallow a propagating exception by itself. It does override the outcome when it executes an explicit <code>return</code>, <code>break</code>, <code>next</code> or <code>throw</code>. A <code>return</code> inside <code>ensure</code> returns from the method immediately, discards the original return value and silently cancels any exception that was being raised.</p>
+      <pre><code># frozen_string_literal: true
+
+def value_overridden
+  return :from_body
+ensure
+  return :from_ensure
+end
+
+def exception_swallowed
+  raise "disk full"
+ensure
+  return :reported_success
+end
+
+p value_overridden      # =&gt; :from_ensure
+p exception_swallowed   # =&gt; :reported_success
+
+# Do not write return inside ensure. Use it only for cleanup statements.</code></pre>
+      <p>Use <code>ensure</code> for releasing resources or restoring state that must happen on every exit path. Use <code>else</code> when the success path should be separated from the code that might raise, and remember that exceptions raised inside the <code>else</code> or <code>rescue</code> clause are not handled by the same <code>rescue</code> clauses.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Bounded <code>retry</code> and cleanup</h2>
+      <p><code>retry</code> is valid only inside a <code>rescue</code> clause and restarts the associated <code>begin</code> body from the first statement. Because it restarts unconditionally, every retry path needs a bound: an attempt counter, a maximum count, or a changed condition. Unbounded <code>retry</code> turns a persistent failure into an infinite loop. For retrying one iteration of a block rather than the whole body, use <code>redo</code> instead; outside a rescue clause, <code>retry</code> raises <code>SyntaxError</code>.</p>
+      <p>Cleanup should run once when the overall operation ends, not once per attempt. The example below puts the retry helper around the gateway call and places the <code>ensure</code> clause on the outer method, so the connection is released whether the call succeeds or the final attempt raises.</p>
+      <pre><code># frozen_string_literal: true
+
+class PaymentError &lt; StandardError; end
 class TransientGatewayError &lt; PaymentError; end
 
-def charge_with_retry(gateway, order)
+def with_retries(max_attempts: 3)
   attempts = 0
   begin
     attempts += 1
-    gateway.charge(order)
-  rescue TransientGatewayError =&gt; e
-    raise if attempts &gt;= 3 # Bounded retry — never infinite!
-    sleep(0.1 * (2 ** attempts))
+    yield
+  rescue TransientGatewayError
+    raise if attempts &gt;= max_attempts
     retry
-  ensure
-    # Runs whether charge succeeded or raised! (NEVER put 'return' inside ensure!)
-    gateway.release_connection
   end
-end</code></pre>
-      <div class="warning-box">
-        <strong>Never Put <code>return</code> Inside an <code>ensure</code> Block</strong> Putting an explicit <code>return</code> inside <code>ensure</code> silently swallows any raised exception AND overrides the normal return value!
-      </div>
+end
+
+class FakeGateway
+  attr_reader :attempts, :released
+
+  def initialize(failures)
+    @failures = failures
+    @attempts = 0
+    @released = false
+  end
+
+  def charge(_order)
+    @attempts += 1
+    raise TransientGatewayError, "gateway timeout" if @attempts &lt;= @failures
+
+    "receipt-#{@attempts}"
+  end
+
+  def release_connection
+    @released = true
+  end
+end
+
+def charge(gateway, order)
+  with_retries { gateway.charge(order) }
+ensure
+  gateway.release_connection
+end
+
+gateway = FakeGateway.new(2)
+p charge(gateway, "order-1")              # =&gt; "receipt-3"
+p [gateway.attempts, gateway.released]    # =&gt; [3, true]
+
+gateway = FakeGateway.new(5)
+begin
+  charge(gateway, "order-2")
+rescue TransientGatewayError =&gt; e
+  p [e.class, e.message, gateway.attempts, gateway.released]
+end
+# =&gt; [TransientGatewayError, "gateway timeout", 3, true]</code></pre>
+      <p>The helper retries only <code>TransientGatewayError</code>. Other errors, including <code>InvalidCardError</code> from the hierarchy in section 1, propagate on the first attempt. The production version also needs a delay between attempts and a limit on total elapsed time; the example omits both so the output stays deterministic.</p>
     </section>
 
     <section class="card">
-      <h2>2. Immutable <code>Data.define</code> Result Objects for Expected Domain Outcomes</h2>
-      <pre><code>Result = Data.define(:ok?, :value, :error) do
-  def self.ok(value)    = new(ok?: true, value:, error: nil)
-  def self.err(error)   = new(ok?: false, value: nil, error:)
+      <h2>4. Result objects with <code>Data.define</code></h2>
+      <p>Not every failure is exceptional. Validation errors, a failed lookup or a declined payment are expected outcomes that callers should handle as values. A <strong>result object</strong> is an immutable value that records whether an operation succeeded, its value on success, or its error on failure. <code>Data.define</code> creates an immutable value class whose instances support keyword construction, equality by members and pattern matching through <code>deconstruct</code> and <code>deconstruct_keys</code>.</p>
+      <p>Member names passed to <code>Data.define</code> must be valid local variable names, so predicates such as <code>ok?</code> are defined as ordinary methods, not as data members. Keeping the stored member as <code>success</code> allows both boolean checks and pattern matching on the member.</p>
+      <pre><code># frozen_string_literal: true
+
+Result = Data.define(:success, :value, :error) do
+  def self.ok(value) = new(success: true, value:, error: nil)
+  def self.err(error) = new(success: false, value: nil, error:)
+  def ok? = success
 end
 
-# Combines cleanly with Ruby Pattern Matching:
-case TransferService.call(from:, to:, cents:)
-in Result(ok?: true, value: receipt)
-  render_json(200, receipt)
-in Result(ok?: false, error: :insufficient_funds)
-  render_json(422, { error: "Insufficient balance" })
-in Result(ok?: false, error: reason)
-  render_json(400, { error: reason })
-end</code></pre>
+def transfer(balance_cents, amount_cents)
+  return Result.err(:invalid_amount) unless amount_cents.positive?
+  return Result.err(:insufficient_funds) if amount_cents &gt; balance_cents
+
+  Result.ok(balance_cents - amount_cents)
+end
+
+[500, -20, 900].each do |amount|
+  case transfer(500, amount)
+  in Result(success: true, value: remaining) if remaining &gt;= 0
+    puts "transferred #{amount}; remaining #{remaining}"
+  in Result(success: false, error: :insufficient_funds)
+    puts "transfer #{amount} declined: insufficient funds"
+  in Result(success: false, error:)
+    puts "transfer #{amount} rejected: #{error}"
+  end
+end
+# Output:
+# transferred 500; remaining 0
+# transfer -20 rejected: invalid_amount
+# transfer 900 declined: insufficient funds
+
+r = transfer(500, 100)
+p r.ok?                 # =&gt; true
+p r.with(value: 0)      # =&gt; #&lt;data Result success=true, value=0, error=nil&gt;</code></pre>
+      <p>Use exceptions for broken invariants and unexpected conditions, and result objects for outcomes that are part of the method's normal contract. Do not mix the two at random: a method that returns a result object should not also raise for the same class of expected failure. Pattern matching on the result keeps the success and failure branches exhaustive, because a <code>case ... in</code> expression without a catch-all raises <code>NoMatchingPatternError</code> when a new error symbol appears.</p>
     </section>
 
-    <section class="lab-panel">
-      <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: Ruby Exception Rescue Hierarchy Tester</h3>
-        <span class="lab-tag">Failure Classifier</span>
-      </div>
-      <div class="controls">
-        <label>Raised Error / Signal
-          <select id="rbErr">
-            <option value="arg" selected>ArgumentError (inherits StandardError)</option>
-            <option value="interrupt">Interrupt (Ctrl-C / SIGINT — inherits SignalException &lt; Exception)</option>
-            <option value="oom">NoMemoryError (inherits Exception directly)</option>
-          </select>
-        </label>
-        <label>Rescue Clause Written
-          <select id="rbRes">
-            <option value="std" selected>rescue StandardError =&gt; e (or bare rescue =&gt; e)</option>
-            <option value="exc">rescue Exception =&gt; e (Anti-pattern!)</option>
-          </select>
-        </label>
-        <button class="btn" id="runRbErr" type="button">Test Rescue Clause</button>
-      </div>
-      <div class="output-box" id="rbErrOut"></div>
+    <section class="card">
+      <h2>5. Demonstration: rescue clause classifier</h2>
+      <p>The panel is a fixed teaching model, not a Ruby interpreter. It shows whether a bare rescue or <code>rescue StandardError</code> versus <code>rescue Exception</code> catches three selected exceptions from the hierarchy in section 1.</p>
+      <section class="lab-panel">
+        <div class="lab-header">
+          <h3 class="lab-title">Interactive Lab: Ruby Exception Rescue Hierarchy Tester</h3>
+          <span class="lab-tag">Failure Classifier</span>
+        </div>
+        <div class="controls">
+          <label>Raised Error / Signal
+            <select id="rbErr">
+              <option value="arg" selected>ArgumentError (inherits StandardError)</option>
+              <option value="interrupt">Interrupt (Ctrl-C / SIGINT — inherits SignalException &lt; Exception)</option>
+              <option value="oom">NoMemoryError (inherits Exception directly)</option>
+            </select>
+          </label>
+          <label>Rescue Clause Written
+            <select id="rbRes">
+              <option value="std" selected>rescue StandardError =&gt; e (or bare rescue =&gt; e)</option>
+              <option value="exc">rescue Exception =&gt; e</option>
+            </select>
+          </label>
+          <button class="btn" id="runRbErr" type="button">Test Rescue Clause</button>
+        </div>
+        <div class="output-box" id="rbErrOut"></div>
+      </section>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Writing <code>rescue Exception</code> around ordinary work.</strong> The clause also catches <code>Interrupt</code>, <code>SystemExit</code>, <code>NoMemoryError</code>, <code>ScriptError</code> and <code>SystemStackError</code>. Ctrl-C, explicit exits and fatal conditions are suppressed unless the handler logs and re-raises them. Rescue <code>StandardError</code> or specific application classes.</li>
+        <li><strong>Assuming <code>rescue</code> catches everything.</strong> Bare <code>rescue</code> catches only <code>StandardError</code> and subclasses. <code>NotImplementedError</code> and <code>LoadError</code> inherit from <code>ScriptError</code>, and <code>SyntaxError</code> is raised before a rescue clause can run when it comes from a parsed file.</li>
+        <li><strong>Placing specific rescue classes after a general class.</strong> Only the first matching clause runs, so <code>rescue StandardError</code> before <code>rescue ArgumentError</code> makes the second clause unreachable. Order clauses from most specific to most general.</li>
+        <li><strong>Returning from <code>ensure</code>.</strong> An explicit <code>return</code> in <code>ensure</code> discards the normal result and silently cancels a pending exception. Keep <code>ensure</code> bodies free of explicit control-flow statements.</li>
+        <li><strong>Expecting <code>ensure</code> to change the result.</strong> Without an explicit return, the value of <code>ensure</code> is ignored. Place result logic in the body, <code>rescue</code> or <code>else</code> clauses.</li>
+        <li><strong>Unbounded <code>retry</code>.</strong> A rescue clause that always calls <code>retry</code> loops forever on a persistent error. Track attempts and re-raise with a bare <code>raise</code> once the limit is reached; <code>retry</code> is valid only in a rescue clause.</li>
+        <li><strong>Using <code>retry</code> to repeat one block iteration.</strong> <code>retry</code> restarts the entire <code>begin</code> body. Use <code>redo</code> when only the current block iteration must be repeated.</li>
+        <li><strong>Declaring a result member with a predicate name.</strong> <code>Data.define(:ok?)</code> fails because <code>ok?</code> is not a valid local variable name. Store a valid member such as <code>success</code> and define <code>ok?</code> as a method.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/Exception.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — class Exception</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/StandardError.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — class StandardError</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/syntax/exceptions_rdoc.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — exception handling</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/SignalException.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — class SignalException</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/SystemCallError.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — class SystemCallError</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/Data.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — class Data</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/Kernel.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — module Kernel, including <code>raise</code></a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>What does a bare <code>rescue</code> clause catch, and which top-level exception classes does it not catch?</li>
+        <li>Name three exceptions that inherit from <code>Exception</code> but not from <code>StandardError</code>, and explain why <code>rescue Exception</code> is discouraged.</li>
+        <li>In what order do the <code>rescue</code>, <code>else</code> and <code>ensure</code> clauses run, and which clause determines the value of a <code>begin ... end</code> expression?</li>
+        <li>Why is <code>return</code> inside an <code>ensure</code> block unsafe? Give both effects it can have.</li>
+        <li>Where is <code>retry</code> permitted, and what must every retry path include to avoid an infinite loop?</li>
+        <li>What is the difference between <code>retry</code> and <code>redo</code>?</li>
+        <li>Why does <code>Data.define(:ok?)</code> fail, and how should a result class expose an <code>ok?</code> predicate instead?</li>
+        <li>When should a method return a result object instead of raising a <code>StandardError</code> subclass?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">
@@ -109,13 +337,21 @@ end</code></pre>
     function renderRbErr() {
       const err = document.getElementById("rbErr").value;
       const res = document.getElementById("rbRes").value;
+      const names = {
+        arg: "ArgumentError",
+        interrupt: "Interrupt",
+        oom: "NoMemoryError"
+      };
+      const name = names[err];
       let out;
       if (res === "exc") {
-        out = "CAUGHT — DANGEROUS ANTI-PATTERN! 'rescue Exception' traps " + err + " including Ctrl-C, SIGTERM, and NoMemoryError, preventing clean shutdown!";
+        out = "CAUGHT by rescue Exception. " + name + " is a subclass of Exception, so this clause intercepts it. Because every exception inherits from Exception, the same clause also catches SystemExit, NoMemoryError, ScriptError (SyntaxError, LoadError) and SystemStackError. Unless the handler logs and re-raises, shutdown and fatal-error handling are disrupted.";
       } else if (err === "arg") {
-        out = "CAUGHT CLEANLY! ArgumentError is a subclass of StandardError — safe to rescue and map to HTTP 400.";
+        out = "CAUGHT by rescue StandardError. ArgumentError is a subclass of StandardError, so a bare rescue or rescue StandardError catches it and the caller can map it to an HTTP 400 response.";
+      } else if (err === "interrupt") {
+        out = "NOT CAUGHT by rescue StandardError. Interrupt inherits from SignalException, which inherits from Exception directly. It propagates so Ctrl-C can interrupt the process.";
       } else {
-        out = "NOT CAUGHT (PROPAGATES CLEANLY)! Bare rescue / StandardError intentionally lets " + err + " pass through so the OS/Kubernetes can terminate or restart the process safely!";
+        out = "NOT CAUGHT by rescue StandardError. NoMemoryError inherits from Exception directly, not from StandardError, so it propagates to the thread or process boundary.";
       }
       document.getElementById("rbErrOut").textContent = out;
     }

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 06 — LINQ Deferred Execution, IQueryable vs IEnumerable, Delegates &amp; Source Generators</title>
+  <title>Lesson 06 — LINQ deferred execution, IQueryable, delegates, events and source generators</title>
   <link rel="stylesheet" href="csharp-styles.css" />
 </head>
 <body>
@@ -20,72 +20,260 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 06 · Functional Queries &amp; Compile-Time Metaprogramming</span>
-      <h1>LINQ Deferred Execution, <code>IQueryable</code> vs <code>IEnumerable</code> &amp; Source Generators</h1>
+      <span class="hero-eyebrow">Lesson 06 · Queries, delegates and compile-time code generation</span>
+      <h1>LINQ deferred execution, <code>IQueryable</code>, delegates, events and source generators</h1>
       <p>
-        <strong>LINQ</strong> is one of C#'s strengths — but misunderstanding <strong>Deferred Execution</strong>
-        or confusing <code>IEnumerable&lt;T&gt;</code> with <code>IQueryable&lt;T&gt;</code> can accidentally load an
-        entire million-row SQL table into server RAM! Plus: how <strong>Roslyn Source Generators</strong> replace slow runtime reflection.
+        Scope: how Language-Integrated Query (LINQ) operators execute, why multiple enumeration and
+        <code>IQueryable&lt;T&gt;</code> versus <code>IEnumerable&lt;T&gt;</code> change database behavior, how
+        delegates, events and closures capture state, and how Roslyn source generators replace run-time reflection. The
+        lesson assumes generic collections and interfaces; it builds on the memory model from lesson 5.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. LINQ Deferred Execution &amp; Multiple Enumeration Traps</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Writing <code>var q = orders.Where(o =&gt; o.Total &gt; 50).Select(o =&gt; o.Id);</code> does NOT execute anything yet — it only stores a lazy recipe! Every time you iterate <code>q</code> (<code>.Count()</code>, then <code>foreach</code>), the entire pipeline executes <strong>all over again</strong>! Materialize once with <code>.ToList()</code> or <code>.ToArray()</code> whenever you iterate more than once.
-      </div>
-      <pre><code>// Modern .NET 9/10+ LINQ helpers: CountBy, AggregateBy, Index, Chunk!
-var ordersByCountry = orders.CountBy(o =&gt; o.Country);
-var revenueByTenant = orders.AggregateBy(
-    keySelector: o =&gt; o.TenantId,
-    seed: 0m,
-    func: (acc, o) =&gt; acc + o.Total);
+      <h2>1. LINQ and deferred execution</h2>
+      <p>
+        <strong>Language-Integrated Query (LINQ)</strong> is the set of query operators in the
+        <code>System.Linq</code> namespace and the C# query syntax that maps to them. Operators such as
+        <code>Where</code>, <code>Select</code>, <code>OrderBy</code>, <code>Take</code> and <code>Join</code> are
+        defined as extension methods over <code>IEnumerable&lt;T&gt;</code> or <code>IQueryable&lt;T&gt;</code>.
+        <strong>Deferred execution</strong> means that a query operator that returns a sequence does not read the
+        source when it is called. It stores the source and the delegates, and performs the work each time the resulting
+        sequence is enumerated.
+      </p>
+      <h3>1.1 Query definition versus enumeration</h3>
+      <p>
+        Operators that return a sequence are deferred. Operators that produce a scalar, a single element or an array,
+        such as <code>Count</code>, <code>Any</code>, <code>First</code>, <code>Sum</code>, <code>ToList</code> and
+        <code>ToArray</code>, force enumeration immediately. A <code>foreach</code> loop or an <code>await foreach</code>
+        over an asynchronous sequence also forces enumeration. Because a deferred query is a recipe, it observes source
+        changes made after the query was defined, and enumerating it twice runs the predicate and projection twice.
+      </p>
+      <pre><code>using System;
+using System.Collections.Generic;
+using System.Linq;
 
-// Avoid allocating a full list just to check existence:
-if (orders.Any(o =&gt; o.Status == "Failed")) { /* stops on FIRST match! */ }</code></pre>
+var orders = new List&lt;Order&gt;
+{
+    new("ord_1", 40m),
+    new("ord_2", 60m),
+    new("ord_3", 70m)
+};
+
+int predicateCalls = 0;
+var expensive = orders
+    .Where(order =&gt;
+    {
+        predicateCalls++;
+        return order.Total &gt; 50m;
+    })
+    .Select(order =&gt; order.Id);
+
+Console.WriteLine(expensive.Count());                 // output: 2
+Console.WriteLine(predicateCalls);                    // output: 3
+orders.Add(new Order("ord_4", 80m));
+Console.WriteLine(string.Join(",", expensive));       // output: ord_2,ord_3,ord_4
+Console.WriteLine(predicateCalls);                    // output: 7
+
+var snapshot = expensive.ToList();                    // materialize once
+Console.WriteLine(string.Join(",", snapshot));        // output: ord_2,ord_3,ord_4
+
+public sealed record Order(string Id, decimal Total);</code></pre>
+
+      <h3>1.2 Multiple enumeration</h3>
+      <p>
+        <strong>Multiple enumeration</strong> is the execution of the same deferred query more than once. For an
+        in-memory list the cost is repeated CPU work; for an <code>IQueryable&lt;T&gt;</code> backed by a database it is
+        a repeated network round trip; for a query with side effects or a non-deterministic predicate it can produce
+        different results each time. Materialize with <code>ToList</code> or <code>ToArray</code> when a result is used
+        more than once, when it must be stable, or when the underlying collection may change.
+      </p>
+      <p>
+        The .NET 9 and later libraries add operators that reduce intermediate collections:
+        <code>CountBy</code> groups and counts in one pass, <code>AggregateBy</code> groups and aggregates with a seed,
+        <code>Chunk</code> splits a sequence into fixed-size arrays, and <code>Index</code> pairs each element with its
+        position. <code>Any(predicate)</code> and <code>FirstOrDefault(predicate)</code> stop at the first match instead
+        of allocating a filtered list.
+      </p>
+      <pre><code>var ordersByCountry = orders.CountBy(order =&gt; order.Id[..3]);
+var revenueByTenant = orders.AggregateBy(
+    keySelector: order =&gt; order.Id[..3],
+    seed: 0m,
+    func: (total, order) =&gt; total + order.Total);
+
+foreach (var (country, count) in ordersByCountry)
+{
+    Console.WriteLine($"{country}: {count}");
+}</code></pre>
     </section>
 
     <section class="card">
-      <h2>2. <code>IQueryable&lt;T&gt;</code> vs <code>IEnumerable&lt;T&gt;</code> (The Million-Row Trap!)</h2>
+      <h2>2. <code>IQueryable&lt;T&gt;</code> versus <code>IEnumerable&lt;T&gt;</code></h2>
+      <p>
+        <code>IEnumerable&lt;T&gt;</code> represents a sequence that can be enumerated in the current process.
+        <code>IQueryable&lt;T&gt;</code> represents a query against a data source and exposes an
+        <code>Expression</code> tree, a data structure that describes the query as code. An Object-Relational Mapper
+        (ORM) such as Entity Framework Core (EF Core) inspects that tree and translates supported operations into the
+        target database's query language. If a query is typed as <code>IEnumerable&lt;T&gt;</code> before filtering, the
+        compiler binds the LINQ operators to in-memory enumeration, so the database sends all rows and the filter runs in
+        application memory.
+      </p>
       <table>
-        <thead>
-          <tr><th>Interface</th><th>Accepts</th><th>Where Filtering Runs</th></tr>
-        </thead>
+        <thead><tr><th>Interface or call</th><th>What the operator receives</th><th>Where filtering runs</th></tr></thead>
         <tbody>
-          <tr>
-            <td><strong><code>IQueryable&lt;T&gt;</code></strong></td>
-            <td><code>Expression&lt;Func&lt;T, bool&gt;&gt;</code> (Expression Tree AST!)</td>
-            <td><strong>Translated to SQL <code>WHERE</code> / <code>LIMIT</code> inside PostgreSQL / SQL Server!</strong> Only matching rows cross the network.</td>
-          </tr>
-          <tr>
-            <td><strong><code>IEnumerable&lt;T&gt;</code></strong></td>
-            <td>Compiled <code>Func&lt;T, bool&gt;</code> delegate</td>
-            <td><strong>Runs in C# RAM!</strong> Casting a DB table to <code>IEnumerable</code> before <code>.Where()</code> pulls EVERY row from the database first!</td>
-          </tr>
+          <tr><td><code>IQueryable&lt;T&gt;</code> from an EF Core <code>DbSet&lt;T&gt;</code></td><td><code>Expression&lt;Func&lt;T, bool&gt;&gt;</code> tree</td><td>Translated to SQL where the provider supports the expression; unsupported expressions throw or require explicit client evaluation.</td></tr>
+          <tr><td><code>IEnumerable&lt;T&gt;</code></td><td>Compiled <code>Func&lt;T, bool&gt;</code> delegate</td><td>Application process memory after the rows have been read.</td></tr>
+          <tr><td><code>db.Orders.AsEnumerable().Where(...)</code></td><td>Compiled delegate after <code>AsEnumerable</code></td><td>Application memory; the database query has no <code>WHERE</code> clause unless one was applied before the cast.</td></tr>
+          <tr><td><code>db.Orders.Where(...).Take(20).ToListAsync(ct)</code></td><td>Expression tree until the terminal call</td><td>Database; <code>Where</code> and <code>Take</code> become SQL predicates and row limits.</td></tr>
         </tbody>
       </table>
       <div class="danger-box">
-        <strong>Classic Database Catastrophe:</strong>
-        <code>IEnumerable&lt;User&gt; all = db.Users; var active = all.Where(u =&gt; u.IsActive).Take(10);</code><br>
-        Because <code>all</code> was typed as <code>IEnumerable</code>, EF Core sends <code>SELECT * FROM Users</code> (downloading 2,000,000 rows into RAM!) and filters in C# instead of SQL! Keep database queries typed as <code>IQueryable&lt;T&gt;</code> until final <code>ToListAsync()</code>!
+        <strong>Keep database queries typed as <code>IQueryable&lt;T&gt;</code> until materialization.</strong>
+        The statement <code>IEnumerable&lt;Order&gt; all = db.Orders; var recent = all.Where(o =&gt; o.Paid).Take(20).ToList();</code>
+        reads the entire <code>Orders</code> table and filters in the application. Use
+        <code>await db.Orders.Where(o =&gt; o.Paid).Take(20).ToListAsync(ct)</code> so the filter and limit run in the
+        database. <code>AsEnumerable</code> is appropriate only after the query has been narrowed to the rows the
+        application needs, or when an operator has no translation and the remaining set is known to be small.
       </div>
+      <pre><code>// EF Core query: the chain remains IQueryable until ToListAsync.
+var recent = await db.Orders
+    .Where(order =&gt; order.Paid &amp;&amp; order.TenantId == tenantId)
+    .OrderByDescending(order =&gt; order.CreatedAt)
+    .Take(20)
+    .Select(order =&gt; new OrderSummary(order.Id, order.Total))
+    .ToListAsync(ct);
+
+// Effect: one SELECT with WHERE, ORDER BY, LIMIT and only the projected columns.
+// The result is a List&lt;OrderSummary&gt; in application memory.</code></pre>
     </section>
 
     <section class="card">
-      <h2>3. Delegates, <code>Func</code>/<code>Action</code> &amp; Roslyn Source Generators (No Reflection!)</h2>
-      <ul>
-        <li><strong>Delegates:</strong> Built-in generic delegates cover 99% of needs — <code>Action&lt;T&gt;</code> (returns void), <code>Func&lt;T, TResult&gt;</code> (returns value), and <code>Predicate&lt;T&gt;</code> (returns bool).</li>
-        <li><strong>Roslyn Source Generators:</strong> Instead of inspecting types at runtime with slow, Native-AOT-hostile <code>System.Reflection</code>, modern .NET libraries generate plain, blazing-fast C# code at <em>compile time</em>! Examples built right into .NET:
-          <code>[GeneratedRegex("...")]</code>, <code>[LoggerMessage(...)]</code>, and <code>[JsonSerializable(typeof(OrderDto))]</code>!
-        </li>
-      </ul>
-      <pre><code>// Compile-time Source Generated Regex (zero runtime regex compilation, Native AOT friendly!):
+      <h2>3. Delegates and events</h2>
+      <p>
+        A <strong>delegate</strong> is a type that represents a method with a specific signature. A delegate instance can
+        reference a static method, an instance method or a lambda expression. The BCL provides generic delegates that
+        cover most cases: <code>Action</code> and <code>Action&lt;T&gt;</code> return no value,
+        <code>Func&lt;TResult&gt;</code> and <code>Func&lt;T, TResult&gt;</code> return a value, and
+        <code>Predicate&lt;T&gt;</code> returns <code>bool</code>. A <strong>multicast delegate</strong> holds a list of
+        methods; <code>+=</code> subscribes and <code>-=</code> unsubscribes, and invocation calls the methods in the
+        order they were added.
+      </p>
+      <p>
+        An <strong>event</strong> is a member that exposes delegate subscription to callers while allowing only the
+        declaring type to invoke or replace the delegate. An event subscription holds a reference from the publisher to
+        the subscriber. If the publisher lives longer than the subscriber and the handler is never removed, the
+        subscriber cannot be garbage-collected; this is the usual event-handler leak.
+      </p>
+      <pre><code>using System;
+
+var notifier = new OrderNotifier();
+Action&lt;string&gt; handler = id =&gt; Console.WriteLine($"notified {id}");
+
+notifier.OrderPlaced += handler;
+notifier.Place("ord_1");  // output: notified ord_1
+
+notifier.OrderPlaced -= handler;
+notifier.Place("ord_2");  // output: (no handler output)
+
+public sealed class OrderNotifier
+{
+    public event Action&lt;string&gt;? OrderPlaced;
+
+    public void Place(string id) =&gt; OrderPlaced?.Invoke(id);
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Closures and captured mutable state</h2>
+      <p>
+        A <strong>closure</strong> is a lambda expression or anonymous method that captures a variable from the enclosing
+        method. The compiler lifts the captured variable into a hidden class allocated on the heap (often called the
+        display class), and the lambda becomes a method on that class. The variable's lifetime is extended to the
+        lifetime of the delegate, and every delegate that captures the same variable shares the same storage. Capturing
+        copies the variable reference, not the value at the moment the lambda was created.
+      </p>
+      <pre><code>using System;
+using System.Collections.Generic;
+using System.Linq;
+
+int count = 0;
+Func&lt;int&gt; increment = () =&gt; ++count;
+
+Console.WriteLine(increment()); // output: 1
+Console.WriteLine(increment()); // output: 2
+Console.WriteLine(count);       // output: 2
+
+// A for-loop variable is one variable shared by every iteration.
+var shared = new List&lt;Func&lt;int&gt;&gt;();
+for (int i = 0; i &lt; 3; i++)
+{
+    shared.Add(() =&gt; i);
+}
+Console.WriteLine(string.Join(",", shared.Select(read =&gt; read()))); // output: 3,3,3
+
+// Copy into a new local inside each iteration to capture a distinct value.
+var distinct = new List&lt;Func&lt;int&gt;&gt;();
+for (int i = 0; i &lt; 3; i++)
+{
+    int copy = i;
+    distinct.Add(() =&gt; copy);
+}
+Console.WriteLine(string.Join(",", distinct.Select(read =&gt; read()))); // output: 0,1,2</code></pre>
+      <p>
+        A <code>foreach</code> iteration variable has been a separate variable per iteration since C# 5, so lambdas
+        created inside a <code>foreach</code> body capture distinct values unless they also capture a variable declared
+        outside the loop. The shared-storage behavior of closures is useful for counters, memoization and callbacks, but
+        it is a defect source when a loop is intended to capture a snapshot. A closure also keeps every object it
+        captures alive until the delegate is released, so capturing a large buffer or request object in a long-lived
+        event handler retains that object.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Source generators</h2>
+      <p>
+        A <strong>source generator</strong> is a Roslyn program that runs during compilation and adds C# source files to
+        the compilation after analyzing the project's code and attributes. The generated code is ordinary C# compiled
+        with the application, so it is visible to the debugger, can be reviewed in generated-source output, and does not
+        need run-time reflection. The .NET libraries ship generators for regular expressions through
+        <code>[GeneratedRegex]</code>, logging through <code>[LoggerMessage]</code>, and JavaScript Object Notation (JSON)
+        serialization through <code>[JsonSerializable]</code>. Those generators produce code specialized for the
+        annotated methods or types and are compatible with Native Ahead-Of-Time (Native AOT) compilation, where run-time
+        code generation is unavailable.
+      </p>
+      <pre><code>using System;
+using System.Text.RegularExpressions;
+
 public static partial class Validators
 {
     [GeneratedRegex(@"^[A-Z]{3}-\d{6}$", RegexOptions.CultureInvariant)]
     public static partial Regex SkuRegex();
+}
+
+public static class Program
+{
+    public static void Main()
+    {
+        Console.WriteLine(Validators.SkuRegex().IsMatch("ABC-123456")); // output: True
+        Console.WriteLine(Validators.SkuRegex().IsMatch("abc-123456")); // output: False
+    }
 }</code></pre>
+      <p>
+        Source generators do not replace every use of reflection. A generator must be written and referenced in the
+        build, and it can only generate code for patterns it understands. Reflection remains appropriate for tools,
+        dependency injection containers and serializers that must handle types discovered at run time, at the cost of run-time
+        discovery and reduced compatibility with trimming and Native AOT. The trade-off is discussed further in lessons
+        1 and 10.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>6. Demonstration: query execution simulator</h2>
+      <p>
+        The panel models three query patterns: a server-side <code>IQueryable</code> chain, an
+        <code>AsEnumerable</code> cast before filtering, and multiple enumeration of one deferred query. The row counts
+        and SQL text are illustrative; the panel illustrates the execution model and does not connect to a database.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -107,6 +295,49 @@ public static partial class Validators
         <button class="btn" id="runLinqLab" type="button">Trace Execution</button>
       </div>
       <div class="output-box" id="linqOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Enumerating a deferred query more than once.</strong> Each enumeration re-runs predicates, projections and any side effects; for a database query it repeats network and database work. Materialize with <code>ToList</code> or <code>ToArray</code> before reusing the result.</li>
+        <li><strong>Casting an EF Core query to <code>IEnumerable&lt;T&gt;</code> before filtering.</strong> <code>AsEnumerable</code>, an explicit interface type, or returning <code>IEnumerable&lt;T&gt;</code> from a repository method can move filtering into application memory after loading every row. Apply filters and projections on <code>IQueryable&lt;T&gt;</code> first.</li>
+        <li><strong>Assuming an unsupported expression translates to SQL.</strong> A method call or custom property inside an <code>IQueryable</code> predicate that the provider cannot translate throws or triggers client evaluation for that fragment. Check provider logs and keep predicates and projections in translatable operations.</li>
+        <li><strong>Capturing a loop variable in a closure.</strong> A lambda that captures a <code>for</code> loop variable sees its final value after the loop. Copy the value into a local declared inside the loop body.</li>
+        <li><strong>Capturing mutable state and assuming a snapshot.</strong> A closure reads the variable when it is invoked, not when the lambda was created. Concurrent mutation of a captured collection or counter needs synchronization or a copied input.</li>
+        <li><strong>Leaking subscribers through events.</strong> A long-lived publisher holds references to every subscribed handler and its target. Unsubscribe handlers when the subscriber is disposed, or use a weak-message or callback design that releases subscriptions explicitly.</li>
+        <li><strong>Invoking an event from outside its declaring type.</strong> An event only permits <code>+=</code> and <code>-=</code> outside the declaring class; only the declaring class can raise it or assign it. Use a protected virtual method or an explicit method to raise events.</li>
+        <li><strong>Expecting a source generator to run without a build reference.</strong> The generator must be included by the SDK or referenced as an analyzer package. A method marked <code>[GeneratedRegex]</code> must be <code>partial</code>, otherwise the generated implementation cannot be merged.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/csharp/linq/" target="_blank" rel="noopener noreferrer">Microsoft Learn — Language Integrated Query (LINQ)</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/standard/linq/deferred-execution-example" target="_blank" rel="noopener noreferrer">Microsoft Learn — Deferred execution example</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/csharp/programming-guide/concepts/expression-trees/" target="_blank" rel="noopener noreferrer">Microsoft Learn — Expression trees</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/csharp/programming-guide/delegates/" target="_blank" rel="noopener noreferrer">Microsoft Learn — Delegates</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/csharp/programming-guide/events/" target="_blank" rel="noopener noreferrer">Microsoft Learn — Events</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/operators/lambda-expressions" target="_blank" rel="noopener noreferrer">Microsoft Learn — Lambda expressions</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/csharp/roslyn-sdk/source-generators-overview" target="_blank" rel="noopener noreferrer">Microsoft Learn — Source generators overview</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/api/system.text.regularexpressions.generatedregexattribute" target="_blank" rel="noopener noreferrer">Microsoft Learn — GeneratedRegexAttribute</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/ef/core/querying/" target="_blank" rel="noopener noreferrer">Microsoft Learn — Querying data with EF Core</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Which LINQ operators are deferred, and which operators force enumeration immediately?</li>
+        <li>What output does the <code>predicateCalls</code> example produce, and why does adding a row after defining the query change the second result?</li>
+        <li>Explain how <code>IQueryable&lt;T&gt;</code> differs from <code>IEnumerable&lt;T&gt;</code> when an EF Core query is filtered with <code>Where</code>.</li>
+        <li>Why is <code>db.Orders.AsEnumerable().Where(...)</code> usually a performance defect, and what should be written instead?</li>
+        <li>What is the difference between a delegate and an event, and how does an event subscription cause a memory leak?</li>
+        <li>What does a closure capture, where is the captured variable stored, and why do all lambdas created in a <code>for</code> loop return the same value?</li>
+        <li>How can a <code>for</code> loop capture a distinct value per iteration?</li>
+        <li>What does a source generator do, and name two .NET attributes that use one.</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

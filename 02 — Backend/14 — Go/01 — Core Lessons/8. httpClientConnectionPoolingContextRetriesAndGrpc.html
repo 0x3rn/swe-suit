@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 08 — Resilient http.Client, Body-Drain Rule, SSRF DialContext, Routers &amp; Go gRPC</title>
+  <title>Lesson 08 — http.Client connection pooling, context, retries, SSRF controls, and gRPC</title>
   <link rel="stylesheet" href="go-styles.css" />
 </head>
 <body>
@@ -20,43 +20,404 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 08 · Outbound HTTP Safety, Router Trade-Offs &amp; Go gRPC</span>
-      <h1><code>http.Client</code> Pooling, Body-Drain Rule, SSRF Guards &amp; Go gRPC</h1>
+      <span class="hero-eyebrow">Lesson 08 · Outbound HTTP, retry safety, and RPC</span>
+      <h1>HTTP clients, pooling, retries and gRPC</h1>
       <p>
-        <code>http.Get(url)</code> in Go tutorials is a notorious production landmine: it uses
-        <code>http.DefaultClient</code> which has <strong>ZERO timeout</strong>! Learn how to build a pooled,
-        timeout-bounded, SSRF-proof <code>http.Client</code>, why you must drain+close <code>resp.Body</code>, and
-        when to reach for <code>chi</code> or Go gRPC.
+        Scope: configuring and reusing <code>http.Client</code> and <code>http.Transport</code>, response body draining
+        and connection reuse, timeouts and context cancellation, retry rules for idempotent requests, server-side
+        request forgery (SSRF) controls, and the role of gRPC as a separate HTTP/2-based remote procedure call (RPC)
+        framework. The lesson assumes the HTTP server concepts from lesson 7 and concurrency from lessons 5 and 6.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. The 4 Production Rules of Go's <code>http.Client</code></h2>
-      <ol>
-        <li><strong>NEVER Use <code>http.DefaultClient</code> or <code>http.Get()</code>:</strong> Default timeout is infinite (0)! Always create a shared, reusable <code>*http.Client</code> with explicit <code>Timeout</code> and pass per-call <code>http.NewRequestWithContext(ctx, ...)</code>.</li>
-        <li><strong>Reuse ONE <code>http.Client</code> + Custom <code>http.Transport</code>:</strong> <code>http.Client</code> is 100% goroutine-safe and pools HTTP/1.1 keep-alive &amp; HTTP/2 connections. Tune <code>MaxIdleConnsPerHost</code> (default is a tiny <strong>2</strong> — raise to 32–100 for busy microservices!).</li>
-        <li><strong>ALWAYS Close AND Drain <code>resp.Body</code>:</strong> If you call <code>resp.Body.Close()</code> without reading remaining bytes, Go CANNOT reuse the underlying TCP/TLS connection and opens a fresh socket on the next call!
-          <pre><code>defer func() {
-    _, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64&lt;&lt;10))
-    _ = resp.Body.Close()
-}()</code></pre>
-        </li>
-        <li><strong>SSRF Defense for User-Supplied Webhook URLs:</strong> Set <code>CheckRedirect</code> to block unvalidated redirects AND hook <code>net.Dialer.Control</code> (checking the resolved <code>netip.Addr</code> right before connecting!) to reject loopback (<code>127.0.0.1</code>, <code>::1</code>), RFC 1918 private IPs, and cloud metadata (<code>169.254.169.254</code>) — defeating DNS rebinding!</li>
-      </ol>
+      <h2>1. Reusing http.Client and configuring Transport</h2>
+      <p>
+        An <code>http.Client</code> sends requests and returns responses. Its documentation states that clients are safe
+        for concurrent use by multiple goroutines and are intended to be created once and reused. Each client holds a
+        <code>Transport</code>, the component that actually dials connections, negotiates Transport Layer Security (TLS),
+        and pools idle connections for reuse. The zero-value client uses <code>http.DefaultTransport</code> and has a
+        zero <code>Timeout</code>, which means no overall timeout for the request.
+      </p>
+      <p>
+        <code>http.Get</code> and <code>http.Post</code> are convenience functions that use <code>http.DefaultClient</code>.
+        The default client follows redirects and uses the default transport, whose documented settings include a
+        two-connection idle limit per host (<code>DefaultMaxIdleConnsPerHost = 2</code>), a 90-second idle connection
+        timeout, and a 30-second dial timeout. The transport also honours proxy environment variables such as
+        <code>HTTP_PROXY</code>. For a service making many calls to one upstream, a dedicated client with a tuned
+        transport allows far more idle connections per host and explicit overall timeouts.
+      </p>
+      <table>
+        <thead><tr><th>Setting</th><th>Where it lives</th><th>Effect</th></tr></thead>
+        <tbody>
+          <tr><td><code>Timeout</code></td><td><code>http.Client</code></td><td>Overall limit for the request, including connecting, redirects, and reading the response body. Zero means no overall limit.</td></tr>
+          <tr><td><code>MaxIdleConnsPerHost</code></td><td><code>http.Transport</code></td><td>Idle keep-alive connections retained per host. Default transport value is 2.</td></tr>
+          <tr><td><code>MaxConnsPerHost</code></td><td><code>http.Transport</code></td><td>Total connections dialed to one host, active plus idle. Zero means no limit.</td></tr>
+          <tr><td><code>IdleConnTimeout</code></td><td><code>http.Transport</code></td><td>How long an idle connection is kept before being closed.</td></tr>
+          <tr><td><code>CheckRedirect</code></td><td><code>http.Client</code></td><td>Policy for redirects. By default the client stops after 10 consecutive requests.</td></tr>
+          <tr><td><code>Transport</code> reused across clients</td><td><code>http.Transport</code></td><td>Two clients sharing one transport share its pool; each transport maintains its own pool of idle connections.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>package main
+
+import (
+    "context"
+    "fmt"
+    "io"
+    "net/http"
+    "net/http/httptest"
+    "time"
+)
+
+func main() {
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        fmt.Fprintln(w, "ok from upstream")
+    }))
+    defer upstream.Close()
+
+    transport := &amp;http.Transport{
+        MaxIdleConns:        100,
+        MaxIdleConnsPerHost: 64,
+        MaxConnsPerHost:     64,
+        IdleConnTimeout:     30 * time.Second,
+    }
+    client := &amp;http.Client{
+        Transport: transport,
+        Timeout:   2 * time.Second,
+    }
+
+    ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+    defer cancel()
+
+    req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstream.URL, nil)
+    if err != nil {
+        fmt.Println("build request:", err)
+        return
+    }
+    req.Header.Set("Accept", "text/plain")
+
+    resp, err := client.Do(req)
+    if err != nil {
+        fmt.Println("request:", err)
+        return
+    }
+    defer resp.Body.Close()
+
+    n, err := io.Copy(io.Discard, resp.Body)
+    fmt.Println("status:", resp.Status, "bytes:", n, "err:", err)
+}</code></pre>
+      <p>Output:</p>
+      <pre><code>status: 200 OK bytes: 17 err: &lt;nil&gt;</code></pre>
+      <p>
+        One client should be created at application start and passed to the components that need it, rather than
+        creating a client per request. Creating a new <code>http.Transport</code> per request creates a new connection
+        pool each time, so idle connections are never reused and file descriptors accumulate. If the transport is
+        cloned from <code>http.DefaultTransport</code>, clone it once at startup rather than per request.
+      </p>
     </section>
 
     <section class="card">
-      <h2>2. Standard <code>net/http</code> vs <code>chi</code> / <code>echo</code> / <code>gin</code> vs Go gRPC</h2>
+      <h2>2. Response bodies, draining, and keep-alive reuse</h2>
+      <p>
+        The caller is responsible for closing <code>resp.Body</code> on every response when the request returns an
+        error-free response. For HTTP/1.x keep-alive reuse, the transport must be able to read the response body to its
+        end before returning the connection to the idle pool; closing a body without reading it causes the transport to
+        close the connection instead of reusing it. The <code>http.Transport</code> documentation notes that closing a
+        body without reading may begin an asynchronous read to completion, but there is no guarantee of reuse until the
+        body reaches end of file. HTTP/2 permits multiplexing, so several requests can share a connection, but the body
+        must still be closed.
+      </p>
+      <pre><code>package main
+
+import (
+    "encoding/json"
+    "fmt"
+    "io"
+    "net/http"
+    "net/http/httptest"
+)
+
+type Item struct {
+    ID   int    `json:"id"`
+    Name string `json:"name"`
+}
+
+func main() {
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        w.Header().Set("Content-Type", "application/json")
+        json.NewEncoder(w).Encode(Item{ID: 7, Name: "keyboard"})
+    }))
+    defer upstream.Close()
+
+    resp, err := http.Get(upstream.URL)
+    if err != nil {
+        fmt.Println("request:", err)
+        return
+    }
+    defer resp.Body.Close()
+
+    if resp.StatusCode != http.StatusOK {
+        // Drain a bounded amount of the error body so the connection can be reused.
+        _, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1&lt;&lt;16))
+        fmt.Println("unexpected status:", resp.Status)
+        return
+    }
+
+    var item Item
+    if err := json.NewDecoder(io.LimitReader(resp.Body, 1&lt;&lt;20)).Decode(&amp;item); err != nil {
+        fmt.Println("decode:", err)
+        return
+    }
+    fmt.Printf("item: %+v\n", item)
+
+    // Drain whatever remains so the connection returns to the idle pool.
+    _, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1&lt;&lt;20))
+}</code></pre>
+      <p>Output: <code>item: {ID:7 Name:keyboard}</code></p>
+      <div class="warning-box">
+        <strong>Always close the body, and drain when the body is not fully read.</strong> A response whose body is
+        never closed leaks the connection and associated resources. A response whose body is closed without being read
+        prevents keep-alive reuse in the HTTP/1.x case. Use <code>defer resp.Body.Close()</code> immediately after
+        checking <code>err</code>, and read or discard a bounded amount of body when the content is not needed.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Timeouts, cancellation, and retries</h2>
+      <p>
+        There are several independent timeout layers. <code>http.Client.Timeout</code> covers the entire exchange,
+        including redirects and body reading. A context passed to <code>http.NewRequestWithContext</code> can cancel an
+        individual request earlier, and the context's deadline overrides a longer client timeout for that request.
+        The transport's <code>DialContext</code> timeout bounds connection establishment, <code>TLSHandshakeTimeout</code>
+        bounds the TLS handshake, and <code>ResponseHeaderTimeout</code> bounds the wait for response headers after the
+        request is written. For streaming response bodies, a client <code>Timeout</code> also cuts off the read, so
+        choose between an overall timeout and per-request context deadlines according to the endpoint.
+      </p>
+      <p>
+        A <strong>retry</strong> repeats a request after a transient failure. Retrying is safe only when the request is
+        <strong>idempotent</strong> (repeating it has the same effect as performing it once), or when the server
+        implements idempotency keys that make duplicates harmless. GET, HEAD, PUT, and DELETE are idempotent by
+        HTTP semantics; POST is not, so automatic retries of POST can create duplicate orders or charges. Retry only on
+        transient conditions: transport errors before a response, 429 Too Many Requests, 502, 503, and 504. Do not
+        retry on other 4xx responses, and bound the number of attempts and the total elapsed time with a context and an
+        attempt budget.
+      </p>
+      <pre><code>package main
+
+import (
+    "context"
+    "fmt"
+    "io"
+    "net/http"
+    "net/http/httptest"
+    "sync/atomic"
+    "time"
+)
+
+func main() {
+    var attempts atomic.Int32
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        n := attempts.Add(1)
+        if n &lt; 3 {
+            w.WriteHeader(http.StatusServiceUnavailable)
+            fmt.Fprintln(w, "try later")
+            return
+        }
+        fmt.Fprintln(w, "ready")
+    }))
+    defer upstream.Close()
+
+    client := &amp;http.Client{Timeout: 2 * time.Second}
+    ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+    defer cancel()
+
+    var lastStatus int
+    for attempt := 1; attempt &lt;= 4; attempt++ {
+        req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstream.URL, nil)
+        if err != nil {
+            fmt.Println("build:", err)
+            return
+        }
+        resp, err := client.Do(req)
+        if err != nil {
+            fmt.Println("transport error on attempt", attempt, ":", err)
+        } else {
+            body, _ := io.ReadAll(io.LimitReader(resp.Body, 1&lt;&lt;16))
+            resp.Body.Close()
+            lastStatus = resp.StatusCode
+            fmt.Printf("attempt %d: %s body=%q\n", attempt, resp.Status, string(body))
+            if resp.StatusCode != http.StatusServiceUnavailable &amp;&amp; resp.StatusCode != http.StatusTooManyRequests {
+                break
+            }
+        }
+        select {
+        case &lt;-ctx.Done():
+            fmt.Println("retry budget exhausted:", ctx.Err())
+            return
+        case &lt;-time.After(time.Duration(attempt*attempt) * 10 * time.Millisecond):
+        }
+    }
+    fmt.Println("final status:", lastStatus, "total attempts:", attempts.Load())
+}</code></pre>
+      <p>Output:</p>
+      <pre><code>attempt 1: 503 Service Unavailable body="try later\n"
+attempt 2: 503 Service Unavailable body="try later\n"
+attempt 3: 200 OK body="ready\n"
+final status: 200 total attempts: 3</code></pre>
+      <p>
+        Production retry code adds <strong>jitter</strong> (random variation in the delay) so that many clients do not
+        retry in lockstep, and often uses a retry library or a helper with a documented policy instead of an inline
+        loop. It also distinguishes errors where the request definitely did not reach the server from timeouts where the
+        server may already have processed the request; the latter still require an idempotent operation or an
+        idempotency key. For non-idempotent requests, return the error to the caller or reconcile state before retrying.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. SSRF and egress controls</h2>
+      <p>
+        <strong>Server-side request forgery</strong> (SSRF) is an attack in which an attacker makes the server send a
+        request to a destination of the attacker's choosing, such as the cloud instance metadata service at
+        <code>169.254.169.254</code>, an internal administrative endpoint, or a loopback service. Any feature that
+        fetches a user-supplied URL, such as webhooks, image importers, preview generators, and callback verification,
+        is a potential SSRF path. Blocking only by hostname string is insufficient because DNS can resolve a public name
+        to a private address, and the name can resolve differently between validation and connection
+        (<strong>DNS rebinding</strong>).
+      </p>
+      <p>
+        The robust place to enforce the address policy is in the dialer's <code>Control</code> function, which runs after
+        DNS resolution and before the connection is made, with the actual IP address and port. The policy should
+        allowlist or denylist address ranges, and the client should restrict redirects so an allowed URL cannot
+        redirect to a forbidden host. Proxy settings should be cleared or controlled, because a proxy receives the
+        target hostname and performs the connection itself.
+      </p>
       <table>
-        <thead>
-          <tr><th>Choice</th><th>Strengths</th><th>When to Pick</th></tr>
-        </thead>
+        <thead><tr><th>Control</th><th>Where to apply it</th><th>What it prevents or limits</th></tr></thead>
         <tbody>
-          <tr><td><strong>Stdlib <code>net/http</code> (Go 1.22+)</strong></td><td>Zero dependencies, method + <code>{id}</code> routing, idiomatic <code>http.Handler</code> middleware, guaranteed Go 1 compatibility.</td><td><strong>Default for most Go REST APIs!</strong></td></tr>
-          <tr><td><strong><code>go-chi/chi</code></strong></td><td>Tiny, 100% stdlib <code>http.Handler</code> compatible, clean route groups &amp; middleware stacks.</td><td>Larger REST APIs wanting ergonomic route groups while staying pure <code>net/http</code>.</td></tr>
-          <tr><td><strong><code>google.golang.org/grpc</code> / <code>ConnectRPC</code></strong></td><td>Binary Protobuf over HTTP/2, streaming, deadlines via <code>context</code>, codegen clients (ConnectRPC also speaks browser JSON!).</td><td>High-QPS internal polyglot microservices (Go ↔ Java/C#/Python).</td></tr>
+          <tr><td>Scheme and host allowlist</td><td>Before building the request</td><td>Arbitrary protocols and unexpected destination names.</td></tr>
+          <tr><td>Address check after DNS resolution</td><td><code>net.Dialer.Control</code></td><td>Loopback, private, link-local, multicast, and unspecified addresses, including DNS rebinding.</td></tr>
+          <tr><td>Redirect policy</td><td><code>http.Client.CheckRedirect</code></td><td>Redirects to hosts outside the allowlist or beyond a hop limit.</td></tr>
+          <tr><td>Proxy disabled or controlled</td><td><code>http.Transport.Proxy</code></td><td>Proxy-mediated connections that bypass the dialer's address check.</td></tr>
+          <tr><td>Timeouts and response size limits</td><td>Client timeout, context, limited reader</td><td>Slow-loris upstreams and unbounded response bodies.</td></tr>
+          <tr><td>Egress network policy</td><td>Container or network firewall</td><td>Defense in depth if application checks are bypassed.</td></tr>
         </tbody>
       </table>
+      <pre><code>package main
+
+import (
+    "context"
+    "fmt"
+    "net"
+    "net/http"
+    "net/http/httptest"
+    "net/netip"
+    "syscall"
+    "time"
+)
+
+func isAllowed(ip netip.Addr) bool {
+    ip = ip.Unmap()
+    if !ip.IsValid() || ip.IsLoopback() || ip.IsPrivate() ||
+        ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+        ip.IsMulticast() || ip.IsUnspecified() {
+        return false
+    }
+    return true
+}
+
+func guardedClient() *http.Client {
+    dialer := &amp;net.Dialer{
+        Timeout:   3 * time.Second,
+        KeepAlive: 30 * time.Second,
+        Control: func(network, address string, c syscall.RawConn) error {
+            host, _, err := net.SplitHostPort(address)
+            if err != nil {
+                return err
+            }
+            addr, err := netip.ParseAddr(host)
+            if err != nil || !isAllowed(addr) {
+                return fmt.Errorf("destination %s is not allowed", address)
+            }
+            return nil
+        },
+    }
+    return &amp;http.Client{
+        Timeout: 5 * time.Second,
+        Transport: &amp;http.Transport{
+            Proxy: nil, // do not bypass the address check through a proxy
+            DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+                return dialer.DialContext(ctx, network, addr)
+            },
+        },
+        CheckRedirect: func(req *http.Request, via []*http.Request) error {
+            if len(via) &gt;= 3 {
+                return fmt.Errorf("stopped after %d redirects", len(via))
+            }
+            return nil
+        },
+    }
+}
+
+func main() {
+    local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        fmt.Fprintln(w, "internal secret")
+    }))
+    defer local.Close()
+
+    client := guardedClient()
+    _, err := client.Get(local.URL)
+    fmt.Println("loopback blocked:", err != nil)
+    fmt.Println(err)
+
+    fmt.Println("public allowed:", isAllowed(netip.MustParseAddr("93.184.216.34")))
+    fmt.Println("metadata blocked:", !isAllowed(netip.MustParseAddr("169.254.169.254")))
+}</code></pre>
+      <p>
+        Output (the dial error text includes the wrapped address error and may vary by platform; the booleans are the
+        important part):
+      </p>
+      <pre><code>loopback blocked: true
+Get "http://127.0.0.1:...": destination 127.0.0.1:... is not allowed
+public allowed: true
+metadata blocked: true
+</code></pre>
+      <p>
+        The <code>Control</code> hook is called by the operating system's dialer with the resolved socket address, after
+        the connection is created but before it is connected, so checking the parsed IP there covers IPv4, IPv6, IPv4-mapped
+        IPv6 addresses, and DNS results. The example disables proxy use for this client; a client that must use a proxy
+        needs the proxy itself to enforce the equivalent policy. Responses from allowed hosts should still be size-limited
+        and read with a timeout, and redirects should be limited or validated.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. gRPC and protocol choice</h2>
+      <p>
+        <strong>gRPC</strong> is a remote procedure call framework that runs over HTTP/2 and uses Protocol Buffers by
+        convention for message serialization. In Go it is provided by the third-party module
+        <code>google.golang.org/grpc</code>, with message types generated from <code>.proto</code> files by
+        <code>protoc</code> and its Go plugin. It is not part of the standard library; the standard library offers
+        JSON over HTTP and, in Go 1.27, the <code>encoding/json/v2</code> package, but no RPC framework.
+      </p>
+      <table>
+        <thead><tr><th>Concern</th><th>net/http JSON</th><th>gRPC</th></tr></thead>
+        <tbody>
+          <tr><td>Transport</td><td>HTTP/1.1 or HTTP/2, typically TLS.</td><td>HTTP/2 framing with its own protocol semantics.</td></tr>
+          <tr><td>Message format</td><td>JSON text, encoded with <code>encoding/json</code> or <code>encoding/json/v2</code>.</td><td>Protocol Buffers by default; pluggable codecs exist.</td></tr>
+          <tr><td>Contract</td><td>OpenAPI-style documentation or conventions; no compile-time schema check by default.</td><td><code>.proto</code> service definitions generate client and server stubs.</td></tr>
+          <tr><td>Deadlines and cancellation</td><td><code>context.Context</code> on each request.</td><td><code>context.Context</code> on each call; deadlines propagate as gRPC deadlines.</td></tr>
+          <tr><td>Middleware</td><td><code>http.Handler</code> wrappers.</td><td>Unary and stream interceptors, client and server side.</td></tr>
+          <tr><td>Streaming</td><td>Chunked or server-sent events, or WebSockets via additional libraries.</td><td>Unary, server-streaming, client-streaming, and bidirectional streaming calls.</td></tr>
+          <tr><td>Operations tooling</td><td>curl, browser, and HTTP proxies.</td><td>Requires gRPC-aware tools and load balancers; gRPC-Web bridges for browsers.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Choose public and browser-facing interfaces as HTTP with JSON because every client can call them. Choose gRPC
+        for internal service-to-service contracts when generated stubs, streaming, and binary framing are useful and the
+        deployment supports HTTP/2 end to end. A Go client should always set a context deadline on each RPC and close
+        the connection when the process shuts down. Load balancers and proxies must support HTTP/2 for gRPC traffic;
+        many generic layer-7 proxies do not forward HTTP/2 trailers correctly.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -68,13 +429,65 @@
         <label>Client Implementation
           <select id="hcCase">
             <option value="default_get">resp, err := http.Get(userWebhookURL)</option>
-            <option value="no_drain">Shared client + defer resp.Body.Close() (skips reading error body) + MaxIdleConnsPerHost=2</option>
-            <option value="hardened" selected>Shared client + MaxIdleConnsPerHost=64 + NewRequestWithContext + drain+close + Dialer.Control SSRF guard</option>
+            <option value="no_drain">Shared client + resp.Body.Close() without reading the body + MaxIdleConnsPerHost=2</option>
+            <option value="hardened" selected>Shared client + MaxIdleConnsPerHost=64 + NewRequestWithContext + drain and close + Dialer.Control SSRF guard</option>
           </select>
         </label>
         <button class="btn" id="runHcLab" type="button">Audit Outbound Client</button>
       </div>
       <div class="output-box" id="hcOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Calling <code>http.Get</code> for a user-supplied URL.</strong> The default client has no overall timeout (<code>Timeout</code> is zero), follows redirects, uses environment proxies, and applies no address policy. A slow or malicious destination can hang the handler and a redirect can reach internal services.</li>
+        <li><strong>Creating a new client or transport per request.</strong> Every new transport starts with an empty idle pool, so connections are repeatedly dialed and closed and idle connection reuse never happens. Create one client at startup and pass it to callers.</li>
+        <li><strong>Not closing <code>resp.Body</code>.</strong> Each unclosed body keeps a connection and associated buffers reachable, and the transport cannot reuse the connection. Close it on every path after a successful <code>Do</code>.</li>
+        <li><strong>Closing an unread body and expecting keep-alive reuse.</strong> For HTTP/1.x, reuse requires the body to be read to end of file before close. Drain unexpected responses with a bounded reader when possible, and treat any body that was not drained as a new connection.</li>
+        <li><strong>Assuming the default transport pools many connections per host.</strong> The default idle limit per host is 2. High-concurrency calls to one upstream without raising <code>MaxIdleConnsPerHost</code> repeatedly open new connections.</li>
+        <li><strong>Setting only a dial timeout.</strong> A reachable server can accept the connection and then never send headers or send a body slowly. Set client or per-request deadlines, and configure <code>ResponseHeaderTimeout</code> where streaming bodies with an overall timeout are inappropriate.</li>
+        <li><strong>Retrying non-idempotent requests.</strong> Retrying a timed-out POST can create duplicate orders, payments, or messages. Retry only idempotent methods or requests carrying an idempotency key the server enforces, and retry only transient statuses such as 429, 502, 503, and 504.</li>
+        <li><strong>Retrying without a bound or jitter.</strong> A loop with no attempt limit or context deadline can retry forever during an outage; retries without jitter synchronize across clients and worsen load. Bound attempts and total time, add backoff and jitter, and respect server hints such as <code>Retry-After</code> where present.</li>
+        <li><strong>Validating SSRF only by hostname or URL prefix.</strong> DNS can resolve an allowed name to a private address, and the name can resolve differently at dial time. Check the resolved address in <code>Dialer.Control</code>, and re-check on redirects.</li>
+        <li><strong>Leaving proxy settings active on a guarded client.</strong> An environment proxy performs the connection itself, so the dialer's address check sees the proxy address rather than the target. Clear the proxy or enforce the policy at the proxy.</li>
+        <li><strong>Following redirects without a policy.</strong> An allowed URL can redirect to a forbidden host or loop. Set <code>CheckRedirect</code> to validate each hop and cap the number of redirects; remember that request headers may be copied or dropped according to the redirect rules.</li>
+        <li><strong>Reading an unbounded response.</strong> A slow or malicious upstream can return a very large body. Wrap <code>resp.Body</code> in a limit reader before decoding or copying, close it, and return an error when the limit is exceeded.</li>
+        <li><strong>Waiting for a gRPC connection without a deadline.</strong> RPC calls should carry a context deadline and the client connection should be closed on shutdown. Load balancers that terminate HTTP/1.1 only do not forward gRPC correctly.</li>
+        <li><strong>Assuming <code>http.Client.Timeout</code> is suitable for streaming.</strong> A non-zero client timeout bounds the entire body read, so long-lived streams are cancelled when it elapses. For streams, leave <code>Client.Timeout</code> zero and manage cancellation with per-request contexts.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://pkg.go.dev/net/http#Client" target="_blank" rel="noopener noreferrer">Package net/http — Client</a></li>
+        <li><a href="https://pkg.go.dev/net/http#Transport" target="_blank" rel="noopener noreferrer">Package net/http — Transport and connection pooling</a></li>
+        <li><a href="https://pkg.go.dev/net/http#DefaultTransport" target="_blank" rel="noopener noreferrer">net/http — DefaultTransport and DefaultMaxIdleConnsPerHost</a></li>
+        <li><a href="https://pkg.go.dev/net/http#NewRequestWithContext" target="_blank" rel="noopener noreferrer">net/http — NewRequestWithContext</a></li>
+        <li><a href="https://pkg.go.dev/net/http#Client.CheckRedirect" target="_blank" rel="noopener noreferrer">net/http — Client.CheckRedirect</a></li>
+        <li><a href="https://pkg.go.dev/net#Dialer" target="_blank" rel="noopener noreferrer">Package net — Dialer and Control hook</a></li>
+        <li><a href="https://pkg.go.dev/net/netip" target="_blank" rel="noopener noreferrer">Package net/netip — address classification methods</a></li>
+        <li><a href="https://go.dev/blog/context" target="_blank" rel="noopener noreferrer">Go Blog — Go Concurrency Patterns: Context</a></li>
+        <li><a href="https://pkg.go.dev/google.golang.org/grpc" target="_blank" rel="noopener noreferrer">Package google.golang.org/grpc — third-party RPC framework</a></li>
+        <li><a href="https://grpc.io/docs/languages/go/" target="_blank" rel="noopener noreferrer">gRPC documentation — Go quick start and concepts</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2" target="_blank" rel="noopener noreferrer">RFC 9110 — Idempotent methods</a></li>
+        <li><a href="https://pkg.go.dev/net/http/httptest" target="_blank" rel="noopener noreferrer">Package net/http/httptest — test servers used in the examples</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Why should an <code>http.Client</code> be created once and reused, and what does each distinct <code>http.Transport</code> maintain?</li>
+        <li>What is the default <code>Client.Timeout</code> for <code>http.Get</code>, and what timeout phases does the default transport still apply?</li>
+        <li>How does the HTTP/1.x transport decide whether a connection can be returned to the idle pool, and what should a caller do with an unread body?</li>
+        <li>How do <code>Client.Timeout</code> and a context deadline on a request interact, and why can a non-zero client timeout be unsuitable for streaming responses?</li>
+        <li>Which HTTP methods are idempotent by definition, and why is retrying a POST without an idempotency key unsafe?</li>
+        <li>Why is checking a user-supplied URL's hostname insufficient to prevent SSRF, and where in the dial path should the IP policy be enforced?</li>
+        <li>How can an environment proxy defeat a guarded dialer, and what settings in the example prevent that?</li>
+        <li>What is the relationship between gRPC and the Go standard library, and which Go type carries deadlines and cancellation for both HTTP and gRPC calls?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">
@@ -85,9 +498,9 @@
 
   <script>
     const hcMap = {
-      default_get: "3 CRITICAL BUGS:\n1) Zero timeout (hangs forever on slow upstream!)\n2) Follows arbitrary redirects + allows private/169.254.169.254 IPs (full SSRF!)\n3) Ignores caller ctx cancellation.",
-      no_drain: "2 PERFORMANCE BUGS:\n1) Default MaxIdleConnsPerHost is only 2 -> high concurrency churns fresh TLS handshakes continuously!\n2) Closing unread resp.Body forces Go to tear down the TCP connection instead of returning it to the keep-alive pool.",
-      hardened: "GOLD STANDARD! Bounded timeouts + context propagation + high keep-alive pool reuse + body drain/close + kernel-level Dialer.Control IP check stopping DNS-rebinding SSRF!"
+      default_get: "Concerns: http.Get uses DefaultClient, whose Timeout is 0 (no overall timeout), follows redirects, and applies no destination address policy. The default transport does set dial and TLS handshake timeouts, so the hang risk is in the response wait/body and redirects rather than having no timeouts at all.",
+      no_drain: "Two issues: (1) closing resp.Body without reading it prevents guaranteed HTTP/1.x keep-alive reuse, so connections are redialed; (2) DefaultMaxIdleConnsPerHost is 2, which limits pooled idle connections per host under high concurrency.",
+      hardened: "Configured: one shared client with explicit timeouts, higher MaxIdleConnsPerHost, NewRequestWithContext for per-call cancellation, body drain then close, and a Dialer.Control check on the resolved IP address. Redirects are still governed by CheckRedirect and proxies must be disabled or controlled."
     };
     function renderHc() {
       document.getElementById("hcOut").textContent = hcMap[document.getElementById("hcCase").value];

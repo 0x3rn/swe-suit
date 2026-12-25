@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 05 — Collections, FrozenDictionary, Collection Expressions &amp; Zero-Alloc Span&lt;T&gt;</title>
+  <title>Lesson 05 — Collections, FrozenDictionary, collection expressions and Span&lt;T&gt;</title>
   <link rel="stylesheet" href="csharp-styles.css" />
 </head>
 <body>
@@ -20,70 +20,239 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 05 · Modern Collections &amp; Zero-Allocation .NET Performance</span>
-      <h1>Collections, <code>FrozenDictionary</code>, Collection Expressions &amp; <code>Span&lt;T&gt;</code></h1>
+      <span class="hero-eyebrow">Lesson 05 · Collections and contiguous memory</span>
+      <h1>Collections, <code>FrozenDictionary</code>, collection expressions and <code>Span&lt;T&gt;</code></h1>
       <p>
-        C# combines clean high-level collection syntax (<code>[1, 2, ..rest]</code>) with systems-level memory tools
-        like <strong><code>Span&lt;T&gt;</code></strong>, <strong><code>ReadOnlySpan&lt;T&gt;</code></strong>,
-        <strong><code>FrozenDictionary</code></strong>, and <strong><code>ArrayPool&lt;T&gt;</code></strong> — letting
-        .NET backends parse millions of strings and JSON payloads with virtually zero Garbage Collection pressure.
+        Scope: selecting a .NET collection, writing target-typed collection expressions, building read-optimized frozen
+        collections, and reading contiguous memory with <code>Span&lt;T&gt;</code>, <code>ReadOnlySpan&lt;T&gt;</code>,
+        <code>Memory&lt;T&gt;</code>, <code>stackalloc</code> and <code>ArrayPool&lt;T&gt;</code>. The lesson assumes
+        arrays, generic collections and the value/reference distinction from lesson 2.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Choosing the Right .NET Collection + Collection Expressions</h2>
+      <h2>1. Selecting a collection</h2>
+      <p>
+        A <strong>collection</strong> is a type that stores multiple values and exposes enumeration, indexing or lookup.
+        The .NET Base Class Library (BCL) provides mutable collections in <code>System.Collections.Generic</code>,
+        immutable and thread-safe collections in separate namespaces, and read-optimized frozen collections in
+        <code>System.Collections.Frozen</code>. The choice depends on mutation, lookup pattern, concurrency and whether
+        the contents are fixed after startup.
+      </p>
       <table>
-        <thead>
-          <tr><th>Collection</th><th>Lookup / Use Case</th><th>Best Fit</th></tr>
-        </thead>
+        <thead><tr><th>Type</th><th>Access and mutation</th><th>Appropriate use</th></tr></thead>
         <tbody>
-          <tr><td><code>List&lt;T&gt;</code></td><td>O(1) index, contiguous array</td><td>Default general-purpose mutable list (pass capacity if known!).</td></tr>
-          <tr><td><code>Dictionary&lt;K, V&gt;</code></td><td>O(1) avg hash lookup</td><td>Single-threaded or read-only-after-init key-value lookups.</td></tr>
-          <tr><td><strong><code>FrozenDictionary&lt;K, V&gt;</code></strong> (.NET 8+)</td><td><strong>Ultra-fast read-only O(1)</strong> (specialized hash strategy chosen at build time!)</td><td>Static config maps, route tables, permission lookup tables read millions of times!</td></tr>
-          <tr><td><code>ImmutableArray&lt;T&gt;</code> / <code>ReadOnlyCollection</code></td><td>Safe read-only sharing</td><td>Returning immutable collections across APIs/threads.</td></tr>
-          <tr><td><code>ConcurrentDictionary&lt;K, V&gt;</code></td><td>Thread-safe lock-striped map</td><td>Shared caches mutated concurrently across async tasks.</td></tr>
+          <tr><td><code>List&lt;T&gt;</code></td><td>O(1) index access; O(1) amortized append; contiguous backing array</td><td>Default ordered, mutable sequence. Pass an initial capacity when the count is known.</td></tr>
+          <tr><td><code>Dictionary&lt;TKey, TValue&gt;</code></td><td>Average O(1) key lookup; insertion order is not guaranteed by the contract</td><td>Mutable key-value map owned by one thread or guarded by synchronization.</td></tr>
+          <tr><td><code>HashSet&lt;T&gt;</code></td><td>Average O(1) membership test; set operations such as union and intersection</td><td>Deduplication and membership checks by value equality or a supplied comparer.</td></tr>
+          <tr><td><code>FrozenDictionary&lt;TKey, TValue&gt;</code> and <code>FrozenSet&lt;T&gt;</code></td><td>Read-only after construction; lookup structure specialized to the key type and comparer at build time</td><td>Static route tables, permission maps and configuration dictionaries read many times. Not for data that changes.</td></tr>
+          <tr><td><code>ImmutableArray&lt;T&gt;</code>, <code>ImmutableList&lt;T&gt;</code></td><td>Read-only views; changes produce new instances that share most storage</td><td>Snapshots shared across threads or returned from public APIs.</td></tr>
+          <tr><td><code>ConcurrentDictionary&lt;TKey, TValue&gt;</code></td><td>Thread-safe dictionary with atomic operations such as <code>GetOrAdd</code> and <code>TryUpdate</code></td><td>Caches mutated by multiple threads. The value factory may run more than once; see lesson 8.</td></tr>
         </tbody>
       </table>
+
+      <h3>1.1 Frozen collections</h3>
+      <p>
+        <code>ToFrozenDictionary</code> and <code>ToFrozenSet</code> build a new immutable collection and choose an
+        internal lookup strategy based on the comparer and key type. Construction costs time and memory; lookups are
+        optimized for repeated reads. The result does not implement mutable dictionary interfaces, so an attempt to
+        mutate it is a compile-time error rather than a run-time exception. Build it once during startup and store it
+        in a <code>static readonly</code> field or a singleton service.
+      </p>
       <pre><code>using System.Collections.Frozen;
+using System.Collections.Generic;
 
-// Collection Expressions (C# 12–15): concise, works for arrays, Lists, Spans, ImmutableArrays!
-List&lt;string&gt; baseRoles = ["viewer", "editor"];
-string[] allRoles = [..baseRoles, "admin"]; // Spread operator '..'!
-List&lt;int&gt; empty = [];
-
-// FrozenDictionary: spends a few microseconds optimizing layout at startup for blazing-fast reads:
-FrozenDictionary&lt;string, decimal&gt; taxRates = new Dictionary&lt;string, decimal&gt;
+var builder = new Dictionary&lt;string, decimal&gt;(StringComparer.OrdinalIgnoreCase)
 {
-    ["US"] = 0.08m, ["DE"] = 0.19m, ["UK"] = 0.20m
-}.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);</code></pre>
+    ["US"] = 0.08m,
+    ["DE"] = 0.19m,
+    ["UK"] = 0.20m
+};
+
+FrozenDictionary&lt;string, decimal&gt; taxRates = builder.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+builder["FR"] = 0.20m; // modifies only the builder
+
+Console.WriteLine(taxRates["de"]);      // output: 0.19
+Console.WriteLine(taxRates.Count);      // output: 3
+Console.WriteLine(taxRates.ContainsKey("FR")); // output: False</code></pre>
     </section>
 
     <section class="card">
-      <h2>2. Zero-Allocation Parsing with <code>Span&lt;T&gt;</code>, <code>ReadOnlySpan&lt;T&gt;</code> &amp; <code>Memory&lt;T&gt;</code></h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Calling <code>line.Substring(10, 8)</code> copies 8 characters into a brand-new <code>string</code> on the managed heap every single time — like cutting out newspaper clippings and photocopying them.
-        <code>ReadOnlySpan&lt;char&gt;</code> is a lightweight cardboard window frame (pointer + length) placed directly over the existing string, array, or stack memory — slicing with <strong>ZERO heap allocations</strong>!
-      </div>
-      <pre><code>// Zero-allocation CSV/header parsing with ReadOnlySpan&lt;char&gt;:
-public static (int Year, int Month) ParseYearMonth(ReadOnlySpan&lt;char&gt; isoDate)
+      <h2>2. Collection expressions</h2>
+      <p>
+        A <strong>collection expression</strong> is a target-typed literal written with square brackets. The compiler
+        selects the construction based on the target type: an array, <code>List&lt;T&gt;</code>,
+        <code>Span&lt;T&gt;</code>, <code>ImmutableArray&lt;T&gt;</code> or a type that implements the collection
+        builder pattern. The spread operator <code>..</code> inserts the elements of another sequence. Collection
+        expressions do not replace type inference: <code>var items = [1, 2, 3]</code> is not legal because there is no
+        target type.
+      </p>
+      <pre><code>using System;
+using System.Collections.Generic;
+
+List&lt;string&gt; baseRoles = ["viewer", "editor"];
+string[] allRoles = [.. baseRoles, "admin"];
+List&lt;int&gt; empty = [];
+
+// C# 15 collection expression arguments pass constructor arguments:
+List&lt;string&gt; names = ["a", "b"];
+List&lt;string&gt; copy = [with(capacity: names.Count * 2), .. names];
+HashSet&lt;string&gt; set = [with(StringComparer.OrdinalIgnoreCase), "Hello", "HELLO"];
+
+Console.WriteLine(string.Join(",", allRoles)); // output: viewer,editor,admin
+Console.WriteLine(empty.Count);                // output: 0
+Console.WriteLine(copy.Capacity &gt;= 4);         // output: True
+Console.WriteLine(set.Count);                  // output: 1</code></pre>
+
+      <h3>2.1 Target typing and overload resolution</h3>
+      <p>
+        Because a collection expression has no type of its own, an overloaded method with several collection parameter
+        types can make a bare collection expression ambiguous. Assign it to a typed variable or cast it when the target
+        is not clear. Enumerating a collection expression assigned to an interface such as
+        <code>IEnumerable&lt;T&gt;</code> typically allocates an array or list to hold the elements, so use the concrete
+        target type when allocation matters.
+      </p>
+      <table>
+        <thead><tr><th>Target type</th><th>Result</th><th>Note</th></tr></thead>
+        <tbody>
+          <tr><td><code>T[]</code></td><td>Array</td><td>Fixed length; elements copied.</td></tr>
+          <tr><td><code>List&lt;T&gt;</code></td><td>List with the elements</td><td><code>with(capacity: ...)</code> sets the initial capacity in C# 15.</td></tr>
+          <tr><td><code>Span&lt;T&gt;</code> or <code>ReadOnlySpan&lt;T&gt;</code></td><td>Span over storage chosen by the compiler</td><td>Must not escape the scope in which the storage is valid.</td></tr>
+          <tr><td><code>IEnumerable&lt;T&gt;</code> or <code>IReadOnlyList&lt;T&gt;</code></td><td>Compiler-chosen implementation, usually an array or list</td><td>Do not assume a specific concrete type.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>3. <code>Span&lt;T&gt;</code>, <code>ReadOnlySpan&lt;T&gt;</code> and <code>Memory&lt;T&gt;</code></h2>
+      <p>
+        A <strong><code>Span&lt;T&gt;</code></strong> is a contiguous view over memory: a reference to the first element
+        plus a length. It can point to a managed array, a <code>stackalloc</code> region, a <code>string</code> through
+        <code>ReadOnlySpan&lt;char&gt;</code>, or native memory. Slicing a span does not copy the elements; it creates
+        another reference and length pair. <strong><code>ReadOnlySpan&lt;T&gt;</code></strong> prevents writes through
+        the view. Both are declared as <code>ref struct</code> types and have stricter lifetime rules than ordinary
+        structs or classes.
+      </p>
+      <h3>3.1 Slicing without allocating</h3>
+      <p>
+        A method that takes <code>ReadOnlySpan&lt;char&gt;</code> accepts a string without converting it, and
+        <code>Slice</code> or a range expression produces a view into the same characters. Methods such as
+        <code>int.Parse(ReadOnlySpan&lt;char&gt;)</code> parse directly from the view. By contrast,
+        <code>string.Substring</code> creates a new <code>string</code> object on the managed heap.
+      </p>
+      <pre><code>using System;
+
+static (int Year, int Month) ParseYearMonth(ReadOnlySpan&lt;char&gt; isoDate)
 {
-    // Slice() allocates ZERO bytes on the heap!
     int year = int.Parse(isoDate[..4]);
     int month = int.Parse(isoDate.Slice(5, 2));
     return (year, month);
 }
 
-// C# 13+ params ReadOnlySpan&lt;T&gt; + C# 14 first-class Span&lt;T&gt; implicit conversions:
-public static int Sum(params ReadOnlySpan&lt;int&gt; values)
+// C# 13+ params ReadOnlySpan&lt;T&gt; accepts arguments without a heap array.
+static int Sum(params ReadOnlySpan&lt;int&gt; values)
 {
     int total = 0;
-    foreach (int v in values) total += v;
+    foreach (int value in values)
+    {
+        total += value;
+    }
     return total;
-}</code></pre>
+}
+
+var (year, month) = ParseYearMonth("2026-12-23");
+Console.WriteLine($"{year}-{month:D2}"); // output: 2026-12
+Console.WriteLine(Sum(1, 2, 3, 4));      // output: 10</code></pre>
+
+      <h3>3.2 Lifetime rules for <code>ref struct</code> values</h3>
+      <p>
+        A <code>ref struct</code> is a value type that the compiler restricts to the stack. A <code>Span&lt;T&gt;</code>
+        cannot be boxed, stored in a field of a class, used as an element of an array or generic collection, captured by
+        a lambda or local function that outlives it, or held across an <code>await</code> or <code>yield return</code>.
+        The compiler reports these uses as errors. The rules exist because a span can point to stack memory that becomes
+        invalid when its method returns or when an async method resumes on a different stack frame.
+      </p>
+      <table>
+        <thead><tr><th>Type</th><th>Can point to</th><th>May be stored on heap or across <code>await</code></th><th>Typical use</th></tr></thead>
+        <tbody>
+          <tr><td><code>Span&lt;T&gt;</code></td><td>Array, stackalloc, native memory</td><td>No; <code>ref struct</code></td><td>Synchronous parsing, formatting and buffer manipulation.</td></tr>
+          <tr><td><code>ReadOnlySpan&lt;T&gt;</code></td><td>Array, string, stackalloc, native memory</td><td>No; <code>ref struct</code></td><td>Read-only synchronous views over text or bytes.</td></tr>
+          <tr><td><code>Memory&lt;T&gt;</code></td><td>Managed array or custom memory owner</td><td>Yes</td><td>Async methods and fields; obtain a span with <code>.Span</code> in synchronous code.</td></tr>
+          <tr><td><code>ReadOnlyMemory&lt;T&gt;</code></td><td>Managed array, string or custom memory owner</td><td>Yes</td><td>Buffers passed through async pipelines or stored in request objects.</td></tr>
+        </tbody>
+      </table>
       <div class="warning-box">
-        <strong><code>Span&lt;T&gt;</code> vs <code>Memory&lt;T&gt;</code> Rule:</strong> <code>Span&lt;T&gt;</code> is a <code>ref struct</code> that lives strictly on the stack, so it CANNOT be stored in class fields or held across an <code>await</code> boundary. Use <strong><code>Memory&lt;T&gt;</code> / <code>ReadOnlyMemory&lt;T&gt;</code></strong> for async methods and fields, then access <code>.Span</code> inside synchronous helper frames! And rent temporary large byte buffers via <strong><code>ArrayPool&lt;byte&gt;.Shared.Rent(size)</code></strong> (always returning in <code>finally</code>!).
+        <strong>Never return a span over <code>stackalloc</code> memory.</strong> The memory is released when the method
+        returns. The compiler's escape analysis rejects a return of a span that provably points to the current stack
+        frame; do not bypass that error with <code>unsafe</code> code. Return a heap array, a <code>Memory&lt;T&gt;</code>
+        or a value copied out of the span instead.
       </div>
+    </section>
+
+    <section class="card">
+      <h2>4. <code>stackalloc</code> and <code>ArrayPool&lt;T&gt;</code></h2>
+      <p>
+        <strong><code>stackalloc</code></strong> allocates a block of memory on the current stack frame. It has no
+        garbage-collection (GC) cost and is freed when the method returns. The block must be small enough to avoid a
+        stack overflow, and the amount cannot usually be chosen from untrusted input. A
+        <strong><code>stackalloc</code></strong> expression in a loop can grow the stack on every iteration until the
+        method returns; allocate the buffer once outside the loop or move the work into a method whose frame ends each
+        iteration.
+      </p>
+      <p>
+        <strong><code>ArrayPool&lt;T&gt;</code></strong> is a pool of reusable managed arrays. <code>Rent(n)</code>
+        returns an array whose length is at least <code>n</code>, potentially larger; <code>Return</code> makes it
+        available to other callers. A rented array must be returned in a <code>finally</code> block, must not be used
+        after it is returned, and should be cleared when it held secrets or personal data. The shared pool is
+        thread-safe; pooling avoids repeated allocation of large arrays that would otherwise land on the Large Object
+        Heap (LOH), the heap region for objects of 85,000 bytes or more.
+      </p>
+      <pre><code>using System;
+using System.Buffers;
+
+static int SumStackAllocated()
+{
+    Span&lt;int&gt; values = stackalloc int[4];
+    for (int i = 0; i &lt; values.Length; i++)
+    {
+        values[i] = i + 1;
+    }
+
+    int total = 0;
+    foreach (int value in values)
+    {
+        total += value;
+    }
+    return total;
+}
+
+static int ReadFirstBytes(byte[] source)
+{
+    byte[] buffer = ArrayPool&lt;byte&gt;.Shared.Rent(1024);
+    try
+    {
+        source.AsSpan(0, Math.Min(source.Length, buffer.Length)).CopyTo(buffer);
+        return buffer[0];
+    }
+    finally
+    {
+        ArrayPool&lt;byte&gt;.Shared.Return(buffer, clearArray: true);
+    }
+}
+
+Console.WriteLine(SumStackAllocated());            // output: 10
+Console.WriteLine(ReadFirstBytes(new byte[] { 7, 8, 9 })); // output: 7</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: allocation comparison model</h2>
+      <p>
+        The panel estimates the managed heap allocation rate of extracting slices with <code>string.Substring</code>
+        compared with <code>ReadOnlySpan&lt;char&gt;</code> slicing. The estimate multiplies the selected line rate,
+        slice count and a fixed illustrative assumption of 48 bytes per substring. Actual string size depends on the
+        runtime, the text length and the allocator; the panel is a model, not a benchmark. Span slicing performs no
+        per-slice heap allocation, though the surrounding program can still allocate for its result values.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -101,6 +270,50 @@ public static int Sum(params ReadOnlySpan&lt;int&gt; values)
         <button class="btn" id="runSpanLab" type="button">Compare GC Allocation Rate</button>
       </div>
       <div class="output-box" id="spanOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Modifying a <code>List&lt;T&gt;</code> while enumerating it.</strong> Adding, removing or clearing elements increments the list's version counter. The next <code>MoveNext</code> on an active enumerator throws <code>InvalidOperationException</code>. Remove by index in a descending loop, collect items and remove them after enumeration, or use <code>RemoveAll</code>.</li>
+        <li><strong>Calling <code>Substring</code> or <code>Split</code> in a hot parsing loop.</strong> Each call allocates new strings and adds GC pressure. Parse with <code>ReadOnlySpan&lt;char&gt;</code> slices and span-accepting APIs such as <code>int.Parse</code>; materialize strings only at the boundary where they are needed.</li>
+        <li><strong>Holding a <code>Span&lt;T&gt;</code> across an <code>await</code>.</strong> The compiler rejects it because the span is a <code>ref struct</code>. Pass <code>Memory&lt;T&gt;</code> or an array into the async method and create a span inside the synchronous section.</li>
+        <li><strong>Returning or storing a span over <code>stackalloc</code> memory.</strong> The memory expires when the frame ends. Escape analysis rejects direct returns; hiding the pointer in unsafe code leads to corrupted data or crashes.</li>
+        <li><strong>Putting <code>stackalloc</code> inside a loop.</strong> The allocation is tied to the method frame, not the iteration, so repeated iterations can exhaust the stack. Allocate once before the loop or isolate each iteration in a separate method.</li>
+        <li><strong>Forgetting to return a rented array.</strong> A missed <code>ArrayPool&lt;T&gt;.Return</code> is a leak from the pool's perspective and increases allocations. Return in <code>finally</code>, and never touch the array afterwards; another caller can receive the same instance immediately.</li>
+        <li><strong>Returning a pooled array to a caller.</strong> The caller would hold a reference to a buffer that can be overwritten by the next renter. Copy the needed bytes into caller-owned storage before returning the buffer.</li>
+        <li><strong>Using a <code>FrozenDictionary</code> for changing data.</strong> Rebuilding a frozen collection on every change costs more than using a mutable dictionary. Reserve frozen collections for data that is fixed after initialization.</li>
+        <li><strong>Assuming a <code>Dictionary&lt;TKey, TValue&gt;</code> enumerates in insertion order.</strong> The contract does not guarantee order. Sort the keys or use an ordered structure such as <code>SortedDictionary&lt;TKey, TValue&gt;</code> when order is observable.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/standard/collections/" target="_blank" rel="noopener noreferrer">Microsoft Learn — Collections and data structures</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/api/system.collections.frozen.frozendictionary-2" target="_blank" rel="noopener noreferrer">Microsoft Learn — FrozenDictionary&lt;TKey, TValue&gt;</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/operators/collection-expressions" target="_blank" rel="noopener noreferrer">Microsoft Learn — Collection expressions</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/csharp/whats-new/csharp-15#collection-expression-arguments" target="_blank" rel="noopener noreferrer">Microsoft Learn — C# 15 collection expression arguments</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/api/system.span-1" target="_blank" rel="noopener noreferrer">Microsoft Learn — Span&lt;T&gt; structure</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/standard/memory-and-spans/memory-t-usage-guidelines" target="_blank" rel="noopener noreferrer">Microsoft Learn — Memory&lt;T&gt; and Span&lt;T&gt; usage guidelines</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/operators/stackalloc" target="_blank" rel="noopener noreferrer">Microsoft Learn — stackalloc expression</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/api/system.buffers.arraypool-1" target="_blank" rel="noopener noreferrer">Microsoft Learn — ArrayPool&lt;T&gt; class</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/api/system.collections.generic.list-1" target="_blank" rel="noopener noreferrer">Microsoft Learn — List&lt;T&gt; class</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>When is a <code>FrozenDictionary&lt;TKey, TValue&gt;</code> a better choice than a <code>Dictionary&lt;TKey, TValue&gt;</code>, and when is it worse?</li>
+        <li>What does the <code>..</code> spread operator do in <code>[.. baseRoles, "admin"]</code>, and why does <code>var x = [1, 2]</code> fail to compile?</li>
+        <li>What does <code>ReadOnlySpan&lt;char&gt;</code> store, and why does slicing a string as a span avoid an allocation?</li>
+        <li>List three places where a <code>Span&lt;T&gt;</code> cannot be used because it is a <code>ref struct</code>.</li>
+        <li>Why is returning a span over <code>stackalloc</code> memory invalid, and what should be returned instead?</li>
+        <li>What is the difference between <code>Span&lt;T&gt;</code> and <code>Memory&lt;T&gt;</code> for an asynchronous method?</li>
+        <li>What happens if a <code>List&lt;T&gt;</code> is modified inside a <code>foreach</code> loop over it, and what are two safe alternatives?</li>
+        <li>Why must an array rented from <code>ArrayPool&lt;T&gt;.Shared</code> be returned in a <code>finally</code> block, and why should it not be exposed to callers?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

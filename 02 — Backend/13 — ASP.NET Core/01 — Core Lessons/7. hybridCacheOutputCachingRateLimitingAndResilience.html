@@ -21,63 +21,285 @@
   <main class="container">
     <section class="hero">
       <span class="hero-eyebrow">Lesson 07 · Built-In Scale, Caching &amp; Traffic Protection</span>
-      <h1><code>HybridCache</code>, Output Caching, Rate Limiting &amp; <code>HttpClient</code> Resilience</h1>
+      <h1><code>HybridCache</code>, output caching, rate limiting and <code>HttpClient</code> resilience</h1>
       <p>
-        Modern ASP.NET Core ships four powerhouse scalability primitives straight out of the box — eliminating
-        fragile hand-rolled caching, Redis stampedes, abuse floods, and cascading upstream outages.
+        Scope: how <code>HybridCache</code> combines an in-process cache with an optional distributed cache
+        and coalesces concurrent misses, how output caching stores complete HTTP responses in the middleware
+        pipeline, how the built-in rate limiting middleware enforces request limits with four algorithms, and
+        how <code>AddStandardResilienceHandler()</code> applies timeout, retry, circuit breaker and concurrency
+        limits to outbound <code>HttpClient</code> calls. The lesson assumes middleware ordering (lesson 1),
+        dependency injection (lesson 2) and caching direction from lesson 8 of the backend fundamentals; its code
+        examples are not compiled on this host.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. <code>HybridCache</code> (L1 + L2 + Built-In Stampede Protection!)</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        With old <code>IDistributedCache</code>, if 500 requests hit a cold cache key simultaneously, all 500 slam PostgreSQL at the exact same millisecond (Cache Stampede!). <strong><code>HybridCache</code></strong> coalesces all 500 callers so only <strong>ONE</strong> thread queries Postgres while the other 499 share its result — AND automatically layers fast local RAM (L1) in front of shared Redis (L2) with tag-based eviction!
-      </div>
+      <h2>1. <code>HybridCache</code> and its two cache layers</h2>
+      <p>
+        <strong>HybridCache</strong> is the caching service added to ASP.NET Core in .NET 9; it is registered with
+        <code>AddHybridCache()</code> and consumed through the <code>HybridCache</code> type. It always keeps a
+        first-level (L1) in-process cache inside each application instance, and uses a second-level (L2)
+        out-of-process cache only when an <code>IDistributedCache</code> implementation such as a Redis
+        distributed cache is registered. The <strong>distributed cache</strong> is shared storage reachable by
+        every instance.
+      </p>
       <pre><code>builder.Services.AddHybridCache();
-// Automatically uses Redis as L2 if AddStackExchangeRedisCache(...) is also registered!
+// Optional L2 layer, shared across instances:
+builder.Services.AddStackExchangeRedisCache(options =&gt;
+    options.Configuration = builder.Configuration.GetConnectionString("Redis"));
 
-app.MapGet("/catalog/{sku}", async (string sku, HybridCache cache, ICatalogRepo repo, CancellationToken ct) =&gt;
+app.MapGet("/catalog/{sku}", async (
+    string sku,
+    HybridCache cache,
+    ICatalogRepository repo,
+    CancellationToken ct) =&gt;
 {
-    return await cache.GetOrCreateAsync(
+    var product = await cache.GetOrCreateAsync(
         key: $"product:{sku}",
-        factory: async token =&gt; await repo.FindBySkuAsync(sku, token),
+        factory: async cancel =&gt; await repo.FindBySkuAsync(sku, cancel),
+        options: new HybridCacheEntryOptions
+        {
+            Expiration = TimeSpan.FromMinutes(10),
+            LocalCacheExpiration = TimeSpan.FromMinutes(1)
+        },
         tags: ["catalog"],
         cancellationToken: ct);
+
+    return product is null ? Results.NotFound() : Results.Ok(product);
 });</code></pre>
-    </section>
-
-    <section class="card">
-      <h2>2. Output Caching (Skip Endpoint Execution Entirely!)</h2>
       <p>
-        While <code>HybridCache</code> caches domain data objects, <strong>Output Caching</strong> caches the entire serialized HTTP response right inside the middleware pipeline (stored in RAM or Redis), serving 100,000+ req/s without touching your endpoint or database:
+        <code>GetOrCreateAsync</code> returns the cached value when one exists, or runs the factory and stores
+        its result. The option object separates the total entry lifetime (<code>Expiration</code>) from how long
+        the value may stay in the local cache (<code>LocalCacheExpiration</code>), which bounds how stale an
+        instance's L1 copy can become when another instance invalidates a tag.
       </p>
-      <pre><code>app.MapGet("/public/pricing", GetPricingAsync)
-   .CacheOutput(p =&gt; p.Expire(TimeSpan.FromMinutes(5)).Tag("pricing"));
 
-// Evict immediately when an admin updates pricing:
-await outputCacheStore.EvictByTagAsync("pricing", ct);</code></pre>
-      <div class="danger-box">
-        <strong>NEVER Output-Cache Personalized Authenticated Data Without Explicit Vary Rules</strong> By default, Output Caching skips requests containing <code>Authorization</code> or <code>Cookie</code> headers to prevent leaking User A's private profile to User B — never disable that safeguard carelessly!
-      </div>
-    </section>
+      <h3>1.1 Stampede protection</h3>
+      <p>
+        <code>HybridCache</code> provides <strong>stampede protection</strong> even when no distributed cache is
+        configured: when many concurrent callers request the same missing key, only one call to the factory runs
+        for that key and the other callers wait for and share its result. This replaces the common workaround of
+        placing a per-key lock around <code>IMemoryCache</code> or <code>IDistributedCache</code>.
+        Requests for different keys still run their factories concurrently.
+      </p>
 
-    <section class="card">
-      <h2>3. Built-In Rate Limiting &amp; <code>AddStandardResilienceHandler()</code></h2>
+      <h3>1.2 Key and tag invalidation</h3>
+      <p>
+        Entries are removed with <code>RemoveAsync(key)</code> or by tag with <code>RemoveByTagAsync(tag)</code>.
+        Neither <code>IMemoryCache</code> nor <code>IDistributedCache</code> has native tag support, so tag
+        invalidation is a logical operation rather than a physical deletion: it records that values associated
+        with the tag created before this point must be ignored, and the stored values remain in memory until
+        they expire. Removing a tag affects the current server and the L2 store; the L1 caches of other servers
+        are not notified and keep their copies until <code>LocalCacheExpiration</code> elapses.
+      </p>
       <table>
-        <thead>
-          <tr><th>Rate Limiter Algorithm</th><th>How It Works</th><th>Best Fit</th></tr>
-        </thead>
+        <thead><tr><th>Rule</th><th>Detail</th></tr></thead>
         <tbody>
-          <tr><td><strong>Fixed Window</strong></td><td>N requests per T-second window</td><td>Simple coarse quotas (can burst 2x across window edges)</td></tr>
-          <tr><td><strong>Sliding Window</strong></td><td>Divides window into segments for smoother rollover</td><td>Public REST APIs preventing edge bursts</td></tr>
-          <tr><td><strong>Token Bucket</strong></td><td>Refills tokens steadily while allowing controlled short bursts</td><td><strong>Best general default for interactive web/mobile APIs!</strong></td></tr>
-          <tr><td><strong>Concurrency</strong></td><td>Caps simultaneous in-flight requests (not req/sec)</td><td>Protecting slow expensive endpoints (PDF export, AI inference)</td></tr>
+          <tr><td>Key limits</td><td>Keys default to a maximum of 1024 characters; longer keys bypass the cache.</td></tr>
+          <tr><td>Tags</td><td>Tags cannot be empty, whitespace or <code>*</code>; <code>RemoveByTagAsync("*")</code> invalidates all cache data.</td></tr>
+          <tr><td>Wildcards</td><td>Tag matching is exact; glob-style patterns such as <code>foo*</code> are not supported.</td></tr>
+          <tr><td>Cross-instance consistency</td><td>Tag invalidation does not clear other instances' L1 entries, so choose a short <code>LocalCacheExpiration</code> when cross-instance staleness matters.</td></tr>
         </tbody>
       </table>
-      <pre><code>// Outbound resilience (Polly v8 under the hood: timeout + retry w/ jitter + circuit breaker):
-builder.Services.AddHttpClient&lt;StripeClient&gt;(c =&gt; c.BaseAddress = new Uri("https://api.stripe.com"))
-    .AddStandardResilienceHandler();</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Output caching in the middleware pipeline</h2>
+      <p>
+        <strong>Output caching</strong> caches the complete HTTP response body, status code and headers inside
+        the middleware pipeline, keyed by the request. Unlike <code>HybridCache</code>, which caches values used
+        by application code, output caching can serve a response without executing the route handler or
+        serializing its result at all. It was introduced in .NET 7 and is registered with
+        <code>AddOutputCache()</code> and activated with <code>UseOutputCache()</code>.
+      </p>
+      <pre><code>builder.Services.AddOutputCache(options =&gt;
+{
+    options.AddBasePolicy(policy =&gt; policy
+        .Expire(TimeSpan.FromMinutes(1)));
+
+    options.AddPolicy("Pricing", policy =&gt; policy
+        .Expire(TimeSpan.FromMinutes(5))
+        .Tag("pricing"));
+});
+
+var app = builder.Build();
+
+app.UseRouting();
+app.UseCors();
+app.UseAuthentication();
+app.UseAuthorization();
+app.UseOutputCache(); // after UseCors, UseRouting and authentication/authorization
+
+app.MapGet("/public/pricing", GetPricingAsync)
+   .CacheOutput("Pricing");
+
+app.MapPost("/internal/pricing/refresh", async (
+    IOutputCacheStore store,
+    CancellationToken ct) =&gt;
+{
+    await store.EvictByTagAsync("pricing", ct);
+    return Results.NoContent();
+}).RequireAuthorization("PricingAdmin");</code></pre>
+      <p>
+        The <code>IOutputCacheStore</code> service receives the tag eviction and returns a task. If no expiration
+        is configured, the default output cache policy expires entries after one minute.
+      </p>
+
+      <h3>2.1 Default caching rules and pipeline position</h3>
+      <table>
+        <thead><tr><th>Default rule</th><th>Consequence</th></tr></thead>
+        <tbody>
+          <tr><td>Only HTTP <code>200 OK</code> responses are cached.</td><td>Errors, redirects and partial content are not stored and reach the handler again.</td></tr>
+          <tr><td>Only <code>GET</code> and <code>HEAD</code> requests are cached.</td><td>State-changing methods always execute the endpoint.</td></tr>
+          <tr><td>Responses that set cookies are not cached.</td><td>Handlers that issue cookies bypass storage for that request.</td></tr>
+          <tr><td>Responses to authenticated requests are not cached.</td><td>By default, a signed-in caller's personalized response is not reused for another caller.</td></tr>
+          <tr><td><code>UseOutputCache</code> placement</td><td>Must follow <code>UseCors</code>, <code>UseRouting</code> (for controller and Razor Pages apps) and <code>UseAuthentication</code> / <code>UseAuthorization</code>; otherwise CORS headers are missing or a cached response could be served to an unauthorized caller. Output caching also only reads its policy metadata after routing.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Endpoints that are sensitive to the caller must vary the cache key by every dimension that changes the
+        response, such as path, query string, host, headers or authenticated user. The default policy bypasses
+        the cache for authenticated requests rather than varying by identity; a custom policy that re-enables
+        caching for them must call <code>VaryByValue</code> or <code>VaryByHeader</code> so one user's response
+        cannot be served to another. Output caching is also request-scoped at the HTTP layer and independent of
+        response headers set by a CDN or browser; caching in intermediaries obeys the <code>Cache-Control</code>
+        headers defined in RFC 9111.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. Built-in rate limiting</h2>
+      <p>
+        <strong>Rate limiting</strong> caps how often, or how many at once, a caller may invoke an endpoint.
+        ASP.NET Core provides the <code>Microsoft.AspNetCore.RateLimiting</code> middleware, built on the
+        <code>System.Threading.RateLimiting</code> library (both available since .NET 7). Policies are registered
+        with <code>AddRateLimiter</code>, a global limiter or named policies are configured, and
+        <code>UseRateLimiter()</code> activates the middleware. The middleware runs after routing when named
+        policies are attached to endpoints.
+      </p>
+      <table>
+        <thead><tr><th>Algorithm</th><th>What it limits</th><th>Behavior and trade-offs</th></tr></thead>
+        <tbody>
+          <tr><td>Fixed window</td><td>Requests per time window.</td><td>Counts requests in discrete windows; callers can burst up to twice <code>PermitLimit</code> across a window boundary.</td></tr>
+          <tr><td>Sliding window</td><td>Requests per sliding time window.</td><td>Divides the window into segments and advances one segment at a time, avoiding the boundary burst of a fixed window.</td></tr>
+          <tr><td>Token bucket</td><td>A token balance refilled by <code>TokensPerPeriod</code> every <code>ReplenishmentPeriod</code>.</td><td>Allows a controlled burst up to <code>TokenLimit</code> and then smooth replenishment; suitable for interactive APIs with occasional spikes.</td></tr>
+          <tr><td>Concurrency</td><td>Simultaneous in-flight requests, not requests per second.</td><td>Bounds resource usage for expensive endpoints; permits are restored when a request finishes.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.RateLimiting;
+
+builder.Services.AddRateLimiter(options =&gt;
+{
+    // Default is 503; 429 Too Many Requests is the conventional status for throttling.
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+
+    options.OnRejected = async (context, cancellationToken) =&gt;
+    {
+        if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+        {
+            context.HttpContext.Response.Headers.RetryAfter =
+                ((int)retryAfter.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        await context.HttpContext.Response.WriteAsync(
+            "Too many requests.", cancellationToken);
+    };
+
+    // Partition by authenticated user or client IP.
+    options.GlobalLimiter = PartitionedRateLimiter.Create&lt;HttpContext, string&gt;(httpContext =&gt;
+        RateLimitPartition.GetTokenBucketLimiter(
+            partitionKey: httpContext.User.Identity?.Name
+                ?? httpContext.Connection.RemoteIpAddress?.ToString()
+                ?? "unknown",
+            factory: _ =&gt; new TokenBucketRateLimiterOptions
+            {
+                TokenLimit = 30,
+                TokensPerPeriod = 10,
+                ReplenishmentPeriod = TimeSpan.FromSeconds(1),
+                AutoReplenishment = true,
+                QueueLimit = 0
+            }));
+});
+
+var app = builder.Build();
+app.UseRouting();
+app.UseRateLimiter(); // after routing for endpoint policies; global limiter applies everywhere
+
+app.MapGet("/api/search", SearchAsync).RequireRateLimiting("search");
+app.MapPost("/api/export", ExportPdfAsync)
+   .RequireRateLimiting("expensive-export"); // e.g., a concurrency limiter policy</code></pre>
+
+      <h3>3.1 Rejections, <code>Retry-After</code> and queuing</h3>
+      <ul>
+        <li><strong>StatusCode:</strong> when the default status code is left unchanged, rejected requests receive <code>503 Service Unavailable</code>; many APIs set <code>RejectionStatusCode = 429</code> or set it inside the <code>OnRejected</code> callback.</li>
+        <li><strong><code>Retry-After</code>:</strong> the middleware does not copy limiter metadata into a response header automatically. <code>OnRejected</code> must read <code>MetadataName.RetryAfter</code> from the lease and write the header. The fixed window limiter reports the time to the next window boundary; limiters that cannot estimate availability, such as concurrency limiters, do not provide that metadata.</li>
+        <li><strong>Queuing:</strong> when <code>QueueLimit</code> is greater than zero, excess requests wait for a permit up to that queue size instead of being rejected immediately; <code>QueueLimit = 0</code> rejects at once. A queued request still holds a server connection while it waits, so queues should stay small.</li>
+        <li><strong>Partitioning:</strong> <code>PartitionedRateLimiter.Create</code> keeps a separate limiter per key such as user identity or IP address. The key must represent the actual caller; behind a reverse proxy the remote IP is the proxy unless <code>ForwardedHeaders</code> is configured with trusted proxies (lesson 12).</li>
+        <li><strong>Global vs named:</strong> a policy named with <code>AddFixedWindowLimiter</code> or <code>RateLimitPartition</code> applies only to endpoints marked <code>RequireRateLimiting</code> (or controllers with <code>[EnableRateLimiting]</code>); a configured <code>GlobalLimiter</code> runs for every endpoint.</li>
+        <li><strong>Single-instance scope:</strong> rate limit budgets live in process memory. With several replicas, each instance enforces the limit independently, so a limit of 10 requests per minute per instance can admit up to 10 times the requests across 10 replicas unless a shared store or gateway enforces the global budget.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>4. Outbound HTTP resilience with <code>AddStandardResilienceHandler</code></h2>
+      <p>
+        <strong>Resilience</strong> here means handling transient outbound failures through layered policies
+        instead of a single try/catch. The <code>Microsoft.Extensions.Http.Resilience</code> package integrates
+        the <strong>Polly</strong> v8 resilience library with <code>IHttpClientFactory</code>; the most common
+        registration calls <code>AddStandardResilienceHandler()</code> on a typed or named client.
+      </p>
+      <pre><code>using Microsoft.Extensions.Http.Resilience;
+
+builder.Services.AddHttpClient&lt;StripeClient&gt;(client =&gt;
+    {
+        client.BaseAddress = new Uri("https://api.example-payments.test");
+        client.Timeout = Timeout.InfiniteTimeSpan; // the resilience handler owns timeouts
+    })
+    .AddStandardResilienceHandler(options =&gt;
+    {
+        // Retries of non-idempotent methods can duplicate a charge.
+        options.Retry.DisableForUnsafeHttpMethods();
+    });
+
+public sealed class StripeClient(HttpClient http)
+{
+    public async Task&lt;PaymentResult&gt; CaptureAsync(Guid paymentId, CancellationToken ct)
+    {
+        using var response = await http.PostAsJsonAsync(
+            $"/v1/payments/{paymentId}/capture", new { }, ct);
+        response.EnsureSuccessStatusCode();
+        return (await response.Content.ReadFromJsonAsync&lt;PaymentResult&gt;(ct))!;
+    }
+}</code></pre>
+      <table>
+        <thead><tr><th>Order</th><th>Strategy</th><th>Documented default</th><th>Relevant failure mode</th></tr></thead>
+        <tbody>
+          <tr><td>1</td><td>Concurrency limiter</td><td><code>PermitLimit = 1000</code>, <code>QueueLimit = 0</code>.</td><td>Excess outbound calls fail immediately instead of queuing without bound.</td></tr>
+          <tr><td>2</td><td>Total request timeout</td><td>30 seconds for the whole operation, including all retries.</td><td>Caps total latency seen by the request even when retries extend execution.</td></tr>
+          <tr><td>3</td><td>Retry</td><td>Up to 3 retries, exponential backoff with jitter, base delay 2 seconds.</td><td>Retrying <code>POST</code> or <code>PATCH</code> can duplicate non-idempotent side effects unless disabled or made idempotent.</td></tr>
+          <tr><td>4</td><td>Circuit breaker</td><td>Failure ratio 10%, minimum throughput 100, sampling duration 30 seconds, break duration 5 seconds.</td><td>Opens after sustained failures so calls fail fast while the dependency is unhealthy, then probes after the break.</td></tr>
+          <tr><td>5</td><td>Attempt timeout</td><td>10 seconds per individual attempt.</td><td>Stops one slow attempt so the retry strategy can try again.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        The standard handler sends retries and circuit-breaker probes through the same pipeline; the breaker is
+        per client and per endpoint by default in <code>AddStandardResilienceHandler</code>. Other strategies such
+        as hedging are registered separately (for example with <code>AddStandardHedgingHandler()</code>) and are
+        not part of the standard handler. Each typed client differs in what counts as a transient failure; status
+        codes to treat as transient are configured through <code>ShouldHandle</code>, and a circuit breaker does
+        not repair a dependency, it only reduces the load during an outage.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: caching and rate limiter selector model</h2>
+      <p>
+        The panel models four traffic scenarios with a fixed recommendation for each selection. It is an
+        illustrative model: it does not register caches, run the rate limiter middleware or send HTTP requests,
+        and the figures in its script output are scenario assumptions rather than measured throughput or
+        latency.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -97,6 +319,54 @@ builder.Services.AddHttpClient&lt;StripeClient&gt;(c =&gt; c.BaseAddress = new U
         <button class="btn" id="runScLab" type="button">Recommend Primitive</button>
       </div>
       <div class="output-box" id="scOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Caching personalized data without varying the key.</strong> Output caching's default policy declines authenticated requests and responses that set cookies, but a custom policy that enables caching for authenticated users without <code>VaryByValue</code> or <code>VaryByHeader</code> can serve one user's response to another.</li>
+        <li><strong>Placing <code>UseOutputCache</code> before CORS or authorization.</strong> Cached responses lack CORS headers or are evaluated without the caller's identity, bypassing authorization on later cache hits.</li>
+        <li><strong>Expecting tag eviction to purge every server's L1 cache.</strong> <code>RemoveByTagAsync</code> invalidates the current instance and the distributed store; other instances keep serving local copies until <code>LocalCacheExpiration</code> expires.</li>
+        <li><strong>Assuming tag invalidation frees memory immediately.</strong> It is logical invalidation; old entries remain in storage until their expiration and are ignored when read.</li>
+        <li><strong>Using long L1 lifetimes with shared L2 data.</strong> Entries written by another instance or updated out of band are not visible locally until the local entry expires; per-instance L1 configuration directly bounds staleness.</li>
+        <li><strong>Sharing one cache key across tenants.</strong> Keys that omit the tenant or user identifier let one caller read another's cached value; build keys from trusted identity, not only the request path.</li>
+        <li><strong>Expecting <code>Retry-After</code> to appear automatically.</strong> The middleware only emits it if <code>OnRejected</code> writes the header from lease metadata; concurrency limiters never supply that metadata.</li>
+        <li><strong>Leaving the rejection status at its default while clients expect 429.</strong> The default is <code>503</code>; set <code>RejectionStatusCode</code> to <code>429</code> explicitly where that status is part of the client contract.</li>
+        <li><strong>Partitioning by remote IP behind a proxy.</strong> Without trusted forwarded-header configuration, every caller appears to have the proxy's address and shares one rate limit partition, so one noisy client blocks all others.</li>
+        <li><strong>Assuming rate limits are global across replicas.</strong> Each instance keeps its own counters, so the effective limit multiplies with the replica count.</li>
+        <li><strong>Retrying non-idempotent outbound requests.</strong> The standard handler retries transient failures by default; retrying a payment capture or order creation can duplicate the operation. Disable retries for unsafe methods or supply an idempotency key.</li>
+        <li><strong>Setting <code>HttpClient.Timeout</code> together with the resilience handler.</strong> The client timeout can cancel an operation before the handler's retry or total timeout policy finishes; the resilience handler should own the timeout settings.</li>
+        <li><strong>Treating the circuit breaker as fault recovery.</strong> It fails fast during an outage; it does not restore the dependency, and a too-sensitive failure ratio opens the circuit on normal background error rates.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/performance/caching/hybrid?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Hybrid Cache in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/performance/caching/distributed?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Distributed caching in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/performance/caching/output?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Output caching middleware in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/performance/rate-limit?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Rate limiting middleware in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/http-requests?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Make HTTP requests using IHttpClientFactory in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/resilience/http-resilience" target="_blank" rel="noopener noreferrer">Microsoft Learn — Build resilient HTTP apps: key development patterns</a></li>
+        <li><a href="https://www.pollydocs.org/" target="_blank" rel="noopener noreferrer">Polly documentation</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9111" target="_blank" rel="noopener noreferrer">RFC 9111 — HTTP Caching</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS" target="_blank" rel="noopener noreferrer">MDN — Cross-Origin Resource Sharing (CORS)</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Which layers does <code>HybridCache</code> use, and what must be registered to enable the second layer?</li>
+        <li>How does <code>HybridCache</code> prevent a cache stampede when many requests miss on the same key?</li>
+        <li>Why does tag invalidation not clear another server's L1 cache, and which setting bounds that staleness?</li>
+        <li>List the four default rules of the output caching policy and the middleware ordering constraints for <code>UseOutputCache</code>.</li>
+        <li>Compare fixed window, sliding window, token bucket and concurrency limiters by what each one limits.</li>
+        <li>What happens when <code>QueueLimit</code> is zero versus greater than zero, and what is the default rejection status code?</li>
+        <li>Name the five strategies of the standard resilience handler in order and one default setting for each.</li>
+        <li>Why can the standard resilience handler duplicate a non-idempotent outbound request, and how is that prevented?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

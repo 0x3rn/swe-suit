@@ -19,55 +19,77 @@
   <main class="container">
     <section class="hero">
       <span class="hero-eyebrow">Lesson 09 · App Lifecycle &amp; Request Interception</span>
-      <h1>Lifespan, Middleware, CORS, File Uploads &amp; BackgroundTasks</h1>
+      <h1>Lifespan, middleware, CORS, file uploads and background tasks</h1>
       <p>
-        Manage startup/shutdown resources safely with <code>lifespan</code>, avoid the infamous <code>BaseHTTPMiddleware</code> streaming trap,
-        configure CORS without browser errors, stream file uploads safely, and know when <code>BackgroundTasks</code> isn't enough.
+        Scope: how to start and stop shared resources with the <code>lifespan</code> context manager, how Asynchronous Server Gateway Interface (ASGI) middleware wraps requests and why ordering matters, how Cross-Origin Resource Sharing (CORS) is configured and where its headers do not reach, how to validate streamed file uploads, and when FastAPI's <code>BackgroundTasks</code> is appropriate versus a durable task queue. The lesson assumes the dependency scopes from lesson 5, the concurrency rules from lesson 6 and the payload limits from lesson 4.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Modern <code>lifespan</code> (Replaces Deprecated <code>@app.on_event</code>)</h2>
-      <p>
-        Never create a new <code>httpx.AsyncClient()</code> or DB pool inside every request, and don't use deprecated
-        <code>@app.on_event("startup")</code>. Use an async context manager passed to <code>FastAPI(lifespan=lifespan)</code>:
-      </p>
-      <pre><code>from contextlib import asynccontextmanager
+      <h2>1. Application lifespan</h2>
+      <p>The <strong>lifespan</strong> is the period from application startup to shutdown in each worker process. FastAPI supports the ASGI lifespan protocol through an async context manager passed as <code>FastAPI(lifespan=...)</code>. Code before <code>yield</code> runs once when the worker starts, before it accepts traffic; code after <code>yield</code> runs when the worker shuts down gracefully. It replaces the deprecated <code>@app.on_event("startup")</code> and <code>@app.on_event("shutdown")</code> decorators.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Object</th>
+            <th>Lifetime</th>
+            <th>Where it belongs</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Hypertext Transfer Protocol (HTTP) client pool (<code>httpx.AsyncClient</code>)</td><td>Worker process</td><td>Create in <code>lifespan</code> before <code>yield</code>, close after <code>yield</code>, share through <code>app.state</code> or a <code>scope="lifespan"</code> dependency (lesson 5).</td></tr>
+          <tr><td>Database engine and connection pool</td><td>Worker process</td><td>Create once per worker and call <code>await engine.dispose()</code> at shutdown (lesson 7).</td></tr>
+          <tr><td>Application settings object</td><td>Worker process</td><td>Validated at import or startup (lesson 11).</td></tr>
+          <tr><td>Database session or request transaction</td><td>One request</td><td>A <code>yield</code> dependency with request or function scope (lesson 5). Never put request-scoped objects in lifespan state.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># lifespan_demo.py — complete and runnable with fastapi 0.168.3 and httpx 0.29.0
+from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # --- Startup (runs ONCE per worker before accepting traffic) ---
-    app.state.http = httpx.AsyncClient(timeout=10.0)
-    yield
-    # --- Shutdown (runs on SIGTERM to cleanly close sockets/pools) ---
-    await app.state.http.aclose()
+    # Startup: runs once per worker before requests are accepted.
+    app.state.http = httpx.AsyncClient(timeout=5.0)
+    try:
+        yield
+    finally:
+        # Shutdown: runs once when the worker stops.
+        await app.state.http.aclose()
 
 app = FastAPI(lifespan=lifespan)
 
-@app.get("/proxy-status")
-async def proxy_status(request: Request):
-    res = await request.app.state.http.get("https://httpbin.org/status/200")
-    return {"upstream_status": res.status_code}</code></pre>
+@app.get("/client-state")
+async def client_state(request: Request) -&gt; dict[str, bool]:
+    return {"client_ready": isinstance(request.app.state.http, httpx.AsyncClient)}
+
+with TestClient(app) as client:
+    print(client.get("/client-state").json())  # {'client_ready': True}
+# Outside the `with` block the lifespan has not started and app.state.http does not exist.
+# A bare TestClient(app) without a context manager skips startup and shutdown (lesson 11).</code></pre>
+      <p>Effect: entering the <code>with TestClient(app)</code> block runs the startup half of <code>lifespan</code>, the request finds a ready <code>httpx.AsyncClient</code> on <code>app.state</code>, and leaving the block runs the shutdown half and closes the client. Each Uvicorn worker runs its own lifespan and therefore owns its own client and connection pool. Endpoints reach shared resources through <code>request.app.state</code> or, preferably, a typed dependency that reads from it.</p>
+      <div class="tip">
+        <strong>Lifespan code runs before the server accepts requests.</strong> An exception during startup stops the worker from coming up, which is desirable when a required resource such as settings, a database or a connection pool cannot be initialized. Keep startup work bounded; long retries there delay readiness (lesson 12).
+      </div>
     </section>
 
     <section class="card">
-      <h2>2. Pure ASGI Middleware vs <code>@app.middleware("http")</code></h2>
-      <p>
-        Middleware wraps your app like an <strong>onion</strong>: the <em>last</em> middleware added via <code>app.add_middleware(...)</code>
-        is the <em>outermost</em> layer (runs first on requests, last on responses).
-      </p>
-      <div class="danger-box">
-        <strong>Production Trap — <code>@app.middleware("http")</code> Uses <code>BaseHTTPMiddleware</code></strong>
-        Starlette's <code>BaseHTTPMiddleware</code> buffers responses in memory, breaks certain streaming/SSE cancellation semantics,
-        and adds measurable overhead per request. For production observability, request IDs, or timing headers, write a tiny
-        <strong>Pure ASGI Middleware</strong> class instead!
-      </div>
-      <pre><code>import time
-import uuid
+      <h2>2. Middleware and wrapping order</h2>
+      <p><strong>Middleware</strong> is an ASGI callable that wraps the application: it receives each connection's <code>scope</code>, <code>receive</code> and <code>send</code> and can inspect or modify the request and response around a call to the next layer. FastAPI's ASGI stack has a fixed outermost layer, <code>ServerErrorMiddleware</code>, which turns unhandled exceptions into <code>500</code> responses, followed by user middleware added with <code>app.add_middleware(...)</code>, then <code>ExceptionMiddleware</code> for handled exceptions, then the router.</p>
 
-class TimingAndRequestIdMiddleware:
+      <h3>2.1 Last added is outermost</h3>
+      <p>Calling <code>app.add_middleware(First)</code> and then <code>app.add_middleware(Second)</code> makes <code>Second</code> the outer wrapper: a request enters <code>Second</code>, then <code>First</code>, then the route, and the response travels back through <code>First</code> and finally <code>Second</code>. Middleware classes take the next ASGI application as their first constructor argument; FastAPI passes it when the wrapper is built at startup.</p>
+      <pre><code># middleware_demo.py — complete and runnable
+import time
+import uuid
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+class RequestContextMiddleware:
+    """Pure ASGI middleware: adds a request id and a timing header to HTTP responses."""
+
     def __init__(self, app):
         self.app = app
 
@@ -76,69 +98,213 @@ class TimingAndRequestIdMiddleware:
             await self.app(scope, receive, send)
             return
 
-        req_id = str(uuid.uuid4())
-        start = time.perf_counter()
+        request_id = str(uuid.uuid4())
+        started = time.perf_counter()
 
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
-                elapsed_ms = (time.perf_counter() - start) * 1000
+                elapsed_ms = (time.perf_counter() - started) * 1000
                 headers = list(message.get("headers", []))
-                headers.append((b"x-request-id", req_id.encode()))
+                headers.append((b"x-request-id", request_id.encode()))
                 headers.append((b"x-process-time-ms", f"{elapsed_ms:.2f}".encode()))
-                message["headers"] = headers
+                message = {**message, "headers": headers}
             await send(message)
 
-        await self.app(scope, receive, send_wrapper)</code></pre>
+        await self.app(scope, receive, send_wrapper)
 
-      <h3>CORS Pitfall — Wildcard + Credentials</h3>
-      <pre><code>from fastapi.middleware.cors import CORSMiddleware
+app = FastAPI()
+app.add_middleware(RequestContextMiddleware)
 
-# ❌ BROWSER REJECTS THIS: allow_origins=["*"] + allow_credentials=True violates Fetch spec!
-# ✅ ALWAYS list explicit origins when cookies or Authorization credentials are enabled:
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["https://app.example.com", "http://localhost:3000"],
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
-)</code></pre>
+@app.get("/ping")
+async def ping() -&gt; dict[str, str]:
+    return {"pong": "ok"}
+
+client = TestClient(app)
+response = client.get("/ping")
+print(response.status_code)                           # 200
+print(bool(response.headers.get("x-request-id")))     # True
+print("x-process-time-ms" in response.headers)        # True</code></pre>
+      <p>Effect: every HTTP response from the application carries a unique request identifier and a timing value in milliseconds measured when the response headers start. Non-HTTP scopes such as <code>lifespan</code> and <code>websocket</code> pass through untouched. The timing header records time until the response starts, not the duration of a streamed body; for full request duration, record it when the final body message is sent.</p>
+
+      <h3>2.2 <code>BaseHTTPMiddleware</code> and pure ASGI middleware</h3>
+      <p>The decorator <code>@app.middleware("http")</code> and <code>app.add_middleware(BaseHTTPMiddleware, dispatch=...)</code> use Starlette's <code>BaseHTTPMiddleware</code>, which adapts function-style middleware around a <code>Request</code> and a <code>call_next</code> callable. Starlette's documentation lists limitations for <code>BaseHTTPMiddleware</code>, including that context variables (ContextVars) set while handling the response do not propagate to the outer layers, and recommends pure ASGI middleware for new middleware that needs full control of the ASGI messages.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Style</th>
+            <th>Shape</th>
+            <th>Good fit</th>
+            <th>Limits</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Pure ASGI middleware class</td><td><code>async def __call__(self, scope, receive, send)</code></td><td>Request identifiers, timing, logging, header changes and middleware that must handle all scope types explicitly.</td><td>More code: the author handles message types and passes non-HTTP scopes through.</td></tr>
+          <tr><td><code>BaseHTTPMiddleware</code> (including <code>@app.middleware("http")</code>)</td><td><code>async def dispatch(request, call_next)</code></td><td>Simple request/response inspection where streaming and ContextVar propagation are not involved.</td><td>Documented ContextVar limitations; one extra task and response wrapper per request.</td></tr>
+          <tr><td>Function dependencies</td><td><code>Depends(...)</code> on routes or routers</td><td>Authentication, rate limits and other per-route logic that can raise HTTP errors with normal exception handling.</td><td>Does not see requests that match no route, and runs after routing.</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section class="card">
-      <h2>3. Streaming <code>UploadFile</code> &amp; <code>BackgroundTasks</code> vs Durable Queues</h2>
-      <pre><code>from fastapi import BackgroundTasks, HTTPException, UploadFile
+      <h2>3. Cross-Origin Resource Sharing (CORS)</h2>
+      <p><strong>Cross-Origin Resource Sharing (CORS)</strong> is a browser security mechanism that controls whether JavaScript running on one origin (scheme, host and port) may read responses from another origin. The browser sends an <code>Origin</code> header and, for requests that are not "simple", first sends a preflight <code>OPTIONS</code> request asking which methods and headers are allowed. <code>CORSMiddleware</code> answers those preflight requests and adds <code>Access-Control-Allow-Origin</code> and related headers to actual responses. CORS is enforced by browsers and is not an authentication mechanism: non-browser clients ignore it.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Parameter</th>
+            <th>Meaning</th>
+            <th>Rule with credentials</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>allow_origins</code></td><td>Exact origins that may read responses, for example <code>["https://app.example.com"]</code>.</td><td>When <code>allow_credentials=True</code>, list exact origins. The wildcard <code>["*"]</code> is not allowed with credentials.</td></tr>
+          <tr><td><code>allow_credentials</code></td><td>Allows cookies and the <code>Authorization</code> header on cross-origin requests.</td><td>Requires explicit origins, explicit methods and explicit headers.</td></tr>
+          <tr><td><code>allow_methods</code></td><td>HTTP methods returned in preflight responses.</td><td>List the methods the Application Programming Interface (API) actually uses instead of <code>["*"]</code>.</td></tr>
+          <tr><td><code>allow_headers</code></td><td>Request headers the browser may send, such as <code>Authorization</code> and <code>Content-Type</code>.</td><td>List only needed headers.</td></tr>
+          <tr><td><code>allow_origin_regex</code></td><td>Regular expression for origins, useful for preview deployments.</td><td>Keep the pattern anchored and narrow so unrelated origins cannot match.</td></tr>
+          <tr><td><code>expose_headers</code>, <code>max_age</code></td><td>Response headers readable by page scripts; how long browsers cache preflight results.</td><td>Optional tuning.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># cors_demo.py — complete and runnable with fastapi 0.168.3
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.testclient import TestClient
 
-MAX_BYTES = 5 * 1024 * 1024  # 5 MB
+app = FastAPI()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://app.example.com"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+@app.get("/data")
+async def data() -&gt; dict[str, bool]:
+    return {"ok": True}
+
+client = TestClient(app)
+allowed = client.get("/data", headers={"Origin": "https://app.example.com"})
+print(allowed.headers.get("access-control-allow-origin"))      # https://app.example.com
+print(allowed.headers.get("access-control-allow-credentials")) # true
+
+preflight = client.options(
+    "/data",
+    headers={
+        "Origin": "https://app.example.com",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization, content-type",
+    },
+)
+print(preflight.status_code)                                    # 200
+print(bool(preflight.headers.get("access-control-allow-origin")))  # True
+
+blocked = client.get("/data", headers={"Origin": "https://untrusted.example"})
+print(blocked.headers.get("access-control-allow-origin"))       # None
+
+bad_config = client.get("/data", headers={"Origin": "https://untrusted.example"})
+# A browser would block page scripts from reading `blocked` because the
+# Access-Control-Allow-Origin header is absent for an origin not in allow_origins.</code></pre>
+      <p>Effect: the allowed origin receives the matching <code>Access-Control-Allow-Origin</code> and credentials headers, the preflight request succeeds, and a response to an unlisted origin carries no <code>Access-Control-Allow-Origin</code> header, so browsers prevent page scripts from reading it. The server still processed the blocked request if it was sent; CORS controls reading responses, not the success of side effects, so state-changing endpoints still need their own protections.</p>
+
+      <h3>3.1 Where CORS headers do not reach</h3>
+      <p>In FastAPI, middleware added with <code>app.add_middleware(CORSMiddleware, ...)</code> sits inside <code>ServerErrorMiddleware</code>. Handled errors such as <code>HTTPException</code> and validation errors pass through <code>ExceptionMiddleware</code> and user middleware, so they receive CORS headers. An <strong>unhandled exception</strong> is turned into a <code>500</code> response by <code>ServerErrorMiddleware</code>, which is outside user middleware, so that response lacks the CORS headers and the browser reports a network error instead of showing the status. Starlette's CORS documentation recommends wrapping the entire ASGI application in the middleware when error responses must also carry CORS headers.</p>
+      <pre><code># Wrapping the whole ASGI application so even unhandled 500 responses carry CORS headers
+from fastapi.middleware.cors import CORSMiddleware
+
+fastapi_app = app  # the FastAPI instance with routes, handlers and state
+asgi_app = CORSMiddleware(
+    app=fastapi_app,
+    allow_origins=["https://app.example.com"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+# Serve asgi_app: for example `uvicorn module_name:asgi_app`.
+# Test the FastAPI features against fastapi_app, or test through asgi_app as well.</code></pre>
+      <p>Effect: requests enter <code>CORSMiddleware</code> before <code>ServerErrorMiddleware</code>, so the CORS headers are added even when an unhandled exception produces the <code>500</code> response. Code that needs the FastAPI instance (for example <code>dependency_overrides</code> in tests) keeps a reference to <code>fastapi_app</code>.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. File uploads and background tasks</h2>
+      <p>An <strong>upload</strong> in a multipart form arrives as an <code>UploadFile</code>. Starlette stores the received bytes in a spooled temporary file that rolls over to disk once it exceeds a memory threshold, and exposes <code>await file.read(size)</code> for incremental reading. Reading in bounded chunks avoids allocating the whole file in memory and lets the endpoint enforce its own size limit. <code>file.content_type</code> and <code>file.filename</code> come from the client request and are untrusted metadata.</p>
+      <p><strong>Background tasks</strong> are functions passed to the injected <code>BackgroundTasks</code> object with <code>add_task()</code>. FastAPI runs them after the response has been sent, in the same worker process. Synchronous functions are run in the threadpool; <code>async def</code> functions run on the event loop. They are suitable for short, non-critical follow-up work; they have no retry, no persistence across restarts and no delivery guarantee. The upload example below accepts a Portable Network Graphics (PNG) image and compares the first bytes with the PNG file signature instead of trusting the client-supplied name or content type.</p>
+      <pre><code># uploads_demo.py — complete and runnable with fastapi 0.168.3
+import hashlib
+from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile
+from fastapi.testclient import TestClient
+
+app = FastAPI()
+MAX_AVATAR_BYTES = 1 * 1024 * 1024
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+processed: list[str] = []
+
+def record_upload(filename: str, size: int) -&gt; None:
+    processed.append(f"{filename}:{size}")
+
+async def scan_content(digest: str) -&gt; None:
+    processed.append(f"scan-scheduled:{len(digest)}")
 
 @app.post("/avatars")
-async def upload_avatar(file: UploadFile):
-    if file.content_type not in {"image/png", "image/jpeg", "image/webp"}:
-        raise HTTPException(status_code=415, detail="Unsupported image type")
-
-    # Stream in chunks instead of calling await file.read() blindly on a 2 GB file!
+async def upload_avatar(
+    file: UploadFile,
+    background_tasks: BackgroundTasks,
+) -&gt; dict[str, object]:
     total = 0
-    chunks = []
+    first_bytes = b""
+    digest = hashlib.sha256()
     while chunk := await file.read(64 * 1024):
+        if not first_bytes:
+            first_bytes = chunk[:8]
         total += len(chunk)
-        if total &gt; MAX_BYTES:
-            raise HTTPException(status_code=413, detail="Avatar exceeds 5 MB limit")
-        chunks.append(chunk)
-    return {"filename": file.filename, "bytes": total}</code></pre>
+        if total &gt; MAX_AVATAR_BYTES:
+            raise HTTPException(status_code=413, detail="Avatar exceeds 1 MiB limit")
+        digest.update(chunk)
+
+    # content_type is client-supplied; check the actual signature bytes instead.
+    if first_bytes != PNG_SIGNATURE:
+        raise HTTPException(status_code=415, detail="File content is not a PNG image")
+
+    background_tasks.add_task(record_upload, file.filename or "unnamed", total)
+    background_tasks.add_task(scan_content, digest.hexdigest())
+    return {"filename": file.filename, "bytes": total}
+
+client = TestClient(app)
+png = PNG_SIGNATURE + b"\x00" * 32
+response = client.post("/avatars", files={"file": ("avatar.png", png, "image/png")})
+print(response.status_code)  # 200
+print(response.json()["bytes"])  # 40
+print(processed[0])             # avatar.png:40
+print(len(processed))           # 2
+
+fake = client.post("/avatars", files={"file": ("avatar.png", b"not a png", "image/png")})
+print(fake.status_code)         # 415</code></pre>
+      <p>Effect: the Portable Network Graphics (PNG) upload returns <code>200</code> with its byte count, and both background tasks run after the response is produced, appending their entries to <code>processed</code>. A file whose bytes are not a PNG returns <code>415 Unsupported Media Type</code> even though its filename ends in <code>.png</code> and its declared content type says <code>image/png</code>. The signature check here is minimal; production validation should use an image library that decodes the content and re-encodes it, and uploaded files should be stored outside the web root under generated names.</p>
 
       <table>
         <thead>
-          <tr><th>Tool</th><th>Survives Process Crash?</th><th>Best Use Case</th></tr>
+          <tr>
+            <th>Mechanism</th>
+            <th>Runs where and when</th>
+            <th>Survives a process crash or restart</th>
+            <th>Retries</th>
+            <th>Appropriate work</th>
+          </tr>
         </thead>
         <tbody>
           <tr>
-            <td><strong>FastAPI <code>BackgroundTasks</code></strong></td>
-            <td><strong>No</strong> (runs in-process right after sending HTTP response)</td>
-            <td>Fast, non-critical follow-ups: writing audit logs, pinging an analytics webhook, firing a quick email where rare loss is acceptable.</td>
+            <td><code>BackgroundTasks</code></td>
+            <td>In the same worker process, after the response is sent.</td>
+            <td>No. Tasks that had not finished are lost.</td>
+            <td>No built-in retry.</td>
+            <td>Best-effort audit entries, cache warm-ups, non-critical notifications.</td>
           </tr>
           <tr>
-            <td><strong>Celery / ARQ / Taskiq / Temporal</strong></td>
-            <td><strong>Yes</strong> (persisted in Redis/Postgres/RabbitMQ with retries &amp; dead-letter queues)</td>
-            <td>Billing webhooks, video encoding, AI batch pipelines, invoice PDFs, anything that MUST retry on failure.</td>
+            <td>Task queue (<code>Celery</code>, <code>RQ</code>, <code>ARQ</code>, <code>Taskiq</code>, <code>Temporal</code>)</td>
+            <td>In separate worker processes that consume jobs from a broker or database.</td>
+            <td>Yes when the broker or store persists jobs and workers acknowledge after completion.</td>
+            <td>Configurable retries, dead-letter handling and scheduling.</td>
+            <td>Payments, e-mail delivery, media processing, report generation, anything that must not be silently dropped.</td>
           </tr>
         </tbody>
       </table>
@@ -146,13 +312,14 @@ async def upload_avatar(file: UploadFile):
 
     <section class="lab-panel">
       <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: Middleware Onion &amp; CORS Spec Checker</h3>
+        <h3 class="lab-title">Interactive Lab: Middleware Order &amp; CORS Rule Checker</h3>
         <span class="lab-tag">Interactive Exercise</span>
       </div>
+      <p>Select an <code>allow_origins</code> value and an <code>allow_credentials</code> value to check the CORS rule and view the middleware ordering diagram. The lab is a fixed rule illustration and does not run a server.</p>
       <div class="controls">
         <label>allow_origins
           <select id="corsOrigin">
-            <option value="*">["*"] (Wildcard)</option>
+            <option value="*">["*"] (wildcard)</option>
             <option value="explicit">["https://app.example.com"]</option>
           </select>
         </label>
@@ -162,9 +329,59 @@ async def upload_avatar(file: UploadFile):
             <option value="false">False</option>
           </select>
         </label>
-        <button class="btn" onclick="checkCors()">Validate CORS &amp; Onion Order</button>
+        <button class="btn" onclick="checkCors()">Validate CORS &amp; Middleware Order</button>
       </div>
       <div id="mwOut" class="output-box"></div>
+    </section>
+
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Using <code>@app.on_event</code> in new code.</strong> Startup and shutdown event decorators are deprecated in favor of <code>lifespan</code>. They still run in 0.168.3 for compatibility, but mixing them with a lifespan can make initialization order unclear; move resources into the lifespan context manager.</li>
+        <li><strong>Assuming TestClient runs lifespan automatically.</strong> <code>client = TestClient(app)</code> without a context manager never sends startup or shutdown events, so resources placed on <code>app.state</code> in <code>lifespan</code> are missing and requests fail with <code>AttributeError</code>. Always use <code>with TestClient(app) as client:</code> (lesson 11).</li>
+        <li><strong>Creating clients or engines at import time and never closing them.</strong> A module-level <code>httpx.AsyncClient</code> or engine opens resources that are not tied to the worker's lifecycle and may not be closed on shutdown, leaving sockets or database connections until the process exits. Create them in <code>lifespan</code> and close them in the <code>finally</code> block after <code>yield</code>.</li>
+        <li><strong>Reversing the middleware order.</strong> The last middleware added with <code>add_middleware</code> is the outermost. If authentication middleware is added after request-identification middleware, authentication runs first and may log without the request identifier; if a timing middleware is added after CORS, preflight responses are timed as well. Decide the order deliberately and test the observed header or log sequence.</li>
+        <li><strong>Relying on ContextVar propagation through <code>BaseHTTPMiddleware</code>.</strong> Starlette documents that context variables set during response handling may not be visible in outer layers with <code>BaseHTTPMiddleware</code>. For request identifiers or tracing context that must cross all layers, use pure ASGI middleware and set the context variable around the <code>await self.app(...)</code> call.</li>
+        <li><strong>Combining a wildcard origin with credentials.</strong> <code>allow_origins=["*"]</code> with <code>allow_credentials=True</code> is invalid under the Fetch standard, and browsers reject the response. With credentials enabled, list exact origins, specific methods and specific headers; a permissive wildcard also exposes credentialed requests to any site if the server sends the headers anyway.</li>
+        <li><strong>Expecting <code>add_middleware(CORSMiddleware)</code> to add headers to unhandled <code>500</code> responses.</strong> FastAPI's <code>ServerErrorMiddleware</code> is outside user middleware, so the default <code>500</code> response carries no CORS headers and browsers show a network error. Wrap the entire ASGI application with <code>CORSMiddleware</code> when error responses need CORS headers, and keep monitoring on the server side to detect those failures.</li>
+        <li><strong>Calling <code>app.add_middleware</code> after the application has started serving.</strong> Starlette builds the middleware stack on startup and raises <code>RuntimeError</code> if middleware is added afterwards. Register all middleware before the server starts, normally in the application factory.</li>
+        <li><strong>Trusting <code>UploadFile.content_type</code> or the original filename.</strong> Both values are supplied by the client. Checking <code>content_type == "image/png"</code> accepts any bytes, and saving a file under <code>file.filename</code> enables path traversal through names such as <code>../../app/main.py</code>. Validate actual content, generate a server-side filename, store uploads outside the code directory and never execute them.</li>
+        <li><strong>Reading an entire upload with <code>await file.read()</code> without a limit.</strong> The call reads until the end of the file and can exhaust memory or temporary disk regardless of the expected avatar size. Read fixed-size chunks, stop at an explicit byte limit, and also configure <code>max_body_size</code> and <code>form_limits</code> from lesson 4 so oversized requests are rejected while they are being read.</li>
+        <li><strong>Using <code>BackgroundTasks</code> for work that must not be lost.</strong> Tasks run in-process after the response is sent; a crash, redeploy or worker restart loses them, and there is no retry or dead-letter queue. Billing, e-mail delivery and other required jobs belong in a task queue with a durable broker. A background task must also not use the request-scoped database session, which is already closed by the time the task runs (lesson 5).</li>
+        <li><strong>Putting long central processing unit (CPU)-bound work in an async background task.</strong> An <code>async def</code> background task runs on the event loop in the same worker after the response, delaying every other request on that process. Use a task queue or a separate process for long work, and keep background tasks short.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://fastapi.tiangolo.com/advanced/events/" target="_blank" rel="noopener noreferrer">FastAPI — Lifespan Events</a></li>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/middleware/" target="_blank" rel="noopener noreferrer">FastAPI — Middleware</a></li>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/cors/" target="_blank" rel="noopener noreferrer">FastAPI — CORS (Cross-Origin Resource Sharing)</a></li>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/request-files/" target="_blank" rel="noopener noreferrer">FastAPI — Request Files</a></li>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/background-tasks/" target="_blank" rel="noopener noreferrer">FastAPI — Background Tasks</a></li>
+        <li><a href="https://starlette.dev/lifespan/" target="_blank" rel="noopener noreferrer">Starlette — Lifespan</a></li>
+        <li><a href="https://starlette.dev/middleware/" target="_blank" rel="noopener noreferrer">Starlette — Middleware (pure ASGI and <code>BaseHTTPMiddleware</code> limitations)</a></li>
+        <li><a href="https://starlette.dev/exceptions/" target="_blank" rel="noopener noreferrer">Starlette — Exceptions (<code>ServerErrorMiddleware</code> and exception handlers)</a></li>
+        <li><a href="https://starlette.dev/background/" target="_blank" rel="noopener noreferrer">Starlette — Background Tasks</a></li>
+        <li><a href="https://fetch.spec.whatwg.org/#http-cors-protocol" target="_blank" rel="noopener noreferrer">WHATWG Fetch Standard — CORS protocol and credentials</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS" target="_blank" rel="noopener noreferrer">MDN — Cross-Origin Resource Sharing (CORS)</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP — File Upload Cheat Sheet</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>What are the two halves of a <code>lifespan</code> async context manager, and what happens if an exception is raised before the first <code>yield</code>?</li>
+        <li>Why does <code>with TestClient(app) as client:</code> behave differently from <code>TestClient(app)</code> for resources created in <code>lifespan</code>?</li>
+        <li>If <code>app.add_middleware(A)</code> is followed by <code>app.add_middleware(B)</code>, list the order in which a request enters the middleware and the order in which the response returns.</li>
+        <li>State one documented limitation of <code>BaseHTTPMiddleware</code> and one situation where a pure ASGI middleware class is preferable.</li>
+        <li>Which combination of <code>allow_origins</code> and <code>allow_credentials</code> is rejected by the Fetch standard, and what must be supplied instead?</li>
+        <li>Why does an unhandled <code>500</code> response from a FastAPI app using <code>app.add_middleware(CORSMiddleware, ...)</code> lack CORS headers, and how does the lesson address that?</li>
+        <li>Which two <code>UploadFile</code> attributes are client-supplied and unsafe to trust, and what checks does the upload example perform instead?</li>
+        <li>Give two properties of work that makes <code>BackgroundTasks</code> unsuitable and a task queue necessary.</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">
@@ -178,16 +395,17 @@ async def upload_avatar(file: UploadFile):
       const origin = document.getElementById("corsOrigin").value;
       const creds = document.getElementById("corsCreds").value === "true";
       const verdict = (origin === "*" && creds)
-        ? "❌ BROWSER BLOCKED! Fetch specification forbids Access-Control-Allow-Origin: * when Access-Control-Allow-Credentials: true. List explicit origins instead!"
-        : "✅ VALID CORS CONFIG! Browser preflight (OPTIONS) and credential rules pass cleanly.";
+        ? "INVALID CORS CONFIGURATION: the Fetch standard rejects Access-Control-Allow-Origin: * together with Access-Control-Allow-Credentials: true. List explicit origins, methods and headers instead."
+        : "VALID CORS CONFIGURATION for the selected options. Remember that CORS is enforced by browsers and is not authentication.";
 
       const onion = [
         verdict,
         "",
-        "Middleware Execution Order (if you call add_middleware(A), then add_middleware(B)):",
-        "  Request  -> [B: Outer (CORS)] -> [A: Inner (Timing)] -> [Route Handler]",
-        "  Response <- [B: Outer (CORS)] <- [A: Inner (Timing)] <- [Route Handler]",
-        "Tip: Register CORSMiddleware LAST so it wraps EVERYTHING—even 500 error responses get CORS headers!"
+        "Middleware execution order after add_middleware(A), then add_middleware(B):",
+        "  Request  -> [B: outer] -> [A: inner] -> [Route Handler]",
+        "  Response <- [B: outer] <- [A: inner] <- [Route Handler]",
+        "FastAPI stack: ServerErrorMiddleware is outermost, then user middleware, then ExceptionMiddleware, then the router.",
+        "Note: add_middleware(CORSMiddleware, ...) places CORS inside ServerErrorMiddleware, so unhandled 500 responses lack CORS headers. Wrap the whole ASGI app with CORSMiddleware if error responses need CORS headers."
       ].join("\n");
       document.getElementById("mwOut").textContent = onion;
     }

@@ -18,21 +18,17 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 03 · Data Modeling &amp; Schema Evolution</span>
-      <h1>Models, Composite Keys, Constraints &amp; Safe Migrations</h1>
+      <span class="hero-eyebrow">Lesson 03 · Data modeling and schema evolution</span>
+      <h1>Models, composite keys, constraints and migrations</h1>
       <p>
-        Design rock-solid database schemas in Django: modern <code>CompositePrimaryKey</code> (Django 5.2+),
-        <code>GeneratedField</code>, <code>db_default</code>, database-level <code>CheckConstraint</code> &amp; <code>UniqueConstraint</code>,
-        and zero-downtime migration strategies.
+        Scope: how Django model classes map to database tables, which field and table options define defaults and invariants, how <code>makemigrations</code> and <code>migrate</code> change the schema, and which migration patterns are safe while old and new code run together. The lesson assumes the project layout from lesson 1 and basic SQL knowledge; it does not assume PostgreSQL-specific administration experience.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Modern Django Model Patterns (5.0 – 6.1)</h2>
-      <p>
-        Never trust Python validation alone to guard critical invariants—enforce them directly in PostgreSQL via
-        <code>Meta.constraints</code> and <code>Meta.indexes</code> so concurrent writes or admin scripts can never corrupt data.
-      </p>
+      <h2>1. Models, fields and database defaults</h2>
+      <p>A <strong>Django model</strong> is a Python class that subclasses <code>django.db.models.Model</code>. Django's <strong>object-relational mapper (ORM)</strong> maps the class to a database table and each field attribute to a column. A <strong>field</strong> is the typed, declarative description of one column, including its validation rules, its default, and how it relates to other models. A <strong>relation field</strong> such as <code>ForeignKey</code>, <code>OneToOneField</code> or <code>ManyToManyField</code> represents a link between tables.</p>
+
       <pre><code>from django.db import models
 from django.db.models import F, Q
 
@@ -44,13 +40,12 @@ class Order(models.Model):
 
     customer = models.ForeignKey(
         "accounts.User",
-        on_delete=models.PROTECT,  # Safer than CASCADE for financial history!
+        on_delete=models.PROTECT,
         related_name="orders",
     )
     status = models.CharField(max_length=16, choices=Status, db_default=Status.DRAFT)
     subtotal_cents = models.PositiveIntegerField()
     tax_cents = models.PositiveIntegerField(db_default=0)
-    # Database-computed column (PostgreSQL GENERATED ALWAYS AS)
     total_cents = models.GeneratedField(
         expression=F("subtotal_cents") + F("tax_cents"),
         output_field=models.BigIntegerField(),
@@ -67,57 +62,106 @@ class Order(models.Model):
         ]
 
 
-# NEW in Django 5.2 LTS: Native Composite Primary Keys!
 class TenantMembership(models.Model):
     pk = models.CompositePrimaryKey("tenant_id", "user_id")
     tenant = models.ForeignKey("tenants.Tenant", on_delete=models.CASCADE)
     user = models.ForeignKey("accounts.User", on_delete=models.CASCADE)
     role = models.CharField(max_length=32, db_default="member")</code></pre>
+      <p>The effect is a table with a database-level default for <code>status</code> and <code>tax_cents</code>, a stored generated column for <code>total_cents</code>, a composite primary key on the membership table, and two constraints registered in <code>Meta</code>. <code>F()</code> references another column in the same row; <code>Q()</code> builds a query or constraint expression.</p>
 
+      <h3>1.1 <code>default</code>, <code>db_default</code> and generated columns</h3>
+      <table>
+        <thead><tr><th>Option</th><th>Where the value is produced</th><th>Introduced</th><th>Typical use</th></tr></thead>
+        <tbody>
+          <tr><td><code>default</code></td><td>In Python, before the <code>INSERT</code> statement is sent. Rows inserted by raw SQL do not receive it unless the column also has a database default.</td><td>Since early Django versions</td><td>Callables such as <code>uuid.uuid4</code> or values that depend on application state.</td></tr>
+          <tr><td><code>db_default</code></td><td>In the database, as a SQL <code>DEFAULT</code> on the column. Django also applies it when creating objects in Python.</td><td>Django 5.0</td><td>Constant defaults such as <code>0</code>, <code>False</code> or a short status string; lets raw SQL clients and old application versions insert rows.</td></tr>
+          <tr><td><code>GeneratedField</code></td><td>In the database, computed from the expression on every write. With <code>db_persist=True</code> it is stored; <code>db_persist=False</code> makes a virtual column where supported.</td><td>Django 5.0</td><td>Derived values such as line totals that must stay consistent across every writer.</td></tr>
+          <tr><td><code>auto_now_add=True</code></td><td>In Python when the model instance is first saved.</td><td>Since early Django versions</td><td>Creation timestamps set by Django; bulk operations may bypass some model hooks.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>1.2 <code>on_delete</code> choices for foreign keys</h3>
+      <p><code>on_delete</code> is required on every <code>ForeignKey</code>. It defines what happens to dependent rows when the referenced row is deleted. The action runs in Python and as part of Django's delete collector, so it also applies on databases without cascading foreign keys.</p>
       <div class="grid-3">
         <div class="mini-card">
-          <h4><code>db_default</code> vs <code>default</code></h4>
-          <p><code>default</code> runs in Python only. <code>db_default</code> sets an actual SQL <code>DEFAULT</code> in Postgres—safe for zero-downtime migrations and raw SQL tools!</p>
+          <h4><code>PROTECT</code> and <code>RESTRICT</code></h4>
+          <p><code>PROTECT</code> raises <code>ProtectedError</code> and blocks the delete. <code>RESTRICT</code> raises <code>RestrictedError</code> but allows the delete if the dependent row is deleted in the same operation through another cascading path. Both preserve financial or audit history.</p>
         </div>
         <div class="mini-card">
-          <h4><code>on_delete</code> Choices</h4>
-          <p><code>PROTECT</code> blocks accidental parent deletion (great for invoices); <code>SET_NULL</code> preserves rows when parent leaves; <code>CASCADE</code> deletes children automatically.</p>
+          <h4><code>SET_NULL</code> and <code>SET_DEFAULT</code></h4>
+          <p><code>SET_NULL</code> clears the reference and requires <code>null=True</code>. <code>SET_DEFAULT</code> assigns the field's default. <code>SET(value)</code> or a callable assigns a fixed value.</p>
         </div>
         <div class="mini-card">
-          <h4><code>null=True</code> on <code>CharField</code></h4>
-          <p>Django convention: avoid <code>null=True</code> on string fields (use <code>blank=True, default=""</code>) unless the field is <code>unique=True</code> (where multiple <code>NULL</code>s are allowed in SQL).</p>
+          <h4><code>CASCADE</code> and <code>DO_NOTHING</code></h4>
+          <p><code>CASCADE</code> deletes dependent rows. <code>DO_NOTHING</code> leaves them, so the database raises an integrity error unless a database-level cascade or manual cleanup exists.</p>
         </div>
       </div>
+
+      <h3>1.3 Text fields, nullability and unique constraints</h3>
+      <p>Django distinguishes <strong>null</strong> (the database column may contain <code>NULL</code>) from <strong>blank</strong> (form validation permits an empty value). On string fields Django's documentation recommends <code>blank=True, default=""</code> instead of <code>null=True</code> so the database does not store two different empty values. On non-text fields such as <code>DateField</code> or <code>IntegerField</code>, use <code>null=True</code> when absence must be distinct from zero. On a unique string field, <code>null=True</code> is useful because SQL permits multiple <code>NULL</code> values in a unique index while an empty string can appear only once. Django 6.0 changed the default value of <code>DEFAULT_AUTO_FIELD</code> to <code>django.db.models.BigAutoField</code>; projects created before 6.0 often declare <code>DEFAULT_AUTO_FIELD</code> explicitly in settings to avoid new migrations for existing apps.</p>
     </section>
 
     <section class="card">
-      <h2>2. Zero-Downtime Migrations (Expand-and-Contract)</h2>
-      <p>
-        During a rolling deploy, <strong>old code and new code run simultaneously</strong> against the SAME database for several minutes.
-        A naive migration can lock tables or crash live pods!
-      </p>
+      <h2>2. Constraints, indexes and composite keys</h2>
+      <p>A <strong>constraint</strong> is a rule the database enforces on every write, independent of which code path performs it. Django's form and model validation methods (<code>clean()</code>, <code>validate_unique()</code>) run in Python and do not protect against raw SQL, bulk inserts, background jobs or concurrent requests. When an invariant must always hold, declare it in <code>Meta.constraints</code> and let the database reject violations.</p>
+
+      <h3>2.1 Constraint types</h3>
       <table>
-        <thead>
-          <tr><th>Dangerous Migration</th><th>Why It Breaks Production</th><th>Zero-Downtime Safe Alternative</th></tr>
-        </thead>
+        <thead><tr><th>Class</th><th>Purpose</th><th>Notes</th></tr></thead>
         <tbody>
-          <tr>
-            <td>Adding a <code>NOT NULL</code> column without <code>db_default</code></td>
-            <td>Old app code inserts rows omitting the new column -> Postgres rejects with <code>IntegrityError</code>!</td>
-            <td>Add with <code>null=True</code> or SQL <code>db_default=...</code> first; enforce <code>NOT NULL</code> in a second deploy.</td>
-          </tr>
-          <tr>
-            <td>Deleting or renaming a column in one deploy</td>
-            <td>Old pods still execute <code>SELECT old_col</code> -> instant 500 storm!</td>
-            <td>Deploy 1: stop reading column in code (or dual-write). Deploy 2: drop the old column.</td>
-          </tr>
-          <tr>
-            <td>Standard <code>AddIndex</code> on a 50M-row table</td>
-            <td>Locks all writes on the table until index build finishes.</td>
-            <td>Use <code>django.contrib.postgres.operations.AddIndexConcurrently</code> with <code>atomic = False</code>!</td>
-          </tr>
+          <tr><td><code>CheckConstraint</code></td><td>Requires a boolean <code>condition</code> to be true for every row or before update/delete.</td><td>Use the <code>condition</code> keyword in Django 6.x. The older <code>check</code> keyword was removed in Django 6.0.</td></tr>
+          <tr><td><code>UniqueConstraint</code></td><td>Enforces uniqueness over one or more fields, optionally under a <code>condition</code> or over expressions.</td><td>Use it instead of <code>unique_together</code> for conditional and expression-based uniqueness.</td></tr>
+          <tr><td><code>UniqueConstraint(..., condition=Q(...))</code></td><td>Partial unique index: only matching rows must be unique.</td><td>Example: one active subscription per customer; cancelled rows are excluded.</td></tr>
+          <tr><td>Database <code>NOT NULL</code>, <code>FOREIGN KEY</code>, primary key</td><td>Structural integrity generated from field definitions.</td><td>Generated automatically by Django. Primary keys are declared with <code>primary_key=True</code> or a composite key.</td></tr>
         </tbody>
       </table>
+
+      <h3>2.2 Composite primary keys</h3>
+      <p>A <strong>composite primary key</strong> is a primary key made of two or more columns. Django 5.2 added native support through <code>models.CompositePrimaryKey</code>. The order of field names in the declaration defines the primary key; keyword arguments are not accepted. A model using a composite key must declare it on the first field assignment named <code>pk</code>, and related models use <code>ForeignKey</code> to the target model as usual. The composite-key value is exposed as a tuple in <code>pk</code> and in <code>to</code> relationship values, and it cannot be changed after the row is saved.</p>
+
+      <h3>2.3 Indexes</h3>
+      <p>An <strong>index</strong> is an auxiliary database structure that speeds lookups and ordering at the cost of disk space and write time. Django creates indexes automatically for primary keys and foreign keys. Declare additional indexes in <code>Meta.indexes</code> with a name, and useful field order through <code>fields</code> or <code>expressions</code>. A descending field is written with a minus sign, as in <code>"-created_at"</code>. Choose index columns from real query filters and sort orders; unused indexes slow down every insert, update and delete.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Migrations: creating and applying schema changes</h2>
+      <p>A <strong>migration</strong> is a Python file, stored in an app's <code>migrations/</code> directory, that describes a schema change as an ordered set of operations. Together, migrations record the history of the database schema in code, in the same way version control records the history of source files. They are generated from models but are edited and committed like any other code.</p>
+
+      <h3>3.1 Commands and their effects</h3>
+      <table>
+        <thead><tr><th>Command</th><th>Effect</th><th>Modifies the database?</th></tr></thead>
+        <tbody>
+          <tr><td><code>makemigrations</code></td><td>Compares current model definitions with the migration history and writes new migration files for the differences.</td><td>No. It only writes files.</td></tr>
+          <tr><td><code>migrate</code></td><td>Applies unapplied migrations in dependency order and records each one as applied in the <code>django_migrations</code> table.</td><td>Yes.</td></tr>
+          <tr><td><code>sqlmigrate &lt;app&gt; &lt;name&gt;</code></td><td>Prints the SQL that a named migration would run. Some operations, such as concurrent index creation, depend on database state and are shown partly or not at all.</td><td>No, it only prints SQL.</td></tr>
+          <tr><td><code>showmigrations</code></td><td>Lists migrations and marks each as applied or unapplied for the configured database.</td><td>No.</td></tr>
+          <tr><td><code>makemigrations --check --dry-run</code></td><td>Exits with a non-zero status if model changes have no migration; suitable for continuous integration checks.</td><td>No.</td></tr>
+        </tbody>
+      </table>
+      <p>A schema change therefore needs two separate actions: <code>makemigrations</code> to create the migration file and <code>migrate</code> to apply it. Running one without the other leaves either stray migration files or a database that does not match the models. Custom data migrations use <code>migrations.RunPython</code>; because historical models are used inside migrations, import the old model state with <code>apps.get_model()</code> rather than the current model class.</p>
+
+      <h3>3.2 Migration dependencies and squashing</h3>
+      <p>Each migration declares dependencies so Django can order operations across apps. Moving a migration file, renaming it after it was applied elsewhere, or deleting it breaks the <code>django_migrations</code> history. When an app has many historical migrations, <code>squashmigrations</code> combines them into fewer files; squashed migrations include a <code>replaces</code> list so databases that already applied the originals remain consistent. Squashing is optional cleanup, not a way to fix an incorrectly edited migration.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Expand-and-contract schema changes during a rolling deploy</h2>
+      <p>During a <strong>rolling deployment</strong>, old application instances and new instances run at the same time against one database for some interval. A migration is <strong>backward compatible</strong> when the old code continues to work after the migration has run. The <strong>expand-and-contract</strong> pattern splits one breaking schema change into a sequence of backward-compatible releases: first expand the schema so both versions of the code can operate, then migrate data, then contract by removing the old structure once no running code uses it.</p>
+      <table>
+        <thead><tr><th>Planned change</th><th>Why a single release breaks during a rolling deploy</th><th>Safe sequence</th></tr></thead>
+        <tbody>
+          <tr><td>Adding a <code>NOT NULL</code> column with a Python-only <code>default</code></td><td>Django applies the Python default in memory and does not leave a SQL default on the column. Old instances insert rows without the new column, so the database rejects the insert with a not-null or integrity error.</td><td>Use <code>db_default=...</code> if the database can add the column with a constant default cheaply, or add the column as nullable in release 1, backfill existing rows, and enforce <code>NOT NULL</code> in release 2 after all writers populate it.</td></tr>
+          <tr><td>Renaming or dropping a column in one release</td><td>Old instances still select or write the old column name, so queries fail immediately.</td><td>Release 1 adds the new column and writes both columns; a backfill fills old rows. Release 2 switches reads to the new column and stops writing the old one. Release 3 drops the old column after the previous version is fully replaced.</td></tr>
+          <tr><td>Building an index on a large table with a normal <code>AddIndex</code></td><td>On PostgreSQL a regular <code>CREATE INDEX</code> blocks writes to the table for the duration of the build.</td><td>Use <code>django.contrib.postgres.operations.AddIndexConcurrently</code> in a migration with <code>atomic = False</code>, because <code>CREATE INDEX CONCURRENTLY</code> cannot run inside a transaction. Check for failed concurrent builds, which leave an invalid index that must be dropped.</td></tr>
+          <tr><td>Adding a check or unique constraint on existing rows</td><td>If existing data violates the rule, the migration fails or locks the table while validating every row.</td><td>Clean the data first, add and validate the constraint separately where the database supports <code>NOT VALID</code> constraints, then validate. For plain Django support, accept the validation scan during a maintenance window or use a concurrent approach for large tables.</td></tr>
+        </tbody>
+      </table>
+      <p>Adding a constant <code>DEFAULT</code> in PostgreSQL 11 and later is a metadata change for a new column and does not rewrite the table, while volatile defaults do rewrite it. A large table with a volatile default should be treated as a data migration rather than a constant-default add. Lock timeouts also matter: set <code>lock_timeout</code> on the migration session so a queued <code>ALTER TABLE</code> fails quickly instead of blocking every query behind it.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: migration safety checker</h2>
+      <p>The selector below compares four planned changes against the rules in section 4. The output is a fixed teaching model keyed by the selected option; it does not inspect a real migration file or connect to a database.</p>
     </section>
 
     <section class="lab-panel">
@@ -137,6 +181,54 @@ class TenantMembership(models.Model):
         <button class="btn" onclick="checkMig()">Audit Migration Safety</button>
       </div>
       <div id="migOut" class="output-box"></div>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Model change without a migration.</strong> The Python model gains a field but the database table does not. Every query referencing the new column fails until <code>makemigrations</code> creates the file and <code>migrate</code> applies it.</li>
+        <li><strong>Editing a migration after it was applied.</strong> Django records only the migration name in <code>django_migrations</code>, not a checksum. Changing an applied migration makes environments that applied the old file silently diverge from fresh databases; correct changes require a new migration.</li>
+        <li><strong>Trusting Python-only validation.</strong> <code>clean()</code> and form validation are skipped by <code>bulk_create()</code>, <code>QuerySet.update()</code>, raw SQL and concurrent requests. Put invariants in <code>Meta.constraints</code>.</li>
+        <li><strong>Relying on <code>default</code> for database defaults.</strong> A Python <code>default</code> does not create a SQL <code>DEFAULT</code>. Old application versions and external clients that insert rows without the column receive a constraint error.</li>
+        <li><strong>A concurrent index migration inside a transaction.</strong> <code>AddIndexConcurrently</code> raises an error when the migration class leaves <code>atomic = True</code> (the default), because PostgreSQL forbids concurrent index creation inside a transaction block.</li>
+        <li><strong>A failed concurrent index build.</strong> An interrupted <code>CREATE INDEX CONCURRENTLY</code> leaves an invalid index behind. Queries ignore it and the next migration attempt can fail until it is dropped and rebuilt.</li>
+        <li><strong>Changing a primary key after rows exist.</strong> A composite primary key or <code>primary_key=True</code> field cannot be updated on an existing instance. Model the key correctly before data accumulates, or create a new row and migrate references.</li>
+        <li><strong>Deleting through <code>QuerySet.delete()</code> with references.</strong> Django's delete collector still runs <code>on_delete</code> handlers and can raise <code>ProtectedError</code>. <code>DO_NOTHING</code> shifts the failure to the database as an integrity error.</li>
+        <li><strong>Running <code>makemigrations</code> only on one machine.</strong> Migration files belong in version control. If they are not committed, another environment generates a different migration with the same number or none at all, and histories diverge.</li>
+        <li><strong>Large data migrations in one transaction.</strong> A single <code>RunPython</code> over millions of rows holds locks and a long transaction. Batch updates by primary-key ranges and allow the migration to commit between batches.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://docs.djangoproject.com/en/6.1/topics/db/models/" target="_blank" rel="noopener noreferrer">Django documentation — Models</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/models/fields/" target="_blank" rel="noopener noreferrer">Django documentation — Model field reference</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/models/fields/#default" target="_blank" rel="noopener noreferrer">Django documentation — <code>db_default</code> and <code>default</code></a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/models/fields/#generatedfield" target="_blank" rel="noopener noreferrer">Django documentation — <code>GeneratedField</code></a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/models/fields/#compositeprimarykey" target="_blank" rel="noopener noreferrer">Django documentation — <code>CompositePrimaryKey</code></a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/models/constraints/" target="_blank" rel="noopener noreferrer">Django documentation — Constraints reference</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/models/options/#django.db.models.Options.indexes" target="_blank" rel="noopener noreferrer">Django documentation — Model <code>Meta.indexes</code></a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/topics/migrations/" target="_blank" rel="noopener noreferrer">Django documentation — Migrations</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/migration-operations/" target="_blank" rel="noopener noreferrer">Django documentation — Migration operations</a></li>
+        <li><a href="https://docs.djangoproject.com/en/6.1/ref/contrib/postgres/operations/" target="_blank" rel="noopener noreferrer">Django documentation — PostgreSQL-specific migration operations</a></li>
+        <li><a href="https://www.postgresql.org/docs/current/sql-altertable.html" target="_blank" rel="noopener noreferrer">PostgreSQL documentation — ALTER TABLE</a></li>
+        <li><a href="https://www.postgresql.org/docs/current/sql-createindex.html" target="_blank" rel="noopener noreferrer">PostgreSQL documentation — CREATE INDEX</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>State the difference between <code>default</code> and <code>db_default</code>, and name one scenario in which only <code>db_default</code> protects old application instances.</li>
+        <li>What does <code>db_persist=True</code> change about a <code>GeneratedField</code>?</li>
+        <li>Compare <code>PROTECT</code> and <code>RESTRICT</code>. When do they behave differently during a delete?</li>
+        <li>Why does Django's documentation recommend <code>blank=True, default=""</code> instead of <code>null=True</code> on most string fields, and when is <code>null=True</code> appropriate on a unique string field?</li>
+        <li>What is the difference in effect between <code>makemigrations</code> and <code>migrate</code>?</li>
+        <li>Describe the three-release expand-and-contract sequence for renaming a column.</li>
+        <li>Why must a migration that uses <code>AddIndexConcurrently</code> set <code>atomic = False</code>?</li>
+        <li>Why is editing a migration file that has already been applied to a shared database unsafe?</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">

@@ -19,52 +19,203 @@
   <main class="container">
     <header class="lesson-header">
       <span class="lesson-badge">Lesson 9 &bull; Beyond Request/Response</span>
-      <h1>SSE Streaming, WebSockets &amp; Offloading Background Jobs</h1>
-      <p>Build live AI token streams and dashboards with Server-Sent Events, share an HTTP server with WebSockets, and move heavy work into BullMQ workers.</p>
+      <h1>Server-sent events, WebSockets and background job queues with Express</h1>
+      <p>Scope: three ways an Express application communicates outside a single request-response exchange — Server-Sent Events (SSE) for one-way streams over HTTP, WebSockets for two-way messages over one connection, and BullMQ job queues for work moved off the request path. The lesson assumes the middleware ordering from lesson 3, the error handling from lesson 4 and the Redis concepts from lesson 8; it does not cover WebSocket scaling infrastructure or SSE event-bus design in depth.</p>
     </header>
 
     <section class="card">
-      <h2>1. Server-Sent Events (SSE) in Express (Ideal for AI &amp; Live Feeds!)</h2>
-      <p>If data flows only <strong>server &rarr; browser</strong> (AI chat streaming, live build logs, notifications), SSE is vastly simpler than WebSockets—it works over standard HTTP with automatic browser reconnection!</p>
-      <pre><code>app.get('/v1/events', requireAuth, (req, res) => {
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no'); // Disable Nginx buffering!
-  res.flushHeaders();
+      <h2>1. Server-Sent Events over an HTTP response</h2>
+      <p><strong>Server-Sent Events</strong> (SSE) is a browser interface, specified in the WHATWG HTML standard, for receiving a stream of text events from a server over a long-lived HTTP (Hypertext Transfer Protocol) response. The response keeps the connection open and uses the media type <code>text/event-stream</code>. Data flows in one direction only, from server to client; the client cannot send messages after the request. This fits notifications, progress updates and streaming model output, where only the server produces messages.</p>
+      <p>An SSE response is still an ordinary response object. Once the handler returns, Express considers its work done, so the handler must set the event-stream headers, flush them, and write event frames as data becomes available. It must also remove timers and subscriptions when the client disconnects. Writing to the response after the client has gone raises nothing visible in the route; the resources attached to the stream leak until the timer or listener is cleaned up.</p>
+      <pre><code>// modules/orders/orders.events.mjs — an SSE route tied to the authenticated user
+ordersRouter.get('/:id/events', requireAuth, async (req, res) =&gt; {
+  // Authorize before any stream bytes are written, so a 404/403 is still possible.
+  const owned = await orderService.isOwnedBy(req.params.id, res.locals.auth.userId);
+  if (!owned) throw new AppError(404, 'order_not_found', 'Order not found');
 
-  const timer = setInterval(() => {
-    res.write(`event: ping\ndata: ${JSON.stringify({ ts: Date.now() })}\n\n`);
-  }, 15_000);
+  res.status(200).set({
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform', // no-transform stops compression middleware
+    'Connection': 'keep-alive',                // HTTP/1.1 hop-by-hop header
+    'X-Accel-Buffering': 'no',                 // vendor-specific: nginx must not buffer
+  });
+  res.flushHeaders();                          // send status and headers now
 
-  // CRITICAL: Always clean up when the user closes the tab!
-  req.on('close', () => {
-    clearInterval(timer);
-    res.end();
+  let lastId = 0;
+  const send = (event, data) =&gt; {
+    lastId += 1;
+    const frame = `id: ${lastId}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    if (!res.write(frame)) {
+      // Backpressure: pause the source until this response drains.
+      // A simple implementation skips non-essential frames or waits for 'drain'.
+    }
+  };
+
+  send('status', { orderId: req.params.id, state: 'created' });
+
+  const heartbeat = setInterval(() =&gt; res.write(': ping\n\n'), 15_000);
+  const unsubscribe = orderEvents.subscribe(res.locals.auth.userId, req.params.id, (change) =&gt; {
+    send(change.type, change);
+  });
+
+  res.on('close', () =&gt; {
+    clearInterval(heartbeat);
+    unsubscribe();
   });
 });</code></pre>
-      <div class="warn">
-        <strong>Disable Compression on SSE Routes!</strong> If you use the <code>compression</code> middleware globally, it buffers ~16 KB before flushing—making your SSE events freeze! Skip compression for <code>text/event-stream</code> routes.
-      </div>
+      <p>The handler ends the response only when the stream is finished or the client leaves. Reaching the end of the handler does not close the response: calling <code>res.end()</code> is what completes the stream. Because the route stays pending for the lifetime of the connection, nothing expensive should be held per stream beyond the subscription and the heartbeat timer; each open stream consumes a socket and one listener registration on the event source.</p>
     </section>
 
     <section class="card">
-      <h2>2. WebSockets &amp; Background Job Queues</h2>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4>Sharing One Port With <code>ws</code></h4>
-          <p>Create <code>const server = http.createServer(app)</code>, pass <code>server</code> to <code>new WebSocketServer({ server })</code>, and authenticate during the HTTP <code>upgrade</code> handshake before accepting the socket!</p>
-        </div>
-        <div class="mini-card">
-          <h4>BullMQ Background Workers</h4>
-          <p>Express pushes <code>await emailQueue.add('receipt', { orderId }, { attempts: 5, backoff: { type: 'exponential', delay: 1000 } })</code> and responds <code>202 Accepted</code> immediately; a separate worker process handles retries and Dead-Letter failures.</p>
-        </div>
-      </div>
+      <h2>2. The event-stream format and connection lifecycle</h2>
+      <p>An SSE stream is a sequence of UTF-8 (Unicode Transformation Format, 8-bit) text frames separated by a blank line. Each frame contains one or more fields in <code>field: value</code> form. The WHATWG specification defines the fields below; a browser's <code>EventSource</code> interface parses them and delivers each completed frame as a message.</p>
+      <table>
+        <thead><tr><th>Field</th><th>Meaning</th><th>Behaviour in the browser</th></tr></thead>
+        <tbody>
+          <tr><td><code>data:</code></td><td>Payload of the event; multiple <code>data</code> lines are joined with newline characters</td><td>Delivered in the event's <code>data</code> property. A frame with no <code>data</code> line is not dispatched.</td></tr>
+          <tr><td><code>event:</code></td><td>Event type name</td><td>Listeners registered for that type receive it; the default type is <code>message</code>.</td></tr>
+          <tr><td><code>id:</code></td><td>Identifier for the last event</td><td>Stored as the connection's last event identifier and sent as <code>Last-Event-ID</code> on reconnect.</td></tr>
+          <tr><td><code>retry:</code></td><td>Reconnection delay in milliseconds</td><td>Changes how long the browser waits before reconnecting after a dropped connection.</td></tr>
+          <tr><td>A line starting with <code>:</code></td><td>A comment</td><td>Ignored; used as a keep-alive heartbeat.</td></tr>
+          <tr><td>A blank line</td><td>End of frame</td><td>Dispatches the event built by the preceding lines.</td></tr>
+        </tbody>
+      </table>
+      <p>The browser reconnects automatically when the connection drops, and sends the last received identifier in the <code>Last-Event-ID</code> request header. A server that wants gapless delivery records or replays events after that identifier; without that replay, the client reconnects and receives only new events. If the server responds to a reconnect with a non-200 status or the wrong content type, the browser stops reconnecting and retries according to its normal fetch rules, so errors before the stream starts must use ordinary status codes.</p>
+
+      <h3>2.1 Buffer points between the server and the browser</h3>
+      <p>An event can be written by the handler and still sit unsent in one of several buffers. Each buffer has a different remedy.</p>
+      <table>
+        <thead><tr><th>Buffer point</th><th>Symptom</th><th>Remedy</th></tr></thead>
+        <tbody>
+          <tr><td>Node.js response headers not flushed</td><td>Browser receives no response headers until the first body chunk</td><td>Call <code>res.flushHeaders()</code> after setting the headers.</td></tr>
+          <tr><td>Compression middleware (<code>compression</code>)</td><td>Small events are held until the compression threshold or a flush; default threshold is 1 KB, and the compressor's own buffers also delay output</td><td>Call <code>res.flush()</code> after each event, or skip compression for <code>text/event-stream</code> (the <code>no-transform</code> cache directive and a filter option both work).</td></tr>
+          <tr><td>Node.js response stream backpressure</td><td><code>res.write()</code> returns <code>false</code> while data waits</td><td>Stop producing or wait for the <code>'drain'</code> event (lesson 5).</td></tr>
+          <tr><td>Reverse proxy or load balancer</td><td>Idle connections are closed by a proxy timeout; for example, nginx's <code>proxy_read_timeout</code> and a load balancer's idle timeout are configuration values</td><td>Send a comment heartbeat well inside the shortest idle timeout (the example uses 15 seconds) and confirm the proxy's buffering and timeout settings.</td></tr>
+          <tr><td><code>X-Accel-Buffering: no</code></td><td>nginx buffers proxied responses by default</td><td>Only nginx recognizes this header; other proxies need their own configuration.</td></tr>
+        </tbody>
+      </table>
+      <p>The 15-second heartbeat in section 1 is an example value chosen to sit below common 30 to 60 second proxy idle timeouts. It should be set from the deployment's actual proxy timeouts, not copied blindly. The heartbeat also gives the server a periodic write attempt, which is where a dead peer is eventually noticed.</p>
     </section>
 
     <section class="card">
-      <h2>3. Live Demo: SSE Frame Protocol Simulator</h2>
-      <p>Click to emit a real Server-Sent Events wire payload and inspect the exact double-newline <code>\n\n</code> framing browsers expect:</p>
+      <h2>3. WebSockets on the same HTTP server</h2>
+      <p>A <strong>WebSocket</strong> is a protocol, defined by RFC 6455, that starts as an HTTP request with an <code>Upgrade: websocket</code> header and then switches the underlying TCP (Transmission Control Protocol) connection to a message-based, two-way channel. Unlike SSE, messages flow in both directions after the handshake. The browser <code>WebSocket</code> interface and the server <code>ws</code> npm package are the common pair in Express applications. The handshake is visible to Express only as an <code>upgrade</code> event on the Node.js HTTP server, not as a normal route, so WebSocket authentication is written on that event or in a <code>connection</code> handler.</p>
+      <pre><code>// server.mjs — one server, one port, HTTP routes and WebSocket upgrades
+import { createServer } from 'node:http';
+import { WebSocketServer } from 'ws';
+import { createApp } from './app.mjs';
+
+const app = createApp({ orderService, authenticate });
+const server = createServer(app);            // Express handles normal HTTP requests
+const wss = new WebSocketServer({ noServer: true });
+
+server.on('upgrade', async (request, socket, head) =&gt; {
+  // Reject the upgrade before the WebSocket exists if the caller is not authorized.
+  const session = await authenticateUpgrade(request); // cookie session or token
+  if (!session?.userId) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(request, socket, head, (ws) =&gt; {
+    wss.emit('connection', ws, request, session);
+  });
+});
+
+wss.on('connection', (ws, _request, session) =&gt; {
+  const room = `user:${session.userId}`;
+  ws.send(JSON.stringify({ type: 'ready', room }));
+  ws.on('message', (raw, isBinary) =&gt; {
+    if (isBinary) return ws.close(1003, 'text frames only');
+    let message;
+    try {
+      message = JSON.parse(raw.toString());
+    } catch {
+      return ws.close(1003, 'invalid JSON');   // 1003: unsupported data
+    }
+    // Validate message.type and payload with a schema before acting (lesson 5).
+  });
+  ws.on('error', (err) =&gt; console.error({ err }, 'websocket connection error'));
+});
+
+server.listen(3000); // app.listen() must not be called as well</code></pre>
+      <p>The <code>ws</code> package's <code>new WebSocketServer({ server })</code> form attaches its own upgrade listener and accepts every upgrade request; it is shorter, but authorization then happens after the handshake, inside the <code>connection</code> listener, by immediately closing unauthorized sockets with code <code>1008</code>. The <code>noServer</code> form above keeps the authorization step before the protocol switch, which is why it is shown here. Either way there is a single listening server. Calling <code>app.listen()</code> and also passing a separately created server to the WebSocket library produces two ports that must both be proxied and shut down.</p>
+      <table>
+        <thead><tr><th>Property</th><th>Server-Sent Events</th><th>WebSocket</th></tr></thead>
+        <tbody>
+          <tr><td>Direction</td><td>Server to client only</td><td>Both directions</td></tr>
+          <tr><td>Message format</td><td>Text frames with <code>data</code>, <code>event</code>, <code>id</code> fields</td><td>Text or binary messages; application defines the format</td></tr>
+          <tr><td>Connection setup</td><td>Ordinary HTTP GET response that stays open</td><td>HTTP upgrade handshake, then a different protocol on the same TCP connection</td></tr>
+          <tr><td>Reconnection</td><td>Built into the browser <code>EventSource</code>, with <code>Last-Event-ID</code></td><td>Application code implements reconnect and resubscribe</td></tr>
+          <tr><td>Proxy behaviour</td><td>Buffering and idle timeouts must be configured or avoided</td><td>Proxy must support protocol upgrade and idle connections</td></tr>
+          <tr><td>Express route middleware</td><td>Runs as a normal route: authentication, validation, error handler</td><td>Does not run on the upgrade event; check auth explicitly</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>4. Moving work off the request with BullMQ</h2>
+      <p>A <strong>job queue</strong> is a system that stores units of work as data so that a separate process can execute them later. <strong>BullMQ</strong> is a Node.js job queue library that stores jobs in Redis. The Express handler that creates work is the <strong>producer</strong>: it adds a job and responds without waiting for the work. A <strong>worker</strong> is a separate process that takes jobs from the queue and executes them, retrying failures according to the job's options. The producer must record the order in the database before enqueueing the job; the job data carries the identifier of an already-persisted record, not the only copy of it.</p>
+      <pre><code>// modules/orders/receipts.queue.mjs
+import { Queue } from 'bullmq';
+
+const connection = { host: config.redisHost, port: config.redisPort };
+export const receiptQueue = new Queue('receipts', { connection });
+
+// Route: persist first, enqueue second, respond 202 Accepted.
+ordersRouter.post('/:id/receipt', requireAuth, async (req, res) =&gt; {
+  const order = await orderService.getOwnedOrder(res.locals.auth.userId, req.params.id);
+  if (!order) throw new AppError(404, 'order_not_found', 'Order not found');
+
+  await receiptQueue.add(
+    'send-receipt',                    // job name
+    { orderId: order.id },             // JSON-serializable payload
+    {
+      jobId: `receipt-${order.id}`,    // duplicate adds with this id are ignored
+      attempts: 5,
+      backoff: { type: 'exponential', delay: 1_000 }, // 1s, 2s, 4s, ...
+      removeOnComplete: 1_000,
+      removeOnFail: false,             // keep failed jobs for inspection and replay
+    },
+  );
+  res.status(202).json({ orderId: order.id, status: 'receipt_queued' });
+});</code></pre>
+      <p>The status <code>202 Accepted</code> means the server has accepted the request for processing but processing is not complete, which is the accurate status for this pattern. The worker runs in its own process so that a crash, restart or slow task does not affect HTTP handling, and so that workers can be scaled separately from web instances.</p>
+      <pre><code>// workers/receipts.worker.mjs — run with: node workers/receipts.worker.mjs
+import { Worker } from 'bullmq';
+
+const connection = { host: config.redisHost, port: config.redisPort };
+
+const worker = new Worker(
+  'receipts',
+  async (job) =&gt; {
+    // Idempotent: BullMQ guarantees at-least-once delivery, so this may run twice.
+    const order = await orderService.getOrderForReceipt(job.data.orderId);
+    if (!order) return { skipped: 'order_missing' };
+    if (await receiptLog.hasBeenSent(order.id)) return { skipped: 'already_sent' };
+    await mailer.sendReceipt(order);
+    await receiptLog.markSent(order.id); // written only after the mail provider accepted it
+    return { sent: order.id };
+  },
+  { connection, concurrency: 5 },
+);
+
+worker.on('failed', (job, err) =&gt; {
+  console.error({ jobId: job?.id, attemptsMade: job?.attemptsMade, err }, 'receipt job failed');
+});
+
+async function close() {
+  await worker.close(); // waits for the active job, then stops taking new ones
+  process.exit(0);
+}
+process.on('SIGTERM', close);
+process.on('SIGINT', close);</code></pre>
+      <p>BullMQ provides at-least-once processing: a job can run more than once when a worker crashes after doing part of the work, when the lock expires, or when a retry follows a failure that happened after the side effect. The consumer therefore must be idempotent; the receipt example records a sent marker keyed by the order identifier so a second run skips the send. Once the attempts are exhausted, the job stays in the failed set (a dead-letter queue by another name) because <code>removeOnFail</code> is <code>false</code>; an operator or a scheduled replay can inspect or retry it. A job that fails deliberately with an unrecoverable error should throw an error marked as unrecoverable so BullMQ does not retry it.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: SSE frame simulator</h2>
+      <p>The simulator appends one SSE frame per click to a fixed stream preview: an <code>id</code>, an <code>event</code> named <code>token</code>, a JSON data line and the blank line that ends the frame. The preview begins with the status line and three response headers shown in section 1. The text is assembled from a fixed token list and is a wire-format illustration, not a running server.</p>
       <div class="demo-box">
         <div class="controls">
           <button class="btn" id="sseEmitBtn" type="button">Emit SSE Chunk</button>
@@ -72,6 +223,58 @@
         </div>
         <div id="sseOut" class="output-panel"></div>
       </div>
+      <p>Each click increments the identifier and appends the next token. The blank line visible after every <code>data</code> line is the frame terminator; a browser would dispatch each frame as a <code>token</code> event as soon as that line arrives.</p>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Compression middleware buffering SSE.</strong> With <code>compression()</code> applied globally, small events sit inside the compressor until its buffer threshold (default 1 KB) is reached or it is flushed. Call <code>res.flush()</code> after each event or skip compression for <code>text/event-stream</code>.</li>
+        <li><strong>Missing <code>res.flushHeaders()</code>.</strong> Without it, a client that expects headers before the first event waits for the first body write, and an eager client that reads the status line first can stall or time out.</li>
+        <li><strong>No cleanup on disconnect.</strong> A timer or event subscription that is not removed on <code>res.on('close')</code> or <code>req.on('close')</code> keeps running after the client left, so intervals and listeners accumulate and writes target a closed response.</li>
+        <li><strong>Proxies buffering or timing out an idle stream.</strong> A reverse proxy holds events in its own buffer, or closes a quiet connection after its idle timeout, and the browser reconnects repeatedly without receiving data. Send a comment heartbeat inside the idle timeout and confirm the proxy's buffering configuration.</li>
+        <li><strong>No replay after reconnect.</strong> The browser reconnects automatically and sends <code>Last-Event-ID</code>, but a server that does not use that header silently skips every event produced while the connection was down.</li>
+        <li><strong>Errors after the stream started.</strong> Once headers are sent, <code>res.headersSent</code> is <code>true</code> and the error handler can no longer set a status. Authorization, existence checks and validation must run before <code>flushHeaders()</code>.</li>
+        <li><strong>A second listener from <code>app.listen()</code>.</strong> Using <code>app.listen()</code> and also passing another server to <code>WebSocketServer</code> creates two ports that both need proxying and shutdown. Use one <code>http.createServer(app)</code>.</li>
+        <li><strong>Unauthenticated WebSocket upgrades.</strong> Middleware such as <code>requireAuth</code> mounted for HTTP routes never sees an <code>upgrade</code> request. Authenticate on the upgrade event or before the server option accepts the socket; also re-check authorization for each message and each room subscription.</li>
+        <li><strong>Trusting WebSocket messages.</strong> The socket's identity does not make its payload valid. Validate every message with the same schema approach as HTTP bodies, size-limit frames and set a heartbeat or ping timeout so dead connections are closed.</li>
+        <li><strong>Enqueueing before persisting.</strong> If the job is added before the database transaction commits, a worker can run against a row that does not exist yet or that is rolled back. Commit first, then add the job; the job identifier tie breaks duplicates.</li>
+        <li><strong>Job data that outlives the request incorrectly.</strong> Passing large buffers, functions or request objects into <code>queue.add()</code> fails because the payload is stored as JSON in Redis. Pass record identifiers and reconstruct data in the worker.</li>
+        <li><strong>Non-idempotent consumers.</strong> At-least-once delivery means a receipt, charge or message can be produced twice after a crash or retry. Write a unique marker or use an idempotency key in the external call, and commit the marker only after the side effect succeeds.</li>
+        <li><strong>Retrying permanent failures.</strong> A missing order or invalid payload fails identically on every attempt. Throw an unrecoverable error or move the job to the failed set rather than consuming all attempts.</li>
+        <li><strong>Unbounded <code>res.write()</code> on a slow client.</strong> A producer that ignores a <code>false</code> return value from <code>res.write()</code> accumulates data in memory for a stalled connection. Respect backpressure or drop non-essential events for that client.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://html.spec.whatwg.org/multipage/server-sent-events.html" target="_blank" rel="noopener noreferrer">WHATWG HTML Standard — Server-sent events (frame format, reconnection, <code>Last-Event-ID</code>)</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events" target="_blank" rel="noopener noreferrer">MDN — Using server-sent events</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc6455" target="_blank" rel="noopener noreferrer">RFC 6455 — The WebSocket Protocol</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API" target="_blank" rel="noopener noreferrer">MDN — The WebSocket API</a></li>
+        <li><a href="https://github.com/websockets/ws/blob/master/doc/ws.md" target="_blank" rel="noopener noreferrer">ws — API documentation (<code>WebSocketServer</code>, <code>noServer</code>, <code>handleUpgrade</code>)</a></li>
+        <li><a href="https://docs.bullmq.io/" target="_blank" rel="noopener noreferrer">BullMQ documentation (queues, workers, retries, backoff, failed jobs)</a></li>
+        <li><a href="https://docs.bullmq.io/guide/retrying-failing-jobs" target="_blank" rel="noopener noreferrer">BullMQ — Retrying failing jobs and backoff strategies</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110" target="_blank" rel="noopener noreferrer">RFC 9110 — HTTP Semantics (<code>202 Accepted</code>, <code>Cache-Control</code>, status codes)</a></li>
+        <li><a href="https://github.com/expressjs/compression" target="_blank" rel="noopener noreferrer">compression — Readme (options, <code>threshold</code>, <code>res.flush()</code>, <code>Cache-Control: no-transform</code>)</a></li>
+        <li><a href="https://nodejs.org/api/http.html" target="_blank" rel="noopener noreferrer">Node.js documentation — HTTP (<code>http.createServer</code>, <code>upgrade</code> event, server timeouts)</a></li>
+        <li><a href="https://nodejs.org/api/stream.html" target="_blank" rel="noopener noreferrer">Node.js documentation — Stream (backpressure and <code>drain</code>)</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>State the direction of data flow and the response media type for Server-Sent Events, and name the specification that defines the stream format.</li>
+        <li>Which SSE field makes the browser send <code>Last-Event-ID</code> on reconnect, and what must the server do with that header to avoid gaps?</li>
+        <li>Name three places an SSE event can be held before reaching the browser, and the remedy for each.</li>
+        <li>Why must authorization and existence checks run before <code>res.flushHeaders()</code> in an SSE route?</li>
+        <li>Explain how <code>new WebSocketServer({ noServer: true })</code> differs from <code>new WebSocketServer({ server })</code> for authenticating an upgrade.</li>
+        <li>Why does a producer return <code>202 Accepted</code> after adding a BullMQ job, and why must the record be committed before the job is enqueued?</li>
+        <li>BullMQ provides at-least-once processing. What does an at-least-once guarantee require of the worker that sends a receipt, and how is it implemented?</li>
+        <li>What happens to a BullMQ job after its configured attempts are exhausted when <code>removeOnFail</code> is <code>false</code>?</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">

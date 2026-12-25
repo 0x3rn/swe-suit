@@ -18,51 +18,214 @@
 
   <main class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 6 &bull; Clean Production Structure</span>
-      <h1>Clean Express Architecture, App Factories &amp; Supertest Integration Tests</h1>
-      <p>Because Express is unopinionated, messy teams end up with 1,000-line route files. Learn the exact folder layout and <code>createApp(deps)</code> pattern senior teams use.</p>
+      <span class="lesson-badge">Lesson 6 &bull; Structure and tests</span>
+      <h1>Layered Express architecture, application factories and HTTP integration tests</h1>
+      <p>Scope: how to divide an Express application into routes, controllers, services and repositories, why the function that creates the application is separated from the file that starts the HTTP server, and how to test the assembled application with Supertest. The lesson assumes the middleware and error handling from lessons 3 and 4; it does not assume prior experience with dependency injection or test frameworks.</p>
     </header>
 
     <section class="card">
-      <h2>1. The Clean Feature-Based Express Layout</h2>
+      <h2>1. Separating the application from the server entry point</h2>
+      <p>An Express <strong>application</strong> is the object returned by <code>express()</code>: a configured stack of middleware and routes with no network socket attached. A <strong>server</strong> is the socket-bound process created when <code>app.listen()</code> or <code>http.createServer(app)</code> is called. In a well-structured project the application is built by a factory function, conventionally <code>createApp(dependencies)</code>, in <code>app.mjs</code>; only a separate entry point, <code>server.mjs</code>, reads configuration, constructs production dependencies, binds a port and installs signal handlers. This is an application of the <strong>composition root</strong> pattern: the single place where concrete implementations are chosen and passed to the objects that need them.</p>
+      <table>
+        <thead><tr><th>Concern</th><th>Belongs in <code>app.mjs</code></th><th>Belongs in <code>server.mjs</code></th></tr></thead>
+        <tbody>
+          <tr><td>Middleware and parsers</td><td>Yes: <code>helmet()</code>, <code>cors()</code>, <code>express.json()</code>, logging</td><td>No</td></tr>
+          <tr><td>Routers, 404 middleware, error handler</td><td>Yes</td><td>No</td></tr>
+          <tr><td>Database pool, queue clients, mail transport</td><td>Received as arguments and passed to routes or services</td><td>Created once and passed to <code>createApp()</code>; closed during shutdown</td></tr>
+          <tr><td>Reading environment variables</td><td>No; receives validated configuration</td><td>Yes, at startup, before anything else</td></tr>
+          <tr><td>Listening on a port</td><td>Never</td><td>Yes, with <code>app.listen()</code> or <code>http.createServer(app)</code></td></tr>
+          <tr><td>Process signals and graceful shutdown</td><td>No</td><td>Yes (lesson 10)</td></tr>
+          <tr><td>Imported by tests</td><td>Yes</td><td>No</td></tr>
+        </tbody>
+      </table>
+      <p>Calling <code>app.listen()</code> at module import time creates two problems. First, every test file that imports the application binds a port, and parallel test processes fail with <code>EADDRINUSE</code> or hang because the server keeps the process alive. Second, tests cannot swap the database or mailer for a fake without changing environment variables and module state. A factory that accepts its dependencies avoids both problems: a test calls <code>createApp({ orderService: fakeOrderService })</code> and exercises the real middleware, routes and error handler without a socket at a fixed port.</p>
+    </section>
+
+    <section class="card">
+      <h2>2. Layers and what each layer may know</h2>
+      <p>A <strong>layer</strong> is a group of modules with the same responsibility and the same allowed dependencies. The layout used here has four application layers plus cross-cutting middleware. A <strong>controller</strong> is the adapter between HTTP and the application: it reads validated input, calls one service method and chooses the response status and body. A <strong>service</strong> contains business rules and authorization decisions and knows nothing about HTTP. A <strong>repository</strong> is the only layer that speaks to the database through SQL (Structured Query Language) or an object-relational mapping (ORM) library, which maps objects to relational rows. The <strong>dependency rule</strong> is that outer layers may import inner layers, but a service never imports Express or a controller, and a repository never imports a controller or a request object.</p>
+      <table>
+        <thead><tr><th>Layer</th><th>Owns</th><th>Must not contain</th><th>Example</th></tr></thead>
+        <tbody>
+          <tr><td>Router</td><td>Method and path mapping, attachment of middleware to routes</td><td>Business rules, database calls</td><td><code>orders.routes.mjs</code></td></tr>
+          <tr><td>Middleware</td><td>Cross-cutting checks: authentication, validation, request identifiers</td><td>Order-specific business rules</td><td><code>requireAuth.mjs</code>, <code>validate.mjs</code></td></tr>
+          <tr><td>Controller</td><td>Translation of <code>req</code> and <code>res</code> to a service call and an HTTP response</td><td>SQL, pricing rules, multi-step transactions</td><td><code>orders.controller.mjs</code></td></tr>
+          <tr><td>Service</td><td>Domain rules, ownership checks, idempotency, transaction boundaries</td><td><code>req</code>, <code>res</code>, <code>next</code>, HTTP status codes</td><td><code>orders.service.mjs</code></td></tr>
+          <tr><td>Repository</td><td>Queries and persistence through the database client</td><td>Authorization decisions, HTTP concerns</td><td><code>orders.repo.mjs</code></td></tr>
+          <tr><td>Configuration</td><td>Reading and validating environment variables once at startup</td><td>Feature logic</td><td><code>config/env.mjs</code></td></tr>
+        </tbody>
+      </table>
       <pre><code>src/
-├── server.ts            &larr; ONLY reads env, starts http.Server, handles SIGTERM!
-├── app.ts               &larr; createApp({ db, redis, mailer }) returns Express app (NO listen()!)
-├── config/env.ts        &larr; Zod fail-fast env validation
-├── middleware/          &larr; requireAuth, validate, errorHandler, rateLimit
+├── server.mjs                  reads env, creates dependencies, listens, handles shutdown signals
+├── app.mjs                     createApp({ orderService, authService }) returns the Express app; no listen()
+├── config/env.mjs              validates environment variables at startup and exports a frozen object
+├── middleware/
+│   ├── requireAuth.mjs
+│   ├── validate.mjs
+│   └── errors.mjs              AppError, NotFoundError, errorHandler
 └── modules/
     └── orders/
-        ├── orders.routes.ts      &larr; Express Router wiring
-        ├── orders.schemas.ts     &larr; Zod input schemas
-        ├── orders.controller.ts  &larr; Thin HTTP adapter (req/res -> service)
-        ├── orders.service.ts     &larr; Pure business rules (ZERO Express imports!)
-        ├── orders.repo.ts        &larr; SQL / Prisma / Drizzle queries
-        └── orders.test.ts        &larr; Unit + Supertest HTTP tests</code></pre>
-      <div class="tip">
-        <strong>Golden Rule: Always Split <code>app.ts</code> From <code>server.ts</code>!</strong><br>
-        If <code>app.ts</code> calls <code>app.listen(3000)</code> immediately on import, running parallel tests causes <code>EADDRINUSE</code> port crashes! Exporting <code>createApp(deps)</code> lets Supertest test your entire real middleware + router + error-handler chain cleanly on ephemeral ports with fake or test databases!
-      </div>
+        ├── orders.routes.mjs       Router wiring; attaches middleware to each route
+        ├── orders.schemas.mjs      request schemas
+        ├── orders.controller.mjs   thin HTTP adapter: validated input -&gt; service -&gt; status + body
+        ├── orders.service.mjs      business rules; no Express imports
+        ├── orders.repo.mjs         SQL or ORM queries only
+        └── orders.test.mjs         service unit tests and Supertest HTTP tests</code></pre>
+      <p>A controller that contains a pricing rule hides that rule from every other caller: a queue worker, a command-line script or a second route cannot reuse it, and the rule can only be tested by making HTTP requests. Moving the rule into a service makes it callable from any entry point and testable with plain JavaScript values. The controller keeps only the translation work shown below.</p>
+      <pre><code>// orders.controller.mjs
+export function makeOrdersController(orderService) {
+  return {
+    async create(req, res) {
+      const input = res.locals.validated.body;          // validated DTO from middleware
+      const caller = res.locals.auth;                   // { userId, role } from requireAuth
+      const order = await orderService.createOrder({ input, caller });
+      return res.status(201).location(`/v1/orders/${order.id}`).json({ data: order });
+    },
+    async getById(req, res) {
+      const order = await orderService.getOwnedOrder(res.locals.auth.userId, req.params.orderId);
+      if (!order) throw new NotFoundError('order');     // handled by the centralized error handler
+      return res.json({ data: order });
+    },
+  };
+}
+
+// orders.service.mjs
+export function makeOrderService({ ordersRepo, catalogRepo }) {
+  return {
+    async createOrder({ input, caller }) {
+      const priceCents = await catalogRepo.priceFor(input.sku);   // server-side price, never from the client
+      if (priceCents === null) throw new AppError(422, 'unknown_sku', 'Unknown SKU');
+      return ordersRepo.insert({ userId: caller.userId, sku: input.sku, qty: input.qty, priceCents });
+    },
+    async getOwnedOrder(userId, orderId) {
+      return ordersRepo.findByIdForUser(orderId, userId);          // ownership is part of the query
+    },
+  };
+}</code></pre>
+      <p>The service is constructed from its repository dependencies, and the controller from the service. This explicit wiring is <strong>dependency injection</strong>: dependencies arrive as arguments instead of being imported as module singletons. Tests pass fake repositories to <code>makeOrderService()</code> and fake services to <code>createApp()</code>; production code passes the real implementations in <code>server.mjs</code>.</p>
     </section>
 
     <section class="card">
-      <h2>2. Testing Express Cleanly With Supertest</h2>
-      <pre><code>import request from 'supertest';
-import { createApp } from './app.js';
+      <h2>3. Composing the application in <code>createApp()</code></h2>
+      <p>The application factory receives the services it needs and returns a fully assembled Express application. The error handler is registered inside the factory, so the application under test has the same error behaviour as production. Nothing in the factory reads <code>process.env</code> directly; configuration is passed in the dependency object so tests can supply their own values.</p>
+      <pre><code>// app.mjs
+import express from 'express';
+import helmet from 'helmet';
+import { requireAuth } from './middleware/requireAuth.mjs';
+import { makeOrdersRouter } from './modules/orders/orders.routes.mjs';
+import { errorHandler, NotFoundError } from './middleware/errors.mjs';
 
-const app = createApp({ orderService: fakeOrderService });
+export function createApp({ orderService, authenticate = requireAuth, logger = console }) {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(helmet());
+  app.use(express.json({ limit: '100kb' }));
 
-const res = await request(app)
-  .post('/v1/orders')
-  .set('Authorization', 'Bearer test-token')
-  .send({ sku: 'BOOK-1', qty: 2 });
+  app.use((req, _res, next) =&gt; { req.log = logger; next(); }); // request-scoped logger handle
+  app.use('/v1/orders', makeOrdersRouter({ orderService, authenticate }));
+  // makeOrdersRouter mounts authenticate before the routes that need res.locals.auth
 
-assert.equal(res.status, 201);
-assert.equal(res.body.data.qty, 2);</code></pre>
+  app.use((req, _res, next) =&gt; next(new NotFoundError(`${req.method} ${req.path}`)));
+  app.use(errorHandler);
+  return app;
+}
+
+// server.mjs — the only file that listens
+import { createApp } from './app.mjs';
+import { config } from './config/env.mjs';
+import { createPool } from './db/pool.mjs';
+import { makeOrdersRepo } from './modules/orders/orders.repo.mjs';
+import { makeOrderService } from './modules/orders/orders.service.mjs';
+
+const pool = createPool(config.databaseUrl);
+const orderService = makeOrderService({
+  ordersRepo: makeOrdersRepo(pool),
+  catalogRepo: makeCatalogRepo(pool),
+});
+const app = createApp({ orderService });
+
+const server = app.listen(config.port, (error) =&gt; {
+  if (error) { console.error(error.code); process.exitCode = 1; }
+});
+// shutdown handling is covered in lesson 10</code></pre>
+      <p>Environment variables are strings; a value such as <code>PORT=abc</code> or a missing database URL should stop the process at startup with a clear message rather than fail later during the first request. The configuration module parses each variable once, validates it, applies defaults and freezes the result, so every other module receives values of the expected type.</p>
     </section>
 
     <section class="card">
-      <h2>3. Live Demo: Express File Responsibility Classifier</h2>
-      <p>Pick a piece of code to check which file in our modular Express layout owns it:</p>
+      <h2>4. Testing the HTTP layer with Supertest</h2>
+      <p><strong>Supertest</strong> is an npm library for testing HTTP servers. When it is given an Express application, it starts the application on an ephemeral port, sends real HTTP requests through the full middleware stack, and exposes the response for assertions. Because the application was created by a factory and accepts fake dependencies, the test below runs the real routers, middleware, validation and error handler while replacing the database-backed service with an in-memory stub. The tests use the built-in <code>node:test</code> runner and <code>node:assert/strict</code>, which require no additional test framework.</p>
+      <pre><code>// modules/orders/orders.test.mjs — run with: node --test
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import request from 'supertest';
+import { createApp } from '../../app.mjs';
+import { AppError } from '../../middleware/errors.mjs';
+
+function makeFakeOrderService() {
+  return {
+    async createOrder({ input, caller }) {
+      if (input.sku === 'MISSING') throw new AppError(422, 'unknown_sku', 'Unknown SKU');
+      return { id: 'o_991', sku: input.sku, qty: input.qty, userId: caller.userId };
+    },
+    async getOwnedOrder() { return null; },
+  };
+}
+
+// Replace authentication with a stub for tests; production passes the real middleware.
+const authenticate = (req, res, next) =&gt; {
+  res.locals.auth = { userId: 'u_7', role: 'customer' };
+  next();
+};
+const silentLogger = { info() {}, warn() {}, error() {} };
+const app = createApp({ orderService: makeFakeOrderService(), authenticate, logger: silentLogger });
+
+test('POST /v1/orders creates an order from the validated body', async () =&gt; {
+  const res = await request(app)
+    .post('/v1/orders')
+    .set('Authorization', 'Bearer test-token')
+    .send({ sku: 'PRO-1', qty: 2, role: 'admin' });
+
+  assert.equal(res.status, 201);
+  assert.equal(res.headers.location, '/v1/orders/o_991');
+  assert.deepEqual(res.body, { data: { id: 'o_991', sku: 'PRO-1', qty: 2, userId: 'u_7' } });
+});
+
+test('POST /v1/orders rejects a body that fails the schema', async () =&gt; {
+  const res = await request(app)
+    .post('/v1/orders')
+    .set('Authorization', 'Bearer test-token')
+    .send({ sku: 'PRO-1', qty: 0 });
+  assert.equal(res.status, 422);
+  assert.equal(res.body.code, 'validation_failed');
+});
+
+test('GET /v1/orders/:id returns 404 for a record the caller does not own', async () =&gt; {
+  const res = await request(app)
+    .get('/v1/orders/o_991')
+    .set('Authorization', 'Bearer test-token');
+  assert.equal(res.status, 404);
+  assert.equal(res.headers['content-type'], 'application/problem+json; charset=utf-8');
+});
+
+test('an unknown path returns the same JSON error shape as other errors', async () =&gt; {
+  const res = await request(app).get('/v1/unknown');
+  assert.equal(res.status, 404);
+  assert.equal(res.body.code, 'route_not_found');
+});</code></pre>
+      <table>
+        <thead><tr><th>Test level</th><th>What it exercises</th><th>What is replaced</th><th>What it catches</th></tr></thead>
+        <tbody>
+          <tr><td>Service unit test</td><td>One service method and its rules</td><td>Repositories, clock, identifier generator</td><td>Wrong totals, missing ownership check, wrong state transition</td></tr>
+          <tr><td>HTTP test with Supertest</td><td>Parsers, authentication, validation, routing, controller, error handler</td><td>Services or external clients</td><td>Wrong status code, missing header, wrong route order, error shape differences</td></tr>
+          <tr><td>Repository test</td><td>Real queries against a real database engine</td><td>Nothing in the query path; uses a dedicated test database</td><td>SQL errors, constraint violations, wrong joins or filters (lesson 8)</td></tr>
+        </tbody>
+      </table>
+      <p>Supertest does not require <code>app.listen()</code> in the application module; passing <code>app</code> is sufficient. Tests should await every request so that a failure rejects the test rather than surfacing as an unhandled rejection. Tests that share one database must isolate their rows or run in a transaction to avoid order-dependent results.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: file responsibility classifier</h2>
+      <p>The classifier lists five pieces of code and names the file that should own each one under the layout in section 2. It is a fixed lookup table, not an analysis of source text; the reasoning shown for each answer is the dependency rule from that section.</p>
       <div class="demo-box">
         <div class="controls">
           <select id="orgPick">
@@ -76,6 +239,54 @@ assert.equal(res.body.data.qty, 2);</code></pre>
         </div>
         <div id="orgOut" class="output-panel"></div>
       </div>
+      <p>Each answer is a heuristic for the example layout, not a universal rule. Smaller services sometimes merge the controller and route file; the invariant that remains is that business rules do not depend on Express objects and data access is isolated behind a module the service receives as an argument.</p>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Calling <code>app.listen()</code> in the application module.</strong> Importing the application starts a listener; parallel tests collide on the port or hang on exit, and the application cannot be tested without network side effects.</li>
+        <li><strong>Importing the server entry point from a test.</strong> The entry point reads environment variables and opens pools as a side effect of import. Export the factory from <code>app.mjs</code> and import that instead.</li>
+        <li><strong>Services that accept <code>req</code> or import Express.</strong> Passing request objects into domain code couples rules to HTTP, makes them unusable from a queue worker or command-line script, and makes unit tests construct fake requests. Pass plain DTOs.</li>
+        <li><strong>Business rules in the controller.</strong> Discount calculation or ownership checks written in a controller are duplicated or skipped when the same operation is invoked from another entry point, and they can only be tested through HTTP.</li>
+        <li><strong>Hidden dependencies imported as singletons.</strong> A service that imports a shared database pool directly cannot be unit-tested with a fake and connects to production if the environment variable is present. Inject the repository.</li>
+        <li><strong>Dependencies that differ between tests and production.</strong> An error handler or 404 middleware added only in <code>server.mjs</code> means Supertest exercises a different application than the one deployed. Assemble everything inside <code>createApp()</code>.</li>
+        <li><strong>Unawaited Supertest requests.</strong> Calling <code>request(app).get(...)</code> without <code>await</code> or returning the promise lets the test finish before assertions run, so failures surface late or not at all.</li>
+        <li><strong>Returning ORM entities straight to the client.</strong> Serializing a database row exposes columns the API should not publish, such as password hashes or internal flags, and ties the response shape to the schema. Map to a response DTO in the controller.</li>
+        <li><strong>Reading <code>process.env</code> inside request handlers.</strong> Missing or malformed configuration then fails at request time instead of startup, and tests must mutate the global environment. Validate once at boot and pass a frozen configuration object.</li>
+        <li><strong>Tests that share mutable state.</strong> A fake service defined once and mutated across tests makes results order-dependent. Construct a fresh fake application per test or reset the fake in a hook.</li>
+        <li><strong>Mocking the route or middleware under test.</strong> Replacing the router with a stub removes the routing and validation behaviour that the HTTP test exists to verify. Fake the external dependency (the service or database), not the application layer being tested.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://expressjs.com/en/5x/api/application/" target="_blank" rel="noopener noreferrer">Express 5.x API — Application (<code>app.listen()</code>, <code>app.use()</code>, settings)</a></li>
+        <li><a href="https://expressjs.com/en/5x/api/router/" target="_blank" rel="noopener noreferrer">Express 5.x API — Router</a></li>
+        <li><a href="https://expressjs.com/en/guide/error-handling.html" target="_blank" rel="noopener noreferrer">Express guide — Error handling</a></li>
+        <li><a href="https://expressjs.com/en/guide/migrating-5.html" target="_blank" rel="noopener noreferrer">Express guide — Moving to Express 5 (<code>app.listen</code> callback and errors)</a></li>
+        <li><a href="https://github.com/ladjs/supertest" target="_blank" rel="noopener noreferrer">Supertest — Readme and API</a></li>
+        <li><a href="https://nodejs.org/api/test.html" target="_blank" rel="noopener noreferrer">Node.js documentation — <code>node:test</code> test runner</a></li>
+        <li><a href="https://nodejs.org/api/assert.html" target="_blank" rel="noopener noreferrer">Node.js documentation — <code>node:assert</code></a></li>
+        <li><a href="https://martinfowler.com/articles/injection.html" target="_blank" rel="noopener noreferrer">Martin Fowler — Inversion of Control Containers and the Dependency Injection pattern</a></li>
+        <li><a href="https://martinfowler.com/bliki/PresentationModel.html" target="_blank" rel="noopener noreferrer">Martin Fowler — Presentation Model (separating domain and presentation)</a></li>
+        <li><a href="https://12factor.net/config" target="_blank" rel="noopener noreferrer">The Twelve-Factor App — Config (environment configuration)</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Why is <code>app.listen()</code> excluded from <code>app.mjs</code>, and which failures appear in tests when it is included?</li>
+        <li>Name the four application layers in section 2 and state one thing each layer must not contain.</li>
+        <li>What is the dependency rule, and how does a service that imports <code>req</code> or a shared database pool violate it?</li>
+        <li>How does <code>createApp({ orderService })</code> make the HTTP test in section 4 possible without a real database?</li>
+        <li>Which parts of the application does a Supertest request exercise, and which part does it replace with a fake?</li>
+        <li>Why should a test await every Supertest request, and what can happen if it does not?</li>
+        <li>Give two reasons not to send an ORM entity directly from a controller.</li>
+        <li>Why is validating environment variables at startup preferable to reading <code>process.env</code> inside handlers?</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">

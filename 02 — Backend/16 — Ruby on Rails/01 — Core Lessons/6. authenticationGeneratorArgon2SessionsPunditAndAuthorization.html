@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 06 — Rails 8 Auth Generator, Argon2, Tokens &amp; Authorization</title>
+  <title>Lesson 06 — Authentication generator, password hashing, tokens, and authorization</title>
   <link rel="stylesheet" href="rails-styles.css" />
 </head>
 <body>
@@ -21,108 +21,249 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 06 · Authentication vs Authorization in Modern Rails</span>
-      <h1>Rails 8 Built-In Authentication Generator, Argon2 (8.2), <code>generates_token_for</code> &amp; Pundit</h1>
-      <p>
-        Stop treating authentication as an opaque black box. Learn what <code>bin/rails generate authentication</code>
-        scaffolds into your repo, why Rails 8.2 adds native <strong>Argon2</strong> password hashing, how
-        self-invalidating signed tokens work, and how to enforce resource-level authorization cleanly.
-      </p>
+      <span class="hero-eyebrow">Lesson 06 · Session authentication and resource authorization</span>
+      <h1>Authentication generator, password hashing, signed tokens, and authorization</h1>
+      <p>Scope: This lesson describes the Rails 8 authentication generator, password hashing with <code>has_secure_password</code> and BCrypt, signed tokens created with <code>generates_token_for</code>, and application-level authorization that is separate from authentication. It corrects earlier material that attributed Argon2 password hashing to a nonexistent Rails 8.2 release.</p>
     </section>
 
     <section class="card">
-      <h2>1. Rails 8 Built-In Authentication Generator</h2>
+      <h2>1. The authentication generator scaffolds session-based authentication</h2>
       <p>
-        For years, Rails developers immediately installed massive third-party gems like Devise just to get basic login
-        and password resets. Rails 8 ships a first-party generator that writes clean, readable, fully owned code
-        straight into your app:
+        <strong>Definition.</strong> <strong>Authentication</strong> establishes which user is making a request.
+        <strong>Authorization</strong> decides whether that authenticated user may perform a specific operation on a
+        specific resource. A <strong>session</strong> is a server-side record that represents one signed-in browser or
+        device; Rails identifies it with a signed cookie containing the session record ID.
       </p>
-      <pre><code>bin/rails generate authentication
+      <pre><code># Generate the authentication code into the application:
+bin/rails generate authentication
+
+# Apply the generated migrations:
 bin/rails db:migrate</code></pre>
-      <p>That single command generates:</p>
-      <ul>
-        <li><strong><code>User</code> model:</strong> Uses <code>has_secure_password</code> + <code>normalizes :email_address</code> + <code>has_many :sessions</code>.</li>
-        <li><strong><code>Session</code> model (DB-backed!):</strong> Stores active logins with <code>user_agent</code> and <code>ip_address</code> — so you can build "Log out all devices" or revoke a stolen session instantly (unlike stateless JWTs!).</li>
-        <li><strong><code>Current</code> (<code>ActiveSupport::CurrentAttributes</code>):</strong> Exposes <code>Current.session</code> and delegates <code>Current.user</code>.</li>
-        <li><strong><code>Authentication</code> controller concern:</strong> Enforces <code>before_action :require_authentication</code> globally by default, with signed, HTTP-only, <code>SameSite=Lax</code> cookies and explicit <code>allow_unauthenticated_access</code> opt-outs.</li>
-        <li><strong><code>SessionsController</code> &amp; <code>PasswordsController</code>:</strong> Login/logout with built-in <code>rate_limit</code>, plus signed password reset emails.</li>
-      </ul>
+      <p>
+        <strong>Output or effect:</strong> the generator writes models, controllers, a mailer, a controller concern,
+        routes, and migrations into the application. The application owns the generated files and can edit them. In
+        Rails 8.1.4.1 templates, the migrations create <code>users</code> with a unique
+        <code>email_address</code> and a <code>password_digest</code>, and <code>sessions</code> with a user
+        reference, <code>ip_address</code>, and <code>user_agent</code>.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Generated component</th><th>Responsibility in the Rails 8.1 templates</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>User</code> model</td><td>Declares <code>has_secure_password</code>, <code>has_many :sessions, dependent: :destroy</code>, and <code>normalizes :email_address</code>.</td></tr>
+          <tr><td><code>Session</code> model</td><td>Stores one row per signed-in device with user agent and IP address so sessions can be listed or revoked.</td></tr>
+          <tr><td><code>Current</code> class</td><td>Subclass of <code>ActiveSupport::CurrentAttributes</code> exposing <code>Current.session</code> and delegating <code>Current.user</code>.</td></tr>
+          <tr><td><code>Authentication</code> concern</td><td>Adds <code>before_action :require_authentication</code> and <code>helper_method :authenticated?</code> to including controllers; <code>allow_unauthenticated_access</code> calls <code>skip_before_action :require_authentication</code> for selected actions.</td></tr>
+          <tr><td><code>SessionsController</code></td><td>Handles sign-in and sign-out. Sign-in creates a session row and writes <code>cookies.signed.permanent[:session_id]</code> with <code>httponly: true</code> and <code>same_site: :lax</code>.</td></tr>
+          <tr><td><code>PasswordsController</code></td><td>Handles reset requests with a signed reset token and applies <code>rate_limit to: 10, within: 3.minutes, only: :create</code> when Action Mailer is available.</td></tr>
+          <tr><td>Routes</td><td>Declare <code>resource :session</code> and <code>resources :passwords, param: :token</code>.</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section class="card">
-      <h2>2. Password Hashing &amp; Rails 8.2 Built-In Argon2 Support</h2>
+      <h2>2. <code>has_secure_password</code> stores BCrypt digests</h2>
       <p>
-        Never store plaintext passwords or fast hashes (SHA-256/MD5). Traditionally, Rails's
-        <code>has_secure_password</code> used BCrypt (which silently truncates passwords beyond 72 bytes).
-        <strong>Rails 8.2</strong> adds native <strong>Argon2</strong> support — memory-hard, GPU/ASIC-resistant, and
-        free of the 72-byte limit — plus <code>ActiveModel::SecurePassword.register_algorithm</code>:
+        <strong>Definition.</strong> <strong>Password hashing</strong> transforms a password into a one-way digest that
+        is stored in the database. <strong>BCrypt</strong> is the password-hashing algorithm used by
+        <code>has_secure_password</code> in Rails 8.1. A <strong>salt</strong> is random data mixed into the hash so
+        identical passwords produce different digests.
       </p>
-      <pre><code>class User &lt; ApplicationRecord
-  # Rails 8.2 Argon2 support (or default :bcrypt):
-  has_secure_password algorithm: :argon2
+      <pre><code># Gemfile
+gem "bcrypt", "~&gt; 3.1.7"
+
+# app/models/user.rb
+class User &lt; ApplicationRecord
+  has_secure_password
   has_many :sessions, dependent: :destroy
 
-  normalizes :email_address, with: ->(e) { e.strip.downcase }
+  normalizes :email_address, with: -&gt;(value) { value.strip.downcase }
 
-  # Safe timing-attack-resistant authentication lookup (Rails 7.1+):
-  # User.authenticate_by(email_address: ..., password: ...)
-  # Always runs password hashing even if email does not exist, blocking user enumeration!
-end</code></pre>
-      <div class="danger-box">
-        <strong>Timing Attack Defense:</strong> Always authenticate with <code>User.authenticate_by(email_address:, password:)</code>
-        instead of <code>User.find_by(...)&.authenticate(...)</code>. If the email doesn't exist, <code>find_by</code>
-        returns in 1ms while a valid user takes 150ms to hash — letting attackers enumerate registered emails by
-        measuring response time! <code>authenticate_by</code> runs a dummy hash to keep timing constant.
+  validates :email_address, presence: true, uniqueness: true
+end
+
+# Sign-in check that hashes the supplied password even when the email is unknown:
+user = User.authenticate_by(email_address: params[:email_address], password: params[:password])
+# =&gt; the User record on success, or nil on failure</code></pre>
+      <p>
+        <strong>Output or effect:</strong> the <code>users</code> table must have a <code>password_digest</code> column
+        because declaring <code>has_secure_password</code> requires an <code>XXX_digest</code> attribute where
+        <code>XXX</code> is the password attribute name. The API documentation lists the validations added:
+        password must be present on creation, password length must be less than or equal to 72 bytes, and
+        confirmation must match when <code>password_confirmation</code> is supplied. It also creates an
+        <code>XXX_challenge</code> attribute and adds <code>authenticate</code>,
+        <code>authenticate_password</code>, and <code>password_salt</code> methods.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Mechanism</th><th>Documented behavior in Rails 8.1.4.1</th><th>Security property</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>has_secure_password</code></td><td>Hashes and verifies passwords using BCrypt against the <code>password_digest</code> column.</td><td>Stored digest is not reversible; the API documents a maximum password length of 72 bytes.</td></tr>
+          <tr><td><code>User.authenticate_by(attributes)</code></td><td>Finds the record by non-password attributes, then authenticates the password attributes. Returns the record or <code>nil</code>.</td><td>Always digests the supplied password, which mitigates timing-based account enumeration.</td></tr>
+          <tr><td><code>User.find_by(...)&amp;.authenticate(...)</code></td><td>Returns <code>nil</code> immediately when no record matches.</td><td>Does not perform the password hash for unknown accounts.</td></tr>
+          <tr><td><code>reset_token:</code> option</td><td>Adds <code>generate_token_for</code> support for a password reset token tied to the password digest and salt.</td><td>Changing the password invalidates previously issued reset tokens.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        The <code>authenticate_by</code> API raises <code>ArgumentError</code> unless at least one password attribute
+        and one non-password attribute are supplied. A <code>nil</code> or empty-string password returns
+        <code>nil</code> without executing queries.
+      </p>
+      <div class="warning-box">
+        <strong>Correction to earlier module text.</strong> The checked Rails 8.1.4.1 guides and API documentation do
+        not describe an <code>algorithm: :argon2</code> option for <code>has_secure_password</code> or an
+        <code>ActiveModel::SecurePassword.register_algorithm</code> API. The <code>has_secure_password</code> API
+        specifies BCrypt through the <code>bcrypt</code> gem. Code written against the earlier Argon2 claim is not
+        documented for this release.
       </div>
     </section>
 
     <section class="card">
-      <h2>3. Stateless Self-Invalidating Tokens with <code>generates_token_for</code></h2>
+      <h2>3. <code>generates_token_for</code> creates signed, purpose-bound tokens</h2>
       <p>
-        Need password resets, email confirmation links, or magic sign-in URLs without creating extra DB columns?
-        <code>generates_token_for</code> generates cryptographically signed, expiring tokens bound to a snippet of
-        record state:
+        <strong>Definition.</strong> <code>generates_token_for</code> is an Active Record class method that defines a
+        signed token purpose. A record generates a token with <code>generate_token_for(purpose)</code>, and the record
+        is looked up with <code>find_by_token_for(purpose, token)</code> or
+        <code>find_by_token_for!</code>. Tokens are signed so that they are tamper-proof and can be exposed to clients,
+        such as in password reset links.
       </p>
       <pre><code>class User &lt; ApplicationRecord
-  generates_token_for :password_reset, expires_in: 15.minutes do
-    # Embeds last 10 chars of password_salt -> the instant the password changes,
-    # this token AUTOMATICALLY becomes single-use and invalid!
-    password_salt&.last(10)
-  end
+  has_secure_password
 
   generates_token_for :email_confirmation, expires_in: 24.hours do
-    unconfirmed_email
+    email_address
+  end
+
+  generates_token_for :password_reset, expires_in: 15.minutes do
+    # The value is evaluated when generating and again when fetching the record.
+    # A changed digest or salt invalidates old tokens.
+    password_salt&amp;.last(10)
   end
 end
 
-# Generating &amp; verifying:
+# Usage:
 token = user.generate_token_for(:password_reset)
-user  = User.find_by_token_for(:password_reset, token) # returns nil if expired, tampered, or already used!</code></pre>
+user = User.find_by_token_for(:password_reset, token) # =&gt; User or nil
+
+# In the generated PasswordsController:
+# User.find_by_password_reset_token!(params[:token])
+# rescues ActiveSupport::MessageVerifier::InvalidSignature when the token is invalid</code></pre>
+      <p>
+        <strong>Output or effect:</strong> <code>find_by_token_for</code> returns the matching record or <code>nil</code>
+        when the signature is invalid, the token is expired, or the JSON value produced by the block no longer matches.
+        By default tokens do not expire; <code>expires_in:</code> adds expiry, and the duration becomes part of the
+        token signature, so changing it invalidates previously generated tokens. The block's return value is embedded
+        in the token as human-readable plaintext JSON, so the API documentation warns that the block must not return
+        sensitive information. It must also produce the same JSON value on generation and on lookup.
+      </p>
     </section>
 
     <section class="card">
-      <h2>4. Authorization: Authentication != Permission (IDOR Prevention)</h2>
-      <div class="analogy">
-        <strong>Security Distinction:</strong> Authentication establishes identity via verified sessions or tokens; authorization evaluates resource-level ownership and role policies (such as Pundit policies) before allowing state mutations.
-      </div>
+      <h2>4. Authorization enforces permissions on each resource</h2>
       <p>
-        Never write <code>@invoice = Invoice.find(params[:id])</code> without scoping to the current user or checking a
-        Policy object (like <strong>Pundit</strong> or Action Policy). Otherwise any logged-in user can change
-        <code>/invoices/101</code> to <code>/invoices/102</code> and steal another customer's data (IDOR):
+        <strong>Definition.</strong> A <strong>policy object</strong> is a plain Ruby class that receives a user and a
+        resource and answers permission questions with boolean methods. An <strong>IDOR</strong> (insecure direct object
+        reference) occurs when a user can access another tenant's record by changing an identifier in a request.
+        Pundit is a third-party authorization gem and is not part of the Rails guides or API documentation; the same
+        policy-object pattern can be written directly in the application.
       </p>
-      <pre><code># Safe Option 1: Always scope Active Record queries through the owner/tenant!
-@invoice = Current.user.organization.invoices.find(params[:id])
+      <pre><code># Scope every lookup through the current user's organization:
+class InvoicesController &lt; ApplicationController
+  before_action :set_invoice, only: [:show, :update]
 
-# Safe Option 2: Dedicated Policy class (Pundit pattern — 100% unit-testable in milliseconds!)
+  def update
+    # Policy check after loading, before any state change:
+    unless InvoicePolicy.new(Current.user, @invoice).update?
+      return head :forbidden
+    end
+
+    if @invoice.update(invoice_params)
+      redirect_to @invoice, notice: "Invoice updated."
+    else
+      render :edit, status: :unprocessable_entity
+    end
+  end
+
+  private
+
+  def set_invoice
+    # A record outside the current organization raises ActiveRecord::RecordNotFound,
+    # which Rails maps to HTTP 404 Not Found.
+    @invoice = Current.user.organization.invoices.find(params[:id])
+  end
+
+  def invoice_params
+    params.expect(invoice: [:amount_cents, :due_on])
+  end
+end
+
+# app/policies/invoice_policy.rb
 class InvoicePolicy
   def initialize(user, invoice)
-    @user, @invoice = user, invoice
+    @user = user
+    @invoice = invoice
   end
 
   def update?
     @user.admin? || (@invoice.organization_id == @user.organization_id &amp;&amp; @invoice.draft?)
   end
 end</code></pre>
+      <p>
+        <strong>Output or effect:</strong> an authenticated user from another organization requests
+        <code>/invoices/42</code>. The scoped lookup raises <code>ActiveRecord::RecordNotFound</code> and the response
+        is HTTP 404; the ownership check never receives the foreign record. When a record belongs to the same tenant
+        but the policy denies the action, the controller returns HTTP 403 Forbidden. The policy can be unit-tested
+        without HTTP requests or a browser.
+      </p>
+      <p>
+        The official Security guide treats authentication and authorization as separate concerns and recommends
+        checking permissions on every request, including requests made by authenticated users. Authentication only
+        proves identity; it does not prove that the identified user owns the record or holds the required role.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <p><strong>Definition.</strong> The following failures are specific to authentication, tokens, and authorization in Rails applications.</p>
+      <ul>
+        <li><strong>An authenticated user reaches another tenant's record.</strong> A controller that calls <code>Invoice.find(params[:id])</code> after <code>require_authentication</code> exposes any invoice ID to any signed-in user. Scope lookups through <code>Current.user</code> or the current organization and add a policy check for role rules.</li>
+        <li><strong>Authorization check omitted on a state-changing action.</strong> Authentication covers who the user is, not whether an edit or deletion is allowed. Each write action needs a scope or policy check before saving.</li>
+        <li><strong>Timing-based account enumeration.</strong> Calling <code>User.find_by(email_address: ...)&amp;.authenticate(password)</code> returns quickly for unknown emails and slowly for existing emails. <code>User.authenticate_by</code> hashes the password in both cases as documented.</li>
+        <li><strong>Passwords longer than 72 bytes.</strong> <code>has_secure_password</code> validates that password length is at most 72 bytes. Input beyond that limit is rejected by validation rather than silently truncated by BCrypt.</li>
+        <li><strong>Token block returns changing or sensitive data.</strong> A block that returns a timestamp, a random value, or a secret either invalidates tokens unexpectedly or exposes the value inside the plaintext token payload. Return a stable, non-sensitive value such as part of the password salt.</li>
+        <li><strong>Plaintext token assumed to be stored.</strong> <code>generates_token_for</code> tokens are verified by signature and by re-evaluating the block; applications should not treat them as database-persisted single-use records. For one-time use, the block must include state that changes after use, such as the password digest or salt.</li>
+        <li><strong>Generated code left unchanged.</strong> The authentication generator writes editable application files. Defaults such as the session cookie flags, the password reset rate limit, and the mailer delivery method still need review for the deployment environment.</li>
+        <li><strong>Lab output is illustrative.</strong> The browser simulator on this page models policy outcomes and token states with fixed strings. It does not run Rails or BCrypt and does not measure timing.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <p><strong>Definition.</strong> The official sources below were checked on 2026-12-24 against Rails 8.1.4.1 documentation.</p>
+      <ul>
+        <li><a href="https://guides.rubyonrails.org/security.html" target="_blank" rel="noopener noreferrer">Rails Guides: Securing Rails Applications</a></li>
+        <li><a href="https://guides.rubyonrails.org/8_0_release_notes.html" target="_blank" rel="noopener noreferrer">Rails 8.0 Release Notes (Authentication generator)</a></li>
+        <li><a href="https://api.rubyonrails.org/v8.1.4.1/classes/ActiveModel/SecurePassword/ClassMethods.html" target="_blank" rel="noopener noreferrer">API: ActiveModel::SecurePassword::ClassMethods</a></li>
+        <li><a href="https://api.rubyonrails.org/v8.1.4.1/classes/ActiveRecord/SecurePassword/ClassMethods.html" target="_blank" rel="noopener noreferrer">API: ActiveRecord::SecurePassword::ClassMethods</a></li>
+        <li><a href="https://api.rubyonrails.org/v8.1.4.1/classes/ActiveRecord/TokenFor/ClassMethods.html" target="_blank" rel="noopener noreferrer">API: ActiveRecord::TokenFor::ClassMethods</a></li>
+        <li><a href="https://api.rubyonrails.org/v8.1.4.1/classes/ActiveRecord/TokenFor.html" target="_blank" rel="noopener noreferrer">API: ActiveRecord::TokenFor</a></li>
+        <li><a href="https://api.rubyonrails.org/v8.1.4.1/classes/ActiveSupport/CurrentAttributes.html" target="_blank" rel="noopener noreferrer">API: ActiveSupport::CurrentAttributes</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>Which files does <code>bin/rails generate authentication</code> add to an application, and which Rails 8.1 template code enforces authentication by default?</li>
+        <li>Which column must exist for <code>has_secure_password</code>, and which validations does the API add automatically?</li>
+        <li>Why does <code>User.authenticate_by</code> hash the supplied password even when no user matches the email address?</li>
+        <li>Why did the earlier claim about <code>has_secure_password algorithm: :argon2</code> have to be removed from this lesson?</li>
+        <li>What happens when a token generated by <code>generates_token_for</code> is presented after its block value changes, and why must the block avoid sensitive data?</li>
+        <li>How do tenant scoping and a policy object differ in the invoice example, and what HTTP status results from each failure?</li>
+        <li>Why is <code>require_authentication</code> alone insufficient to prevent one organization from editing another organization's invoice?</li>
+      </ol>
     </section>
 
     <section class="lab-panel">

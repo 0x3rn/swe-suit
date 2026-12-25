@@ -19,73 +19,260 @@
   <main class="container">
     <section class="hero">
       <span class="hero-eyebrow">Lesson 04 · Output Contracts &amp; Error Handling</span>
-      <h1>Response Models, Status Codes, Errors &amp; Payload Limits</h1>
+      <h1>Response models, status codes, error handling and payload limits</h1>
       <p>
-        Stop sensitive database columns from leaking into API responses, design consistent error envelopes,
-        pick the right HTTP status codes, and enforce FastAPI's modern request body and form size limits.
+        Scope: how FastAPI filters response data with <code>response_model</code> and return type annotations, which status codes and response classes fit which situations, how <code>HTTPException</code> and custom exception handlers differ, and how request body and form limits are configured. The lesson assumes Pydantic v2 models from lesson 3.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Return Type Annotation vs <code>response_model</code> (Preventing Secret Leaks)</h2>
-      <p>
-        Never return a raw database model directly if it contains fields like <code>hashed_password</code>,
-        <code>stripe_secret_id</code>, or <code>internal_notes</code>. FastAPI uses your return schema as a
-        <strong>security filter</strong>: any field not listed in the output model is automatically stripped out before JSON leaves your server!
-      </p>
-      <pre><code>from fastapi import FastAPI, status
-from pydantic import BaseModel, EmailStr
+      <h2>1. Response models and field filtering</h2>
+      <p>A <strong>response model</strong> is the Pydantic model that declares the shape of the data sent back to the client. FastAPI can derive it from the endpoint's return type annotation (<code>-&gt; UserPublic</code>) or from the <code>response_model=</code> argument of the route decorator. During serialization FastAPI validates the returned value against that model and serializes only the fields the model declares, so undeclared fields do not appear in the <strong>response body</strong>, the bytes sent over the Hypertext Transfer Protocol (HTTP).</p>
+
+      <h3>1.1 Return annotation versus <code>response_model</code></h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Declaration</th>
+            <th>Runtime behaviour</th>
+            <th>When it is the better choice</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>async def f() -&gt; UserPublic</code></td>
+            <td>FastAPI uses <code>UserPublic</code> as the response model. The value is validated and filtered against it.</td>
+            <td>The function actually returns an instance of the annotated type (or values compatible with it). Static type checkers agree with the runtime schema.</td>
+          </tr>
+          <tr>
+            <td><code>@app.get(..., response_model=UserPublic)<br>async def f() -&gt; UserInDB</code></td>
+            <td><code>response_model</code> takes precedence over the return annotation. FastAPI filters the output through <code>UserPublic</code> and documents <code>UserPublic</code> in OpenAPI.</td>
+            <td>The handler returns an internal object such as an object-relational mapping (ORM) row while the public contract is narrower; also when using response options such as <code>response_model_exclude_none=True</code>.</td>
+          </tr>
+          <tr>
+            <td><code>@app.get(..., response_model=None)</code></td>
+            <td>Disables response model generation and validation.</td>
+            <td>The endpoint returns a <code>Response</code> subclass directly, streams data, or produces a schema FastAPI cannot derive.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <pre><code># main.py — complete and runnable with fastapi 0.168.3 and httpx 0.29.0
+from fastapi import FastAPI, status
+from fastapi.testclient import TestClient
+from pydantic import BaseModel, ConfigDict
 
 app = FastAPI()
 
 class UserBase(BaseModel):
-    email: EmailStr
+    model_config = ConfigDict(from_attributes=True)
+    email: str
     full_name: str
 
 class UserCreate(UserBase):
-    password: str  # Input ONLY
+    password: str
 
 class UserInDB(UserBase):
     id: int
-    hashed_password: str  # NEVER expose to clients
+    hashed_password: str
 
 class UserPublic(UserBase):
-    id: int  # Output ONLY
+    id: int
 
-# Option A (Preferred when return matches exact type): Python return type annotation
-@app.post("/users", status_code=status.HTTP_201_CREATED)
-async def create_user(payload: UserCreate) -&gt; UserPublic:
-    db_user = UserInDB(id=1, email=payload.email, full_name=payload.full_name, hashed_password="argon2$secret")
-    # FastAPI filters out hashed_password automatically!
-    return db_user  # Note: mypy prefers response_model=UserPublic when returning UserInDB
+@app.post("/users", response_model=UserPublic, status_code=status.HTTP_201_CREATED)
+async def create_user(payload: UserCreate) -&gt; UserInDB:
+    # The handler builds the full database representation, including the hash.
+    return UserInDB(
+        id=1,
+        email=payload.email,
+        full_name=payload.full_name,
+        hashed_password="argon2-placeholder-hash",
+    )
 
-# Option B (Required for advanced filtering or when returning a different type than mypy expects):
-@app.get("/users/{user_id}", response_model=UserPublic, response_model_exclude_none=True)
-async def read_user(user_id: int) -&gt; UserInDB:
-    return UserInDB(id=user_id, email="ada@example.com", full_name="Ada", hashed_password="argon2$secret")</code></pre>
+client = TestClient(app)
+response = client.post(
+    "/users",
+    json={"email": "ada@example.com", "full_name": "Ada", "password": "secret-value"},
+)
+print(response.status_code)  # 201
+print(response.json())       # {'id': 1, 'email': 'ada@example.com', 'full_name': 'Ada'}</code></pre>
+      <p>Effect: the endpoint returns a <code>UserInDB</code> instance that contains <code>hashed_password</code>, and the client receives only <code>id</code>, <code>email</code> and <code>full_name</code>. The OpenAPI schema for the 201 response describes <code>UserPublic</code>. Because <code>response_model</code> overrides the return annotation, the type checker sees <code>-&gt; UserInDB</code> while the wire contract stays narrow.</p>
 
-      <div class="analogy">
-        <strong>Priority Rule:</strong> If you specify <em>both</em> a return annotation (<code>-&gt; UserInDB</code>) and
-        <code>response_model=UserPublic</code>, <strong><code>response_model</code> always wins</strong> at runtime and in OpenAPI docs—letting static type checkers verify your internal object while FastAPI strips private fields on the wire.
+      <h3>1.2 What filtering does and does not do</h3>
+      <p><code>response_model</code> is a serialization contract, not an access-control mechanism and not a guarantee that sensitive data was never loaded:</p>
+      <ul>
+        <li>The endpoint already constructed the full <code>UserInDB</code> object. The hidden fields exist in memory, were read from the database, and may have been written to logs, traces or error reports before serialization.</li>
+        <li>FastAPI validates and serializes the returned value against the response model. Hidden attributes are not simply trimmed by the web server after routing; the returned object is processed by FastAPI's response serialization path. Expensive computed fields or nested models declared on the response model still run, and any work performed in the endpoint before returning is complete.</li>
+        <li>If the returned object does not fit the response model, FastAPI raises a response validation error and returns <code>500 Internal Server Error</code>. That is why response models should be checked by tests.</li>
+        <li>To avoid loading sensitive columns at all, select only the needed columns in the query (lesson 7) or map the row to a <strong>data transfer object (DTO)</strong> in the service layer. Use <code>response_model</code> as a second line of defence for the output contract.</li>
+      </ul>
+      <div class="warning-box">
+        <strong>Never return database rows or internal objects without an output model.</strong> Returning a <code>UserInDB</code> or ORM object directly where FastAPI has no response model publishes every serializable attribute it can read. Define a public model that lists only the fields a client is allowed to see, and test the exact JavaScript Object Notation (JSON) keys of the response.
       </div>
     </section>
 
     <section class="card">
-      <h2>2. <code>HTTPException</code> &amp; Consistent Custom Error Envelopes</h2>
-      <p>
-        Raise <code>HTTPException</code> for expected client errors (<code>400</code>, <code>401</code>, <code>403</code>, <code>404</code>, <code>409</code>).
-        For domain exceptions (like <code>InsufficientFundsError</code> raised deep in your service layer), register a custom exception handler so your business logic stays completely decoupled from HTTP!
-      </p>
-      <pre><code>from fastapi import FastAPI, HTTPException, Request, status
+      <h2>2. Status codes and response classes</h2>
+      <p>An HTTP status code is a three-digit number in the response that classifies the outcome. FastAPI returns <code>200</code> for successful routes unless the decorator sets another code with <code>status_code=</code>. Use the constants in <code>fastapi.status</code> instead of bare numbers so the intent is searchable and typos are caught by the checker or the tests.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Code</th>
+            <th>Meaning</th>
+            <th>Typical FastAPI use</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>200 OK</code></td><td>Request succeeded and a body follows.</td><td>Default for <code>GET</code>, and for updates that return the updated resource.</td></tr>
+          <tr><td><code>201 Created</code></td><td>A new resource was created.</td><td><code>POST</code> creation endpoints; include the created representation or a <code>Location</code> header.</td></tr>
+          <tr><td><code>204 No Content</code></td><td>Success with no response body.</td><td><code>DELETE</code> or commands that return nothing. Return <code>Response(status_code=204)</code>, not a JSON body.</td></tr>
+          <tr><td><code>400 Bad Request</code></td><td>The request is malformed or violates a protocol rule.</td><td>Exceeded form parser limits (section 4); custom business rule errors where no more specific code fits.</td></tr>
+          <tr><td><code>401 Unauthorized</code></td><td>The request lacks valid authentication credentials. Despite the name, it means unauthenticated.</td><td>Missing, invalid or expired bearer token; send <code>WWW-Authenticate: Bearer</code> (lesson 8).</td></tr>
+          <tr><td><code>403 Forbidden</code></td><td>The requester is authenticated but not allowed to perform the action.</td><td>Role or permission checks fail.</td></tr>
+          <tr><td><code>404 Not Found</code></td><td>The addressed resource does not exist or is not visible to the caller.</td><td>Unknown identifiers; also used to avoid disclosing whether another user's resource exists (lesson 8).</td></tr>
+          <tr><td><code>409 Conflict</code></td><td>The request conflicts with the current state.</td><td>Duplicate unique value, concurrent update conflict, insufficient balance.</td></tr>
+          <tr><td><code>413 Content Too Large</code></td><td>The request body exceeds a configured size limit.</td><td>FastAPI <code>max_body_size</code> limit (section 4).</td></tr>
+          <tr><td><code>422 Unprocessable Content</code></td><td>The request is syntactically understood but fails validation.</td><td>FastAPI's default response for request validation errors.</td></tr>
+          <tr><td><code>500 Internal Server Error</code></td><td>An unexpected server-side failure occurred.</td><td>Unhandled exceptions and response validation errors. Never include stack traces or database messages in the body.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>2.1 Choosing a response class</h3>
+      <p>A <strong>response class</strong> is the Starlette class FastAPI instantiates to build the HTTP response. The default is <code>JSONResponse</code>; it can be changed per route or with <code>FastAPI(default_response_class=...)</code>.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Response class</th>
+            <th>Behaviour</th>
+            <th>Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>JSONResponse</code> (default)</td>
+            <td>Serializes the returned value with Python's standard <code>json</code> module.</td>
+            <td>No extra dependency. Suitable for most Application Programming Interface (API) responses.</td>
+          </tr>
+          <tr>
+            <td><code>ORJSONResponse</code> (deprecated in 0.130.0)</td>
+            <td>Uses the <code>orjson</code> library for serialization and handles types such as <code>datetime</code> and <code>UUID</code> natively.</td>
+            <td>Deprecated in FastAPI 0.130.0; current documentation shows a custom <code>Response</code> subclass using <code>orjson</code>. Requires installing <code>orjson</code> separately. This lesson makes no speed claim; measure with the application's own payloads before switching.</td>
+          </tr>
+          <tr>
+            <td><code>Response(status_code=204)</code></td>
+            <td>Sends an empty body with the given status.</td>
+            <td>Use for <code>204</code>. Returning a JSON body with <code>204</code> violates HTTP semantics; clients and proxies may reject it.</td>
+          </tr>
+          <tr>
+            <td><code>FileResponse</code></td>
+            <td>Streams a file from disk and sets <code>Content-Length</code>, <code>Last-Modified</code>, <code>ETag</code> and <code>Accept-Ranges: bytes</code>; handles range requests with <code>206 Partial Content</code>.</td>
+            <td>Build the path from a server-side identifier, never from raw user input joined to a directory (section 5).</td>
+          </tr>
+          <tr>
+            <td><code>StreamingResponse</code></td>
+            <td>Sends chunks from a generator or async generator.</td>
+            <td>Used for large downloads and server-sent events (lesson 10). Memory stays bounded only if the generator does not accumulate data.</td>
+          </tr>
+          <tr>
+            <td><code>PlainTextResponse</code>, <code>HTMLResponse</code>, <code>RedirectResponse</code></td>
+            <td>Send text, HTML or a redirect with the matching <code>Content-Type</code> or <code>Location</code> header.</td>
+            <td>Useful for browser-facing endpoints, health pages and documentation redirects.</td>
+          </tr>
+        </tbody>
+      </table>
+      <pre><code>from pathlib import Path
+from fastapi import FastAPI, Response
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.testclient import TestClient
+
+app = FastAPI()
+REPORT_PATH = Path("report.csv")
+
+@app.post("/jobs", status_code=202)
+async def start_job() -&gt; dict[str, str]:
+    # Returns a plain dict so FastAPI applies the decorator's status_code=202.
+    # Returning a JSONResponse object directly would keep that object's own status (200).
+    return {"job": "queued"}
+
+@app.delete("/jobs/1", status_code=204)
+async def cancel_job() -&gt; Response:
+    # Deletes the job, then returns an explicit empty response.
+    return Response(status_code=204)
+
+@app.get("/reports/latest")
+async def latest_report() -&gt; FileResponse:
+    if not REPORT_PATH.is_file():
+        return JSONResponse({"detail": "No report has been generated"}, status_code=404)
+    return FileResponse(REPORT_PATH, media_type="text/csv", filename="latest-report.csv")
+
+client = TestClient(app)
+print(client.post("/jobs").status_code)          # 202
+deleted = client.delete("/jobs/1")
+print(deleted.status_code, repr(deleted.content))  # 204 b''
+print(client.get("/reports/latest").status_code)  # 404 when report.csv does not exist</code></pre>
+      <p>Effect: running the file prints <code>202</code>, <code>204 b''</code> and <code>404</code> (when <code>report.csv</code> does not exist). <code>202</code> is the conventional status for "accepted for later processing", <code>204</code> returns an empty body, and the file route returns the file with its headers when it exists and a JSON 404 otherwise. The <code>status_code=202</code> argument applies because the endpoint returns a plain dictionary that FastAPI serializes; returning a <code>JSONResponse</code> or <code>Response</code> object directly sends that object's own status code, so the 204 route sets it on the response itself. Route ordering applies to dynamic and static paths (lesson 2).</p>
+    </section>
+
+    <section class="card">
+      <h2>3. <code>HTTPException</code> and custom exception handlers</h2>
+      <p><code>HTTPException</code> is FastAPI's exception class for expected HTTP failures. Raising it stops the endpoint immediately; FastAPI's registered handler converts it into a JSON response with the given status code, the <code>detail</code> value, and optional headers. A <strong>custom exception handler</strong> is an async function registered for a specific exception class that returns its own response, allowing business logic to raise domain exceptions without importing HTTP response classes.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Mechanism</th>
+            <th>Raised by</th>
+            <th>Response body</th>
+            <th>Use for</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>HTTPException</code></td>
+            <td>Endpoint or dependency code directly</td>
+            <td><code>{"detail": ...}</code> by default</td>
+            <td>Simple, local HTTP errors in route and dependency functions.</td>
+          </tr>
+          <tr>
+            <td>Custom handler for a domain exception</td>
+            <td>Service layer, databases, background code</td>
+            <td>Whatever the handler returns, for example <code>{"error": {"code": ..., "message": ...}}</code></td>
+            <td>Keeping the service layer independent of FastAPI and mapping errors to a consistent error envelope.</td>
+          </tr>
+          <tr>
+            <td>Validation exception handler</td>
+            <td>Request parsing before the endpoint</td>
+            <td>Customized 422 structure (lesson 2)</td>
+            <td>Unifying validation errors with the same error envelope.</td>
+          </tr>
+          <tr>
+            <td>Unhandled exception</td>
+            <td>Any exception with no handler</td>
+            <td><code>500</code> with a generic body (plain text, not JSON, by default)</td>
+            <td>Unexpected bugs. Log the traceback server-side with a request identifier; do not return internals.</td>
+          </tr>
+        </tbody>
+      </table>
+      <pre><code># errors.py — complete and runnable
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
 
 app = FastAPI()
 
 class DomainError(Exception):
-    def __init__(self, code: str, message: str, http_status: int = 400):
+    def __init__(self, code: str, message: str, http_status: int = 400) -&gt; None:
         self.code = code
         self.message = message
         self.http_status = http_status
+
+class InsufficientFundsError(DomainError):
+    def __init__(self, available: int) -&gt; None:
+        super().__init__(
+            code="INSUFFICIENT_FUNDS",
+            message="Account balance is below the transfer amount.",
+            http_status=status.HTTP_409_CONFLICT,
+        )
+        self.available = available
 
 @app.exception_handler(DomainError)
 async def domain_error_handler(request: Request, exc: DomainError) -&gt; JSONResponse:
@@ -98,43 +285,111 @@ async def domain_error_handler(request: Request, exc: DomainError) -&gt; JSONRes
                 "path": request.url.path,
             }
         },
-    )</code></pre>
+    )
 
-      <div class="warning-box">
-        <strong>Never leak stack traces or SQL errors</strong>
-        Unhandled exceptions return <code>500 Internal Server Error</code> with a generic body. Log the real traceback server-side with a request ID, and return only the safe error code + request ID to the caller.
+@app.get("/accounts/{account_id}")
+async def get_account(account_id: int) -&gt; dict[str, int]:
+    if account_id != 1:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    return {"account_id": 1, "balance_cents": 500}
+
+@app.post("/transfers")
+async def create_transfer() -&gt; dict[str, str]:
+    raise InsufficientFundsError(available=500)
+
+client = TestClient(app)
+missing = client.get("/accounts/99")
+print(missing.status_code, missing.json())  # 404 {'detail': 'Account not found'}
+failed = client.post("/transfers")
+print(failed.status_code)  # 409
+print(failed.json()["error"]["code"])  # INSUFFICIENT_FUNDS</code></pre>
+      <p>Effect: <code>HTTPException</code> produces FastAPI's default <code>detail</code> envelope, while <code>InsufficientFundsError</code> is raised by application code and converted by the registered handler into the consistent <code>error</code> envelope. The handler also receives the <code>request</code>, so it can attach the path or a request identifier. Register handlers with <code>app.add_exception_handler(...)</code> or the <code>@app.exception_handler(...)</code> decorator on the application instance; routers do not own exception handlers, so register them on the app even when the exception is raised inside a router module (lesson 11).</p>
+      <div class="danger-box">
+        <strong>Do not return internal details in error responses.</strong> Stack traces, Structured Query Language (SQL) error messages, file paths and exception class names help attackers map the system and can contain secrets or personal data. Configure the application with <code>debug=False</code> in production (the default) and log failures with a request identifier that the client can quote to support.
       </div>
     </section>
 
     <section class="card">
-      <h2>3. FastAPI 0.164–0.165+ Request Body &amp; Form Size Limits</h2>
-      <p>
-        Attackers can exhaust RAM by sending 500 MB JSON bodies or 100,000 tiny multipart form fields.
-        Recent FastAPI releases (<code>0.164.0</code>–<code>0.165.0</code>) introduced built-in configurable limits:
-      </p>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4>Oversized Request Body → <code>413 Content Too Large</code></h4>
-          <p>Rejects payloads exceeding your configured byte cap before Pydantic parses huge JSON trees into memory.</p>
-        </div>
-        <div class="mini-card">
-          <h4>Excessive Form Fields / Files → <code>400 Bad Request</code></h4>
-          <p>Caps multipart form field count, file count, and per-part size to stop hash-flooding and disk-fill attacks.</p>
-        </div>
-      </div>
+      <h2>4. Request body and form size limits</h2>
+      <p>A request body limit is a maximum number of bytes that FastAPI reads from a single request before rejecting it. Without a limit, a client can send an arbitrarily large body and make the worker allocate memory or temporary disk space for it. FastAPI 0.164.0 added the <code>max_body_size</code> configuration in bytes, and FastAPI 0.165.0 added <code>form_limits</code> for multipart and Uniform Resource Locator (URL)-encoded form parsing; both are confirmed against the FastAPI 0.168.3 documentation checked for this lesson.</p>
 
-      <h3>Choosing the Right Response Class</h3>
+      <h3>4.1 Configuring the limits</h3>
       <table>
         <thead>
-          <tr><th>Response Class</th><th>When to Use</th></tr>
+          <tr>
+            <th>Setting</th>
+            <th>Accepted on</th>
+            <th>What it limits</th>
+            <th>Failure status</th>
+          </tr>
         </thead>
         <tbody>
-          <tr><td>Default <code>JSONResponse</code> / <code>ORJSONResponse</code></td><td>Standard REST JSON APIs (<code>ORJSONResponse</code> is Rust-backed &amp; faster for big arrays)</td></tr>
-          <tr><td><code>Response(status_code=204)</code></td><td><code>DELETE</code> or updates with no body (never return JSON with <code>204</code>!)</td></tr>
-          <tr><td><code>FileResponse</code></td><td>Serving a local file from disk with automatic <code>ETag</code>, <code>Last-Modified</code>, and range headers</td></tr>
-          <tr><td><code>StreamingResponse</code> / <code>EventSourceResponse</code></td><td>Large CSV exports, binary streams, or real-time Server-Sent Events</td></tr>
+          <tr>
+            <td><code>max_body_size</code> (bytes)</td>
+            <td><code>FastAPI(...)</code>, <code>APIRouter(...)</code>, <code>include_router(...)</code>, and individual route decorators</td>
+            <td>The whole request body, including form fields, multipart encoding overhead and uploaded file contents. Counts bytes actually read, including chunked requests without a <code>Content-Length</code> header.</td>
+            <td><code>413 Content Too Large</code> if the read exceeds the limit and the response has not started yet. Default is <code>None</code>, meaning no limit.</td>
+          </tr>
+          <tr>
+            <td><code>form_limits={"max_fields": n}</code></td>
+            <td>Same locations as <code>max_body_size</code>; passed to Starlette's form parser.</td>
+            <td>Maximum number of text fields. Default 1,000.</td>
+            <td><code>400 Bad Request</code></td>
+          </tr>
+          <tr>
+            <td><code>form_limits={"max_files": n}</code></td>
+            <td>Same locations.</td>
+            <td>Maximum number of uploaded files in a multipart form. Default 1,000.</td>
+            <td><code>400 Bad Request</code></td>
+          </tr>
+          <tr>
+            <td><code>form_limits={"max_part_size": n}</code></td>
+            <td>Same locations.</td>
+            <td>Maximum size in bytes of each text form field. Default 1 MiB. File parts are bounded by <code>max_body_size</code> instead.</td>
+            <td><code>400 Bad Request</code></td>
+          </tr>
         </tbody>
       </table>
+      <p>The settings inherit independently: a route or router override replaces only the keys it declares, and the app-level default applies elsewhere.</p>
+      <pre><code># limits.py — complete and runnable with fastapi 0.168.3
+from typing import Annotated
+from fastapi import APIRouter, FastAPI, Form, UploadFile
+from fastapi.testclient import TestClient
+
+app = FastAPI(
+    max_body_size=1 * 1024 * 1024,          # 1 MiB for ordinary routes
+    form_limits={"max_fields": 20, "max_part_size": 64 * 1024},
+)
+uploads = APIRouter(prefix="/uploads", max_body_size=10 * 1024 * 1024)  # 10 MiB
+
+@app.post("/notes")
+async def create_note(text: Annotated[str, Form()]) -&gt; dict[str, int]:
+    return {"size": len(text)}
+
+@uploads.post("/documents", form_limits={"max_part_size": 2 * 1024 * 1024})
+async def create_document(file: UploadFile, title: Annotated[str, Form()]) -&gt; dict[str, object]:
+    return {"title": title, "filename": file.filename, "content_type": file.content_type}
+
+app.include_router(uploads)
+
+client = TestClient(app)
+small = client.post("/notes", data={"text": "hello"})
+print(small.status_code)  # 200
+too_large = client.post(
+    "/notes",
+    content=b"x" * (2 * 1024 * 1024),
+    headers={"content-type": "application/x-www-form-urlencoded"},
+)
+print(too_large.status_code)  # 413 for the 2 MiB body against the 1 MiB app limit
+too_many = client.post(
+    "/notes",
+    data={f"field{i}": "v" for i in range(25)},
+)
+print(too_many.status_code)  # 400: form parser limit (25 fields against max_fields=20)</code></pre>
+      <p>Effect: the app-level limit rejects a 2 MiB body with <code>413</code>; the uploads router has its own 10 MiB default and the document route raises only the per-text-field parser limit to 2 MiB. The form parser runs before parameter validation, so a request with 25 fields against <code>max_fields=20</code> returns <code>400 Bad Request</code> even though the endpoint declares only one field.</p>
+      <div class="tip">
+        <strong>Limits belong in more than one layer.</strong> <code>max_body_size</code> protects the application process while the body is read. A reverse proxy such as Nginx or a cloud load balancer can reject oversized requests earlier with its own limit, which is configured separately (lesson 12). Neither replaces the other, and both should be set. Remember that endpoints which read the body stream themselves, such as code calling <code>await request.stream()</code>, start running before FastAPI knows the final size; check the accumulated size in that code as well.
+      </div>
     </section>
 
     <section class="lab-panel">
@@ -142,18 +397,65 @@ async def domain_error_handler(request: Request, exc: DomainError) -&gt; JSONRes
         <h3 class="lab-title">Interactive Lab: Response Filter &amp; Payload Guard Simulator</h3>
         <span class="lab-tag">Interactive Exercise</span>
       </div>
+      <p>Select a scenario to inspect the simulated wire response. The lab is a browser model of the rules; it does not send requests to a running server.</p>
       <div class="controls">
         <label>Response Mode
           <select id="respMode">
-            <option value="public">response_model=UserPublic (Safe Filter)</option>
-            <option value="raw">No response_model (DANGEROUS Leak!)</option>
-            <option value="huge">Body Size 12 MB &gt; 1 MB Limit (413)</option>
+            <option value="public">response_model=UserPublic (fields filtered)</option>
+            <option value="raw">No response_model (sensitive fields exposed)</option>
+            <option value="huge">Body Size 12 MB over 1 MB Limit (413)</option>
             <option value="domain">DomainError: INSUFFICIENT_FUNDS (409)</option>
           </select>
         </label>
         <button class="btn" onclick="runRespLab()">Inspect Wire Response</button>
       </div>
       <div id="respOut" class="output-box"></div>
+    </section>
+
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Treating <code>response_model</code> as if hidden fields were never processed.</strong> With <code>response_model=UserPublic</code>, the endpoint still builds and holds the full <code>UserInDB</code>, including <code>hashed_password</code>; FastAPI validates the returned object against <code>UserPublic</code> and omits undeclared fields only from the serialized wire output. The hidden data was loaded, exists in memory and can still appear in logs, traces and error reports. Select only needed columns and map to a DTO, and use the response model as a second line of defence rather than as the only one.</li>
+        <li><strong>Leaving request bodies unbounded.</strong> <code>max_body_size</code> defaults to <code>None</code>. A single large JSON body, or a chunked body without <code>Content-Length</code>, is read without a configured limit, and uploaded files can grow in memory or temporary storage until the process fails. Set <code>max_body_size</code> and <code>form_limits</code> on the app, override them deliberately on routers and routes, and set a matching limit on the reverse proxy.</li>
+        <li><strong>Returning a JSON body with status <code>204</code>.</strong> HTTP specifies that a <code>204 No Content</code> response has no body. Return <code>Response(status_code=204)</code> and avoid combining <code>status_code=204</code> with a returned dictionary or model.</li>
+        <li><strong>Raising <code>HTTPException</code> after the response has started.</strong> In a streaming response, a background task, or a <code>yield</code> dependency with <code>scope="request"</code> (lesson 5), the status line and headers may already be sent. An <code>HTTPException</code> raised at that point cannot change the status code; it is logged and the client sees a truncated or successful response.</li>
+        <li><strong>Catching every exception and returning <code>500</code> with the exception text.</strong> This both hides the correct client status code and leaks internals. Catch specific domain exceptions, map them to explicit status codes, and let unexpected exceptions reach the generic handler with server-side logging.</li>
+        <li><strong>Registering an exception handler on an <code>APIRouter</code>.</strong> Exception handlers belong to the application. Register them on the <code>FastAPI</code> instance in the application factory (lesson 11), or the exception raised in a router module is not handled as intended.</li>
+        <li><strong>Using <code>ORJSONResponse</code> without installing <code>orjson</code>, or relying on a deprecated response class.</strong> Importing the class fails when <code>orjson</code> is absent, and the failure appears at import time rather than at request time. FastAPI deprecated <code>ORJSONResponse</code> and <code>UJSONResponse</code> in 0.130.0. The current documented path is a custom <code>Response</code> subclass that calls <code>orjson.dumps</code>; add <code>orjson</code> to the project dependencies explicitly and keep the default <code>JSONResponse</code> as fallback where needed.</li>
+        <li><strong>Building <code>FileResponse</code> paths from user input.</strong> A route such as <code>FileResponse(f"uploads/{filename}")</code> lets a request containing <code>../</code> read files outside the upload directory (path traversal). Look the file up by an identifier in the database or resolve the path and verify it stays inside the intended directory before returning it.</li>
+        <li><strong>Confusing <code>422</code> with <code>400</code>, and <code>401</code> with <code>403</code>.</strong> Validation failures on declared parameters and body models produce <code>422</code> by default, while exceeding form parser limits produces <code>400</code>. Missing or invalid credentials are <code>401</code>; valid credentials without permission are <code>403</code>.</li>
+        <li><strong>Publishing exception details through debug mode.</strong> Running with debug tracebacks enabled exposes source paths, variables and sometimes secrets in 500 responses. Keep debug disabled in deployed environments and inspect failures through logs or a tracing system instead.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/response-model/" target="_blank" rel="noopener noreferrer">FastAPI — Response Model, Return Type</a></li>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/response-status-code/" target="_blank" rel="noopener noreferrer">FastAPI — Response Status Code</a></li>
+        <li><a href="https://fastapi.tiangolo.com/advanced/custom-response/" target="_blank" rel="noopener noreferrer">FastAPI — Custom Response classes</a></li>
+        <li><a href="https://fastapi.tiangolo.com/tutorial/handling-errors/" target="_blank" rel="noopener noreferrer">FastAPI — Handling Errors (<code>HTTPException</code> and custom handlers)</a></li>
+        <li><a href="https://fastapi.tiangolo.com/advanced/request-body-limits/" target="_blank" rel="noopener noreferrer">FastAPI — Request Body Limits (<code>max_body_size</code>, <code>form_limits</code>)</a></li>
+        <li><a href="https://fastapi.tiangolo.com/release-notes/" target="_blank" rel="noopener noreferrer">FastAPI release notes (0.164.0 body limits, 0.165.0 form limits, checked through 0.168.3)</a></li>
+        <li><a href="https://starlette.dev/responses/" target="_blank" rel="noopener noreferrer">Starlette — Responses (<code>FileResponse</code>, <code>StreamingResponse</code>, range requests)</a></li>
+        <li><a href="https://starlette.dev/exceptions/" target="_blank" rel="noopener noreferrer">Starlette — Exceptions and error handling</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110" target="_blank" rel="noopener noreferrer">RFC 9110 — HTTP Semantics (status codes and <code>204</code> semantics)</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP — Input Validation Cheat Sheet</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>An endpoint is declared as <code>@app.get("/users/{id}", response_model=UserPublic)</code> and annotated <code>-&gt; UserInDB</code>. Which model determines the JSON sent to the client and documented in OpenAPI, and why?</li>
+        <li>Name three things that <code>response_model</code> filtering does not prevent, and state how selecting only the needed database columns changes the situation.</li>
+        <li>Which status code should a <code>DELETE</code> endpoint return when it has nothing to send, and what object should the handler return?</li>
+        <li>What headers does <code>FileResponse</code> set automatically, and what extra status code does it use for range requests?</li>
+        <li>Give one situation that calls for a custom exception handler instead of raising <code>HTTPException</code> directly in the endpoint, and explain where the handler must be registered.</li>
+        <li>What is the default value of <code>max_body_size</code>, which status code is returned when a read exceeds it, and which status code is returned when a form parser limit is exceeded?</li>
+        <li>Which two <code>form_limits</code> keys limit the number of text fields and uploaded files, and what does <code>max_part_size</code> limit?</li>
+        <li>Why can an <code>HTTPException</code> raised inside a <code>yield</code> dependency with <code>scope="request"</code> fail to change the client's status code?</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">
@@ -176,15 +478,15 @@ async def domain_error_handler(request: Request, exc: DomainError) -&gt; JSONRes
 
       if (mode === "public") {
         const filtered = { id: dbRow.id, email: dbRow.email, full_name: dbRow.full_name };
-        out.textContent = "HTTP 200 OK (SAFE — sensitive fields stripped by UserPublic)\n" + JSON.stringify(filtered, null, 2);
+        out.textContent = "HTTP 200 OK (sensitive fields filtered out of the wire response by UserPublic)\n" + JSON.stringify(filtered, null, 2);
       } else if (mode === "raw") {
-        out.textContent = "HTTP 200 OK (CRITICAL SECURITY LEAK! hashed_password & internal_risk_score exposed!)\n" + JSON.stringify(dbRow, null, 2);
+        out.textContent = "HTTP 200 OK (no response_model: hashed_password and internal_risk_score appear in the wire response)\n" + JSON.stringify(dbRow, null, 2);
       } else if (mode === "huge") {
         out.textContent = "HTTP 413 Content Too Large\n" + JSON.stringify({
-          detail: "Request body exceeds configured maximum limit (1,048,576 bytes). Rejected before JSON parsing."
+          detail: "Request body exceeds configured maximum limit (1,048,576 bytes). Rejected while reading the body."
         }, null, 2);
       } else {
-        out.textContent = "HTTP 409 Conflict (Handled cleanly by @app.exception_handler(DomainError))\n" + JSON.stringify({
+        out.textContent = "HTTP 409 Conflict (handled by the DomainError exception handler)\n" + JSON.stringify({
           error: { code: "INSUFFICIENT_FUNDS", message: "Account balance is below transfer amount.", path: "/transfers" }
         }, null, 2);
       }

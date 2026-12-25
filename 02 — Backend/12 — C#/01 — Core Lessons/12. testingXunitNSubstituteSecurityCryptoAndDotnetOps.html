@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 12 — Testing (xUnit &amp; Testcontainers), Crypto, DATAS GC &amp; Native AOT Docker Ops</title>
+  <title>Lesson 12 — Testing, cryptography, garbage collection and container operations</title>
   <link rel="stylesheet" href="csharp-styles.css" />
 </head>
 <body>
@@ -20,58 +20,323 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 12 · Verification, Cryptography, GC Tuning &amp; Cloud Ops</span>
-      <h1>Testing (xUnit &amp; Testcontainers), Crypto, DATAS GC &amp; Chiseled Native AOT Docker</h1>
+      <span class="hero-eyebrow">Lesson 12 · Verification, security and operations</span>
+      <h1>Testing, cryptography, garbage collection and container operations</h1>
       <p>
-        Ship production .NET services with confidence: deterministic unit tests via <code>FakeTimeProvider</code>,
-        real Postgres integration tests with <strong>Testcontainers for .NET</strong>, timing-safe cryptography,
-        adaptive <strong>DATAS GC</strong>, live profiling with <code>dotnet-trace</code>, and ultra-slim
-        <strong>Ubuntu Chiseled</strong> Docker containers.
+        Scope: unit and integration testing with xUnit, <code>FakeTimeProvider</code> and Testcontainers; cryptographic
+        primitives for tokens, webhook signatures, password hashing and authenticated encryption; garbage collection
+        generations, the Large Object Heap (LOH), finalizers and Dynamic Adaptation To Application Sizes (DATAS);
+        diagnostics tools; and container publishing, including Native Ahead-Of-Time (Native AOT) images. The lesson
+        assumes lessons 1, 7, 9 and 10.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Modern .NET Testing: xUnit + <code>FakeTimeProvider</code> + Testcontainers</h2>
-      <pre><code>using Microsoft.Extensions.Time.Testing;
+      <h2>1. Unit tests, deterministic time and integration tests</h2>
+      <p>
+        A <strong>unit test</strong> exercises one unit of behavior in isolation and runs in milliseconds without
+        external infrastructure. An <strong>integration test</strong> exercises the application together with a real
+        dependency such as a database, message broker or HTTP service. Both belong in a test suite: unit tests give fast
+        feedback on logic; integration tests catch behavior that mocks cannot reproduce, such as SQL constraints,
+        transaction isolation and serialization.
+      </p>
+
+      <h3>1.1 xUnit and <code>FakeTimeProvider</code></h3>
+      <p>
+        <strong>xUnit</strong> is a .NET testing framework that discovers public test classes and methods marked with
+        <code>[Fact]</code> (one case) or <code>[Theory]</code> with data attributes (parameterized cases). xUnit creates
+        a new instance of the test class for each test method, which reduces accidental sharing of instance state.
+        Tests follow arrange-act-assert and assert observable outcomes rather than implementation details.
+      </p>
+      <p>
+        <strong><code>FakeTimeProvider</code></strong> comes from the
+        <code>Microsoft.Extensions.TimeProvider.Testing</code> package. It derives from <code>TimeProvider</code> and
+        returns a time that the test controls. Production code receives a <code>TimeProvider</code>, uses
+        <code>GetUtcNow()</code> and timer APIs from it, and never calls <code>DateTimeOffset.UtcNow</code> directly in
+        the logic under test. A test advances the fake clock instead of sleeping, so the test is fast and does not depend
+        on scheduling.
+      </p>
+      <pre><code>using System;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 public sealed class TokenServiceTests
 {
     [Fact]
-    public void TokenExpiresExactlyAfter15Minutes()
+    public void ComputeExpiry_AddsFifteenMinutes()
     {
-        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 6, 10, 0, 0, TimeSpan.Zero));
+        var clock = new FakeTimeProvider(
+            new DateTimeOffset(2026, 12, 6, 10, 0, 0, TimeSpan.Zero));
         var service = new TokenService(clock);
 
-        var expiry = service.ComputeExpiry();
-        clock.Advance(TimeSpan.FromMinutes(15)); // Zero Thread.Sleep! Instant &amp; 100% deterministic!
+        DateTimeOffset expiry = service.ComputeExpiry();
+        clock.Advance(TimeSpan.FromMinutes(15));
 
         Assert.Equal(clock.GetUtcNow(), expiry);
     }
+}
+
+public sealed class TokenService(TimeProvider time)
+{
+    public DateTimeOffset ComputeExpiry() =&gt; time.GetUtcNow().AddMinutes(15);
 }</code></pre>
-      <div class="warning-box">
-        <strong>Never Use EF Core's In-Memory Provider to Test Real SQL:</strong> EF Core InMemory skips foreign keys, unique indexes, transactions, and PostgreSQL SQL behavior! Use <strong>Testcontainers.PostgreSql</strong> for real database integration tests.
-      </div>
+      <p>
+        The test passes regardless of the machine's clock and completes without waiting. A test that calls
+        <code>Thread.Sleep</code> or compares against the real clock is slower and can fail when the scheduler or a
+        daylight-saving transition changes the result. Injecting <code>TimeProvider</code> is covered in lesson 2.
+      </p>
+
+      <h3>1.2 Integration tests with Testcontainers</h3>
+      <p>
+        <strong>Testcontainers for .NET</strong> starts disposable Docker containers for databases and other services
+        from test code. The test gets a real PostgreSQL, SQL Server or Redis instance, runs migrations, executes the
+        application code and disposes the container afterwards. This detects behavior that EF Core's in-memory provider
+        does not model: foreign keys, unique indexes, check constraints, SQL type conversions, transactions and
+        provider-specific SQL. Testcontainers requires a running Docker daemon or a compatible container runtime, and
+        the test host must be able to pull or already have the image.
+      </p>
+      <pre><code>using System.Threading.Tasks;
+using Testcontainers.PostgreSql;
+using Xunit;
+
+public sealed class OrderRepositoryTests : IAsyncLifetime
+{
+    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder()
+        .WithImage("postgres:17-alpine")
+        .Build();
+
+    public Task InitializeAsync() =&gt; _postgres.StartAsync();
+
+    public Task DisposeAsync() =&gt; _postgres.DisposeAsync().AsTask();
+
+    [Fact]
+    public async Task Rejects_Duplicate_Order_Number()
+    {
+        await using var connection = new Npgsql.NpgsqlConnection(_postgres.GetConnectionString());
+        await connection.OpenAsync();
+        // Run migrations or create the schema, insert an order, and assert
+        // that inserting the same unique order number throws PostgresException.
+    }
+}</code></pre>
+      <p>
+        Keep each test's database state isolated: use a unique schema or database per test class, run migrations once
+        per container, and clean tables between tests. Start the container lazily in a fixture when startup time is
+        significant, but do not share mutable rows between tests that run in parallel. A failed container startup should
+        fail the test with the container log attached; a test that silently falls back to an in-memory database can pass
+        while the production SQL is broken.
+      </p>
+      <table>
+        <thead><tr><th>Test kind</th><th>Dependency</th><th>Typical use</th></tr></thead>
+        <tbody>
+          <tr><td>Unit test</td><td>None; doubles for interfaces</td><td>Domain rules, calculations, state transitions, validation and orchestration logic.</td></tr>
+          <tr><td>Integration test with Testcontainers</td><td>Container runtime and real database</td><td>Repository queries, migrations, constraints, transaction behavior and provider-specific SQL.</td></tr>
+          <tr><td>End-to-end test</td><td>Deployed or composed system</td><td>Critical user journeys across network boundaries; slower and fewer in number.</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section class="card">
-      <h2>2. Production Cryptography &amp; Security Primitives</h2>
-      <ul>
-        <li><strong>Random Tokens:</strong> Always use <code>RandomNumberGenerator.GetBytes(32)</code> (or <code>GetHexString</code>) — NEVER <code>Random.Shared</code> for security tokens, reset links, or API keys!</li>
-        <li><strong>Timing-Safe Comparison:</strong> Always verify webhook HMAC signatures and hashed API keys with <strong><code>CryptographicOperations.FixedTimeEquals(expected, provided)</code></strong> — NEVER <code>SequenceEqual</code> or <code>==</code>!</li>
-        <li><strong>Password Hashing:</strong> Use Argon2id (e.g., <code>Konscious.Security.Cryptography</code> / ASP.NET Core Identity PBKDF2-SHA512 with high iterations) — NEVER raw SHA-256!</li>
-        <li><strong>AES-GCM Encryption:</strong> Use built-in <code>AesGcm</code> with a fresh 96-bit <code>RandomNumberGenerator</code> nonce per message (NEVER reuse a nonce with the same key!).</li>
-      </ul>
+      <h2>2. Cryptography and security primitives</h2>
+      <h3>2.1 Random values, webhook signatures and timing</h3>
+      <p>
+        A <strong>cryptographically secure random number generator (CSPRNG)</strong> produces values that are not
+        predictable from previous outputs. <code>RandomNumberGenerator</code> is the .NET CSPRNG;
+        <code>Random.Shared</code> and <code>new Random()</code> are deterministic pseudo-random generators suitable for
+        simulations or jitter, not for tokens, password-reset links, API keys or nonces. A
+        <strong>Hash-based Message Authentication Code (HMAC)</strong> combines a secret key with a message and produces a
+        tag that proves the message came from someone holding the key. <code>HMACSHA256.HashData(key, data)</code>
+        computes it over the raw request bytes.
+      </p>
+      <p>
+        Comparing a provided tag with the expected tag using <code>==</code> or
+        <code>Enumerable.SequenceEqual</code> can return as soon as the first differing byte is found, which leaks timing
+        information about how many leading bytes matched. <code>CryptographicOperations.FixedTimeEquals</code> compares
+        two spans in time that depends on their lengths, not on the matching prefix. Compute the tag over the exact bytes
+        received, verify it before parsing JavaScript Object Notation (JSON), and reject missing or malformed tags.
+      </p>
+      <pre><code>using System;
+using System.Security.Cryptography;
+using System.Text;
+
+byte[] secret = Encoding.UTF8.GetBytes("replace-with-a-secret-from-key-management");
+byte[] payload = Encoding.UTF8.GetBytes("{\"event\":\"invoice.paid\",\"id\":42}");
+
+byte[] expected = HMACSHA256.HashData(secret, payload);
+byte[] valid = HMACSHA256.HashData(secret, payload);
+bool accepted = CryptographicOperations.FixedTimeEquals(expected, valid);
+Console.WriteLine(accepted); // output: True
+
+byte[] tampered = (byte[])payload.Clone();
+tampered[0] ^= 1;
+byte[] invalid = HMACSHA256.HashData(secret, tampered);
+Console.WriteLine(CryptographicOperations.FixedTimeEquals(expected, invalid)); // output: False</code></pre>
+      <p>
+        A signature check alone does not prevent replay. Include a timestamp and a unique event identifier in the signed
+        payload, reject timestamps outside an accepted window and keep a short-lived record of processed identifiers when
+        the operation is not naturally idempotent. Secrets belong in a key-management service or environment
+        configuration, not in source code or logs.
+      </p>
+
+      <h3>2.2 Password hashing and authenticated encryption</h3>
+      <p>
+        Passwords must be stored with a slow, salted password-hashing function designed for the purpose, such as
+        Argon2id, scrypt or bcrypt, or the PBKDF2 implementation in ASP.NET Core Identity with a work factor calibrated
+        to the server. A fast hash such as SHA-256 or MD5 is unsuitable because an attacker with a database copy can test
+        guesses at high speed. Each password needs a unique random salt; the stored value includes the algorithm,
+        parameters and salt so it can be verified and upgraded when parameters change.
+      </p>
+      <p>
+        <strong>Authenticated encryption with associated data (AEAD)</strong> protects both confidentiality and integrity.
+        .NET provides AES-GCM through <code>AesGcm</code>: a 256-bit key, a 96-bit nonce and a 128-bit authentication tag
+        are the usual parameters. A nonce must never be reused with the same key, because reuse breaks both
+        confidentiality and authenticity for AES-GCM. Generate a fresh random nonce per message and store it alongside
+        the ciphertext; never derive it from a counter that can restart or repeat. Keep keys in a key-management service
+        and rotate them when exposure is suspected.
+      </p>
+      <pre><code>using System;
+using System.Security.Cryptography;
+using System.Text;
+
+byte[] key = RandomNumberGenerator.GetBytes(32);
+byte[] nonce = RandomNumberGenerator.GetBytes(12);
+byte[] plaintext = Encoding.UTF8.GetBytes("sensitive payload");
+
+byte[] ciphertext = new byte[plaintext.Length];
+byte[] tag = new byte[16];
+
+using var aes = new AesGcm(key, tagSizeInBytes: 16);
+aes.Encrypt(nonce, plaintext, ciphertext, tag);
+
+byte[] decrypted = new byte[plaintext.Length];
+aes.Decrypt(nonce, ciphertext, tag, decrypted);
+Console.WriteLine(Encoding.UTF8.GetString(decrypted)); // output: sensitive payload</code></pre>
+      <p>
+        <code>Encrypt</code> and <code>Decrypt</code> operate on contiguous buffers; a large message can be processed in
+        chunks with the same nonce and tag only according to the API's documented rules, or by choosing a construction
+        designed for streaming. Decryption throws a <code>CryptographicException</code> when the tag does not match; that
+        exception means the ciphertext, tag, nonce or associated data is wrong or tampered with. Never use a decrypted
+        payload before authentication succeeds.
+      </p>
     </section>
 
     <section class="card">
-      <h2>3. .NET GC (DATAS), Diagnostics &amp; Chiseled Container Ops</h2>
-      <ul>
-        <li><strong>Generational GC (Gen 0, Gen 1, Gen 2 + LOH/POH):</strong> Short-lived request objects die cheaply in Gen 0. Objects &ge; 85,000 bytes land on the <strong>Large Object Heap (LOH)</strong> — avoid allocating large temporary <code>byte[]</code> arrays on every request (rent from <code>ArrayPool&lt;byte&gt;.Shared</code> instead!).</li>
-        <li><strong>DATAS (Dynamic Adaptation To Application Sizes — Default in .NET 9/10/11!):</strong> Server GC automatically scales heap count dynamically to match live memory demand, cutting idle Kubernetes container RAM dramatically!</li>
-        <li><strong>Live Production Profiling:</strong> Inspect running Linux containers with <code>dotnet-counters</code> (live GC/ThreadPool/HTTP metrics), <code>dotnet-trace</code> (CPU flame graphs), and <code>dotnet-dump</code> (memory leak analysis).</li>
-        <li><strong>Ultra-Slim Non-Root Containers:</strong> Deploy with Microsoft's distroless <strong>Ubuntu Chiseled</strong> images (<code>mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled</code> or <code>runtime-deps:10.0-noble-chiseled-aot</code> — no shell, non-root <code>app</code> user, ~20–100 MB total!) or built-in <code>dotnet publish /t:PublishContainer</code> (zero Dockerfile!).</li>
-      </ul>
+      <h2>3. Garbage collection, finalizers, DATAS and diagnostics</h2>
+      <h3>3.1 Generations, the Large Object Heap and pinned objects</h3>
+      <p>
+        The .NET <strong>garbage collector (GC)</strong> is a tracing, generational, compacting collector. It starts from
+        roots such as local variables, static fields and CPU registers, marks reachable objects and reclaims the rest.
+        Objects begin in <strong>generation 0</strong>; survivors of a collection are promoted to
+        <strong>generation 1</strong> and eventually to <strong>generation 2</strong>. Most objects are short-lived, so
+        collecting generation 0 is cheap and frequent, while generation 2 collections are expensive and less frequent.
+      </p>
+      <p>
+        Arrays and objects of <strong>85,000 bytes or more</strong> are allocated on the <strong>Large Object Heap
+        (LOH)</strong>, which is collected only with generation 2 collections and is not compacted by default.
+        Repeatedly allocating and discarding large temporary buffers, such as a 120 KB byte array per request, produces
+        expensive generation 2 pauses. Reuse pooled buffers from <code>ArrayPool&lt;byte&gt;.Shared</code> or a stream
+        pool, and avoid holding large arrays longer than necessary. The <strong>Pinned Object Heap (POH)</strong> holds
+        objects pinned for native interop; it reduces fragmentation of the regular heap and is managed by the runtime
+        and collections classes.
+      </p>
+      <table>
+        <thead><tr><th>Region or mechanism</th><th>What it holds</th><th>Operational consequence</th></tr></thead>
+        <tbody>
+          <tr><td>Generation 0</td><td>New short-lived objects</td><td>Cheap, frequent collections; high allocation rate increases GC work.</td></tr>
+          <tr><td>Generation 2</td><td>Long-lived survivors and LOH</td><td>Expensive full collections; caches and static data eventually live here.</td></tr>
+          <tr><td>LOH</td><td>Arrays and objects at least 85,000 bytes</td><td>Collected with generation 2; large temporary buffers cause pauses.</td></tr>
+          <tr><td>Pinned Object Heap</td><td>Objects pinned for native code</td><td>Keeps pinned addresses stable without fragmenting the regular heaps.</td></tr>
+          <tr><td>Finalization queue</td><td>Unreachable objects with a finalizer</td><td>Delays memory reclamation and uses one finalizer thread; blocking finalizers stall the queue.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>3.2 Finalizers, disposables and DATAS</h3>
+      <p>
+        A finalizable object survives at least one extra collection and is promoted, so adding a finalizer to a class that
+        owns no unmanaged resource increases memory and GC cost without benefit. A blocked finalizer prevents other
+        finalizable objects from being finalized, and an exception thrown on the finalizer thread terminates the process.
+        Implement <code>IDisposable</code> or <code>IAsyncDisposable</code> for deterministic cleanup (lesson 9), wrap
+        unmanaged handles in <code>SafeHandle</code>, call <code>GC.SuppressFinalize</code> after disposal and never
+        allocate or block in a finalizer.
+      </p>
+      <p>
+        <strong>Dynamic Adaptation To Application Sizes (DATAS)</strong> is a Server GC mode that adapts heap count and
+        heap size to the application's live data and memory demand instead of maximizing throughput alone. It was
+        introduced as opt-in in .NET 8 and is enabled by default from .NET 9. DATAS helps a service that has bursty or
+        modest workloads use less memory than throughput-oriented Server GC, which matters in containers with memory
+        limits. It does not fix a memory leak, unbounded cache or missing <code>Dispose</code> call; those must be found
+        and corrected.
+      </p>
+
+      <h3>3.3 Diagnostics tools</h3>
+      <p>
+        The .NET diagnostic tools are separate global tools or container sidecars; they are not part of the runtime
+        image by default. <code>dotnet-counters</code> monitors live counters such as GC heap size, generation
+        collections, exception rate, thread-pool queue length and HTTP request metrics. <code>dotnet-trace</code>
+        records an EventPipe trace for CPU and allocation analysis. <code>dotnet-dump</code> captures a process dump for
+        memory and thread investigation, and <code>dotnet-gcdump</code> captures a managed heap snapshot with lower
+        impact. Start with counters to confirm the symptom, then take a trace or dump with a bounded duration.
+      </p>
+      <pre><code>dotnet tool install -g dotnet-counters
+dotnet-counters monitor -p 12345
+# effect: prints live counter values for process 12345 until Ctrl+C.
+
+dotnet-trace collect -p 12345 --duration 00:00:30
+# effect: records a 30-second trace to a file for analysis in a trace viewer.
+
+dotnet-dump collect -p 12345
+# effect: writes a process dump for offline analysis with dotnet-dump analyze.</code></pre>
+      <p>
+        Diagnostics in production cross trust boundaries: a dump can contain secrets, tokens and personal data, and a
+        diagnostic port may allow process inspection. Restrict access, collect on demand, set retention and redaction
+        rules, and disable diagnostics with <code>DOTNET_EnableDiagnostics=0</code> in environments where the attack
+        surface outweighs the operational need. In hardened chiseled containers that lack a shell, install diagnostic
+        tools in a debug image or run an ephemeral debug container with shared process namespace permissions.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Container publishing and Native AOT images</h2>
+      <p>
+        Container images package the application and its runtime dependencies. .NET SDK container publishing builds an
+        Open Container Initiative (OCI) image from a project without a handwritten Dockerfile by using the
+        <code>PublishContainer</code> target. The base image determines the runtime, the operating system, the user and
+        the included tooling. <strong>Chiseled</strong> Ubuntu images contain only the parts needed to run .NET, have no
+        package manager or shell, and use a non-root user. They reduce attack surface and image size but remove
+        interactive debugging commands; use an ephemeral debug container or a separate debug image instead.
+      </p>
+      <pre><code>dotnet publish --os linux --arch x64 /t:PublishContainer
+# effect: builds an OCI image for Linux x64 using the project's container
+# properties. Example project properties:</code></pre>
+      <pre><code>&lt;PropertyGroup&gt;
+  &lt;ContainerBaseImage&gt;mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled&lt;/ContainerBaseImage&gt;
+  &lt;ContainerRepository&gt;registry.example.com/orders&lt;/ContainerRepository&gt;
+  &lt;ContainerImageTag&gt;1.4.0&lt;/ContainerImageTag&gt;
+  &lt;ContainerPort&gt;8080&lt;/ContainerPort&gt;
+&lt;/PropertyGroup&gt;</code></pre>
+      <p>
+        For a Native AOT published application, the image does not need the .NET runtime; use a runtime-dependencies
+        base image such as <code>mcr.microsoft.com/dotnet/runtime-deps:10.0-noble-chiseled-aot</code> that includes the
+        native libraries and certificates required by an AOT executable. Publish with the same runtime identifier and
+        architecture as the base image, for example <code>-r linux-x64</code>, and test the final image because
+        trimming, globalization, time-zone data and reflection warnings appear only in the published artifact. Use
+        multi-stage builds or separate CI jobs when the build needs a compiler toolchain that the final image must not
+        contain.
+      </p>
+      <p>
+        Run containers as non-root, set a read-only root filesystem where the application allows it, mount writable
+        paths explicitly, set memory and CPU limits and configure the GC for the container limit. Use a supported base
+        image tag aligned with the runtime version (.NET 10 LTS or .NET 11 STS in this module) and rebuild regularly to
+        receive operating-system and runtime patches. Avoid <code>latest</code> tags for production deployment.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: operations diagnostic advisor model</h2>
+      <p>
+        The panel maps a production symptom or goal to a short note. It is a static checklist and does not inspect a
+        running process, build an image or measure performance. The image and startup figures in the preserved panel
+        text are illustrative examples, not results produced by this module.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -91,6 +356,62 @@ public sealed class TokenServiceTests
         <button class="btn" id="runDotOps" type="button">Get Diagnostic Fix</button>
       </div>
       <div class="output-box" id="dotOpsOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Testing against the real clock with <code>Thread.Sleep</code>.</strong> Tests become slow and fail under load or when the system time changes. Inject <code>TimeProvider</code> and advance <code>FakeTimeProvider</code> explicitly.</li>
+        <li><strong>Relying on EF Core's in-memory provider for relational behavior.</strong> It does not enforce foreign keys, unique indexes, check constraints, transactions or provider SQL. Use Testcontainers with the real database engine for integration tests.</li>
+        <li><strong>Leaking Testcontainers instances or sharing mutable database state.</strong> A container that is not disposed keeps running and consumes memory; parallel tests sharing rows interfere. Implement <code>IAsyncLifetime</code>, dispose containers, isolate schemas and clean state between tests.</li>
+        <li><strong>Using <code>Random.Shared</code> for security tokens.</strong> Its output is predictable and unsuitable for reset links, API keys, session identifiers or nonces. Use <code>RandomNumberGenerator</code>.</li>
+        <li><strong>Comparing MACs with <code>==</code> or <code>SequenceEqual</code>.</strong> Early-exit comparison leaks timing information. Use <code>CryptographicOperations.FixedTimeEquals</code> on fixed-length byte spans.</li>
+        <li><strong>Reusing an AES-GCM nonce with the same key.</strong> Nonce reuse breaks confidentiality and lets an attacker forge messages. Generate a fresh random nonce per encryption and store it with the ciphertext.</li>
+        <li><strong>Hashing passwords with SHA-256 or another fast hash.</strong> Fast hashes allow rapid offline guessing. Use a slow salted password hash such as Argon2id, scrypt, bcrypt or tuned PBKDF2, and plan parameter upgrades.</li>
+        <li><strong>Adding finalizers to ordinary classes.</strong> Finalizable objects are promoted, delay reclamation and compete for one finalizer thread. Prefer <code>IDisposable</code>, <code>IAsyncDisposable</code> and <code>SafeHandle</code>; if a finalizer exists, call <code>GC.SuppressFinalize</code> after disposal.</li>
+        <li><strong>Allocating large temporary arrays on every request.</strong> Buffers of 85,000 bytes or more land on the LOH and trigger generation 2 collections. Rent from <code>ArrayPool&lt;T&gt;</code>, stream in chunks or reuse buffers.</li>
+        <li><strong>Calling <code>GC.Collect()</code> as a memory fix.</strong> A full collection pauses the process, does not release reachable objects and does not dispose unmanaged handles. Find the root, bound the cache or fix the missing cleanup instead.</li>
+        <li><strong>Assuming DATAS fixes a leak or an unbounded cache.</strong> DATAS adapts heap size to the live data set; if the live data set grows without bound, the container still reaches its memory limit. Profile allocations and set a cache eviction policy.</li>
+        <li><strong>Running a hardened container without a diagnostic path.</strong> Chiseled images have no shell and no diagnostic tools. Plan for a debug image or an ephemeral debug container with process-namespace sharing, and control access to dumps and traces.</li>
+        <li><strong>Publishing a Native AOT image with the wrong runtime identifier or base image.</strong> An AOT binary targets a specific operating system and architecture and needs matching native dependencies and certificates. Build and test the exact published image in CI.</li>
+        <li><strong>Using an unsupported or floating base image tag.</strong> A <code>latest</code> tag or an out-of-support runtime can break builds or lose security patches. Pin a supported version tag aligned with .NET 10 LTS or .NET 11 STS and update deliberately.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://xunit.net/" target="_blank" rel="noopener noreferrer">xUnit.net — documentation</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/testing/unit-testing-with-dotnet-test" target="_blank" rel="noopener noreferrer">Microsoft Learn — Unit testing C# with dotnet test and xUnit</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/api/microsoft.extensions.time.testing.faketimeprovider" target="_blank" rel="noopener noreferrer">Microsoft Learn — FakeTimeProvider class</a></li>
+        <li><a href="https://dotnet.testcontainers.org/" target="_blank" rel="noopener noreferrer">Testcontainers for .NET — documentation</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.randomnumbergenerator" target="_blank" rel="noopener noreferrer">Microsoft Learn — RandomNumberGenerator class</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.cryptographicoperations.fixedtimeequals" target="_blank" rel="noopener noreferrer">Microsoft Learn — CryptographicOperations.FixedTimeEquals</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.aesgcm" target="_blank" rel="noopener noreferrer">Microsoft Learn — AesGcm class</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/security/data-protection/consumer-apis/password-hashing" target="_blank" rel="noopener noreferrer">Microsoft Learn — Password hashing in ASP.NET Core</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP — Password Storage Cheat Sheet</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/standard/garbage-collection/" target="_blank" rel="noopener noreferrer">Microsoft Learn — Garbage collection in .NET</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/standard/garbage-collection/large-object-heap" target="_blank" rel="noopener noreferrer">Microsoft Learn — The Large Object Heap</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/csharp/programming-guide/classes-and-structs/finalizers" target="_blank" rel="noopener noreferrer">Microsoft Learn — Finalizers</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/standard/garbage-collection/datas" target="_blank" rel="noopener noreferrer">Microsoft Learn — Dynamic adaptation to application sizes (DATAS)</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/diagnostics/" target="_blank" rel="noopener noreferrer">Microsoft Learn — .NET diagnostics tools</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/containers/sdk-publish" target="_blank" rel="noopener noreferrer">Microsoft Learn — Containerize a .NET app with dotnet publish</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/docker/container-images" target="_blank" rel="noopener noreferrer">Microsoft Learn — .NET container images</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>What makes a unit test different from an integration test, and which defects does each kind find?</li>
+        <li>How does injecting <code>TimeProvider</code> and advancing <code>FakeTimeProvider</code> make a time-dependent test deterministic?</li>
+        <li>Why is EF Core's in-memory provider unsuitable for testing relational constraints and transactions?</li>
+        <li>Why must a webhook signature be computed over the raw request bytes before JSON parsing, and why is <code>FixedTimeEquals</code> used?</li>
+        <li>Why is AES-GCM nonce reuse with the same key a critical defect, and how is a nonce generated and stored?</li>
+        <li>Which objects go to the Large Object Heap, and how can a service avoid repeated large temporary allocations?</li>
+        <li>Why does adding a finalizer to a class without unmanaged resources increase GC cost?</li>
+        <li>What does DATAS adapt, why does it not repair a memory leak, and what are the trade-offs of a chiseled container image?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

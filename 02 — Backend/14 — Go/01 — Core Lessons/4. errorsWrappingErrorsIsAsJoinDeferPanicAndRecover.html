@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 04 — Error Values, %w Wrapping, errors.Is/As/Join, defer &amp; panic/recover</title>
+  <title>Lesson 04 — Error values, wrapping, errors.Is/As, defer, panic, and recover</title>
   <link rel="stylesheet" href="go-styles.css" />
 </head>
 <body>
@@ -20,74 +20,350 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 04 · Explicit, Composable Failure Engineering</span>
-      <h1>Errors (<code>%w</code>, <code>errors.Is</code>/<code>As</code>/<code>Join</code>), <code>defer</code> Mechanics &amp; <code>panic</code>/<code>recover</code></h1>
+      <span class="hero-eyebrow">Lesson 04 · Errors, control flow, and recovery boundaries</span>
+      <h1>Errors, wrapping, defer, panic and recover</h1>
       <p>
-        In Go, <strong>errors are ordinary values</strong> — not invisible stack-unwinding exceptions! That makes
-        every failure path explicit, inspectable, and zero-overhead. Master wrapping chains, multi-error aggregation,
-        <code>defer</code>'s subtle argument-evaluation rules, and strict <code>panic</code> boundaries.
+        Scope: the <code>error</code> interface, sentinel and typed errors, wrapping with <code>%w</code> together with
+        <code>errors.Is</code>, <code>errors.As</code>, and <code>errors.Join</code>, the evaluation and ordering rules of
+        <code>defer</code>, and the limited role of <code>panic</code> and <code>recover</code>. The lesson assumes the
+        interface and method concepts from lesson 3.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Wrapping &amp; Inspecting Errors (<code>%w</code>, <code>errors.Is</code>, <code>errors.As</code>, <code>errors.Join</code>)</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Returning a raw <code>sql.ErrNoRows</code> up 4 layers tells you nothing about WHICH order or user failed. Wrapping with <code>fmt.Errorf("load order %s: %w", id, err)</code> adds rich operational context at every layer while keeping the original sentinel/typed error programmatically inspectable via <code>errors.Is</code> and <code>errors.As</code>!
-      </div>
-      <pre><code>var ErrOrderNotFound = errors.New("order not found")
+      <h2>1. Error values and the error interface</h2>
+      <p>
+        An <strong>error</strong> in Go is a value. The predeclared interface type <code>error</code> is defined as
+        <code>interface{ Error() string }</code>, so any type with an <code>Error() string</code> method can be carried
+        as an error. Functions return errors as an ordinary last result rather than throwing them, and the caller
+        decides how to handle them.
+      </p>
+      <p>
+        <code>errors.New</code> creates a sentinel error with a fixed message. <code>fmt.Errorf</code> formats a new
+        error message, and with the <code>%w</code> verb it also records the error passed to that verb as a
+        <strong>wrapped</strong> error. A wrapped error exposes the original value through an <code>Unwrap() error</code>
+        (or <code>Unwrap() []error</code>) method, which the <code>errors</code> package follows when inspecting a chain.
+      </p>
+      <table>
+        <thead><tr><th>Constructor</th><th>Value produced</th><th>Typical use</th></tr></thead>
+        <tbody>
+          <tr><td><code>errors.New("not found")</code></td><td>Sentinel error with a fixed message.</td><td>Package-level conditions callers compare with <code>errors.Is</code>.</td></tr>
+          <tr><td><code>fmt.Errorf("read %s: %v", name, err)</code></td><td>New error whose message includes the original text; no wrapping.</td><td>Adding context when the cause is not needed programmatically.</td></tr>
+          <tr><td><code>fmt.Errorf("read %s: %w", name, err)</code></td><td>New error whose <code>Unwrap</code> returns <code>err</code>.</td><td>Adding context while keeping the cause inspectable.</td></tr>
+          <tr><td>Custom struct implementing <code>Error() string</code></td><td>Error carrying structured fields such as an identifier or retry hint.</td><td>Callers retrieve details with <code>errors.As</code>.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>package main
 
-type RateLimitError struct {
-    RetryAfter time.Duration
-}
-func (e *RateLimitError) Error() string { return fmt.Sprintf("rate limited; retry in %s", e.RetryAfter) }
+import (
+    "errors"
+    "fmt"
+    "os"
+)
 
-// Wrap with %w (NEVER use %v if callers need errors.Is / errors.As!):
-func (r *OrderRepo) Find(ctx context.Context, id string) (Order, error) {
-    // ...
-    if errors.Is(err, pgx.ErrNoRows) {
-        return Order{}, fmt.Errorf("find order %s: %w", id, ErrOrderNotFound)
+var ErrNotFound = errors.New("not found")
+
+func find(id string) (string, error) {
+    if id == "missing" {
+        return "", ErrNotFound
     }
-    return order, nil
+    return "record-" + id, nil
 }
 
-// Inspect wrapped error chains safely (NEVER use err == ErrOrderNotFound!):
-if errors.Is(err, ErrOrderNotFound) {
-    http.Error(w, "not found", http.StatusNotFound)
-    return
-}
-var rlErr *RateLimitError
-if errors.As(err, &amp;rlErr) {
-    w.Header().Set("Retry-After", strconv.Itoa(int(rlErr.RetryAfter.Seconds())))
-    http.Error(w, "too many requests", http.StatusTooManyRequests)
-    return
-}
+func main() {
+    _, err := find("missing")
+    fmt.Println(err)
+    fmt.Println(err == ErrNotFound)
 
-// Aggregate multiple cleanup/validation errors cleanly (Go 1.20+):
-combinedErr := errors.Join(err1, err2)</code></pre>
-      <div class="warning-box">
-        <strong>Rule — Handle OR Return, Never Both</strong> Don't log an error at the repository layer, log it AGAIN at the service layer, and log it a THIRD time at the HTTP handler! Wrap with context as it bubbles up (<code>fmt.Errorf("...: %w", err)</code>) and log ONCE cleanly at the top boundary!
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>2. <code>defer</code> Rules: LIFO Order, Eager Arguments &amp; Loop Leak Trap</h2>
-      <ul>
-        <li><strong>LIFO (Last-In, First-Out):</strong> Multiple <code>defer</code> statements execute in reverse order when the enclosing <strong>function</strong> returns (NOT when a <code>for</code> loop iteration ends!).</li>
-        <li><strong>Arguments Evaluate Immediately:</strong> <code>defer logDuration(time.Now())</code> evaluates <code>time.Now()</code> right when <code>defer</code> is registered — wrap in a closure <code>defer func() { logDuration(time.Since(start)) }()</code> if you need execution-time values!</li>
-        <li><strong>Never <code>defer f.Close()</code> Inside a 10,000-Iteration Loop:</strong> All 10,000 files stay open until the entire function exits, causing <code>too many open files</code>! Extract each iteration into a helper function.</li>
-        <li><strong>Check Write Close Errors!</strong> For read-only files <code>defer f.Close()</code> is fine, but for <em>writable</em> files a final flush error can happen in <code>f.Close()</code> — capture it via named return <code>err = errors.Join(err, f.Close())</code>!</li>
-      </ul>
-    </section>
-
-    <section class="card">
-      <h2>3. <code>panic</code> and <code>recover</code> — Reserved Strictly for Programmer Bugs</h2>
+    _, err = os.Open("does-not-exist.txt")
+    fmt.Println(errors.Is(err, os.ErrNotExist))
+    fmt.Println(err)
+}</code></pre>
+      <p>Output on a Unix-like system (the final line contains platform-specific path details):</p>
+      <pre><code>not found
+true
+true
+open does-not-exist.txt: no such file or directory</code></pre>
       <p>
-        Never use <code>panic</code> for normal runtime errors (missing user, bad JSON, network timeout) — return an <code>error</code>! Reserve <code>panic</code> strictly for impossible invariant violations or startup misconfiguration (e.g., <code>regexp.MustCompile</code>). At the HTTP server edge, a top-level recovery middleware runs <code>defer func() { if r := recover(); r != nil { ... } }()</code> (note: <code>net/http</code> automatically recovers per-request panics, though custom middleware lets you log structured JSON + metrics!).
+        The <code>os.Open</code> result is a typed error whose chain includes <code>os.ErrNotExist</code>, which is why
+        <code>errors.Is</code> succeeds even though the message differs. Comparing errors with <code>==</code> only works
+        for the same sentinel or comparable concrete values; it does not walk wrapped errors.
       </p>
-      <div class="danger-box">
-        <strong>Goroutine Panic Trap:</strong> <code>recover()</code> ONLY catches panics in the <strong>SAME goroutine</strong>! An unrecovered panic inside a spawned background <code>go worker()</code> crashes the ENTIRE Go process immediately!
+    </section>
+
+    <section class="card">
+      <h2>2. Wrapping, errors.Is, errors.As, and errors.Join</h2>
+      <p>
+        <code>errors.Is(err, target)</code> reports whether any error in <code>err</code>'s chain matches
+        <code>target</code>, either because it is the same value or because the error implements an
+        <code>Is(error) bool</code> method that accepts it. <code>errors.As(err, &amp;target)</code> reports whether any
+        error in the chain is assignable to the type pointed to by <code>target</code> and, if so, copies that error into
+        <code>*target</code>. The second argument must be a non-nil pointer to a type implementing <code>error</code>.
+      </p>
+      <p>
+        <code>errors.Join(errs...)</code> combines several errors into one whose <code>Unwrap() []error</code> exposes
+        all of them. <code>errors.Is</code> and <code>errors.As</code> search every branch, so joined errors remain
+        inspectable.
+      </p>
+      <pre><code>package main
+
+import (
+    "errors"
+    "fmt"
+    "strconv"
+)
+
+type ValidationError struct {
+    Field string
+    Code  int
+}
+
+func (e *ValidationError) Error() string {
+    return fmt.Sprintf("%s: validation code %d", e.Field, e.Code)
+}
+
+func parsePort(s string) (int, error) {
+    n, err := strconv.Atoi(s)
+    if err != nil {
+        return 0, fmt.Errorf("parse port %q: %w", s, err)
+    }
+    if n &lt; 1 || n &gt; 65535 {
+        return 0, &amp;ValidationError{Field: "port", Code: 7}
+    }
+    return n, nil
+}
+
+func main() {
+    _, err := parsePort("http")
+    fmt.Println(errors.Is(err, strconv.ErrSyntax), err)
+
+    _, err = parsePort("70000")
+    var ve *ValidationError
+    fmt.Println(errors.As(err, &amp;ve), ve.Field, ve.Code)
+
+    combined := errors.Join(errors.New("db down"), &amp;ValidationError{Field: "name", Code: 2})
+    fmt.Println(errors.Is(combined, strconv.ErrSyntax))
+    var ve2 *ValidationError
+    ok := errors.As(combined, &amp;ve2)
+    fmt.Println(ok, ve2 != nil &amp;&amp; ve2.Field == "name")
+}</code></pre>
+      <p>Output:</p>
+      <pre><code>true parse port "http": strconv.Atoi: parsing "http": invalid syntax
+true port 7
+false
+true true</code></pre>
+      <table>
+        <thead><tr><th>Function</th><th>Question answered</th><th>Argument rules</th></tr></thead>
+        <tbody>
+          <tr><td><code>errors.Is(err, target)</code></td><td>Does the chain contain <code>target</code> (or something that declares itself equal)?</td><td><code>target</code> is any value; typically a sentinel error.</td></tr>
+          <tr><td><code>errors.As(err, &amp;target)</code></td><td>Does the chain contain an error assignable to <code>target</code>'s type?</td><td><code>&amp;target</code> is a non-nil pointer to an error type or interface; otherwise <code>As</code> panics.</td></tr>
+          <tr><td><code>errors.Join(errs...)</code></td><td>How are multiple independent errors returned together?</td><td>Nil elements are ignored; the result is nil when all elements are nil.</td></tr>
+          <tr><td><code>errors.Unwrap(err)</code></td><td>What single error does <code>err</code> wrap?</td><td>Returns nil for joined errors or non-wrapping errors.</td></tr>
+        </tbody>
+      </table>
+      <div class="warning-box">
+        <strong>Wrap once at each boundary with a short context prefix.</strong> Repeatedly wrapping the same error at
+        every layer produces long messages. Use <code>%w</code> when a caller may need to test or inspect the cause, and
+        <code>%v</code> or <code>%s</code> when only text is wanted. A single <code>fmt.Errorf</code> call may use
+        <code>%w</code> more than once to wrap multiple errors.
       </div>
+    </section>
+
+    <section class="card">
+      <h2>3. defer: evaluation, ordering, and loop behavior</h2>
+      <p>
+        The <code>defer</code> statement schedules a function call to run just before the surrounding function returns,
+        including when it returns through a panic. The deferred call's <strong>arguments are evaluated immediately</strong>
+        at the <code>defer</code> statement; the function value expression is evaluated then as well. Deferred calls in
+        one function run in last-in, first-out (<strong>LIFO</strong>) order: the most recently deferred call runs first.
+      </p>
+      <pre><code>package main
+
+import "fmt"
+
+func ordered() {
+    for i := 0; i &lt; 3; i++ {
+        defer fmt.Println("deferred", i)
+    }
+    fmt.Println("body done")
+}
+
+func eager(x int) {
+    defer fmt.Println("eager argument:", x)
+    x = 99
+    fmt.Println("before return, x =", x)
+}
+
+func closure() {
+    x := 1
+    defer func() { fmt.Println("closure sees x =", x) }()
+    x = 99
+}
+
+func main() {
+    ordered()
+    eager(1)
+    closure()
+}</code></pre>
+      <p>Output:</p>
+      <pre><code>body done
+deferred 2
+deferred 1
+deferred 0
+before return, x = 99
+eager argument: 1
+closure sees x = 99</code></pre>
+      <table>
+        <thead><tr><th>Form</th><th>When the value is read</th><th>Result in the example</th></tr></thead>
+        <tbody>
+          <tr><td><code>defer fmt.Println(x)</code></td><td>At the <code>defer</code> statement; <code>x</code> is copied as an argument.</td><td><code>1</code></td></tr>
+          <tr><td><code>defer func() { fmt.Println(x) }()</code></td><td>At function return, when the deferred closure runs and reads the variable.</td><td><code>99</code></td></tr>
+          <tr><td><code>defer fmt.Println("deferred", i)</code> inside a loop</td><td>Arguments captured on each iteration, but all calls run at function return.</td><td><code>2</code>, <code>1</code>, <code>0</code> in LIFO order</td></tr>
+          <tr><td><code>defer f.Close()</code> inside a loop</td><td>The close call is scheduled for function return, not loop iteration.</td><td>All files stay open until the function returns</td></tr>
+        </tbody>
+      </table>
+      <p>
+        A named result can be read or modified by a deferred closure because the deferred function runs after the
+        return values are assigned and before control returns to the caller. This is how a deferred function can append
+        a diagnostic to a returned error, and why it can also surprise a reader if the modification is hidden.
+      </p>
+      <p>
+        <code>defer</code> is function-scoped. Placing <code>defer f.Close()</code> inside a loop over many files or
+        database rows postpones every close until the function returns and can exhaust file descriptors or hold many
+        open rows. Extract the loop body into a helper function, or close resources explicitly at the end of each
+        iteration when the loop must remain a single function.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. panic and recover</h2>
+      <p>
+        A <strong>panic</strong> stops ordinary execution of the current function, runs its deferred calls, and then
+        unwinds the goroutine's stack calling deferred functions in each frame. If the panic is not recovered, the
+        program prints a stack trace and exits with a non-zero status. A Go panic is not an exception: it is intended
+        for states the program cannot continue from, such as an out-of-range index, a nil map write, or an invalid
+        internal invariant, rather than for ordinary errors passed to callers.
+      </p>
+      <p>
+        <strong>recover</strong> is a built-in function that stops a panicking sequence. It works only when called
+        directly by a deferred function: a call to <code>recover</code> from an ordinary function, or from a function
+        called by the deferred function, returns <code>nil</code> and does not stop the panic. When it succeeds, it
+        returns the value passed to <code>panic</code>.
+      </p>
+      <pre><code>package main
+
+import "fmt"
+
+func safeDivide(a, b int) (result int, err error) {
+    defer func() {
+        if r := recover(); r != nil {
+            err = fmt.Errorf("divide failed: %v", r)
+        }
+    }()
+    return a / b, nil
+}
+
+func indirectRecover() {
+    defer func() {
+        helper()
+    }()
+    panic("boom")
+}
+
+func helper() {
+    // recover is called by helper, which is not the deferred function itself.
+    fmt.Println("helper recover:", recover())
+}
+
+func main() {
+    r, err := safeDivide(10, 0)
+    fmt.Println(r, err)
+    r, err = safeDivide(10, 2)
+    fmt.Println(r, err)
+
+    defer func() {
+        fmt.Println("outer recover:", recover())
+    }()
+    indirectRecover()
+}</code></pre>
+      <p>Output:</p>
+      <pre><code>0 divide failed: runtime error: integer divide by zero
+5 &lt;nil&gt;
+helper recover: &lt;nil&gt;
+outer recover: boom</code></pre>
+      <p>
+        In <code>indirectRecover</code>, <code>helper</code> calls <code>recover</code> but <code>helper</code> is not
+        the deferred function, so the call returns <code>nil</code> and the panic continues to unwind into
+        <code>main</code>, where the deferred closure calls <code>recover</code> directly and prints the panic value.
+        Calling <code>recover</code> directly in the deferred closure of <code>safeDivide</code> is what converts the
+        divide-by-zero panic into an error. A panic in a goroutine created by the <code>go</code> statement cannot be
+        recovered by the parent goroutine; each goroutine that uses recovery needs its own deferred recovery boundary.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Choosing between errors and panics</h2>
+      <p>
+        Return errors for conditions the caller can reasonably handle: invalid input, missing records, failed network
+        calls, and context cancellation. Reserve panics for programmer errors and unrecoverable invariants inside a
+        package. When a package does panic at an application programming interface (API) boundary, convert the panic to
+        an error with <code>recover</code> at the boundary and re-panic or return an error with the stack context
+        attached.
+      </p>
+      <table>
+        <thead><tr><th>Approach</th><th>Appropriate for</th><th>Caller obligation</th></tr></thead>
+        <tbody>
+          <tr><td>Sentinel error with <code>errors.Is</code></td><td>A small fixed set of conditions such as not found or permission denied.</td><td>Compare with <code>errors.Is</code>; do not compare message strings.</td></tr>
+          <tr><td>Typed error with <code>errors.As</code></td><td>Errors with structured data such as field name, limit, or retry delay.</td><td>Declare a pointer variable and pass its address to <code>errors.As</code>.</td></tr>
+          <tr><td>Wrapped error with <code>%w</code></td><td>Adding operation context while preserving the cause.</td><td>Decide whether to wrap again; avoid duplicating the same context at each layer.</td></tr>
+          <tr><td><code>panic</code> internal to a package</td><td>Impossible internal states detected by the package itself.</td><td>Recover only at a documented boundary and return an error.</td></tr>
+          <tr><td><code>panic</code> in an HTTP handler</td><td>Not recommended as control flow.</td><td><code>net/http</code> recovers handler panics and closes the connection; the client sees a broken request, and logs record the stack.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>package main
+
+import (
+    "errors"
+    "fmt"
+)
+
+type RetryableError struct {
+    Err        error
+    RetryAfter int
+}
+
+func (e *RetryableError) Error() string {
+    return fmt.Sprintf("retryable (after %ds): %v", e.RetryAfter, e.Err)
+}
+
+func (e *RetryableError) Unwrap() error { return e.Err }
+
+var ErrTemporary = errors.New("temporary upstream failure")
+
+func call() error {
+    return fmt.Errorf("fetch profile: %w", &amp;RetryableError{Err: ErrTemporary, RetryAfter: 3})
+}
+
+func main() {
+    err := call()
+    fmt.Println(err)
+
+    var re *RetryableError
+    if errors.As(err, &amp;re) {
+        fmt.Println("retry after", re.RetryAfter)
+    }
+    fmt.Println("temporary:", errors.Is(err, ErrTemporary))
+}</code></pre>
+      <p>Output:</p>
+      <pre><code>fetch profile: retryable (after 3s): temporary upstream failure
+retry after 3
+temporary: true</code></pre>
+      <p>
+        The custom error implements <code>Unwrap</code>, so <code>errors.Is</code> reaches <code>ErrTemporary</code>
+        through the <code>RetryableError</code> and the <code>fmt.Errorf</code> wrapper. Implementing <code>Unwrap</code>
+        alongside a typed error lets callers use both <code>errors.As</code> for structured fields and
+        <code>errors.Is</code> for the underlying cause.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -115,6 +391,53 @@ combinedErr := errors.Join(err1, err2)</code></pre>
       <div class="output-box" id="errGoOut"></div>
     </section>
 
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Matching error text with <code>==</code> or string comparison.</strong> Two errors with the same message are different values, and wrapped errors never equal the sentinel directly. Use <code>errors.Is</code> for sentinels and <code>errors.As</code> for types.</li>
+        <li><strong>Using <code>%v</code> when a caller needs the cause.</strong> <code>fmt.Errorf("op: %v", err)</code> flattens the error, so <code>errors.Is</code> and <code>errors.As</code> return false for the original. Use <code>%w</code> when callers must inspect the cause.</li>
+        <li><strong>Wrapping the same error at every layer.</strong> Repeated context prefixes make messages long and brittle. Wrap at meaningful boundaries and pass the error through otherwise.</li>
+        <li><strong>Typed nil returned as a non-nil interface.</strong> A function returning <code>error</code> that returns a nil pointer of concrete error type gives callers a non-nil error. Return literal <code>nil</code> on success.</li>
+        <li><strong>Calling <code>errors.As</code> with the wrong target.</strong> Passing a non-pointer, a nil pointer, or a pointer to a type that does not implement <code>error</code> panics. Declare <code>var target *MyError</code> and pass <code>&amp;target</code>.</li>
+        <li><strong>Ignoring the second result of <code>errors.As</code> before using the target.</strong> The target keeps its previous value when no match exists, which can be misleading in a loop. Reinitialize it or check the boolean before reading fields.</li>
+        <li><strong>Relying on <code>defer</code> argument capture for a later value.</strong> <code>defer fmt.Println(x)</code> prints the value of <code>x</code> at the <code>defer</code> statement, not the value at return; a deferred closure is required to read the later value.</li>
+        <li><strong>Deferring inside a loop.</strong> All deferred closes run at function return, not iteration end, which can leak file descriptors, rows, or locks. Extract the loop body into a function or close explicitly per iteration.</li>
+        <li><strong>Modifying a named result from a deferred function without documenting it.</strong> This pattern is used to add errors during a close or rollback, but it makes the return value hard to follow. Keep the deferred mutation small and visible near the signature.</li>
+        <li><strong>Calling <code>recover</code> outside a deferred function.</strong> Direct calls in a normal function return nil and do not stop the panic; so does a call made by a helper called from the deferred function. Call <code>recover</code> directly in the deferred closure.</li>
+        <li><strong>Recovering a panic in the wrong goroutine.</strong> Recovery in the parent goroutine cannot catch a panic in a child goroutine. A goroutine started for work that must not crash the process needs its own deferred recovery, usually converting the panic to an error sent back on a channel.</li>
+        <li><strong>Using <code>recover</code> as ordinary error handling.</strong> Panics from runtime faults such as concurrent map writes are fatal errors, not recoverable panics. Errors from operations are returned values; a recovered panic at an application programming interface boundary is a last line of defense.</li>
+        <li><strong>Expecting <code>errors.Unwrap</code> to traverse joined errors.</strong> <code>errors.Unwrap</code> returns nil for an error implementing <code>Unwrap() []error</code>. Use <code>errors.Is</code> or <code>errors.As</code>, which search all joined branches.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://go.dev/blog/error-handling-and-go" target="_blank" rel="noopener noreferrer">Go Blog — Error Handling and Go</a></li>
+        <li><a href="https://go.dev/blog/go1.13-errors" target="_blank" rel="noopener noreferrer">Go Blog — Working with Errors in Go 1.13</a></li>
+        <li><a href="https://go.dev/blog/defer-panic-and-recover" target="_blank" rel="noopener noreferrer">Go Blog — Defer, Panic, and Recover</a></li>
+        <li><a href="https://pkg.go.dev/errors" target="_blank" rel="noopener noreferrer">Package errors — New, Is, As, Unwrap, Join</a></li>
+        <li><a href="https://pkg.go.dev/fmt" target="_blank" rel="noopener noreferrer">Package fmt — Errorf and the %w verb</a></li>
+        <li><a href="https://go.dev/ref/spec#Defer_statements" target="_blank" rel="noopener noreferrer">The Go Language Specification — Defer statements</a></li>
+        <li><a href="https://go.dev/ref/spec#Handling_panics" target="_blank" rel="noopener noreferrer">The Go Language Specification — Handling panics</a></li>
+        <li><a href="https://pkg.go.dev/net/http#Server" target="_blank" rel="noopener noreferrer">Package net/http — Server panic recovery behavior</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>What is the definition of the predeclared <code>error</code> interface, and how do functions usually report failures to callers?</li>
+        <li>What is the difference between <code>fmt.Errorf("op: %v", err)</code> and <code>fmt.Errorf("op: %w", err)</code> when a caller later runs <code>errors.Is</code>?</li>
+        <li>Why does <code>errors.As(err, &amp;target)</code> require a non-nil pointer, and what must <code>target</code>'s type implement?</li>
+        <li>What does <code>errors.Unwrap</code> return for an error produced by <code>errors.Join</code>, and how should a caller inspect joined errors instead?</li>
+        <li>For <code>x := 1; defer fmt.Println(x); x = 99</code>, what is printed, and how does the deferred-closure form differ?</li>
+        <li>In what order do three deferred calls in one function run, and why is deferring <code>f.Close()</code> in a loop a resource leak?</li>
+        <li>Why does calling <code>recover</code> from a helper function invoked by a deferred function fail to stop a panic?</li>
+        <li>Can a deferred function in the parent goroutine recover a panic raised by a child goroutine started with <code>go</code>? Explain the recovery boundary that is required.</li>
+      </ol>
+    </section>
+
     <footer class="lesson-footer">
       <a href="3.%20structsMethodsImplicitInterfacesEmbeddingAndGenerics.html">← Lesson 03: Interfaces, Generics &amp; iter.Seq</a>
       <a href="5.%20goroutinesChannelsSelectContextAndConcurrencyPatterns.html">Lesson 05: Goroutines, Channels, select &amp; Context →</a>
@@ -123,16 +446,16 @@ combinedErr := errors.Join(err1, err2)</code></pre>
 
   <script>
     const defMap = {
-      lifo: "LIFO order: B() executes first, then A() executes second right before returning!",
-      eager: "Prints '1' — defer evaluates argument 'x' IMMEDIATELY when the defer statement runs, NOT when the function exits!",
-      closure: "Prints '99' — closure captures 'x' by reference and reads its final value when the function exits!",
-      loop: "FILE DESCRIPTOR LEAK! defer is FUNCTION-scoped, not loop-scoped — all 5,000 files stay open simultaneously! Extract loop body into processFile(p) helper."
+      lifo: "LIFO order: B() runs first, then A() runs second, both just before the function returns.",
+      eager: "Prints 1: defer evaluates the argument x immediately at the defer statement, not at function exit.",
+      closure: "Prints 99: the deferred closure captures x by reference and reads its final value at function exit.",
+      loop: "File descriptor leak: defer is function-scoped, not loop-scoped, so all 5,000 files stay open until the function returns. Extract the loop body into a helper such as processFile(p)."
     };
     function renderErrGo() {
       const verb = document.getElementById("errVerb").value;
       const errMsg = verb === "%w"
-        ? "errors.Is(err, ErrOrderNotFound) => TRUE! (%w preserves the wrapped error chain for callers)"
-        : "errors.Is(err, ErrOrderNotFound) => FALSE! (%v flattened the error into plain text, breaking the chain!)";
+        ? "errors.Is(err, ErrOrderNotFound) returns true: %w records the wrapped error in the chain for callers."
+        : "errors.Is(err, ErrOrderNotFound) returns false: %v formats the error as text and does not record a wrapped error.";
       document.getElementById("errGoOut").textContent =
         "=== 1. Error Wrapping Inspection ===\n  " + errMsg + "\n\n" +
         "=== 2. defer Execution Behavior ===\n  " + defMap[document.getElementById("defCase").value];

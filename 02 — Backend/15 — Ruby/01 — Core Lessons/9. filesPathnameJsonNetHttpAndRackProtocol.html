@@ -20,90 +20,268 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 09 · Core I/O, Resilient HTTP Clients &amp; The Rack Web Interface</span>
-      <h1>Core <code>Pathname</code>, Safe File I/O, JSON, <code>Net::HTTP</code> &amp; The Rack Protocol</h1>
-      <p>
-        Every Ruby web framework (Rails, Sinatra, Roda, Hanami) speaks one tiny, elegant protocol called
-        <strong>Rack</strong>. Learn Ruby 4.0's built-in <strong>Core <code>Pathname</code></strong>, leak-proof
-        block-scoped file I/O, hardened <code>Net::HTTP</code> timeouts, and how Rack middleware works under the hood!
-      </p>
+      <span class="hero-eyebrow">Lesson 09 · File I/O, data interchange, outbound HTTP and the Rack interface</span>
+      <h1>Core <code>Pathname</code>, safe file I/O, JSON, <code>Net::HTTP</code> and Rack</h1>
+      <p>Scope: Ruby 4.0's core <code>Pathname</code> class, block-scoped file I/O and lexical path checks, parsing JavaScript Object Notation (JSON) with <code>JSON.parse</code>, calling an HTTP (Hypertext Transfer Protocol) endpoint through <code>Net::HTTP</code> with explicit timeouts, and the Rack 3 request and response contract that Ruby web frameworks and servers share. The lesson assumes blocks, exceptions and <code>ensure</code> from Lessons 03 and 07.</p>
     </section>
 
     <section class="card">
-      <h2>1. Ruby 4.0 Core <code>Pathname</code>, Block File I/O &amp; Path Traversal Defense</h2>
+      <h2>1. Core <code>Pathname</code> and block-scoped file I/O</h2>
+      <p>A <strong><code>Pathname</code></strong> is an object that wraps a filesystem path string and provides methods for inspecting and building paths. Ruby 4.0 promoted <code>Pathname</code> from a default gem to a core class, so <code>Pathname.new</code> and the <code>Pathname(...)</code> conversion method are available without a <code>require</code> in Ruby 4.0; on Ruby 3.4 and earlier, code must call <code>require "pathname"</code> first. Methods such as <code>join</code>, <code>+</code> and <code>cleanpath</code> manipulate the path text without accessing the filesystem. <code>expand_path</code> makes a path absolute against the current working directory and expands <code>~</code>; <code>realpath</code> resolves symbolic links and requires the target to exist.</p>
+      <p><strong>Block-scoped file I/O</strong> uses the block form of <code>File.open</code> (or <code>Pathname#open</code>). When a block is given, Ruby opens the file, yields the <code>File</code> object to the block, closes the file when the block finishes, and returns the block's value. The file is closed whether the block returns normally or raises an exception, so an explicit <code>ensure</code> is unnecessary in the block form.</p>
+      <table>
+        <thead>
+          <tr><th>Call form</th><th>Closing behavior</th><th>Use when</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>File.open(path, "r") { |f| ... }</code></td><td>Closes <code>f</code> when the block exits, including on exception. Returns the block's value.</td><td>Default choice for any read or write.</td></tr>
+          <tr><td><code>File.open(path, "r")</code> without a block</td><td>Returns an open <code>File</code>; the caller must call <code>close</code>, usually from <code>ensure</code>.</td><td>When the file object must outlive the current method, and the owner can guarantee cleanup.</td></tr>
+          <tr><td><code>f = File.open(path); begin ... ensure f.close end</code></td><td>Explicit cleanup after the body.</td><td>Legacy code or when several resources need a defined release order; the block form is still shorter.</td></tr>
+        </tbody>
+      </table>
       <pre><code># frozen_string_literal: true
-# Ruby 4.0: Pathname is a built-in CORE class — zero require "pathname" needed!
+# Ruby 3.4 and earlier: require "pathname"
+# Ruby 4.0: Pathname is a core class; no require is needed.
 
 BASE = Pathname("/srv/uploads").expand_path
 
 def safe_read(user_filename)
   target = BASE.join(user_filename).expand_path
-  raise SecurityError, "Path traversal blocked!" unless target.to_s.start_with?("#{BASE}/")
+  raise SecurityError, "path outside upload root" unless target.to_s.start_with?("#{BASE}/")
 
-  # Block form ALWAYS closes the OS file descriptor automatically — even on exceptions!
-  File.open(target, "r") { |f| f.read(64 * 1024) }
-end</code></pre>
+  File.open(target, "r") { |file| file.read(64 * 1024) || "" }
+end
+
+# The block form returns the block value and closes the file:
+content = File.open(__FILE__, "r") { |file| file.read(16) }
+p content.bytesize                                  # =&gt; 16
+
+handle = nil
+File.open(__FILE__, "r") { |file| handle = file }
+p handle.closed?                                    # =&gt; true</code></pre>
+      <p>The example guard is a <strong>lexical prefix check</strong>: it compares normalized path strings after <code>expand_path</code>, which collapses <code>..</code> segments. It rejects <code>../../etc/passwd</code> because the expanded target no longer starts with <code>/srv/uploads/</code>. It does not prove that the opened file is inside the root.</p>
+      <h3>1.1 Limits of a lexical path check</h3>
+      <ul>
+        <li><strong>Symbolic links.</strong> If <code>/srv/uploads/avatar.png</code> is a symlink to <code>/etc/passwd</code>, the expanded path still starts with <code>/srv/uploads/</code>. Use <code>realpath</code> on the target and on the base, then re-check the prefix, or confirm with <code>File.lstat</code> that the final component is not a symlink.</li>
+        <li><strong>Time-of-check to time-of-use (TOCTOU) races.</strong> A check and a later <code>File.open</code> are separate system calls. Another process can replace a path component between them. For hostile local users, prefer operating-system confinement or directory-relative opens; a string check in Ruby cannot close that gap by itself.</li>
+        <li><strong>The base directory itself.</strong> <code>"/srv/uploads".start_with?("/srv/uploads/")</code> is <code>false</code>, so the check also rejects the base directory. That is usually desirable for file reads, but it must be intentional.</li>
+        <li><strong>NUL bytes and unusual names.</strong> <code>Pathname.new</code> raises <code>ArgumentError</code> for a NUL byte in the path. Backslashes are ordinary filename characters on Unix and separators on Windows; normalize only with a documented rule.</li>
+      </ul>
+      <p>Never pass user input directly to <code>eval</code>, <code>system</code> with shell interpolation, or <code>send</code>; this lesson's filename handling addresses only path traversal.</p>
     </section>
 
     <section class="card">
-      <h2>2. Hardened Outbound HTTP (<code>Net::HTTP</code> Timeouts vs <code>HTTPX</code> / <code>Faraday</code>)</h2>
-      <div class="danger-box">
-        <strong>Never Call <code>Net::HTTP.get(uri)</code> Without Explicit Timeouts</strong>
-        <code>Net::HTTP</code> defaults to a <strong>60-second</strong> open/read timeout! One hung partner API ties up all Puma threads in seconds. Always set explicit <code>open_timeout</code>, <code>read_timeout</code>, and <code>write_timeout</code> — or use <strong><code>HTTPX</code></strong> (native HTTP/2 + Fiber Scheduler + persistent pooling) or <strong><code>Faraday</code></strong>!
-      </div>
-      <pre><code>require "net/http"
+      <h2>2. Parsing JSON with <code>JSON.parse</code></h2>
+      <p><strong>JavaScript Object Notation (JSON)</strong> is a text format for arrays, objects, strings, numbers, booleans and <code>null</code>. Ruby's <code>JSON.parse</code> converts a JSON document into Ruby objects: a JSON object becomes a <code>Hash</code>, a JSON array becomes an <code>Array</code>, strings become <code>String</code>, numbers become <code>Integer</code> or <code>Float</code>, <code>true</code>/<code>false</code> become booleans, and <code>null</code> becomes <code>nil</code>.</p>
+      <table>
+        <thead>
+          <tr><th>Option</th><th>Default</th><th>Effect</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>symbolize_names: true</code></td><td><code>false</code> (string keys)</td><td>Returns Symbol keys for JSON object members. Choose one key type consistently: a Symbol key is not equal to a String key in a Hash lookup. Do not pass symbolized keys from untrusted input to <code>send</code> or <code>public_send</code>.</td></tr>
+          <tr><td><code>max_nesting</code></td><td><code>100</code></td><td>Maximum nesting depth. Deeper input raises <code>JSON::NestingError</code>; <code>false</code> disables the check and is unsafe for untrusted input.</td></tr>
+          <tr><td><code>allow_nan</code></td><td><code>false</code></td><td>When <code>false</code>, <code>NaN</code> and <code>Infinity</code> raise <code>JSON::ParserError</code>; these tokens are not valid JSON.</td></tr>
+          <tr><td><code>freeze: true</code></td><td><code>false</code></td><td>Freezes returned objects, which prevents later mutation.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># frozen_string_literal: true
 require "json"
 
-uri = URI("https://api.example.com/v1/rates")
-http = Net::HTTP.new(uri.host, uri.port)
-http.use_ssl = true
-http.open_timeout = 3
-http.read_timeout = 5
-http.write_timeout = 5
+document = '{"order_id": 42, "total": 19.5, "paid": true, "tags": ["priority"], "note": null}'
+data = JSON.parse(document)
+p data.keys                    # =&gt; ["order_id", "total", "paid", "tags", "note"]
+p data["order_id"]             # =&gt; 42
+p data["note"].nil?            # =&gt; true
 
-res = http.get(uri.request_uri, { "Accept" =&gt; "application/json" })
-data = JSON.parse(res.body, symbolize_names: true)</code></pre>
+symbolized = JSON.parse(document, symbolize_names: true)
+p symbolized[:tags]            # =&gt; ["priority"]
+
+begin
+  JSON.parse('{"order_id": }')
+rescue JSON::ParserError =&gt; e
+  p e.class                    # =&gt; JSON::ParserError
+end
+
+begin
+  JSON.parse("[[[[0]]]]", max_nesting: 2)
+rescue JSON::NestingError =&gt; e
+  p e.class                    # =&gt; JSON::NestingError
+end
+
+p JSON.generate({ order_id: 42, paid: true })   # =&gt; '{"order_id":42,"paid":true}'</code></pre>
+      <p><code>JSON::NestingError</code> is a subclass of <code>JSON::ParserError</code>, so a single <code>rescue JSON::ParserError</code> handles malformed syntax and over-deep documents. Parsing proves only that the text is syntactically valid JSON. Validate the shape of the result before using it: a missing key returns <code>nil</code> from <code>Hash#[]</code>, and the wrong type can fail later with <code>NoMethodError</code> or <code>TypeError</code>. Reject unexpected content types and bound the response body size before calling <code>JSON.parse</code> on network input.</p>
     </section>
 
     <section class="card">
-      <h2>3. The Rack Protocol (Powering Rails, Sinatra, Hanami &amp; Puma!)</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Rack defines one contract between ANY Ruby web server (Puma, Falcon, Pitchfork) and ANY Ruby web framework (Rails, Sinatra, Roda): an app is ANY object responding to <code>call(env)</code> that returns a 3-element array <strong><code>[status_int, headers_hash, body_enumerable]</code></strong>!
-      </div>
-      <pre><code># A complete Rack 3 middleware (lowercase header keys required in Rack 3!):
-class RequestTimerMiddleware
-  def initialize(app) = @app = app
+      <h2>3. Outbound HTTP with <code>Net::HTTP</code> and explicit timeouts</h2>
+      <p><strong><code>Net::HTTP</code></strong> is the HTTP client in Ruby's standard library. A request opens a Transmission Control Protocol (TCP) connection, for HTTPS also establishes a Transport Layer Security (TLS) session with certificate verification, sends the request, and waits for the status line, headers and body. Each of those waits needs a bound so a slow or unresponsive peer cannot occupy a thread indefinitely.</p>
+      <table>
+        <thead>
+          <tr><th>Attribute</th><th>Initial value in Ruby 4.0</th><th>What it bounds</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>open_timeout</code></td><td>60 seconds</td><td>Opening the connection and completing the TLS handshake.</td></tr>
+          <tr><td><code>read_timeout</code></td><td>60 seconds</td><td>Waiting for a block of response data after the connection is open; raises <code>Net::ReadTimeout</code>.</td></tr>
+          <tr><td><code>write_timeout</code></td><td>60 seconds</td><td>Writing a block of request data; raises <code>Net::WriteTimeout</code>.</td></tr>
+          <tr><td><code>max_retries</code></td><td>1</td><td>Automatic retries for idempotent requests on errors such as <code>Net::ReadTimeout</code>, <code>IOError</code> or <code>Errno::ECONNRESET</code>. Set to <code>0</code> when the caller implements its own retry policy.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># frozen_string_literal: true
+require "net/http"
+require "json"
+require "uri"
 
-  def call(env)
-    start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    status, headers, body = @app.call(env)
-    ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - start) * 1000).round(2)
-    headers["x-runtime-ms"] = ms.to_s
-    [status, headers, body]
+def fetch_rates(url)
+  uri = URI(url)
+  Net::HTTP.start(
+    uri.host, uri.port,
+    use_ssl: uri.scheme == "https",
+    open_timeout: 3,
+    read_timeout: 5,
+    write_timeout: 5,
+    max_retries: 0
+  ) do |http|
+    request = Net::HTTP::Get.new(uri)
+    request["Accept"] = "application/json"
+    response = http.request(request)
+
+    case response
+    when Net::HTTPSuccess
+      raise "unexpected content type" unless response["content-type"]&.start_with?("application/json")
+      JSON.parse(response.body || "", max_nesting: 20)
+    when Net::HTTPRedirection
+      raise "redirect not followed: #{response.code}"
+    else
+      raise "HTTP #{response.code}"
+    end
   end
-end</code></pre>
+rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout =&gt; e
+  { error: e.class.name }
+rescue JSON::ParserError =&gt; e
+  { error: "invalid JSON: #{e.message}" }
+end
+
+# Illustrative call; output depends on the remote server and network access:
+# p fetch_rates("https://api.example.com/v1/rates")
+p Net::HTTP.new("example.com").open_timeout   # =&gt; 60
+p Net::HTTP.new("example.com").read_timeout   # =&gt; 60</code></pre>
+      <p><code>Net::HTTP.start</code> with a block closes the connection when the block exits. <code>Net::HTTP.get(URI(url))</code> is convenient for a single simple GET, but it does not let the caller set timeouts before the request, so production code should use an explicit <code>Net::HTTP</code> object or <code>Net::HTTP.start</code> as above. When the URI passed to <code>Net::HTTP.get</code> has the <code>https</code> scheme, documentation states that <code>Net::HTTP</code> turns on TLS verification automatically. Do not set <code>OpenSSL::SSL::VERIFY_NONE</code> or disable hostname verification; if a custom SSL context is supplied, keep certificate verification enabled.</p>
+      <p><code>Net::HTTP</code> does not follow redirects automatically. A <code>3xx</code> response is returned as a <code>Net::HTTPRedirection</code> object. If redirects must be followed, do so explicitly with a small maximum hop count and re-check the destination scheme and host before resending headers or credentials.</p>
     </section>
 
-    <section class="lab-panel">
-      <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: Rack 3 Response Validator &amp; <code>Pathname</code> Traversal Guard</h3>
-        <span class="lab-tag">Rack &amp; Path Audit</span>
-      </div>
-      <div class="controls">
-        <label>User Filename Under <code>/srv/uploads</code>
-          <input id="rbPath" type="text" value="../../etc/passwd" />
-        </label>
-        <label>Rack 3 Response Tuple
-          <select id="rackCase">
-            <option value="valid" selected>[200, { "content-type" =&gt; "application/json" }, ['{"ok":true}']]</option>
-            <option value="upper_hdr">[200, { "Content-Type" =&gt; "application/json" }, ['{"ok":true}']] (Uppercase header)</option>
-            <option value="str_body">[200, { "content-type" =&gt; "text/plain" }, "hello"] (String instead of Enumerable)</option>
-          </select>
-        </label>
-        <button class="btn" id="runRackLab" type="button">Validate Path &amp; Rack</button>
-      </div>
-      <div class="output-box" id="rackOut"></div>
+    <section class="card">
+      <h2>4. The Rack 3 interface between applications and servers</h2>
+      <p><strong>Rack</strong> is the specification and library that defines how a Ruby web application or middleware exchanges a request and response with a web server. An <strong>application</strong> is any Ruby object that responds to <code>call(env)</code>, where <code>env</code> is a Hash describing the request, and it returns a non-frozen Array of exactly three elements: status, headers and body. A <strong>middleware</strong> is a Rack application that wraps another application, inspects or modifies the <code>env</code> before calling it, and inspects, modifies or replaces the returned tuple. Rack-based servers include Puma and Falcon; Rails, Sinatra, Roda and Hanami all expose a Rack application.</p>
+      <table>
+        <thead>
+          <tr><th>Part</th><th>Rack 3 requirement</th><th>Frequent violation</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Return value</td><td>Non-frozen Array with exactly three elements: status, headers, body.</td><td>Returning a body without headers, or a frozen array that a server cannot extend.</td></tr>
+          <tr><td>Status</td><td>Integer of at least 100.</td><td>Returning the string <code>"200"</code>.</td></tr>
+          <tr><td>Headers</td><td>Unfrozen Hash with String keys; lowercase ASCII only; values are Strings or Arrays of Strings; no <code>"status"</code> key; no NUL, carriage return or line feed in values.</td><td>Using <code>"Content-Type"</code> instead of <code>"content-type"</code>, or symbol keys.</td></tr>
+          <tr><td>Body</td><td>Responds to <code>each</code> (Enumerable body) or <code>call</code> (streaming body); <code>each</code> yields Strings only. If a body responds to both, it is treated as Enumerable. If it responds to <code>close</code>, the server must call <code>close</code> after consuming it.</td><td>Returning a bare String, which does not respond to <code>each</code> in Ruby 3 and 4.</td></tr>
+          <tr><td>Environment</td><td>Unfrozen Hash with String keys; includes <code>rack.url_scheme</code> (<code>http</code>, <code>https</code>, <code>ws</code> or <code>wss</code>) and the request variables required by the specification.</td><td>Assuming symbol keys or mutating frozen header hashes shared between requests.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># frozen_string_literal: true
+# A Rack 3 middleware that records elapsed time.
+class RequestTimerMiddleware
+  def initialize(app)
+    @app = app
+  end
+
+  def call(env)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    status, headers, body = @app.call(env)
+    elapsed_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round(2)
+
+    # Copy the headers so a frozen or reused Hash is not mutated in place.
+    response_headers = headers.dup
+    response_headers["x-runtime-ms"] = elapsed_ms.to_s
+    [status, response_headers, body]
+  end
+end
+
+# A minimal Rack 3 application:
+app = lambda do |env|
+  payload = '{"ok":true}'
+  [200, { "content-type" =&gt; "application/json", "content-length" =&gt; payload.bytesize.to_s }, [payload]]
+end
+
+wrapped = RequestTimerMiddleware.new(app)
+status, headers, body = wrapped.call({ "rack.url_scheme" =&gt; "http" })
+p status                              # =&gt; 200
+p headers["x-runtime-ms"].to_f &gt;= 0  # =&gt; true
+p body                                # =&gt; ['{"ok":true}']</code></pre>
+      <p>In development and test environments, wrap the application with <code>Rack::Lint</code> (provided by the <code>rack</code> gem) before starting the server. <code>Rack::Lint</code> checks the response tuple, header rules and body protocol on every request and raises an exception at the first violation, which turns a server-specific failure into a clear error. Rack 3 requires lowercase header keys; <code>"content-type"</code> is valid and <code>"Content-Type"</code> is not.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: lexical path guard and Rack 3 tuple check</h2>
+      <p>The panel is a fixed teaching model, not a Ruby interpreter. Given an input path under <code>/srv/uploads</code>, it normalizes the path text and reports whether the lexical prefix check accepts it. Given a chosen response tuple, it reports the Rack 3 rule that the tuple satisfies or violates.</p>
+      <section class="lab-panel">
+        <div class="lab-header">
+          <h3 class="lab-title">Interactive Lab: Rack 3 Response Validator &amp; <code>Pathname</code> Traversal Guard</h3>
+          <span class="lab-tag">Rack &amp; Path Audit</span>
+        </div>
+        <div class="controls">
+          <label>User Filename Under <code>/srv/uploads</code>
+            <input id="rbPath" type="text" value="../../etc/passwd" />
+          </label>
+          <label>Rack 3 Response Tuple
+            <select id="rackCase">
+              <option value="valid" selected>[200, { "content-type" =&gt; "application/json" }, ['{"ok":true}']]</option>
+              <option value="upper_hdr">[200, { "Content-Type" =&gt; "application/json" }, ['{"ok":true}']] (Uppercase header)</option>
+              <option value="str_body">[200, { "content-type" =&gt; "text/plain" }, "hello"] (String instead of Enumerable)</option>
+            </select>
+          </label>
+          <button class="btn" id="runRackLab" type="button">Validate Path &amp; Rack</button>
+        </div>
+        <div class="output-box" id="rackOut"></div>
+      </section>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Treating a lexical prefix check as containment.</strong> <code>expand_path</code> normalizes <code>..</code> but does not resolve symbolic links. A symlink inside the upload directory can still lead outside it, and a separate check-then-open sequence is exposed to TOCTOU races.</li>
+        <li><strong>Forgetting to close a file opened without a block.</strong> An unclosed handle leaks a file descriptor and can delay buffered writes. Prefer <code>File.open(path) { |file| ... }</code>, which closes on normal exit and on exception.</li>
+        <li><strong>Parsing JSON without checking the response first.</strong> A <code>4xx</code> or <code>5xx</code> HTML error page, or a <code>204</code> response with no body, is not JSON. Check the status class, the content type and that the body is present before calling <code>JSON.parse</code>.</li>
+        <li><strong>Passing unbounded network input to <code>JSON.parse</code> or relying on default symbolization.</strong> The default <code>max_nesting</code> is 100; disable only for trusted, bounded input. Keys from an external API stay Strings unless <code>symbolize_names: true</code> is set, so code mixing the two raises <code>NoMethodError</code> on <code>nil</code> lookups.</li>
+        <li><strong>Calling <code>Net::HTTP.get</code> directly against a slow third party.</strong> The default open, read and write timeouts are 60 seconds each. A hung endpoint can hold a worker thread for a minute per attempt. Set explicit <code>open_timeout</code>, <code>read_timeout</code> and <code>write_timeout</code>, and decide whether automatic retries are acceptable.</li>
+        <li><strong>Assuming redirects are followed automatically.</strong> <code>Net::HTTP</code> returns a <code>Net::HTTPRedirection</code> response and leaves the decision to the caller. Following redirects blindly can forward credentials to another host or loop without bound.</li>
+        <li><strong>Skipping TLS verification to make an error disappear.</strong> Setting <code>verify_mode</code> to <code>OpenSSL::SSL::VERIFY_NONE</code> or disabling hostname checks lets any network intermediary impersonate the server. Fix the certificate store or the URL instead.</li>
+        <li><strong>Returning an invalid Rack response.</strong> Uppercase header names, String status codes, symbol header keys, a frozen headers Hash or a bare String body violate the Rack 3 specification and fail under <code>Rack::Lint</code> or newer servers. Middleware should duplicate shared headers before adding values.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/Pathname.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — class Pathname</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/File.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — class File, including block form of <code>File.open</code></a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/JSON.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — module JSON</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/Net/HTTP.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — class Net::HTTP</a></li>
+        <li><a href="https://docs.ruby-lang.org/en/4.0/OpenSSL/SSL.html" target="_blank" rel="noopener noreferrer">Ruby 4.0 documentation — module OpenSSL::SSL, including verify modes</a></li>
+        <li><a href="https://github.com/rack/rack/blob/main/SPEC.rdoc" target="_blank" rel="noopener noreferrer">Rack specification (SPEC.rdoc) — Rack 3 application, environment and response rules</a></li>
+        <li><a href="https://github.com/rack/rack/blob/main/lib/rack/lint.rb" target="_blank" rel="noopener noreferrer">Rack source — Rack::Lint</a></li>
+        <li><a href="https://www.ruby-lang.org/en/news/2025/12/25/ruby-4-0-0-released/" target="_blank" rel="noopener noreferrer">Ruby 4.0.0 Released — Pathname promoted to a core class</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>What does the block form of <code>File.open</code> return, and when is the file closed?</li>
+        <li>Which two path checks does <code>expand_path</code> perform, and which filesystem indirection does a lexical prefix check fail to resolve?</li>
+        <li>What is the default value of <code>JSON.parse</code>'s <code>max_nesting</code> option, and which exception is raised when it is exceeded?</li>
+        <li>What are the default values of <code>open_timeout</code>, <code>read_timeout</code> and <code>write_timeout</code> on a new <code>Net::HTTP</code> object in Ruby 4.0?</li>
+        <li>How does <code>Net::HTTP</code> respond to a <code>301</code> or <code>302</code> response?</li>
+        <li>List the three elements of a Rack application response and the Rack 3 rule for each element's type.</li>
+        <li>Why does <code>"Content-Type"</code> fail as a Rack 3 response header key, and what case is required?</li>
+        <li>What does <code>Rack::Lint</code> check, and when should it be enabled?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">
@@ -124,17 +302,17 @@ end</code></pre>
       return "/" + stack.join("/");
     }
     const rackMsgs = {
-      valid: "VALID Rack 3 tuple! Integer status (200), lowercase header keys, and Enumerable body responding to #each.",
-      upper_hdr: "RACK 3 SPEC VIOLATION! Rack 3 requires ALL response header keys to be lowercase (\"content-type\", not \"Content-Type\") for HTTP/2 compatibility!",
-      str_body: "RACK SPEC ERROR! Body must be an Enumerable responding to #each (e.g., [\"hello\"]), NOT a bare String!"
+      valid: "Valid Rack 3 tuple: the status is an Integer of at least 100, header keys are lowercase Strings, and the body is an Enumerable Array of Strings that responds to #each.",
+      upper_hdr: "Rack 3 violation: response header keys must be lowercase ASCII. Use \"content-type\" instead of \"Content-Type\"; Rack::Lint rejects uppercase header names.",
+      str_body: "Rack violation: the body must respond to #each or #call. A bare String does not respond to #each in Ruby 3 and 4, so return an Array of Strings such as [\"hello\"]."
     };
     function renderRack() {
       const inp = document.getElementById("rbPath").value.trim() || "invoice.pdf";
       const resolved = normPath("/srv/uploads", inp);
       const safe = resolved.startsWith("/srv/uploads/");
       document.getElementById("rackOut").textContent =
-        "1) Ruby 4.0 Pathname Guard:\n   Resolved: " + resolved + " -> " + (safe ? "ALLOWED (inside /srv/uploads)" : "BLOCKED! SecurityError raised (escaped /srv/uploads)!") + "\n\n" +
-        "2) Rack 3 Lint Check:\n   " + rackMsgs[document.getElementById("rackCase").value];
+        "1) Ruby 4.0 Pathname lexical guard:\n   Resolved path text: " + resolved + " -> " + (safe ? "ALLOWED by the lexical prefix check (inside /srv/uploads)" : "BLOCKED by the lexical prefix check (outside /srv/uploads; SecurityError raised)") + "\n   Note: this check is lexical only; it does not resolve symbolic links.\n\n" +
+        "2) Rack 3 lint check:\n   " + rackMsgs[document.getElementById("rackCase").value];
     }
     document.getElementById("runRackLab").addEventListener("click", renderRack);
     document.getElementById("rackCase").addEventListener("change", renderRack);

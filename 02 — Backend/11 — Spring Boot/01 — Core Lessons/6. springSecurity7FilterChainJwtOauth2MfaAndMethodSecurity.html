@@ -20,21 +20,54 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 06 · Authentication, Authorization &amp; Zero-Trust APIs</span>
-      <h1>Spring Security 7: FilterChain Lambda DSL, OAuth2/JWT, Built-in MFA &amp; RBAC</h1>
+      <span class="hero-eyebrow">Lesson 06 · Authentication, authorization and API protection</span>
+      <h1>Spring Security filter chain, JWT, method security and MFA</h1>
       <p>
-        Spring Security 7 (shipping with Spring Boot 4) drops all legacy <code>.and()</code>/<code>antMatchers</code>
-        clutter in favor of the crisp <strong>Lambda DSL</strong>, adds native <strong>Multi-Factor Authentication (MFA)</strong>,
-        modern password encoders (Argon2/bcrypt), and fine-grained method authorization.
+        Scope: the servlet security filter chain, request authorization order, stateless JSON Web Token (JWT)
+        resource servers, cross-site request forgery (CSRF) and cross-origin resource sharing (CORS),
+        method security through Spring aspect-oriented programming (AOP), password storage and multifactor
+        authentication (MFA). The lesson assumes HTTP, Spring MVC and Spring dependency injection.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. How the <code>SecurityFilterChain</code> Works</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Before an HTTP request ever reaches your <code>@RestController</code>, it passes through an ordered conveyor belt of Servlet Filters (<code>SecurityFilterChain</code>): CORS check → CSRF check (if cookie-based) → Bearer JWT / Session Authentication → URL Authorization Rules → Controller. If any checkpoint rejects the request, it immediately returns HTTP 401 (who are you?) or HTTP 403 (not allowed!).
-      </div>
+      <h2>1. The security filter chain</h2>
+      <p>
+        <strong>Authentication</strong> establishes who a caller is; <strong>authorization</strong> decides
+        whether that caller may perform an operation. Spring Security implements both for servlet applications
+        with a set of <strong>servlet filters</strong>. <code>FilterChainProxy</code> is the single filter
+        registered with the servlet container; it delegates to the <code>SecurityFilterChain</code> or chains
+        whose request matchers accept the request. A <code>SecurityFilterChain</code> is an ordered list of
+        security filters ending in an authorization decision.
+      </p>
+      <table>
+        <thead><tr><th>Order</th><th>Filter</th><th>Responsibility in a typical configuration</th></tr></thead>
+        <tbody>
+          <tr><td>Early</td><td><code>DisableEncodeUrlFilter</code>, <code>WebAsyncManagerIntegrationFilter</code></td><td>Prevents session IDs in URLs and links async processing to the security context.</td></tr>
+          <tr><td>Early</td><td><code>SecurityContextHolderFilter</code>, <code>HeaderWriterFilter</code></td><td>Loads and clears the security context; writes security headers.</td></tr>
+          <tr><td>Pre-authentication</td><td><code>CsrfFilter</code>, <code>LogoutFilter</code></td><td>Validates CSRF tokens for unsafe methods and handles logout.</td></tr>
+          <tr><td>Authentication</td><td><code>UsernamePasswordAuthenticationFilter</code>, <code>BasicAuthenticationFilter</code></td><td>Authenticates form or HTTP Basic credentials when those mechanisms are configured.</td></tr>
+          <tr><td>Context</td><td><code>RequestCacheAwareFilter</code>, <code>SecurityContextHolderAwareRequestFilter</code>, <code>AnonymousAuthenticationFilter</code></td><td>Restores saved requests, adapts the request and supplies an anonymous identity.</td></tr>
+          <tr><td>Late</td><td><code>ExceptionTranslationFilter</code>, <code>AuthorizationFilter</code></td><td>Converts authentication or access errors to 401 or 403; authorizes the request.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        The exact list depends on enabled features. In the default arrangement
+        <code>AuthorizationFilter</code> is last, so every earlier filter has a chance to establish or reject
+        the caller before authorization is evaluated. A filter added with <code>addFilterBefore</code> or
+        <code>addFilterAfter</code> must be placed relative to a known filter; an unpositioned custom filter can
+        run before authentication.
+      </p>
+
+      <h3>1.1 Authorization rules are ordered and first-match</h3>
+      <p>
+        <code>authorizeHttpRequests</code> adds rules in declaration order, and
+        <code>AuthorizationFilter</code> applies the first rule whose request matcher accepts the request.
+        A broad rule placed first hides every later rule. A rule whose pattern has a typo matches nothing and
+        protects nothing; the request falls through to later rules. The final <code>anyRequest().authenticated()</code>
+        rule makes the policy default-deny for authenticated-only applications; if the application has public
+        endpoints, list them explicitly before that rule.
+      </p>
       <pre><code>import org.springframework.context.annotation.*;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
@@ -43,75 +76,256 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.web.SecurityFilterChain;
 
 @Configuration
-@EnableMethodSecurity // Enables @PreAuthorize on service methods!
+@EnableMethodSecurity
 public class SecurityConfig {
 
     @Bean
     SecurityFilterChain apiSecurity(HttpSecurity http) throws Exception {
         return http
-            // Stateless Bearer JWT API: no browser session cookie -&gt; CSRF disabled ONLY for stateless token APIs!
             .csrf(csrf -&gt; csrf.disable())
             .cors(Customizer.withDefaults())
-            .sessionManagement(sm -&gt; sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .sessionManagement(sm -&gt;
+                sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(auth -&gt; auth
                 .requestMatchers("/actuator/health/**", "/api/public/**").permitAll()
                 .requestMatchers("/api/admin/**").hasRole("ADMIN")
-                .anyRequest().authenticated() // Default DENY everything else!
+                .anyRequest().authenticated()
             )
             .oauth2ResourceServer(oauth2 -&gt; oauth2.jwt(Customizer.withDefaults()))
             .build();
     }
-}</code></pre>
+}
+
+// Effect: an unauthenticated request to /api/orders reaches AuthorizationFilter and receives 401.
+// GET /actuator/health/readiness is permitted; /api/admin/users/7 requires authority ROLE_ADMIN.
+// Disabling CSRF here is valid only because this chain is stateless and does not use browser cookies.</code></pre>
       <div class="danger-box">
-        <strong>CSRF Rule You Must Never Break:</strong> Disable CSRF <strong>ONLY</strong> for pure stateless <code>Authorization: Bearer &lt;jwt&gt;</code> APIs. If your app authenticates browsers with <strong>Session Cookies or HttpOnly Auth Cookies</strong>, KEEP CSRF enabled (e.g., <code>CookieCsrfTokenRepository</code> for SPAs)!
+        <strong>Default-deny first:</strong> an authorization rule that is never reached, or a matcher that
+        matches no path, is a silent hole. Put specific deny and role rules before broad permit rules, end with
+        <code>anyRequest().authenticated()</code>, and write tests for anonymous, authenticated and
+        wrong-role requests to each protected path.
       </div>
     </section>
 
     <section class="card">
-      <h2>2. Spring Security 7 Highlights: Built-in MFA &amp; Modern Password Hashing</h2>
-      <ul>
-        <li><strong>Built-in Multi-Factor Authentication (MFA):</strong> Spring Security 7 natively models multi-factor authorities (e.g., requiring BOTH password/passkey AND TOTP/one-time token factors for sensitive endpoints like billing or account deletion) without brittle custom filter hacks!</li>
-        <li><strong>Unified Password Hashing:</strong> Always use <code>PasswordEncoderFactories.createDelegatingPasswordEncoder()</code> (defaults to bcrypt with prefix <code>{bcrypt}</code> or configure <code>Argon2PasswordEncoder</code>) so you can smoothly upgrade hashing algorithms over time without locking out existing users!</li>
-        <li><strong>Resource-Level Authorization (Preventing IDOR!):</strong> URL rules alone (<code>/api/orders/**</code>) only prove the caller is logged in — NOT that they own order #42! Always enforce ownership in your service layer:</li>
-      </ul>
-      <pre><code>@Service
+      <h2>2. JWT resource servers and OAuth 2.0</h2>
+      <p>
+        <strong>OAuth 2.0</strong> (Open Authorization) is an authorization framework in which an authorization
+        server issues access tokens to a client for a resource owner. <strong>OpenID Connect (OIDC)</strong> adds
+        an identity layer and an identifier token on top of OAuth 2.0. In a typical API, the service is an
+        <strong>OAuth 2.0 resource server</strong> that validates access tokens; it does not authenticate users
+        directly. A <strong>JSON Web Token (JWT)</strong> is a compact token with a header, payload and
+        signature. A signed JWT is <em>signed, not encrypted</em>: anyone holding it can read its claims.
+        Confidential data belongs in an encrypted token or, more commonly, remains on the server and is looked
+        up by subject or identifier.
+      </p>
+      <pre><code># application.yaml — validate tokens against an OIDC issuer
+spring:
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: https://identity.example.com/issuer
+
+// The SecurityFilterChain in section 1 enables the JWT resource server:
+// .oauth2ResourceServer(oauth2 -&gt; oauth2.jwt(Customizer.withDefaults()))
+
+// Effect: Spring Boot discovers the issuer metadata and JWK set, then verifies the token signature,
+// issuer and time claims. A missing token receives 401; a valid token populates the SecurityContext
+// with a JwtAuthenticationToken whose authorities come from configured claim mapping.</code></pre>
+      <p>
+        A <strong>JSON Web Key (JWK)</strong> is a public key representation used to verify a JWT signature; a
+        JWK set is the collection published by the issuer. Configure <code>issuer-uri</code> when the provider
+        serves OIDC discovery metadata; use an explicit <code>jwk-set-uri</code> when discovery is unavailable.
+        The verifier must check the signature with an allowed algorithm, the issuer, the expiry and not-before
+        claims, and the intended audience. Never accept <code>alg: none</code>, never parse claims before
+        verifying the signature, and do not trust a client-supplied key URL. The default JWT converter maps
+        scopes to <code>SCOPE_</code> authorities; a custom <code>JwtAuthenticationConverter</code> maps roles
+        or groups when the issuer uses custom claims.
+      </p>
+      <p>
+        A self-contained JWT cannot be revoked before expiry unless the service checks a revocation list,
+        short-lived token rotation, or a session denylist. Use short lifetimes, validate clock skew explicitly,
+        and do not treat a successful signature check as proof that a user still has access in the business
+        domain.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. Method security, ownership checks and MFA</h2>
+      <p>
+        <strong>Method security</strong> is authorization declared on service methods rather than only on URL
+        patterns. <code>@EnableMethodSecurity</code> enables <code>@PreAuthorize</code> (before invocation),
+        <code>@PostAuthorize</code> (after invocation, on the return value), <code>@PreFilter</code> and
+        <code>@PostFilter</code>. URL rules answer whether a caller may use a route; method rules answer whether
+        this caller may act on this specific object. <strong>Role-based access control (RBAC)</strong> checks
+        permissions attached to roles; it does not by itself prevent horizontal access to another user's
+        resource.
+      </p>
+      <pre><code>import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.stereotype.Service;
+
+@Service
 public class InvoiceService {
-    // Resource-level authorization: prevents horizontal privilege escalation (IDOR)!
+    private final InvoiceRepository repository;
+
+    public InvoiceService(InvoiceRepository repository) { this.repository = repository; }
+
     @PreAuthorize("hasRole('ADMIN') or @invoiceAuthz.isOwner(#invoiceId, authentication.name)")
     public InvoiceDto getInvoice(String invoiceId) {
-        return repo.findDtoById(invoiceId).orElseThrow();
+        return repository.findDtoById(invoiceId)
+            .orElseThrow(() -&gt; new InvoiceNotFoundException(invoiceId));
     }
-}</code></pre>
+}
+
+// Effect: an authenticated user who is not an administrator and does not own the invoice
+// receives AccessDeniedException, which the security chain maps to HTTP 403.
+// The authorization bean must compare the authenticated principal with stored ownership data,
+// not with a caller-supplied owner field.</code></pre>
+      <p>
+        <strong>Insecure direct object reference (IDOR)</strong> is the defect in which changing an identifier in
+        a request exposes another user's resource; in API security it is a form of broken object-level
+        authorization. A URL rule such as <code>/api/invoices/**</code> that requires authentication does not
+        prevent IDOR. Enforce ownership or tenant membership in a service method and avoid returning a resource
+        that was loaded before the check. Method security uses the same Spring AOP proxy mechanism as
+        transactions: a call from one method of the same bean to another bypasses the proxy, and private or
+        final methods are not intercepted. The check must run at the entry point called from outside the bean.
+      </p>
+
+      <h3>3.1 Multifactor authentication</h3>
+      <p>
+        <strong>Multifactor authentication (MFA)</strong> requires two or more independent evidence factors, such
+        as a password and a one-time token. Spring Security 7 models factors with a
+        <code>FactorGrantedAuthority</code>: a password login adds
+        <code>FactorGrantedAuthority.PASSWORD_AUTHORITY</code>; one-time token and WebAuthn factors add their
+        own constants. <code>@EnableMultiFactorAuthentication</code> can require a configured set of factor
+        authorities for selected URLs, for example making <code>/admin/**</code> require both
+        <code>FACTOR_PASSWORD</code> and <code>FACTOR_OTT</code> in addition to the route's role rule. Factor
+        grants describe how the caller authenticated; business authorization still needs its own checks.
+      </p>
+      <div class="warning-box">
+        <strong>Factor checks do not replace object checks:</strong> an administrator with MFA is still subject
+        to tenant boundaries and business rules. Keep authentication factors, route roles and object ownership as
+        separate decisions with separate tests.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. CSRF, CORS and password storage</h2>
+      <p>
+        <strong>Cross-Site Request Forgery (CSRF)</strong> is an attack that makes a victim's browser send a
+        state-changing request to a site where the victim is already authenticated, relying on credentials the
+        browser attaches automatically, such as session cookies. <strong>Cross-Origin Resource Sharing (CORS)</strong>
+        is a browser security mechanism in which a server declares which other origins may read responses.
+        <strong>Same-origin policy</strong> restricts a document from one scheme, host and port from reading
+        another origin's responses; CORS relaxes that restriction through response headers and preflight
+        requests.
+      </p>
+      <table>
+        <thead><tr><th>Deployment style</th><th>CSRF posture</th><th>CORS posture</th><th>Session posture</th></tr></thead>
+        <tbody>
+          <tr><td>Stateless API using <code>Authorization: Bearer</code></td><td>CSRF protection can be disabled because browsers do not attach the bearer header automatically to cross-site requests.</td><td>Configure allowed origins only if a browser client calls the API from another origin.</td><td><code>SessionCreationPolicy.STATELESS</code>; no server session.</td></tr>
+          <tr><td>Browser application with session or HttpOnly cookie authentication</td><td>Keep CSRF protection enabled. A JavaScript single-page app can use <code>CookieCsrfTokenRepository.withHttpOnlyFalse()</code>, which writes <code>XSRF-TOKEN</code> and reads <code>X-XSRF-TOKEN</code> or the <code>_csrf</code> parameter.</td><td>Exact allowed origins; credentials require a specific origin, not a wildcard.</td><td>Session cookie with <code>Secure</code>, <code>SameSite</code> and rotation on login.</td></tr>
+          <tr><td>Browser application with token stored in a cookie</td><td>CSRF protection is required because the browser attaches the cookie automatically.</td><td>Exact allowed origins and methods.</td><td>Treat the cookie as a session credential and apply CSRF and logout rules.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        CORS is not authentication or authorization. A request from a disallowed origin can still be sent by a
+        script or a non-browser client; CORS only controls whether the browser exposes the response to the
+        calling page. Configure a <code>CorsConfigurationSource</code> bean with explicit origins, methods and
+        headers and enable it in the security chain with <code>.cors(Customizer.withDefaults())</code>.
+      </p>
+
+      <h3>4.1 Password storage</h3>
+      <p>
+        Password hashing is one-way; it is not encryption and cannot be reversed. Store only a password hash
+        produced by an adaptive algorithm with a random per-password salt. Use
+        <code>PasswordEncoderFactories.createDelegatingPasswordEncoder()</code>, which writes an algorithm
+        prefix such as <code>{bcrypt}</code> and can verify older hashes while new passwords use a stronger
+        encoder. Delegate to the encoder in the registration and login paths and compare with
+        <code>matches()</code>. Bcrypt is widely supported; Argon2id is preferred for new systems when the
+        runtime supports it. Never log passwords, return them in error messages or store them in plain text.
+      </p>
     </section>
 
     <section class="lab-panel">
       <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: Spring Security 7 FilterChain &amp; IDOR Policy Tester</h3>
-        <span class="lab-tag">Zero-Trust Evaluator</span>
+        <h2 class="lab-title">5. Demonstration: security chain and object authorization model</h2>
+        <span class="lab-tag">Policy model</span>
       </div>
+      <p>
+        The model evaluates a small set of requests against the rules in section 1 and an ownership check. It
+        does not validate a real JWT, run a filter chain or enforce MFA; those outcomes are stated as model
+        assumptions for the selected request.
+      </p>
       <div class="controls">
-        <label>Authentication Mode
+        <label>Authentication mode
           <select id="secMode">
-            <option value="stateless_jwt" selected>Stateless Bearer JWT (OAuth2 Resource Server)</option>
-            <option value="browser_cookie">Browser Session Cookie / BFF</option>
+            <option value="stateless_jwt" selected>Stateless bearer JWT (OAuth 2.0 resource server)</option>
+            <option value="browser_cookie">Browser session cookie or backend-for-frontend</option>
           </select>
         </label>
-        <label>Simulated Request
+        <label>Simulated request
           <select id="secReq">
             <option value="health">GET /actuator/health/readiness (anonymous)</option>
             <option value="other_user">GET /api/invoices/inv_99 (User A requesting User B's invoice)</option>
             <option value="admin_no_role">DELETE /api/admin/users/7 (ROLE_USER token)</option>
-            <option value="admin_ok">DELETE /api/admin/users/7 (ROLE_ADMIN + MFA verified)</option>
+            <option value="admin_ok">DELETE /api/admin/users/7 (ROLE_ADMIN and MFA verified)</option>
           </select>
         </label>
-        <button class="btn" id="runSecLab" type="button">Evaluate Security Chain</button>
+        <button class="btn" id="runSecLab" type="button">Evaluate security chain</button>
       </div>
       <div class="output-box" id="secOut"></div>
     </section>
 
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>A rule matches nothing.</strong> A typo such as <code>/api/admmin/**</code> silently protects no request. The request falls through to later rules, so a permissive <code>anyRequest()</code> can expose the endpoint. Test the real paths and keep default-deny last.</li>
+        <li><strong>Broad rule before specific rules.</strong> <code>anyRequest().permitAll()</code> placed first hides every later role check. Order rules from specific to general and assert denied requests in tests.</li>
+        <li><strong>CSRF disabled for cookie authentication.</strong> Disabling CSRF on a session or cookie-authenticated chain allows a cross-site form or fetch to change state with the victim's cookies. Keep CSRF enabled for browser credentials and disable it only for stateless bearer-only APIs.</li>
+        <li><strong>JWT treated as encrypted.</strong> A signed JWT payload is readable by anyone. Do not put secrets or personal data in claims; verify signature, issuer, audience and expiry before trusting claims.</li>
+        <li><strong>Authentication confused with resource authorization.</strong> Requiring a valid token on <code>/api/invoices/**</code> still lets User A read User B's invoice if the query is not scoped by owner. Enforce ownership in the service or repository predicate.</li>
+        <li><strong>Method security bypassed by self-invocation.</strong> Calling <code>this.getInvoice()</code> inside the same service bypasses the <code>@PreAuthorize</code> proxy. Put the secured method on a separate bean or enforce the decision at the public entry point.</li>
+        <li><strong>Private or final secured method.</strong> Spring AOP cannot intercept a private method, and a class-based proxy cannot override a final method. The authorization annotation is ignored without a warning.</li>
+        <li><strong>Wildcard CORS with credentials.</strong> A wildcard origin cannot be combined with credentialed requests in browsers; setting it reflects a misunderstanding of CORS. List exact origins and allow only required headers and methods.</li>
+        <li><strong>Password stored reversibly or with fast hash.</strong> Encryption or a plain SHA-256 digest can be reversed or brute-forced quickly. Use a delegating password encoder with bcrypt or Argon2id and a per-password salt.</li>
+        <li><strong>Actuator left public.</strong> A security chain that permits all paths can expose environment or heap endpoints when Actuator exposure is widened. Keep Actuator on a management port or behind authenticated, role-restricted routes.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://docs.spring.io/spring-security/reference/servlet/architecture.html" target="_blank" rel="noopener noreferrer">Spring Security — Servlet application architecture and filter chain</a></li>
+        <li><a href="https://docs.spring.io/spring-security/reference/servlet/authorization/authorize-http-requests.html" target="_blank" rel="noopener noreferrer">Spring Security — Authorize HTTP requests</a></li>
+        <li><a href="https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html" target="_blank" rel="noopener noreferrer">Spring Security — OAuth 2.0 JWT resource server</a></li>
+        <li><a href="https://docs.spring.io/spring-security/reference/servlet/authorization/method-security.html" target="_blank" rel="noopener noreferrer">Spring Security — Method security</a></li>
+        <li><a href="https://docs.spring.io/spring-security/reference/servlet/exploits/csrf.html" target="_blank" rel="noopener noreferrer">Spring Security — Cross Site Request Forgery protection</a></li>
+        <li><a href="https://docs.spring.io/spring-security/reference/servlet/integrations/cors.html" target="_blank" rel="noopener noreferrer">Spring Security — CORS configuration</a></li>
+        <li><a href="https://docs.spring.io/spring-security/reference/features/authentication/password-storage.html" target="_blank" rel="noopener noreferrer">Spring Security — Password storage</a></li>
+        <li><a href="https://docs.spring.io/spring-security/reference/servlet/authentication/mfa.html" target="_blank" rel="noopener noreferrer">Spring Security — Multifactor authentication</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc7519" target="_blank" rel="noopener noreferrer">RFC 7519 — JSON Web Token (JWT)</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>What is the difference between authentication and authorization, and how do <code>FilterChainProxy</code> and <code>SecurityFilterChain</code> relate?</li>
+        <li>Why is <code>AuthorizationFilter</code> normally last in the security chain, and how does a custom filter placed too early cause a defect?</li>
+        <li>State the first-match rule for <code>authorizeHttpRequests</code> and explain the risk of putting <code>anyRequest().permitAll()</code> first or misspelling a protected path.</li>
+        <li>Explain why a signed JWT is not encrypted, and name three claims or checks a resource server must validate.</li>
+        <li>When is disabling CSRF protection appropriate, what changes when a browser authenticates with a session or cookie, and why does CORS not provide authorization?</li>
+        <li>How does <code>@PreAuthorize</code> prevent IDOR, and why can <code>this.getInvoice()</code> bypass the same rule?</li>
+        <li>What does <code>@EnableMultiFactorAuthentication</code> add to URL authorization, and which authority does a password login grant?</li>
+        <li>Why must passwords be hashed with a per-password salt instead of encrypted or hashed with SHA-256, and what does <code>{bcrypt}</code> prefix mean?</li>
+      </ol>
+    </section>
+
     <footer class="lesson-footer">
-      <a href="5.%20springData4JpaHibernate7JdbcClientFlywayAndTransactions.html">← Lesson 05: Spring Data 4 &amp; JPA</a>
-      <a href="7.%20virtualThreadsResilienceRetryableConcurrencyLimitAndAsync.html">Lesson 07: Virtual Threads, @Retryable &amp; @ConcurrencyLimit →</a>
+      <a href="5.%20springData4JpaHibernate7JdbcClientFlywayAndTransactions.html">← Lesson 05: Spring Data JPA, transactions and Flyway</a>
+      <a href="7.%20virtualThreadsResilienceRetryableConcurrencyLimitAndAsync.html">Lesson 07: Virtual threads, resilience annotations and asynchronous execution →</a>
     </footer>
   </main>
 
@@ -120,19 +334,20 @@ public class InvoiceService {
       const mode = document.getElementById("secMode").value;
       const req = document.getElementById("secReq").value;
       const csrfNote = mode === "stateless_jwt"
-        ? "CSRF: Disabled safely (no auth cookies; Bearer header is immune to ambient browser CSRF)."
-        : "CSRF: MUST STAY ENABLED (browser automatically attaches session cookies on cross-site requests!).";
+        ? "CSRF: disabled for this stateless bearer-only chain (no session or auth cookie is attached automatically by a browser)."
+        : "CSRF: must remain enabled because a browser attaches session or auth cookies to cross-site requests automatically.";
 
       const verdicts = {
-        health: "HTTP 200 OK — Matched explicit .requestMatchers(\"/actuator/health/**\").permitAll() for Kubernetes probes.",
-        other_user: "HTTP 403 FORBIDDEN — URL rule passed (authenticated), then @PreAuthorize(\"@invoiceAuthz.isOwner(...)\") BLOCKED horizontal IDOR attack!",
-        admin_no_role: "HTTP 403 FORBIDDEN — Authenticated (401 not used), but missing ROLE_ADMIN required by /api/admin/**.",
-        admin_ok: "HTTP 200 OK — JWT verified + ROLE_ADMIN + Spring Security 7 MFA factor satisfied!"
+        health: "HTTP 200 OK: matched .requestMatchers(\"/actuator/health/**\").permitAll() before the default-deny rule.",
+        other_user: "HTTP 403 Forbidden: URL authorization passed for an authenticated caller, then the ownership check in @PreAuthorize denied access to the other user's invoice.",
+        admin_no_role: "HTTP 403 Forbidden: the caller is authenticated, but lacks ROLE_ADMIN required by /api/admin/**.",
+        admin_ok: "HTTP 200 OK in this model: JWT verified, ROLE_ADMIN present and the simulated MFA requirement is assumed satisfied."
       };
       document.getElementById("secOut").textContent =
-        "Auth Strategy : " + (mode === "stateless_jwt" ? "Stateless OAuth2 JWT Resource Server" : "Cookie Session / BFF") + "\n" +
+        "Auth strategy : " + (mode === "stateless_jwt" ? "Stateless OAuth 2.0 JWT resource server" : "Cookie session or backend-for-frontend") + "\n" +
         csrfNote + "\n" +
-        "Request Result: " + verdicts[req];
+        "Request result: " + verdicts[req] + "\n" +
+        "Model limitation: no live token validation, filter execution or MFA state is evaluated.";
     }
     document.getElementById("runSecLab").addEventListener("click", runSecLab);
     document.getElementById("secMode").addEventListener("change", runSecLab);

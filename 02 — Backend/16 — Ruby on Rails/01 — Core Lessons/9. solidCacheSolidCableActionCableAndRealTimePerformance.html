@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 09 — Solid Cache, Russian Doll Caching &amp; Solid Cable</title>
+  <title>Lesson 09 — Solid Cache, fragment caching, conditional GETs, and Solid Cable</title>
   <link rel="stylesheet" href="rails-styles.css" />
 </head>
 <body>
@@ -21,96 +21,237 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 09 · Caching &amp; Real-Time WebSockets Without Redis</span>
-      <h1>Solid Cache, Russian Doll Fragment Caching &amp; Solid Cable</h1>
-      <p>
-        Discover why Rails 8 stores gigabytes of cache cheaply on NVMe SSDs via <strong>Solid Cache</strong> instead of
-        expensive RAM-only Redis, how Russian Doll key-based cache expiration eliminates manual cache-invalidation bugs,
-        and how <strong>Solid Cable</strong> powers live WebSockets straight from your database.
-      </p>
+      <span class="hero-eyebrow">Lesson 09 · Caching and database-backed WebSockets</span>
+      <h1>Solid Cache, fragment caching, conditional GETs, and Solid Cable</h1>
+      <p>Scope: This lesson describes Solid Cache as the default database-backed cache store in Rails 8 applications, fragment and collection caching with key-based expiration, conditional GET responses, and Action Cable connections backed by Solid Cable. It removes unverified cost and performance multipliers from earlier module text.</p>
     </section>
 
     <section class="card">
-      <h2>1. Solid Cache: Why Disk-Backed Caching Wins for Most Web Apps</h2>
+      <h2>1. Solid Cache is a database-backed cache store</h2>
       <p>
-        In-memory caches like Redis or Memcached are limited by expensive RAM — so caches stay small and evict entries
-        quickly (hurting cache hit rates). Modern NVMe SSDs read in fractions of a millisecond and cost 10–30x less per
-        gigabyte than RAM. <strong>Solid Cache</strong> stores <code>Rails.cache</code> in a FIFO ring-buffer database
-        table with built-in compression and encryption!
+        <strong>Definition.</strong> A <strong>cache</strong> stores the result of expensive work so later requests can
+        reuse it. A <strong>cache store</strong> is the backing implementation used by <code>Rails.cache</code>.
+        <strong>Solid Cache</strong> is an Active Support cache store that keeps entries in database tables instead of
+        memory. A <strong>cache hit</strong> returns a stored value; a <strong>cache miss</strong> computes the value
+        and writes it.
       </p>
-      <div class="analogy">
-        <strong>Storage Economics:</strong> While in-memory caches like Redis are capacity-constrained by expensive RAM, NVMe-backed databases allow <code>Solid Cache</code> to store months of fragment caches and query results on disk with high cache hit ratios and predictable retention bounds.
-      </div>
-      <pre><code># Low-level Rails.cache backed by Solid Cache in Rails 8:
-Rails.cache.fetch(["exchange_rate", currency], expires_in: 15.minutes, race_condition_ttl: 10.seconds) do
+      <pre><code># New Rails 8 applications configure Solid Cache for production.
+# For an existing application:
+bin/rails solid_cache:install
+
+# config/environments/production.rb (set by the installer):
+config.cache_store = :solid_cache_store
+
+# Low-level caching:
+rate = Rails.cache.fetch(["exchange_rate", currency], expires_in: 15.minutes, race_condition_ttl: 10.seconds) do
   ExchangeRateApi.fetch(currency)
 end</code></pre>
       <p>
-        Notice <code>race_condition_ttl: 10.seconds</code>! It prevents a <strong>cache stampede (thundering herd)</strong>:
-        when a popular key expires, only ONE thread recomputes the fresh value while other concurrent requests briefly
-        receive the slightly stale value instead of hammering your database or upstream API simultaneously.
+        <strong>Output or effect:</strong> on a miss, the block runs and its return value is written to the cache with
+        the given expiration; on a hit, the block does not run and the stored value is returned.
+        <code>race_condition_ttl</code> is documented in the caching guide as an option that helps prevent a cache
+        stampede by briefly reusing a recently expired entry while one process rebuilds it. The README states that the
+        installer configures Solid Cache as the production cache store and creates <code>config/cache.yml</code>, plus
+        <code>db/cache_schema.rb</code> (or <code>db/cache_structure.sql</code>) and that the cache database is
+        configured in <code>config/database.yml</code>.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Solid Cache option</th><th>Documented default</th><th>Effect</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>max_age</code></td><td><code>2.weeks.to_i</code></td><td>Maximum age of entries. The README discourages <code>nil</code> unless <code>max_entries</code> limits the cache.</td></tr>
+          <tr><td><code>max_entries</code></td><td><code>nil</code> (no limit)</td><td>Maximum number of entries in the cache.</td></tr>
+          <tr><td><code>max_size</code></td><td><code>nil</code> (no limit)</td><td>Maximum total size of cache entries.</td></tr>
+          <tr><td><code>expiry_batch_size</code></td><td><code>100</code></td><td>Number of entries deleted per expiry pass.</td></tr>
+          <tr><td><code>expiry_method</code></td><td><code>:thread</code></td><td>Runs expiry work on a background thread; <code>:job</code> enqueues <code>SolidCache::ExpiryJob</code> instead.</td></tr>
+          <tr><td><code>encrypted</code></td><td>Off unless configured</td><td>Encrypts cache values. The README states this requires Active Record Encryption to be configured and disables the encryptor's compression because the cache already compresses data.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Solid Cache tracks writes and triggers expiry work while handling writes, so an idle cache performs no expiry
+        work. The README describes Solid Cache as a FIFO (first in, first out) cache: it removes entries in write order
+        rather than by least-recent use. Defaults such as <code>max_age</code> therefore matter: entries can outlive
+        application data unless they are explicitly expired or keyed by changing versions.
       </p>
     </section>
 
     <section class="card">
-      <h2>2. Russian Doll Fragment Caching &amp; Key-Based Expiration</h2>
+      <h2>2. Fragment caching expires entries when keys change</h2>
       <p>
-        Phil Karlton famously said cache invalidation is one of the two hard problems in computer science. Rails largely
-        <em>solves</em> it by putting the record's <code>updated_at</code> timestamp AND the template's MD5 digest right
-        into the cache key — so you almost never delete keys manually:
+        <strong>Definition.</strong> <strong>Fragment caching</strong> stores the rendered HTML of part of a view.
+        <strong>Russian doll caching</strong> is nested fragment caching in which an outer fragment contains cached
+        inner fragments. A <strong>cache key</strong> identifies an entry; template cache keys include the template
+        digest, and record cache keys from <code>cache_key_with_version</code> include the model class, ID, and
+        <code>updated_at</code> timestamp. <strong>Key-based expiration</strong> avoids manually deleting entries:
+        when the key's version changes, a new entry is used.
       </p>
       <pre><code># app/models/comment.rb
 class Comment &lt; ApplicationRecord
-  belongs_to :post, touch: true  # Updating a comment automatically bumps post.updated_at!
+  belongs_to :post, touch: true
+end
+
+# app/models/post.rb
+class Post &lt; ApplicationRecord
+  has_many :comments
 end
 
 &lt;!-- app/views/posts/show.html.erb --&gt;
 &lt;% cache @post do %&gt;
   &lt;h1&gt;&lt;%= @post.title %&gt;&lt;/h1&gt;
-  &lt;!-- Nested ("Russian Doll") collection caching: Rails fetches all comment fragments in ONE multi-read! --&gt;
+
+  &lt;%# Collection caching reads existing fragments in one multi-fetch: --%&gt;
   &lt;%= render partial: "comments/comment", collection: @post.comments, cached: true %&gt;
 &lt;% end %&gt;</code></pre>
       <p>
-        When Comment #7 changes, <code>touch: true</code> updates <code>post.updated_at</code>. The outer
-        <code>@post</code> cache key changes and re-renders — but it immediately reuses the 99 unchanged inner comment
-        fragments from Solid Cache!
+        <strong>Output or effect:</strong> changing a comment updates its <code>updated_at</code>, and
+        <code>touch: true</code> also updates the parent post's <code>updated_at</code>. The outer <code>@post</code>
+        cache key changes, so the outer fragment is rendered again. Unchanged comment fragments still match their own
+        keys and are reused. The caching guide documents that collection rendering with <code>cached: true</code>
+        reads cached entries from previous renders in a single multi-fetch. Editing the ERB template changes the
+        template digest in the key, so old HTML is not reused after a template change.
+      </p>
+      <p>
+        For low-level caching, <code>cache_key_with_version</code> returns a key in the documented form
+        <code>products/233-20140225082222765838000</code>, built from class name, ID, and <code>updated_at</code>.
+        Using it in a <code>Rails.cache.fetch</code> key invalidates the entry whenever the record is updated.
       </p>
     </section>
 
     <section class="card">
-      <h2>3. HTTP Conditional GETs (<code>stale?</code> / <code>fresh_when</code>)</h2>
+      <h2>3. Conditional GETs return 304 Not Modified for fresh responses</h2>
       <p>
-        Save bandwidth and CPU completely by letting browsers cache responses using <code>ETag</code> and
-        <code>Last-Modified</code> headers:
+        <strong>Definition.</strong> A <strong>conditional GET</strong> lets a server tell a browser or intermediary
+        cache that its stored copy is still current so the full response body does not need to be sent. Rails uses the
+        <code>If-None-Match</code> and <code>If-Modified-Since</code> request headers with an <strong>ETag</strong>
+        and/or <strong>Last-Modified</strong> response header. <code>stale?</code> and <code>fresh_when</code> are
+        Action Controller helpers that compare those values.
       </p>
-      <pre><code>class ArticlesController &lt; ApplicationController
+      <pre><code>class ProductsController &lt; ApplicationController
+  # stale? renders the normal response when the request is stale, and
+  # sends 304 Not Modified automatically when the request is fresh:
   def show
-    @article = Article.find(params[:id])
-    # Returns HTTP 304 Not Modified with empty body if browser already has the latest version!
-    fresh_when etag: @article, last_modified: @article.updated_at, public: true
+    @product = Product.find(params[:id])
+
+    if stale?(@product)
+      respond_to do |format|
+        format.html
+        format.json { render json: @product }
+      end
+    end
+  end
+
+  # fresh_when sends :not_modified when fresh, otherwise renders the default template:
+  def summary
+    @product = Product.find(params[:id])
+    fresh_when(@product)
   end
 end</code></pre>
+      <p>
+        <strong>Output or effect:</strong> when the browser's ETag or modification timestamp matches the current
+        record, Rails responds with HTTP 304 Not Modified and no body. When the product changes,
+        <code>updated_at</code> and the versioned cache key change, the request is stale, and the full response is
+        rendered with new headers. Passing a model to <code>stale?</code> or <code>fresh_when</code> uses its
+        <code>updated_at</code> and <code>cache_key_with_version</code> methods.
+      </p>
     </section>
 
     <section class="card">
-      <h2>4. Solid Cable: Database-Backed Action Cable WebSockets</h2>
+      <h2>4. Solid Cable stores Action Cable messages in a database</h2>
       <p>
-        <strong>Action Cable</strong> gives Rails native WebSockets (used by Turbo Streams and
-        <code>broadcasts_refreshes</code>). Previously, Action Cable required Redis Pub/Sub in production. In Rails 8,
-        <strong>Solid Cable</strong> relays broadcasts via a fast, auto-trimmed SQLite/Postgres/MySQL table polled every
-        ~100ms — fast enough for real-time apps and easy to inspect with regular SQL queries!
+        <strong>Definition.</strong> <strong>Action Cable</strong> is the Rails framework that integrates WebSockets
+        with the rest of the application. A <strong>connection</strong> is one WebSocket client session; a
+        <strong>channel</strong> is a server-side class that handles a logical stream of messages; a
+        <strong>broadcast</strong> sends a message to all subscribers of a stream. <strong>Solid Cable</strong> is the
+        Action Cable adapter that keeps messages in a database table and continuously polls for updates. It is
+        configured by default in new Rails 8 applications and is tested with MySQL, SQLite, and PostgreSQL.
       </p>
-      <pre><code># app/channels/application_cable/connection.rb
+      <pre><code># config/cable.yml (production defaults shown by the Solid Cable README)
+production:
+  adapter: solid_cable
+  connects_to:
+    database:
+      writing: cable
+  polling_interval: 0.1.seconds
+  message_retention: 1.day
+
+# app/channels/application_cable/connection.rb
 module ApplicationCable
   class Connection &lt; ActionCable::Connection::Base
     identified_by :current_user
 
     def connect
-      # Always authenticate WebSocket handshakes using signed cookies!
       self.current_user = find_verified_user || reject_unauthorized_connection
     end
   end
 end</code></pre>
+      <p>
+        <strong>Output or effect:</strong> broadcasts are written to the cable database and polled by subscriber
+        processes at the configured interval; clients connected to the stream receive the message and Turbo Streams
+        or channel callbacks apply it. <code>identified_by :current_user</code> declares an identifier used to look up
+        the connection from channels; the connection must verify the user before accepting the WebSocket.</p>
+      <table>
+        <thead>
+          <tr><th>Solid Cable option</th><th>Documented default</th><th>Effect</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>polling_interval</code></td><td><code>0.1.seconds</code></td><td>Frequency of polling the database for new messages.</td></tr>
+          <tr><td><code>message_retention</code></td><td><code>1.day</code></td><td>Age cut-off used when trimming stored messages.</td></tr>
+          <tr><td><code>autotrim</code></td><td><code>true</code></td><td>Trims messages when a message is broadcast; can be disabled and run with <code>SolidCable::TrimJob.perform_later</code>.</td></tr>
+          <tr><td><code>trim_batch_size</code></td><td><code>100</code></td><td>Number of old records deleted per trim batch.</td></tr>
+          <tr><td><code>use_skip_locked</code></td><td><code>true</code></td><td>Uses <code>FOR UPDATE SKIP LOCKED</code> when trimming if the database supports it.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        The README notes that calling <code>bin/rails solid_cable:install</code> configures
+        <code>config/cable.yml</code> and creates <code>db/cable_schema.rb</code>, and that a separate <code>cable</code>
+        database is added to <code>config/database.yml</code> for production.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <p><strong>Definition.</strong> The following caching and WebSocket failures are observable as stale content, leaked data, or missing updates.</p>
+      <ul>
+        <li><strong>Missing <code>touch: true</code> on a child association.</strong> Updating a comment that does not touch its post leaves the post's <code>updated_at</code> unchanged, so an outer fragment keyed by the post stays stale until the post is edited or the entry expires.</li>
+        <li><strong>Explicit expiration longer than the default retention.</strong> Solid Cache has a default <code>max_age</code> of two weeks. Entries are removed in FIFO order during write-triggered expiry; correctness should not depend on entries persisting forever.</li>
+        <li><strong>One cache key shared by different users or tenants.</strong> A fragment or low-level cache key that omits the tenant, user, or locale can serve one user's HTML to another. Include the values that change the output in the cache key.</li>
+        <li><strong>Expecting <code>race_condition_ttl</code> to be a mutex.</strong> It briefly reuses a recently expired value while one process recomputes it; it does not make the block run exactly once for all callers.</li>
+        <li><strong>Cache key missing record updates.</strong> A hand-built key such as <code>["product", product.id]</code> without <code>updated_at</code> or <code>cache_key_with_version</code> does not change when the product changes.</li>
+        <li><strong>Conditional GET freshness based on the wrong column.</strong> If the controller checks <code>published_at</code> but the title or price changes later, browsers with an old ETag receive 304 for stale content. The guide's model example relies on <code>updated_at</code> and <code>cache_key_with_version</code>.</li>
+        <li><strong>Encrypting the cache without keys configured.</strong> Setting <code>encrypted: true</code> requires Active Record Encryption to be configured. The README also notes compression is disabled inside the encryptor because cache data is already compressed.</li>
+        <li><strong>Unauthenticated WebSocket connection.</strong> A connection class that does not verify the signed session or token before setting <code>current_user</code> accepts clients without identity. Rejecting unverified connections keeps private streams private.</li>
+        <li><strong>Solid Cable retention and polling.</strong> Messages older than <code>message_retention</code> are trimmed during broadcast when <code>autotrim</code> is true, and every subscriber polls at <code>polling_interval</code>. Clients that reconnect after retention has passed do not receive trimmed messages.</li>
+        <li><strong>Simulator output is illustrative.</strong> The lab below uses fixed example timestamps and hit/miss labels. It does not run Solid Cache or measure query counts.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <p><strong>Definition.</strong> The official sources below were checked on 2026-12-24 against Rails 8.1.4.1 documentation.</p>
+      <ul>
+        <li><a href="https://guides.rubyonrails.org/caching_with_rails.html" target="_blank" rel="noopener noreferrer">Rails Guides: Caching with Rails</a></li>
+        <li><a href="https://guides.rubyonrails.org/action_cable_overview.html" target="_blank" rel="noopener noreferrer">Rails Guides: Action Cable Overview</a></li>
+        <li><a href="https://guides.rubyonrails.org/8_0_release_notes.html" target="_blank" rel="noopener noreferrer">Rails 8.0 Release Notes (Solid Cache and Solid Cable)</a></li>
+        <li><a href="https://github.com/rails/solid_cache" target="_blank" rel="noopener noreferrer">Solid Cache README (rails/solid_cache)</a></li>
+        <li><a href="https://github.com/rails/solid_cable" target="_blank" rel="noopener noreferrer">Solid Cable README (rails/solid_cable)</a></li>
+        <li><a href="https://api.rubyonrails.org/v8.1.4.1/classes/ActiveSupport/Cache/Store.html" target="_blank" rel="noopener noreferrer">API: ActiveSupport::Cache::Store</a></li>
+        <li><a href="https://api.rubyonrails.org/v8.1.4.1/classes/ActionController/ConditionalGet.html" target="_blank" rel="noopener noreferrer">API: ActionController::ConditionalGet</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>What does <code>bin/rails solid_cache:install</code> configure, and which database-related files does it create?</li>
+        <li>What is the default <code>max_age</code> for Solid Cache, and how does the FIFO expiry policy differ from an LRU cache?</li>
+        <li>How does <code>belongs_to :post, touch: true</code> cause an outer fragment cache key to change when only a comment is edited?</li>
+        <li>What does <code>cached: true</code> on a collection render change about how cached fragments are read?</li>
+        <li>What HTTP status does <code>fresh_when</code> return for a fresh request, and which two request headers do conditional GETs use?</li>
+        <li>Which method on a model supplies the versioned cache key used for fragment and conditional GET expiration?</li>
+        <li>How does Solid Cable deliver a broadcast to subscribers, and what is its default polling interval and message retention?</li>
+        <li>What risk does a cache key without the current tenant or locale create for authenticated pages?</li>
+      </ol>
     </section>
 
     <section class="lab-panel">
@@ -118,7 +259,7 @@ end</code></pre>
         <h3 class="lab-title">Interactive Lab: Russian Doll Cache Key &amp; Invalidation Explorer</h3>
         <span class="lab-tag">Solid Cache Lab</span>
       </div>
-      <p>Edit a nested comment, toggle <code>touch: true</code>, or edit the ERB template to see exactly which Solid Cache keys miss vs reuse cached fragments!</p>
+      <p>Select a cache event to see an illustrative view of which outer and inner Solid Cache keys miss or reuse cached fragments.</p>
       <div class="controls">
         <label>
           Event Triggered
@@ -126,7 +267,7 @@ end</code></pre>
             <option value="cold">First Request (Cold Cache)</option>
             <option value="warm">Second Request (Nothing Changed)</option>
             <option value="comment_touch" selected>Comment #3 Edited (with touch: true)</option>
-            <option value="comment_no_touch">Comment #3 Edited (FORGOT touch: true!)</option>
+            <option value="comment_no_touch">Comment #3 Edited (touch: true missing)</option>
             <option value="template_edit">Developer Edited ERB Template</option>
           </select>
         </label>

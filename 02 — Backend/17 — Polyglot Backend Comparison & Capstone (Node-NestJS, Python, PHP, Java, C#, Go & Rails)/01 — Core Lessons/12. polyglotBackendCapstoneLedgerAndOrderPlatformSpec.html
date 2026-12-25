@@ -1,9 +1,9 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 12 — Polyglot Backend Capstone: Dual-Runtime Ledger &amp; Order API</title>
+  <title>Lesson 12 - Polyglot backend capstone: dual-runtime ledger and order API</title>
   <link rel="stylesheet" href="polyglot-styles.css" />
 </head>
 <body>
@@ -20,81 +20,157 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 12 · Grand Backend Capstone</span>
-      <h1>Polyglot Backend Capstone: Dual-Runtime Ledger &amp; Order API (Node.js + Python)</h1>
+      <span class="hero-eyebrow">Lesson 12 · Capstone specification and verification</span>
+      <h1>Polyglot backend capstone: dual-runtime ledger API in Node.js and Python</h1>
       <p>
-        Everything in Modules 00–17 comes together in one concrete, terminal-verified capstone inside
-        <code>04 — Runnable Capstone/</code>: two completely separate server implementations — one in pure
-        <strong>Node.js</strong> and one in pure <strong>Python</strong> — proven to obey the exact same HTTP,
-        RFC 9457, W3C Trace Context, Idempotency, BOLA/Tenant-Isolation, HMAC Webhook, and Rate-Limit specification!
+        Scope: This lesson specifies the shared HTTP contract implemented by the two capstone servers in
+        <code>04 — Runnable Capstone/</code> (Node.js and Python) and explains the 12 checks in the parity verifier. It
+        assumes completion of Lessons 01–11 and read-only use of the capstone files; the capstone folder is inspected, not
+        modified, by this lesson.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. The Shared Polyglot API Contract</h2>
-      <p>Both <code>node-service/server.mjs</code> and <code>python-service/server.py</code> implement these exact routes:</p>
+      <h2>1. Shared API contract</h2>
+      <p>
+        The capstone contains two independent server implementations: <code>node-service/server.mjs</code> using Node.js
+        built-in modules and <code>python-service/server.py</code> using Python's standard library HTTP server. Both bind
+        an ephemeral port chosen by the operating system and print one JSON line announcing readiness, then expose the same
+        contract. <strong>Contract parity</strong> here means that both implementations satisfy the same 12 black-box HTTP
+        checks; it is not a claim that internal code, storage, or performance is identical. The two servers keep state in
+        memory, so a restart clears accounts, idempotency records, processed webhook identifiers, and rate-limit counters.
+      </p>
       <table>
         <thead>
-          <tr><th>Method &amp; Path</th><th>Auth / Headers</th><th>Required Behavior &amp; Guarantees</th></tr>
+          <tr><th>Method and path</th><th>Authentication and headers</th><th>Required behavior</th></tr>
         </thead>
         <tbody>
-          <tr><td><code>GET /health</code></td><td>Public + optional W3C <code>traceparent</code></td><td>Returns <code>200 OK</code> with <code>{ status: "ok", runtime, traceId }</code> and echoes W3C <code>traceparent</code>.</td></tr>
-          <tr><td><code>POST /v1/accounts</code></td><td><code>Authorization: Bearer &lt;tenant-token&gt;</code></td><td>Strict validation (<code>ownerName</code>, <code>currency</code>, non-negative integer <code>initialBalanceCents</code>). Ignores/blocks mass-assigned fields (<code>role</code>, <code>tenantId</code>). Returns <code>201</code>.</td></tr>
-          <tr><td><code>GET /v1/accounts/:id</code></td><td><code>Authorization: Bearer &lt;tenant-token&gt;</code></td><td>Enforces tenant scoping (OWASP API1 BOLA defense): returns <code>404</code> RFC 9457 if account belongs to another tenant.</td></tr>
-          <tr><td><code>POST /v1/transfers</code></td><td>Bearer + required <code>Idempotency-Key</code></td><td>Atomic integer-cents debit/credit between same-tenant accounts. Overdraft returns <code>409</code> without partial mutation. Identical key+body replays cached <code>201</code>; same key + different body returns <code>409</code>.</td></tr>
-          <tr><td><code>POST /v1/webhooks/settlement</code></td><td><code>X-Webhook-Signature: sha256=&lt;hex&gt;</code></td><td>Computes HMAC-SHA256 over raw body using constant-time comparison (<code>timingSafeEqual</code> / <code>hmac.compare_digest</code>). Returns <code>200</code> on valid signature, <code>401</code> RFC 9457 on tampering.</td></tr>
-          <tr><td><em>All Authenticated Routes</em></td><td>Per-tenant sliding counter</td><td>Enforces rate limit returning <code>429 Too Many Requests</code> (RFC 9457 <code>application/problem+json</code>) once threshold is exceeded.</td></tr>
+          <tr><td><code>GET /health</code></td><td>Public; accepts optional W3C <code>traceparent</code></td><td>Returns <code>200 OK</code> with JSON <code>{ status: "ok", runtime, traceId }</code> and a response <code>traceparent</code> header. If the incoming header is valid, its trace identifier is used; otherwise a random identifier is generated.</td></tr>
+          <tr><td><code>POST /v1/accounts</code></td><td><code>Authorization: Bearer &lt;tenant token&gt;</code></td><td>Validates <code>ownerName</code>, <code>currency</code> (USD or EUR), and non-negative integer <code>initialBalanceCents</code>. Ignores client-supplied <code>role</code> and <code>tenantId</code>; derives the tenant from the token. Returns <code>201</code>.</td></tr>
+          <tr><td><code>GET /v1/accounts/:id</code></td><td>Bearer token</td><td>Returns the account only when it belongs to the caller's tenant; otherwise returns <code>404</code> as <code>application/problem+json</code>.</td></tr>
+          <tr><td><code>POST /v1/transfers</code></td><td>Bearer token plus required <code>Idempotency-Key</code></td><td>Atomically debits and credits integer cents between accounts of the same tenant. Overdraft or missing account returns <code>409</code> as Problem Details without partial mutation. A repeated key with the same body returns the stored <code>201</code> with header <code>idempotency-replayed: true</code>; the same key with a different body returns <code>409</code> Problem Details.</td></tr>
+          <tr><td><code>POST /v1/webhooks/settlement</code></td><td><code>X-Webhook-Signature: sha256=&lt;hex&gt;</code></td><td>Computes HMAC-SHA256 over the raw request body and compares in constant time. A valid signature returns <code>200</code> with <code>accepted: true</code> and <code>duplicate: false</code> the first time; a resend of the same <code>eventId</code> returns <code>duplicate: true</code>. Invalid or tampered signatures return <code>401</code> Problem Details.</td></tr>
+          <tr><td>All authenticated routes</td><td>Per-tenant request counter</td><td>Returns <code>429 Too Many Requests</code> with <code>application/problem+json</code> and <code>Retry-After: 60</code> when the configured limit is exceeded. The verifier launches the servers with <code>RATE_LIMIT_MAX=14</code>.</td></tr>
         </tbody>
       </table>
+      <p>
+        The complete program below models the transfer invariant from the contract: a valid transfer updates both balances
+        by 2500 cents and an overdraft returns <code>409</code> with balances unchanged.
+      </p>
+      <pre><code>// apply-transfer.mjs — run with: node apply-transfer.mjs
+function applyTransfer(balances, fromId, toId, amountCents) {
+  const from = balances.get(fromId);
+  const to = balances.get(toId);
+  if (from === undefined || to === undefined) return { status: 404 };
+  if (!Number.isInteger(amountCents) || amountCents &lt;= 0) return { status: 422 };
+  if (from &lt; amountCents) return { status: 409, from, to };
+  balances.set(fromId, from - amountCents);
+  balances.set(toId, to + amountCents);
+  return { status: 201, from: balances.get(fromId), to: balances.get(toId) };
+}
+
+const balances = new Map([["acc_1", 10000], ["acc_2", 0]]);
+console.log(JSON.stringify(applyTransfer(balances, "acc_1", "acc_2", 2500)));
+console.log(JSON.stringify(applyTransfer(balances, "acc_1", "acc_2", 999999)));</code></pre>
+      <p>Expected output:</p>
+      <pre><code>{"status":201,"from":7500,"to":2500}
+{"status":409,"from":7500,"to":2500}</code></pre>
     </section>
 
     <section class="card">
-      <h2>2. How to Run the Dual-Runtime Parity Verifier Yourself</h2>
-      <pre><code># From inside 17 — Polyglot Backend Comparison &amp; Capstone (...):
+      <h2>2. Running the parity verifier</h2>
+      <p>
+        The verifier <code>verify-polyglot-capstone.mjs</code> starts each server as a child process with an ephemeral
+        port, waits for the JSON readiness line, runs the same 12 checks, stops the server, and prints a JSON report. When
+        both local servers boot and pass, the report has <code>parityVerified: true</code>, <code>totalPassed: 24</code>,
+        and <code>totalTests: 24</code>, with 12 checks in each of two target entries. If either server fails to start or
+        fails a check, the script exits with a non-zero status.
+      </p>
+      <pre><code># Run from the module root:
 node "04 — Runnable Capstone/verify-polyglot-capstone.mjs"
 
-# What happens automatically:
-# 1. Spawns Node.js capstone server on an ephemeral 127.0.0.1 port
-# 2. Runs all 12 contract, edge-case &amp; security tests against Node.js
-# 3. Shuts down Node.js cleanly and spawns Python 3 capstone server
-# 4. Runs the EXACT SAME 12 contract, edge-case &amp; security tests against Python
-# 5. Prints a JSON parity report (24/24 passed, 0 failures) and exits with code 0!</code></pre>
-      <div class="success-box">
-        <strong>Extension Challenge (Go / Rails / Spring / ASP.NET / Laravel):</strong>
-        Because <code>verify-polyglot-capstone.mjs</code> speaks pure HTTP, you can point the exact same 12-test suite
-        at a Go <code>net/http</code>, Spring Boot, ASP.NET Core, Laravel, or Rails 8 implementation by passing
-        <code>TARGET_URL=http://127.0.0.1:8080</code> — instant polyglot parity verification across all 7 stacks!
-      </div>
+# Run the same 12 checks against one already-running implementation:
+TARGET_URL=http://127.0.0.1:8080 node "04 — Runnable Capstone/verify-polyglot-capstone.mjs"</code></pre>
+      <p>
+        In PowerShell, set the environment variable with
+        <code>$env:TARGET_URL = "http://127.0.0.1:8080"</code> before running the command. In <code>TARGET_URL</code>
+        mode, the report totals 12 checks for the single target; the runtime label check is skipped because the verifier
+        does not know which stack is behind the URL. Because the suite sends plain HTTP requests, any other stack can be
+        evaluated by implementing the contract and pointing <code>TARGET_URL</code> at its listening address.
+      </p>
     </section>
 
     <section class="lab-panel">
       <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: Capstone 12-Test Contract Matrix Explorer</h3>
-        <span class="lab-tag">Capstone Spec</span>
+        <h3 class="lab-title">Interactive Lab: Capstone contract check explorer</h3>
+        <span class="lab-tag">Capstone specification</span>
       </div>
-      <p>Inspect any of the 12 automated verification scenarios enforced identically on both the Node.js and Python capstone servers.</p>
+      <p>Select a group of verifier checks to inspect the exact request, expected status, headers, and response assertions enforced on both the Node.js and Python servers.</p>
       <div class="controls">
         <label>
-          Contract Test Case
+          Contract check group
           <select id="capCaseSel">
-            <option value="1">Test 01 — GET /health + W3C traceparent Propagation</option>
-            <option value="2">Test 02 — Unauthenticated Request -> 401 RFC 9457</option>
-            <option value="3">Test 03 — Validation Failure (Negative Balance) -> 422 RFC 9457</option>
-            <option value="4">Test 04 — Create Account + Mass-Assignment Defense (API3)</option>
-            <option value="5">Test 05 — Cross-Tenant BOLA / IDOR Blocked -> 404 (API1)</option>
-            <option value="6" selected>Test 06–09 — Atomic Transfer, Overdraft 409 &amp; Idempotency Replay/Conflict</option>
-            <option value="7">Test 10–11 — HMAC-SHA256 Webhook Valid (200) vs Tampered (401)</option>
-            <option value="8">Test 12 — Per-Tenant Rate Limiting -> 429 RFC 9457 (API4)</option>
+            <option value="1">Test 01 — GET /health and W3C traceparent propagation</option>
+            <option value="2">Test 02 — Unauthenticated request returns 401 RFC 9457</option>
+            <option value="3">Test 03 — Validation failure returns 422 RFC 9457 with three errors</option>
+            <option value="4">Test 04 — Account creation and mass-assignment defense</option>
+            <option value="5">Test 05 — Cross-tenant access blocked with 404</option>
+            <option value="6" selected>Tests 06–09 — Atomic transfer, overdraft 409, idempotency replay and conflict</option>
+            <option value="7">Tests 10–11 — HMAC webhook acceptance, deduplication, and tampered rejection</option>
+            <option value="8">Test 12 — Per-tenant rate limiting returns 429 RFC 9457</option>
           </select>
         </label>
-        <button class="btn" id="capInspectBtn" type="button">Inspect Assertion</button>
+        <button class="btn" id="capInspectBtn" type="button">Inspect assertions</button>
       </div>
       <div class="output-box" id="capOut"></div>
     </section>
 
+    <section class="card">
+      <h2>3. Failure modes and edge cases</h2>
+      <ol>
+        <li><strong>Returning the wrong status for cross-tenant reads:</strong> returning <code>403</code> or <code>200</code> leaks object existence or data; the contract requires <code>404</code> with <code>application/problem+json</code>.</li>
+        <li><strong>Recomputing a replayed transfer:</strong> a second request with the same key and body must return the stored transfer identifier and set <code>idempotency-replayed: true</code>; re-executing the debit fails check 08.</li>
+        <li><strong>Mutating balances before checking funds:</strong> an overdraft must leave both balances unchanged; check the balance before applying either update in the same transaction or critical section.</li>
+        <li><strong>Hashing a parsed JSON object instead of the raw webhook body:</strong> whitespace or key-order changes break HMAC verification; compute the signature over the exact raw bytes received.</li>
+        <li><strong>Non-constant-time signature comparison:</strong> early-exit equality exposes timing differences and is not the defensive pattern; use the platform constant-time function after checking lengths.</li>
+        <li><strong>Using a non-unique or missing rate-limit key:</strong> counters shared across tenants or not enforced before handlers let one tenant exhaust another's quota or bypass limits; verify the 429 response and <code>Retry-After</code> header.</li>
+        <li><strong>Comparing cold starts or memory across the two servers without controlling hardware:</strong> the verifier tests functional parity only; do not infer performance parity from 24 passed checks.</li>
+        <li><strong>Expecting <code>TARGET_URL</code> mode to validate runtime names:</strong> the runtime assertion is skipped when the target is external; the remaining 12 checks still run against the single target.</li>
+        <li><strong>Assuming in-memory state survives restart:</strong> accounts, idempotency records, webhook deduplication, and rate-limit counters reset when a server process restarts; production implementations need durable storage and shared state.</li>
+      </ol>
+    </section>
+
+    <section class="card">
+      <h2>4. References</h2>
+      <ul>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110.html" target="_blank" rel="noopener noreferrer">RFC 9110: HTTP Semantics</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9457.html" target="_blank" rel="noopener noreferrer">RFC 9457: Problem Details for HTTP APIs</a></li>
+        <li><a href="https://www.w3.org/TR/trace-context/" target="_blank" rel="noopener noreferrer">W3C Trace Context specification</a></li>
+        <li><a href="https://nodejs.org/api/http.html" target="_blank" rel="noopener noreferrer">Node.js documentation: HTTP</a></li>
+        <li><a href="https://nodejs.org/api/crypto.html" target="_blank" rel="noopener noreferrer">Node.js documentation: crypto</a></li>
+        <li><a href="https://docs.python.org/3/library/http.server.html" target="_blank" rel="noopener noreferrer">Python documentation: http.server</a></li>
+        <li><a href="https://docs.python.org/3/library/hmac.html" target="_blank" rel="noopener noreferrer">Python documentation: hmac</a></li>
+        <li><a href="https://owasp.org/API-Security/editions/2023/en/0x11-t10/" target="_blank" rel="noopener noreferrer">OWASP API Security Top 10 (2023)</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>5. Review questions</h2>
+      <ol>
+        <li>List the six route groups in the shared contract and one status code each must return.</li>
+        <li>How many HTTP checks does the verifier execute against each local server, and how many total checks appear in the report when both pass?</li>
+        <li>What changes in the report when <code>TARGET_URL</code> is set, and which assertion is skipped?</li>
+        <li>Why must the webhook signature be computed over the raw body rather than a parsed and re-serialized object?</li>
+        <li>State the expected balance changes for the 2500-cent transfer in tests 06, 07, and 08.</li>
+        <li>Why does the contract return <code>404</code> instead of <code>403</code> for another tenant's account?</li>
+        <li>What output does the <code>apply-transfer.mjs</code> program print, and which test does that behavior correspond to?</li>
+        <li>Which parts of the in-memory capstone servers would need redesign before production deployment, and which lessons cover those concerns?</li>
+      </ol>
+    </section>
+
     <div class="lesson-footer">
-      <a href="11.%20containersDeploymentZeroDowntimeScalingAndFinOps.html">← Lesson 11: Containers &amp; FinOps</a>
-      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-polyglot-challenges.html">Open Interactive Polyglot Arcade →</a>
+      <a href="11.%20containersDeploymentZeroDowntimeScalingAndFinOps.html">← Lesson 11: Containers, scaling, and FinOps</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-polyglot-challenges.html">Interactive Polyglot Arcade →</a>
     </div>
   </main>
 
@@ -103,14 +179,14 @@ node "04 — Runnable Capstone/verify-polyglot-capstone.mjs"
       const sel = document.getElementById("capCaseSel");
       const out = document.getElementById("capOut");
       const details = {
-        "1": "Request : GET /health with traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\nExpected: 200 OK, response body traceId === '4bf92f3577b34da6a3ce929d0e0e4736', response header echoes W3C traceparent.",
-        "2": "Request : GET /v1/accounts/acc_1 with NO Authorization header\nExpected: 401 Unauthorized, Content-Type includes 'application/problem+json', status === 401, non-empty traceId.",
-        "3": "Request : POST /v1/accounts with { ownerName: 'Ada', currency: 'USD', initialBalanceCents: -500 }\nExpected: 422 Unprocessable Entity (RFC 9457) with structured `errors` array detailing invalid fields.",
-        "4": "Request : POST /v1/accounts with { ownerName: 'Ada', currency: 'USD', initialBalanceCents: 10000, role: 'superadmin', tenantId: 'other' }\nExpected: 201 Created, server derives tenantId strictly from Bearer token (ignoring injected tenantId/role).",
-        "5": "Request : Tenant B calls GET /v1/accounts/<Tenant A's accountId>\nExpected: 404 Not Found (RFC 9457) — completely prevents OWASP API1:2023 BOLA/IDOR leaks.",
-        "6": "Tests 06–09:\n  - Valid $25.00 (2500c) transfer: 201 Created, sender 10000 -> 7500, receiver 0 -> 2500.\n  - Overdraft ($999.00) transfer: 409 Conflict (RFC 9457), balances remain unchanged (7500 & 2500).\n  - Idempotency replay (same Idempotency-Key + same body): returns identical 201 transferId, balances stay 7500 & 2500 (NO double debit!).\n  - Idempotency conflict (same Idempotency-Key + DIFFERENT amount): 409 Conflict (RFC 9457).",
-        "7": "Tests 10–11:\n  - Valid HMAC-SHA256 signature (`X-Webhook-Signature: sha256=...`) verified in constant time -> 200 OK.\n  - Tampered payload or wrong hex digest -> 401 Unauthorized (RFC 9457).",
-        "8": "Test 12:\n  - Burst requests from one tenant beyond configured rate limit (e.g., > 25 req/min) -> 429 Too Many Requests (RFC 9457) with Retry-After header."
+        "1": "Request : GET /health with traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\nExpected: 200 OK; body contains status: 'ok', runtime matching the server label, and traceId equal to 4bf92f3577b34da6a3ce929d0e0e4736; response traceparent matches ^00-4bf92f3577b34da6a3ce929d0e0e4736-[0-9a-f]{16}-01$.",
+        "2": "Request : GET /v1/accounts/acc_1 with no Authorization header\nExpected: 401; Content-Type matches application/problem+json; body status === 401; body traceId is a 32-character string.",
+        "3": "Request : POST /v1/accounts with { ownerName: 'A', currency: 'BTC', initialBalanceCents: -50 }\nExpected: 422; Content-Type matches application/problem+json; body errors array length === 3 (owner name, currency, and balance violations).",
+        "4": "Request : POST /v1/accounts with { ownerName: 'Ada Treasury', currency: 'USD', initialBalanceCents: 10000, role: 'admin', tenantId: 'tenant_beta' } using token tok-tenant-alpha\nExpected: 201; body tenantId === 'tenant_alpha' (from token, not body); body role === undefined (injected role ignored); body balanceCents === 10000. A second account with initialBalanceCents 0 is also created.",
+        "5": "Request : GET /v1/accounts/<acc1 id> using token tok-tenant-beta\nExpected: 404; Content-Type matches application/problem+json. The response does not reveal whether the identifier exists.",
+        "6": "Tests 06–09:\n  - Valid transfer of 2500 cents from acc1 to acc2: 201; fromBalanceCents === 7500 and toBalanceCents === 2500 (starting from 10000 and 0).\n  - Overdraft transfer of 999999 cents: 409 with application/problem+json; re-fetching acc1 still returns balanceCents === 7500.\n  - Replay of the valid transfer with same Idempotency-Key and same body: 201; header idempotency-replayed === 'true'; same transfer id; acc1 balance still 7500.\n  - Same Idempotency-Key with amountCents 3000: 409 with application/problem+json.",
+        "7": "Tests 10–11:\n  - Valid webhook: raw body {\"eventId\":\"evt_settle_42\",\"amountCents\":2500} with X-Webhook-Signature: sha256=<hex HMAC over raw body>. First request: 200, accepted === true, duplicate === false. Identical resend: 200, duplicate === true.\n  - Tampered webhook: body with amountCents 999999 signed using a different payload (amountCents 1): 401 with application/problem+json.",
+        "8": "Test 12:\n  - Verifier sets RATE_LIMIT_MAX=14, then sends repeated authenticated GET /v1/accounts/<acc1> requests from tenant alpha until a 429 is observed (loop limit RATE_LIMIT_MAX + 5).\n  - Expected: 429; Content-Type matches application/problem+json; Retry-After header === '60'."
       };
       function show() { out.textContent = details[sel.value]; }
       document.getElementById("capInspectBtn").addEventListener("click", show);

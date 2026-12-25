@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 14: Concurrency — GIL, Threads, Processes, Asyncio &amp; Free-Threading</title>
+  <title>Lesson 14: Concurrency - GIL, Threads, Processes, Asyncio &amp; Free-Threading</title>
   <link rel="stylesheet" href="python-styles.css">
 </head>
 <body>
@@ -12,77 +12,257 @@
     <div class="nav-links">
       <a href="13. standardLibraryMasteryPathlibDatetimeJsonSqlite.html">&larr; Prev</a>
       <span>Lesson 14 of 16</span>
-      <a href="15. testingPytestFixturesMockingAndPropertyTesting.html">Next: Testing With pytest &rarr;</a>
+      <a href="15. testingPytestFixturesMockingAndPropertyTesting.html">Next: Testing, Fixtures &amp; Mocking &rarr;</a>
     </div>
   </nav>
 
   <main class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 14 &bull; High-Performance Concurrency</span>
-      <h1>The GIL, Threads, Multiprocessing, <code>asyncio</code> &amp; Free-Threaded Python</h1>
-      <p>The clearest explanation of Python concurrency you will ever read—covering classic GIL rules, structured <code>asyncio.TaskGroup</code>, and Python 3.13/3.14+ Free-Threaded CPython (PEP 703/779)!</p>
+      <span class="lesson-badge">Lesson 14 &middot; Concurrency and parallelism</span>
+      <h1>Threads, processes, the GIL, free-threaded CPython and <code>asyncio</code></h1>
+      <p>Scope: the distinction between concurrency and parallelism, what the global interpreter lock (GIL) does in standard CPython, when threads, processes, or <code>asyncio</code> fit a workload, how coroutines and tasks run on an event loop, and the status of free-threaded CPython and subinterpreters. The lesson assumes functions, exceptions, context managers, and modules from lessons 5 through 12. All examples were run on CPython 3.15.2, a standard GIL-enabled Windows build.</p>
     </header>
 
     <section class="card">
-      <h2>1. Understanding the Global Interpreter Lock (GIL)</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong><br>
-        In standard CPython, a lock called the <strong>GIL</strong> allows only <strong>one thread to execute Python bytecode at a time</strong> (protecting CPython's reference counters).<br>
-        &bull; When a thread waits on <strong>I/O</strong> (HTTP call, Postgres query, file read), CPython <em>drops the talking stick</em> so other threads run immediately! That's why threads ARE fast for I/O!<br>
-        &bull; When two threads run pure-Python <strong>CPU math</strong>, they fight over one talking stick—zero multi-core speedup on standard GIL CPython!
-      </div>
+      <h2>1. Concurrency, parallelism and the GIL</h2>
+      <p><strong>Concurrency</strong> is the coordination of multiple tasks that are in progress over overlapping periods of time; a single-core processor can run concurrent tasks by switching between them. <strong>Parallelism</strong> is the simultaneous execution of multiple tasks on separate processing units. Concurrency is a structure for handling several tasks at once; parallelism depends on hardware and on whether the runtime permits simultaneous execution.</p>
 
-      <h3>The Modern Python Concurrency Matrix (Including 3.13 / 3.14+!)</h3>
+      <h3>1.1 What the global interpreter lock is</h3>
+      <p>The <strong>global interpreter lock</strong> (GIL) is a per-interpreter lock in standard CPython builds that allows only one thread at a time to execute Python bytecode. A <strong>bytecode</strong> instruction is one operation in the compiled code object that CPython executes, as introduced in lesson 1. The GIL is an implementation detail of CPython, not a rule of the Python language: other interpreters may not have one, and CPython 3.13 and later can be built <strong>free-threaded</strong>, without a GIL, to let threads execute Python code in parallel.</p>
+      <p>The GIL does not make Python objects thread-safe. A thread can be switched between bytecode instructions, so a read-modify-write sequence such as <code>counter += 1</code> needs a <code>threading.Lock</code> even with the GIL enabled. The GIL also releases around blocking C calls such as network reads, file reads, and <code>time.sleep</code>, so threads still overlap input and output while one thread waits.</p>
+      <pre><code>import sys
+import threading
+
+print(sys._is_gil_enabled())
+
+counter = 0
+lock = threading.Lock()
+
+def bump():
+    global counter
+    for _ in range(1000):
+        with lock:
+            counter += 1
+
+threads = [threading.Thread(target=bump) for _ in range(4)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+print(counter)
+
+from concurrent.futures import ThreadPoolExecutor
+
+def square(n):
+    return n * n
+
+with ThreadPoolExecutor(max_workers=2) as pool:
+    print(list(pool.map(square, [1, 2, 3])))</code></pre>
+      <p>Output on CPython 3.15.2:</p>
+      <pre><code>True
+4000
+[1, 4, 9]</code></pre>
+      <p><code>sys._is_gil_enabled()</code> reports whether the GIL is currently enabled in the running interpreter; it exists in Python 3.13 and later, and returns <code>True</code> on this standard build. The four threads each increment under the lock, so the total is 4000. <code>ThreadPoolExecutor</code> starts worker threads and <code>map</code> returns results in input order.</p>
+    </section>
+
+    <section class="card">
+      <h2>2. Choosing threads, processes and executors</h2>
+      <p>Python's standard library offers threads through <code>threading</code>, separate processes through <code>multiprocessing</code>, and both executors through <code>concurrent.futures</code>. A <strong>process</strong> is an operating-system program instance with its own memory space; a <strong>thread</strong> is a unit of execution inside a process that shares the process's memory with other threads. A <strong>process pool</strong> distributes function calls across worker processes; a <strong>thread pool</strong> does the same across threads.</p>
+
+      <h3>2.1 Matching the executor to the bottleneck</h3>
       <table>
         <thead>
-          <tr><th>Tool</th><th>Best Workload</th><th>Key Details</th></tr>
+          <tr><th>Workload</th><th>Standard GIL CPython</th><th>Free-threaded CPython</th><th>Reason</th></tr>
         </thead>
         <tbody>
-          <tr><td><strong><code>asyncio</code> + <code>TaskGroup</code></strong></td><td>High-concurrency Network I/O (1,000+ HTTP/DB/WebSocket calls — FastAPI!)</td><td>Single-threaded cooperative event loop; tiny memory footprint per task. Use <code>async with asyncio.TaskGroup() as tg:</code> + <code>asyncio.timeout()</code>!</td></tr>
-          <tr><td><strong><code>ThreadPoolExecutor</code></strong></td><td>Blocking sync I/O libraries (<code>requests</code>, sync DB drivers)</td><td>GIL releases during OS I/O waits. Use locks (<code>threading.Lock</code>) around shared mutable state!</td></tr>
-          <tr><td><strong><code>ProcessPoolExecutor</code></strong></td><td>CPU-bound pure Python math on standard GIL CPython</td><td>Separate OS processes = separate GILs across all CPU cores (overhead: pickling arguments across IPC).</td></tr>
-          <tr><td><strong>Free-Threaded Python (<code>3.14t</code>, PEP 703 / 779)</strong></td><td>True multi-core multi-threaded CPU Python!</td><td>Experimental in 3.13, <strong>officially supported in 3.14+</strong>! Runs threads truly in parallel with NO GIL!</td></tr>
-          <tr><td><strong>Subinterpreters (<code>concurrent.interpreters</code>, PEP 734)</strong></td><td>Isolated multi-core Python inside one OS process (3.14+)</td><td>Each interpreter has its own GIL &amp; isolated memory, communicating safely via channels.</td></tr>
+          <tr><td>Waiting on network or disk I/O</td><td>Threads or <code>asyncio</code></td><td>Threads or <code>asyncio</code></td><td>The GIL is released while a thread waits in a blocking C call</td></tr>
+          <tr><td>Pure-Python CPU work</td><td>Processes</td><td>Processes or threads</td><td>Separate processes bypass the sharing of the GIL; free-threaded builds allow parallel Python threads</td></tr>
+          <tr><td>CPU work inside a native library that releases the GIL</td><td>Threads or processes</td><td>Threads or processes</td><td>The library releases the GIL during its native computation</td></tr>
+          <tr><td>Many idle connections with simple handlers</td><td><code>asyncio</code></td><td><code>asyncio</code></td><td>One event loop can manage many suspended coroutines with less per-task state than threads</td></tr>
         </tbody>
       </table>
+      <p>A process pool requires that the worker function and its arguments be picklable, because arguments cross a process boundary. On Windows and macOS the default start method is <code>spawn</code>, which starts a fresh interpreter and imports the main module in each worker; script code that creates processes must therefore be guarded by <code>if __name__ == "__main__":</code>, the guard from lesson 12. Without the guard, the child re-executes the top-level code and raises a <code>RuntimeError</code>.</p>
+      <pre><code>from concurrent.futures import ProcessPoolExecutor
+
+def add_pair(pair):
+    a, b = pair
+    return a + b
+
+if __name__ == "__main__":
+    with ProcessPoolExecutor(max_workers=2) as pool:
+        print(list(pool.map(add_pair, [(1, 2), (3, 4)])))</code></pre>
+      <p>Output on CPython 3.15.2 on Windows:</p>
+      <pre><code>[3, 7]</code></pre>
     </section>
 
     <section class="card">
-      <h2>2. Modern Structured <code>asyncio</code> (And the #1 Async Bug!)</h2>
+      <h2>3. <code>asyncio</code>, coroutines and the event loop</h2>
+      <p><strong>Asynchronous programming</strong> here means writing functions that can pause at an <code>await</code> while other work runs on the same thread. <code>asyncio</code> is the standard-library framework for this style. An <strong>event loop</strong> is the object that waits for events and resumes suspended tasks; a <strong>coroutine</strong> is the object returned by calling an <code>async def</code> function, which runs only when awaited or scheduled. A <strong>task</strong> schedules a coroutine on the running loop and allows it to run concurrently with other tasks.</p>
+
+      <h3>3.1 Concurrent tasks with <code>TaskGroup</code></h3>
+      <p><code>async with asyncio.TaskGroup()</code> starts tasks under one structured scope. The group waits for every task before leaving the block; if any task raises an exception, the group cancels its remaining tasks and raises an exception group containing the failures, handled with <code>except*</code> as in lesson 8.</p>
       <pre><code>import asyncio
 
-async def fetch_dashboard(user_id: int) -&gt; dict:
-    async with asyncio.timeout(5.0):              # Built-in timeout (3.11+!)
-        async with asyncio.TaskGroup() as tg:     # Structured concurrency! Cancels peers on failure!
-            t_profile = tg.create_task(get_profile(user_id))
-            t_orders = tg.create_task(get_orders(user_id))
-    return {"profile": t_profile.result(), "orders": t_orders.result()}</code></pre>
-      <div class="bad-box">
-        <strong>THE #1 <code>asyncio</code> / FastAPI Bug: Blocking the Event Loop!</strong><br>
-        NEVER call synchronous <code>time.sleep(2)</code> or <code>requests.get(url)</code> inside an <code>async def</code> function! That freezes EVERY concurrent user on the event loop! Use <code>await asyncio.sleep(2)</code>, <code>httpx.AsyncClient</code>, or offload unavoidable sync functions with <code>await asyncio.to_thread(sync_fn, arg)</code>!
-      </div>
+async def fetch(name, delay):
+    await asyncio.sleep(delay)
+    return f"{name}:ok"
+
+async def main():
+    async with asyncio.TaskGroup() as group:
+        t1 = group.create_task(fetch("a", 0.01))
+        t2 = group.create_task(fetch("b", 0.02))
+    print(t1.result(), t2.result())
+
+asyncio.run(main())</code></pre>
+      <p>Output on CPython 3.15.2:</p>
+      <pre><code>a:ok b:ok</code></pre>
+      <p><code>asyncio.sleep</code> suspends the coroutine and yields control to the event loop without blocking the thread. The two tasks start before either finishes, and results are read after the group exits. <code>asyncio.run</code> creates an event loop, runs the given coroutine to completion, and closes the loop.</p>
+
+      <h3>3.2 Timeouts and cancellation</h3>
+      <p><code>asyncio.timeout</code>, added in Python 3.11, cancels the enclosed operation when the limit expires and converts the cancellation into a <code>TimeoutError</code>. A cancelled task receives <code>asyncio.CancelledError</code> at its current <code>await</code> point. Since Python 3.8, <code>CancelledError</code> inherits from <code>BaseException</code>, so <code>except Exception</code> does not intercept it; code that catches it runs cleanup and then raises it again.</p>
+      <pre><code>import asyncio
+
+async def slow():
+    await asyncio.sleep(10)
+
+async def limited():
+    try:
+        async with asyncio.timeout(0.01):
+            await slow()
+    except TimeoutError:
+        print("timed out")
+
+asyncio.run(limited())
+
+async def worker():
+    try:
+        await asyncio.sleep(10)
+    except asyncio.CancelledError:
+        print("cleanup then re-raise")
+        raise
+
+async def main():
+    task = asyncio.create_task(worker())
+    await asyncio.sleep(0.01)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        print("cancellation propagated")
+
+asyncio.run(main())</code></pre>
+      <p>Output on CPython 3.15.2:</p>
+      <pre><code>timed out
+cleanup then re-raise
+cancellation propagated</code></pre>
+      <p>The cleanup branch in <code>worker</code> observes cancellation, prints, and re-raises so the caller sees the task as cancelled. Swallowing <code>CancelledError</code> leaves a caller waiting on a task that will never finish or breaks structured timeouts.</p>
+
+      <h3>3.3 Blocking calls in coroutines</h3>
+      <p>A <strong>blocking call</strong> is a synchronous operation that does not return control until it finishes, such as <code>time.sleep</code>, a synchronous socket read, or a long CPU loop. Calling one inside a coroutine blocks the entire event loop thread, so no other task runs until it returns. <code>await asyncio.to_thread(function, *args)</code> runs a synchronous function in a worker thread and resumes the coroutine when it finishes, which keeps the loop responsive while the call waits.</p>
+      <pre><code>import asyncio
+import time
+
+def blocking():
+    time.sleep(0.05)
+    return "blocked"
+
+async def main():
+    result = await asyncio.to_thread(blocking)
+    print(result)
+
+asyncio.run(main())</code></pre>
+      <p>Output on CPython 3.15.2:</p>
+      <pre><code>blocked</code></pre>
+      <p><code>to_thread</code> helps when the blocking work is I/O or native code that releases the GIL. A CPU-bound pure-Python function still competes for the GIL with the event loop thread on standard CPython; move that work to a process pool instead. Blocking calls in a task also prevent timers and other coroutines from making progress, which is the defect described in section 6.</p>
     </section>
 
     <section class="card">
-      <h2>3. Live Demo: Python Concurrency Tool Recommender</h2>
-      <p>Pick a real engineering workload below to choose the exact right Python concurrency model:</p>
+      <h2>4. Free-threaded CPython and subinterpreters</h2>
+      <p>A <strong>free-threaded build</strong> of CPython is an interpreter compiled without the GIL, specified experimentally by PEP 703 and made an officially supported build configuration in Python 3.14 by PEP 779. The build is selected at install time, typically named <code>python3.14t</code> or available as an optional free-threaded variant, and it is not the default interpreter that most users install.</p>
+
+      <h3>4.1 Status and trade-offs</h3>
+      <table>
+        <thead>
+          <tr><th>Version</th><th>Free-threaded status</th><th>Notes</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Python 3.12 and earlier</td><td>Not available</td><td>The GIL is always present in CPython</td></tr>
+          <tr><td>Python 3.13</td><td>Experimental build (<code>3.13t</code>)</td><td>PEP 703 implementation; not officially supported for production</td></tr>
+          <tr><td>Python 3.14</td><td>Officially supported build (<code>3.14t</code>)</td><td>PEP 779; still optional and with a documented single-thread performance cost</td></tr>
+        </tbody>
+      </table>
+      <p>Free-threaded CPython removes the global lock but retains per-object locks and deferred reference counting so that built-in types remain safe under concurrent access. Code that relies on individual operations to be atomic without its own locks must be reviewed, and C extension modules need free-threading support to avoid races or to enable parallel execution. The free-threaded build is intended for workloads where threads need to execute Python bytecode in parallel; <code>asyncio</code>, processes, and threads for I/O remain appropriate in standard builds.</p>
+      <p>Python 3.14 also added <code>concurrent.interpreters</code> under PEP 734, exposing multiple interpreters in one process with their own GILs in standard builds and isolated module state. The API is newer than threads and processes and is not needed for ordinary applications; mention of it here identifies the module so that it is not confused with <code>threading</code> or <code>multiprocessing</code>. The standard local interpreter in this lesson reports the GIL enabled and version 3.15.2, so the free-threaded configuration was not exercised.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: concurrency tool selection model</h2>
+      <p>The demonstration displays a fixed recommendation for four workload descriptions: an API with many idle network connections, synchronous network calls, CPU-bound pure Python, and a blocking library call inside an async handler. It is a lookup table of strings in the page script and does not execute or benchmark Python. The output mentions thousands of connections, a ~10x speedup, and minimal RAM; those figures are illustrative claims carried from the original page and were not measured for this lesson. The API names it lists correspond to the mechanisms described in sections 2 through 4.</p>
       <div class="demo-box">
         <div class="controls">
           <select id="pyConc">
-            <option value="api">FastAPI server handling 2,000 concurrent DB + OpenAI HTTP calls</option>
-            <option value="sync_io">Calling a legacy synchronous SDK across 30 URLs</option>
-            <option value="cpu">Heavy pure-Python image/crypto/simulation math across 8 cores</option>
-            <option value="mix">Calling one unavoidable blocking sync helper inside an async FastAPI route</option>
+            <option value="api">API calling 1,000 downstream HTTP services</option>
+            <option value="sync_io">Blocking network I/O in synchronous functions</option>
+            <option value="cpu">CPU-bound number crunching (pure Python)</option>
+            <option value="mix">Async app that must call a legacy blocking SDK</option>
           </select>
-          <button class="btn" id="pyConcBtn" type="button">Recommend Tool</button>
+          <button class="btn" id="pyConcBtn" type="button">Recommend Concurrency Model</button>
         </div>
         <div id="pyConcOut" class="output-panel"></div>
       </div>
     </section>
 
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Expecting threads to parallelize pure-Python CPU work on standard CPython.</strong> The GIL lets only one thread execute bytecode at a time, so CPU-bound threads share one core's worth of progress. Use a process pool, a native library that releases the GIL, or a free-threaded build.</li>
+        <li><strong>Assuming the GIL makes shared state safe.</strong> Thread switches between bytecodes let two threads read the same counter and overwrite each other's updates. Protect read-modify-write sequences with a lock or avoid shared mutable state.</li>
+        <li><strong>Calling the event loop's blocking APIs from another thread.</strong> Touching loop methods directly across threads is not thread-safe. Use <code>asyncio.run_coroutine_threadsafe</code> or the loop's thread-safe callbacks.</li>
+        <li><strong>Running <code>time.sleep</code> or synchronous HTTP inside a coroutine.</strong> A blocking call freezes the event loop for every task. Use <code>await asyncio.sleep</code> for delays and <code>asyncio.to_thread</code> or an async client for blocking operations.</li>
+        <li><strong>Catching <code>Exception</code> around an await to handle errors.</strong> Cancellation arrives as <code>CancelledError</code>, which inherits from <code>BaseException</code>, so <code>except Exception</code> misses it while <code>except BaseException</code> intercepts it accidentally. Catch specific errors and use <code>finally</code> for cleanup.</li>
+        <li><strong>Swallowing <code>CancelledError</code> without re-raising.</strong> A timeout or shutdown then appears to succeed while a task continues running invisibly. Re-raise cancellation after cleanup.</li>
+        <li><strong>Creating processes without a main guard.</strong> On Windows and macOS, a script whose top-level code starts a process pool re-imports itself in each worker. Guard process creation with <code>if __name__ == "__main__":</code>.</li>
+        <li><strong>Starting tasks outside a <code>TaskGroup</code> and forgetting to await them.</strong> A task created with <code>asyncio.create_task</code> alone can be garbage-collected before completion, and its exception may never be retrieved. Keep tasks in a <code>TaskGroup</code> or await every task.</li>
+        <li><strong>Sharing one SQLite connection or non-thread-safe client across threads.</strong> Many libraries bind connections to the creating thread or require a lock. Give each worker its own connection or synchronize access.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://docs.python.org/3/library/threading.html" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>threading</code>: thread-based parallelism</a></li>
+        <li><a href="https://docs.python.org/3/library/multiprocessing.html" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>multiprocessing</code>: process-based parallelism</a></li>
+        <li><a href="https://docs.python.org/3/library/concurrent.futures.html" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>concurrent.futures</code>: launching parallel tasks</a></li>
+        <li><a href="https://docs.python.org/3/library/asyncio.html" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>asyncio</code>: asynchronous I/O</a></li>
+        <li><a href="https://docs.python.org/3/library/asyncio-task.html" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>asyncio</code> coroutines and tasks</a></li>
+        <li><a href="https://docs.python.org/3/library/asyncio-task.html#task-groups" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>asyncio.TaskGroup</code></a></li>
+        <li><a href="https://docs.python.org/3/library/asyncio-task.html#asyncio.timeout" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>asyncio.timeout</code></a></li>
+        <li><a href="https://docs.python.org/3/library/asyncio-task.html#asyncio.to_thread" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>asyncio.to_thread</code></a></li>
+        <li><a href="https://docs.python.org/3/library/sys.html#sys._is_gil_enabled" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>sys._is_gil_enabled</code></a></li>
+        <li><a href="https://docs.python.org/3/howto/free-threading-python.html" target="_blank" rel="noopener noreferrer">Python HOWTO — Python support for free threading</a></li>
+        <li><a href="https://peps.python.org/pep-0703/" target="_blank" rel="noopener noreferrer">PEP 703 — Making the Global Interpreter Lock Optional in CPython</a></li>
+        <li><a href="https://peps.python.org/pep-0779/" target="_blank" rel="noopener noreferrer">PEP 779 — Criteria for accepting free-threading as officially supported</a></li>
+        <li><a href="https://peps.python.org/pep-0734/" target="_blank" rel="noopener noreferrer">PEP 734 — Multiple Interpreters in the Stdlib</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Define concurrency and parallelism, and give an example of concurrency without parallelism.</li>
+        <li>What does the GIL prevent on a standard CPython build, why do threads still help with network I/O, and why does the counter example need <code>threading.Lock</code> despite the GIL?</li>
+        <li>Which executor should be used for pure-Python CPU-bound work on standard CPython, and why?</li>
+        <li>What does <code>async with asyncio.TaskGroup()</code> do if one of its tasks raises an exception?</li>
+        <li>How does <code>asyncio.timeout</code> report an expired deadline, and which exception class cancels the inner await?</li>
+        <li>Why does <code>except Exception</code> fail to catch <code>asyncio.CancelledError</code>, and what should a cleanup handler do after catching it?</li>
+        <li>What is the risk of calling <code>time.sleep(1)</code> inside a coroutine, and how does <code>asyncio.to_thread</code> change that?</li>
+        <li>What is the difference between a standard CPython build and the <code>3.14t</code> free-threaded build, and which Python version made free-threading officially supported?</li>
+      </ol>
+    </section>
+
     <nav class="lesson-footer">
       <a href="13. standardLibraryMasteryPathlibDatetimeJsonSqlite.html">&larr; Lesson 13: Standard Library</a>
-      <a href="15. testingPytestFixturesMockingAndPropertyTesting.html">Lesson 15: Testing With pytest &rarr;</a>
+      <a href="15. testingPytestFixturesMockingAndPropertyTesting.html">Lesson 15: Testing &amp; Mocking &rarr;</a>
     </nav>
   </main>
 

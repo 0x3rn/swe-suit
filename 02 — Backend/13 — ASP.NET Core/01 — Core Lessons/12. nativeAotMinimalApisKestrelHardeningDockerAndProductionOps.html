@@ -21,65 +21,234 @@
   <main class="container">
     <section class="hero">
       <span class="hero-eyebrow">Lesson 12 · Hardened Cloud Deployment &amp; Native AOT</span>
-      <h1>Native AOT Minimal APIs, Kestrel Hardening, <code>ForwardedHeaders</code> &amp; Chiseled Docker</h1>
+      <h1>Native AOT Minimal APIs, Kestrel hardening, forwarded headers and chiseled containers</h1>
       <p>
-        Bring everything together for production: compiling Minimal APIs to ~20 ms <strong>Native AOT</strong> binaries,
-        hardening Kestrel against Slowloris &amp; header-spoofing behind NGINX/Envoy, and shipping zero-shell
-        <strong>Ubuntu Chiseled</strong> non-root containers.
+        Scope: how Native AOT publishing compiles Minimal APIs ahead of time and which parts of ASP.NET Core that
+        changes; how JSON serialization is supplied through a source-generated <code>JsonSerializerContext</code>;
+        how Kestrel limits bound request bodies, headers, connection counts and timeouts; how
+        <code>ForwardedHeaders</code> replaces client and scheme information only for trusted proxies; and how
+        <code>dotnet publish</code> builds an application container from a reduced base image. The lesson brings
+        together middleware order (lesson 1), DI and options (lesson 2), Minimal APIs (lesson 3), validation and
+        Problem Details (lesson 4), authentication and authorization (lesson 5), data access (lesson 6), caching
+        and rate limiting (lesson 7), realtime transports (lesson 8), hosted services (lesson 9), testing
+        (lesson 10) and observability (lesson 11). Nothing on this host is compiled or published with the .NET SDK.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Native AOT Minimal APIs (<code>CreateSlimBuilder</code> + Source Generators)</h2>
-      <pre><code>// Minimal API compiled directly to native machine code (~15–30 ms startup, ~25 MB RAM!):
+      <h2>1. Native AOT compilation for Minimal APIs</h2>
+      <p>
+        <strong>Native AOT (ahead-of-time compilation)</strong> compiles an application's IL to native machine code
+        during <code>dotnet publish</code>. The published executable includes the runtime libraries it needs and
+        runs without a just-in-time (JIT) compiler or a separately installed .NET runtime. Microsoft's Native AOT
+        documentation lists the deployment limitations: no dynamic loading (for example <code>Assembly.LoadFile</code>),
+        no runtime code generation (for example <code>System.Reflection.Emit</code>), required trimming, and
+        single-file output with its own constraints. Those constraints are why AOT support has to be considered
+        per library and per framework feature rather than enabled as a final build switch.
+      </p>
+      <pre><code>// Orders.Api.csproj
+&lt;PropertyGroup&gt;
+  &lt;TargetFramework&gt;net10.0&lt;/TargetFramework&gt;
+  &lt;PublishAot&gt;true&lt;/PublishAot&gt;
+  &lt;InvariantGlobalization&gt;true&lt;/InvariantGlobalization&gt;
+&lt;/PropertyGroup&gt;
+
+// Program.cs
+using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Http.Json;
+
 var builder = WebApplication.CreateSlimBuilder(args);
 
 builder.Services.ConfigureHttpJsonOptions(options =&gt;
     options.SerializerOptions.TypeInfoResolverChain.Insert(0, AppJsonContext.Default));
 
 builder.Services.AddProblemDetails();
+
 var app = builder.Build();
+
 app.MapGet("/ping", () =&gt; TypedResults.Ok(new PingDto("ok", DateTimeOffset.UtcNow)));
+
 app.Run();
 
+public sealed record PingDto(string Status, DateTimeOffset CheckedAt);
+
 [JsonSerializable(typeof(PingDto))]
-[JsonSerializable(typeof(ProblemDetails))]
-internal partial class AppJsonContext : JsonSerializerContext {}</code></pre>
-      <div class="warning-box">
-        <strong>Native AOT Compatibility Checklist:</strong> Use <strong>Minimal APIs</strong> (MVC Controllers are NOT supported in Native AOT), register all DTOs + <code>ProblemDetails</code> in a <code>[JsonSerializable]</code> <code>JsonSerializerContext</code>, use Dapper.AOT or raw Npgsql (or EF Core AOT compiled models), and test your published AOT binary in CI!
-      </div>
+[JsonSerializable(typeof(Microsoft.AspNetCore.Mvc.ProblemDetails))]
+internal partial class AppJsonContext : JsonSerializerContext;</code></pre>
+      <ul>
+        <li><strong><code>WebApplication.CreateSlimBuilder</code>:</strong> Microsoft's Native AOT guidance explains that this builder registers the minimum features needed for an app and is also useful for trimming. It includes configuration from <code>appsettings.json</code> and <code>appsettings.{EnvironmentName}.json</code>, user secrets, console logging and logging configuration; it omits HTTPS and HTTP/3, which can be enabled with <code>UseKestrelHttpsConfiguration</code> or <code>UseQuic</code> when the app terminates TLS itself.</li>
+        <li><strong>MVC controllers:</strong> the ASP.NET Core Native AOT documentation states that the AOT Web API template uses Minimal APIs only because MVC is not compatible with Native AOT. Applications that need controllers, Razor Pages or other reflection-heavy features are published for the JIT runtime instead.</li>
+        <li><strong><code>PublishAot</code>:</strong> adding <code>&lt;PublishAot&gt;true&lt;/PublishAot&gt;</code> enables native AOT compilation and dynamic code analysis during build and publish. The documentation recommends keeping the property in the project file so editors and builds apply the same analysis.</li>
+        <li><strong>Publish output:</strong> the .NET Native AOT documentation states that AOT apps have faster startup and smaller memory footprints and benefit workloads with many deployed instances, while output size still includes the required runtime libraries. Startup time and memory use depend on the application and must be measured for that application rather than taken from examples.</li>
+        <li><strong>Warnings and testing:</strong> the ASP.NET Core documentation notes that if no AOT warnings are issued at publish time, the published AOT app is expected to behave like the untrimmed JIT-compiled app. The published binary still needs its integration and smoke tests run in CI, because behavior that relied on reflection, runtime code generation or trimmed members is discovered at publish or first use.</li>
+        <li><strong>Request delegates:</strong> Minimal API request-delegate generation turns route handlers into source-generated code for AOT. Handlers that depend on unsupported binding sources or runtime-only model binding may produce analyzer diagnostics or fall back to behavior that is not AOT-compatible; resolve warnings instead of suppressing them.</li>
+      </ul>
     </section>
 
     <section class="card">
-      <h2>2. Kestrel Hardening &amp; Safe <code>ForwardedHeaders</code> Behind Reverse Proxies</h2>
-      <div class="danger-box">
-        <strong>IP Spoofing Trap:</strong> Never blindly trust <code>X-Forwarded-For</code> from the public internet! An attacker can send fake <code>X-Forwarded-For: 1.2.3.4</code> headers to bypass IP rate limiting! Configure <code>KnownProxies</code> or <code>KnownIPNetworks</code> in <code>ForwardedHeadersOptions</code> so ASP.NET Core ONLY accepts forwarded headers from your trusted NGINX/Envoy/ALB proxy subnet!
-      </div>
-      <pre><code>builder.WebHost.ConfigureKestrel(k =&gt;
+      <h2>2. AOT-compatible JSON, validation and data access</h2>
+      <p>
+        A Native AOT app cannot create serializer metadata through runtime reflection, so
+        <code>System.Text.Json</code> uses source-generated metadata. A <code>JsonSerializerContext</code> annotated
+        with <code>[JsonSerializable]</code> emits converters and property metadata at compile time. ASP.NET Core's
+        Minimal API JSON options accept an <code>ITypeInfoResolverChain</code>; inserting the context's
+        <code>.Default</code> resolver at the front makes the framework use the generated metadata for matching types.
+      </p>
+      <ul>
+        <li><strong>Register every serialized type.</strong> Request and response DTOs, Problem Details
+          (<code>Microsoft.AspNetCore.Mvc.ProblemDetails</code>), error payloads and any type returned through
+          <code>TypedResults</code> need metadata. A missing type produces a runtime exception when the endpoint is
+          called, even though the app published successfully.</li>
+        <li><strong>Validation:</strong> .NET 10 and later generate validation logic with a source generator; the
+          release notes note that <code>AddValidation()</code> discovers validatable types in the assembly where the
+          method is called, and that validation now uses source generation for AOT compatibility. Types and
+          validators in other assemblies need the registration performed from those assemblies. Check analyzers and
+          validate the published binary.</li>
+        <li><strong>Data access:</strong> EF Core and Dapper rely on expression compilation or reflection in places.
+          EF Core supports compiled models and precompiled queries, but full Native AOT compatibility depends on
+          the provider and feature set; check the library's trimming and AOT annotations and run integration tests
+          against the published binary. A separate service without AOT remains the simpler option when an ORM
+          feature is not yet AOT-safe.</li>
+        <li><strong>Configuration and options:</strong> binding configuration to options uses source generation or
+          reflection depending on the binding style. Test that environment-specific connection strings and options
+          are read correctly in the published app.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>3. Kestrel hardening limits and timeouts</h2>
+      <p>
+        <strong>Kestrel</strong> is the cross-platform HTTP server for ASP.NET Core. Its <code>KestrelServerOptions</code>
+        exposes behavior switches and a <code>Limits</code> object
+        (<code>KestrelServerLimits</code>) that bound how much data and time a client may consume. The values below
+        are example settings for an API that accepts JSON payloads of a few megabytes; they are not universal
+        defaults. Size limits are normally set from measured application requirements and then tested against
+        expected file uploads and batch endpoints.
+      </p>
+      <pre><code>using Microsoft.AspNetCore.Server.Kestrel.Core;
+
+builder.WebHost.ConfigureKestrel(options =&gt;
 {
-    k.AddServerHeader = false; // Hide "Server: Kestrel" fingerprinting header
-    k.Limits.MaxRequestBodySize = 10 * 1024 * 1024; // Cap request body (10 MB)
-    k.Limits.MaxConcurrentConnections = 2_000;
-    k.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(2);
-    k.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(15); // Slowloris defense!
+    options.AddServerHeader = false;
+    options.Limits.MaxRequestBodySize = 10 * 1024 * 1024; // 10 MiB for this API
+    options.Limits.MaxConcurrentConnections = 2_000;
+    options.Limits.MaxConcurrentUpgradedConnections = 200;
+    options.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(2);
+    options.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(15);
+    options.Limits.MaxRequestHeadersTotalSize = 32 * 1024;
+    options.Limits.MaxRequestHeaderCount = 100;
 });</code></pre>
+      <ul>
+        <li><strong><code>AddServerHeader = false</code>:</strong> by default Kestrel adds a <code>Server</code> response header identifying itself. Turning it off removes that fingerprinting detail; it does not replace authentication, rate limiting or patching.</li>
+        <li><strong><code>MaxRequestBodySize</code>:</strong> caps the size of a request body. The Microsoft Learn request-limits guidance notes that Kestrel returns <code>413 Payload Too Large</code> or resets the connection when the limit is exceeded, and that the limit can be overridden per endpoint with <code>IHttpMaxRequestBodySizeFeature</code> or request size metadata. Proxies and ingress controllers have their own body limits that must be at least as large as the Kestrel limit for legitimate requests.</li>
+        <li><strong>Connection limits:</strong> <code>MaxConcurrentConnections</code> and <code>MaxConcurrentUpgradedConnections</code> bound open and upgraded connections (WebSockets and other upgrades). The Kestrel documentation cautions that connection limits are not a substitute for upstream denial-of-service protection.</li>
+        <li><strong><code>KeepAliveTimeout</code>:</strong> how long an idle persistent connection stays open. The documentation notes this timeout is not enforced while a debugger is attached.</li>
+        <li><strong><code>RequestHeadersTimeout</code>:</strong> the maximum time the server spends receiving request headers; a client that opens a connection and sends headers slowly is disconnected, which limits slow-header (Slowloris-style) clients. The documentation notes this timeout is not enforced while a debugger is attached.</li>
+        <li><strong>Header limits:</strong> <code>MaxRequestHeadersTotalSize</code> and <code>MaxRequestHeaderCount</code> bound total header bytes and count. Raise them only for endpoints that need larger cookies or tokens, and remember that authentication cookies and access tokens travel in headers; an oversized token produces <code>431 Request Header Fields Too Large</code>.</li>
+        <li><strong>Protocols:</strong> <code>CreateSlimBuilder</code> does not include HTTP/3. Enable HTTP/3 with <code>UseQuic</code> where required. Proxy deployments normally terminate TLS and HTTP/2 or HTTP/3 at the ingress and forward HTTP/1.1 to Kestrel.</li>
+      </ul>
     </section>
 
     <section class="card">
-      <h2>3. Zero-Shell Ubuntu Chiseled Docker &amp; Production Checklist</h2>
-      <pre><code># Build a non-root, zero-shell Ubuntu Chiseled container in ONE command (no Dockerfile needed!):
+      <h2>4. Forwarded headers behind a reverse proxy</h2>
+      <p>
+        When a reverse proxy (NGINX, Envoy, a cloud load balancer or an ingress controller) terminates TLS and
+        forwards requests to the app, Kestrel sees the proxy's address and the proxy's connection scheme.
+        <strong>Forwarded headers middleware</strong>, enabled with <code>UseForwardedHeaders</code>, reads
+        <code>X-Forwarded-For</code>, <code>X-Forwarded-Proto</code>, <code>X-Forwarded-Host</code> and
+        <code>X-Forwarded-Prefix</code> and updates <code>HttpContext.Connection.RemoteIpAddress</code>,
+        <code>Request.Scheme</code>, <code>Request.Host</code> and <code>Request.PathBase</code>. Correct client
+        addresses matter to rate limiting by IP, logging and authorization policies, and the original scheme matters
+        to redirect and cookie settings.
+      </p>
+      <pre><code>using System.Net;
+using Microsoft.AspNetCore.HttpOverrides;
+
+builder.Services.Configure&lt;ForwardedHeadersOptions&gt;(options =&gt;
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    // Keep only entries that match known proxy addresses or networks.
+    options.KnownProxies.Add(IPAddress.Parse("10.0.0.10"));
+    options.KnownNetworks.Add(new IPNetwork(IPAddress.Parse("10.0.0.0"), 24));
+    options.ForwardLimit = 2;
+});
+
+var app = builder.Build();
+
+if (!app.Environment.IsDevelopment())
+{
+    app.UseExceptionHandler("/error");
+}
+app.UseForwardedHeaders(); // after error handling, before anything that reads client IP or scheme
+app.UseHttpsRedirection();
+app.UseRateLimiter();
+app.UseAuthentication();
+app.UseAuthorization();
+app.MapControllers();</code></pre>
+      <ul>
+        <li><strong>Explicit configuration is required:</strong> the proxy documentation states that when out of process behind IIS integration or standalone, forwarded headers middleware is not enabled by default. After calling <code>UseForwardedHeaders</code>, the default <code>ForwardedHeadersOptions.ForwardedHeaders</code> value is <code>ForwardedHeaders.None</code>, so the flags for the headers to process must be set in addition to the trusted proxy list.</li>
+        <li><strong>Trusted proxies and networks:</strong> by default <code>ForwardedHeadersOptions.KnownNetworks</code> contains a single loopback network entry, <code>new IPNetwork(IPAddress.Loopback, 8)</code>, and <code>KnownProxies</code> is empty. Requests arriving from any other address have their forwarded headers ignored until that proxy's address is added to <code>KnownProxies</code> or its range is added to <code>KnownNetworks</code>.</li>
+        <li><strong>Never call <code>Clear()</code> without adding the trusted proxy back:</strong> clearing the lists removes the loopback restriction and makes the middleware accept forwarded headers from any peer, which lets a client send a fabricated <code>X-Forwarded-For</code> and appear as another IP address to IP-based rate limiting, logging or access checks.</li>
+        <li><strong>Order:</strong> the documentation states that forwarded headers middleware should run before other middleware so that components relying on <code>RemoteIpAddress</code>, scheme or host consume the updated values; it can run after diagnostics and error handling, but must run before <code>UseHsts</code>, <code>UseHttpsRedirection</code>, authentication and rate limiting for those to see the corrected values. In the example above it runs before HTTPS redirection and rate limiting.</li>
+        <li><strong><code>ForwardLimit</code>:</strong> limits how many entries at the right end of the forwarded headers are processed; the default is 1. The documentation describes it as a precaution rather than a guarantee against a misconfigured proxy or requests arriving from a side channel. Set it to the number of proxies actually in front of the app, and only set it to <code>null</code> when trusted proxies or networks are configured.</li>
+        <li><strong>Dual-mode sockets:</strong> when Kestrel listens on a dual-mode socket, IPv4 addresses may be reported in IPv6 form such as <code>::ffff:10.0.0.10</code>. Check <code>HttpContext.Connection.RemoteIpAddress</code> and add the matching address or mapped form to <code>KnownProxies</code>, or configure the proxy or Kestrel so the forms agree.</li>
+        <li><strong>Rate limiting and client IP:</strong> the built-in rate limiter partitions by the connection's remote IP unless configured otherwise. This is why forwarded header trust must be configured before rate limits that partition by IP (lesson 7) are meaningful behind a proxy.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>5. Container images and <code>dotnet publish</code></h2>
+      <p>
+        The .NET SDK can build a container image from a project without a Dockerfile. The
+        <code>Microsoft.NET.Build.Containers</code> targets, invoked by <code>/t:PublishContainer</code>, publish the
+        app into an image and store it in a local container runtime or registry. The .NET container documentation
+        states that an OCI-compliant daemon must be running for a local publish and that the default image name is
+        the assembly name.
+      </p>
+      <pre><code># Publish a Framework-dependent app image using a reduced Ubuntu chiseled base
 dotnet publish --os linux --arch x64 /t:PublishContainer \
-  -p:ContainerBaseImage=mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled</code></pre>
-      <div class="success-box">
-        <strong>ASP.NET Core 10/11 Go-Live Checklist:</strong>
-        (1) Exact Middleware order (<code>UseExceptionHandler</code> → <code>UseForwardedHeaders</code> → <code>UseCors</code> → <code>UseRateLimiter</code> → <code>UseAuthentication</code> → <code>UseAuthorization</code> → <code>UseOutputCache</code>);
-        (2) <code>SetFallbackPolicy</code> default-deny auth + resource-level <code>IAuthorizationService</code>;
-        (3) <code>AddValidation()</code> + <code>AddProblemDetails()</code> + <code>IExceptionHandler</code> (never leak stack traces);
-        (4) <code>HybridCache</code> + <code>AddStandardResilienceHandler()</code> + <code>NpgsqlDataSource</code>;
-        (5) Separate <code>/health/live</code> &amp; <code>/health/ready</code> + OpenTelemetry OTLP + <code>[LoggerMessage]</code>;
-        (6) Kestrel hardened (<code>AddServerHeader = false</code>, bounded body/header timeouts, trusted <code>KnownProxies</code>);
-        (7) Non-root Ubuntu Chiseled container + graceful shutdown!
-      </div>
+  -p:ContainerBaseImage=mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled \
+  -p:ContainerRepository=orders-api \
+  -p:ContainerImageTag=2026.12.23</code></pre>
+      <ul>
+        <li><strong>Choose the base image for the runtime model:</strong> <code>aspnet:10.0-noble-chiseled</code> is the reduced Ubuntu chiseled ASP.NET Core runtime image for framework-dependent apps. For a self-contained Native AOT app, the .NET container-images documentation describes <code>runtime-deps</code> images with a <code>*-chiseled-aot</code> variant (the lab script uses the tag pattern <code>runtime-deps:10.0-noble-chiseled-aot</code>; check the current tag list in the container-images documentation before copying it into a pipeline).</li>
+        <li><strong>Chiseled trade-offs:</strong> the container-images documentation lists Ubuntu chiseled among the images optimized for small size; they omit globalization dependencies such as ICU and tzdata and require the app to run in globalization-invariant mode with <code>&lt;InvariantGlobalization&gt;true&lt;/InvariantGlobalization&gt;</code>. If the app needs culture-specific formatting, time zones or other globalization data, use an image variant that includes it or enable the required packages.</li>
+        <li><strong>Non-root and no shell:</strong> chiseled images are built without a shell or package manager and are intended to run as a non-root user. Because there is no shell, <code>docker exec</code> debugging commands and entrypoint scripts that invoke <code>sh</code> do not work; configure the app through environment variables and arguments, and verify the image user and writable directories in the deployment environment.</li>
+        <li><strong>Ports and listening addresses:</strong> ASP.NET Core container images set the default listening URL to <code>http://+:8080</code> through environment configuration. The container should listen on a non-privileged port such as 8080, and the Kubernetes Service, probes and ingress must target that port (lesson 11).</li>
+        <li><strong>Publish properties:</strong> <code>ContainerBaseImage</code>, <code>ContainerRepository</code>, <code>ContainerImageTag</code>, <code>ContainerPort</code>, <code>ContainerUser</code> and registry-related properties can be set in the project or on the command line. Pin the tag and digest used in production, and scan the resulting image in CI.</li>
+        <li><strong>HTTPS in the container:</strong> with TLS terminated at the ingress, the container serves HTTP and relies on forwarded headers (section 4). If the container terminates TLS itself, certificates must be mounted and Kestrel configured for HTTPS; <code>CreateSlimBuilder</code> apps must enable HTTPS configuration explicitly.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. Production readiness checklist</h2>
+      <p>
+        The checklist connects the module's lessons to the settings that have to be correct together. Each item
+        should have a test or deployment check behind it; a code review checklist does not prove behavior in the
+        cluster.
+      </p>
+      <table>
+        <thead><tr><th>Area</th><th>What to verify</th><th>Lesson</th></tr></thead>
+        <tbody>
+          <tr><td>Middleware order</td><td>Error handling, forwarded headers, HTTPS redirection, routing, CORS, rate limiter, authentication, authorization, output cache and endpoints are ordered so each sees the context it needs.</td><td>1, 5, 7, 12</td></tr>
+          <tr><td>Authentication and authorization</td><td>Fallback policy requires authenticated users by default, resource-based checks use <code>IAuthorizationService</code>, tokens are validated for issuer, audience, lifetime and signature, and cookies use secure settings.</td><td>5, 8</td></tr>
+          <tr><td>Input and errors</td><td>Validation is enabled, failures and exceptions return Problem Details, and stack traces and internal exception messages do not reach clients in production.</td><td>4</td></tr>
+          <tr><td>Data and resilience</td><td>DbContext is scoped, migrations run deliberately, <code>NpgsqlDataSource</code> or equivalent pooling is used, and outbound HTTP has timeouts, retries and circuit breakers.</td><td>6, 7</td></tr>
+          <tr><td>Realtime and background work</td><td>SignalR backplane and authentication refresh are configured for scale-out; hosted services handle cancellation and graceful shutdown; shutdown timeout fits the orchestrator's termination grace period.</td><td>8, 9</td></tr>
+          <tr><td>Observability</td><td>Separate liveness and readiness probes, OTLP export to a collector, structured logs with trace correlation, and secrets excluded from logs.</td><td>11</td></tr>
+          <tr><td>Edge and runtime</td><td>Forwarded headers trust only known proxies, Kestrel limits match legitimate traffic, container runs as non-root on a minimal base image, and the published artifact (JIT or AOT) is tested.</td><td>12</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>7. Demonstration: deployment advisor model</h2>
+      <p>
+        The panel maps three deployment targets to a fixed advisor summary. It is an illustrative model: it does not
+        run <code>dotnet publish</code>, start a container or inspect a cluster. Startup times, image sizes and
+        memory figures that appear in its script are authored assumptions for discussion, not measurements of any
+        application.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -98,6 +267,59 @@ dotnet publish --os linux --arch x64 /t:PublishContainer \
         <button class="btn" id="runApDep" type="button">Generate Production Blueprint</button>
       </div>
       <div class="output-box" id="apDepOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>8. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Enabling <code>PublishAot</code> on an app that uses MVC controllers or reflection-heavy libraries.</strong> Publish reports trimming or AOT warnings, or the app fails at runtime when a serializer or dynamic feature is invoked. Only features and libraries confirmed AOT-compatible belong in the AOT app.</li>
+        <li><strong>Forgetting to register a DTO or <code>ProblemDetails</code> in the JSON context.</strong> The app compiles and publishes, then throws <code>NotSupportedException</code> or serializes an unexpected shape when that endpoint runs.</li>
+        <li><strong>Assuming the AOT publish output is smaller or faster than measured for this app.</strong> Binary size includes runtime libraries and depends on referenced code; startup and memory must be benchmarked on target hardware. The release notes and documentation describe general characteristics, not guarantees for a specific application.</li>
+        <li><strong>Using <code>WebApplication.CreateBuilder</code> in an AOT app out of habit.</strong> The AOT guidance uses <code>CreateSlimBuilder</code> to trim unneeded features; a full builder can add startup work and components that complicate trimming. If a feature is required, enable it deliberately.</li>
+        <li><strong>Setting Kestrel body limits below legitimate payloads.</strong> Large uploads or batch requests receive <code>413</code>, or the proxy rejects them before they reach Kestrel. Limits belong at the edge and in Kestrel consistently, with endpoint-specific overrides for known larger routes.</li>
+        <li><strong>Setting connection or timeout limits without measuring traffic.</strong> Too-low concurrency limits queue or reject clients under normal load; too-short header timeouts disconnect legitimate slow clients on poor networks. Load-test with realistic latency and payloads.</li>
+        <li><strong>Trusting forwarded headers from any address.</strong> Calling <code>options.KnownProxies.Clear()</code> and <code>options.KnownNetworks.Clear()</code> without adding the real proxy back makes every peer a trusted source of <code>X-Forwarded-For</code>. Combined with IP-based rate limiting, an attacker can rotate spoofed addresses and bypass limits.</li>
+        <li><strong>Calling <code>UseForwardedHeaders</code> but never setting <code>ForwardedHeadersOptions.ForwardedHeaders</code>.</strong> The default flags are <code>ForwardedHeaders.None</code>, so no header is processed and the app still sees the proxy address and scheme. Set the flags explicitly.</li>
+        <li><strong>Placing <code>UseForwardedHeaders</code> after rate limiting, authentication or redirection.</strong> Those components run with the proxy's IP address and HTTP scheme; per-IP policies and redirects come from the proxy's connection instead of the client's.</li>
+        <li><strong>Adding the proxy's IP in the wrong address family.</strong> A dual-mode socket can report <code>::ffff:10.0.0.10</code> while <code>KnownProxies</code> contains <code>10.0.0.10</code>. Log <code>RemoteIpAddress</code> at startup or in a test request behind the proxy and match the form in use.</li>
+        <li><strong>Using a chiseled image with an app that needs ICU, time zones or a shell.</strong> The app throws globalization exceptions, a startup script fails with "not found" for <code>/bin/sh</code>, and debugging tools cannot attach. Use the appropriate image variant and configure the app without shell entrypoints.</li>
+        <li><strong>Running a container as root because the Dockerfile or platform default overrides the image user.</strong> Chiseled images are designed for non-root operation; setting <code>ContainerUser</code> or a Kubernetes <code>securityContext</code> that forces UID 0 removes that protection. Check the rendered pod security context and image configuration.</li>
+        <li><strong>Publishing a container without a running OCI daemon or with an unpinned base tag.</strong> <code>/t:PublishContainer</code> fails when no OCI-compliant daemon or registry is reachable, and a floating base tag changes the runtime underneath the app between builds. Pin image tags or digests and scan the result.</li>
+        <li><strong>Treating the deployment advisor panel as a benchmark or a deployment.</strong> The panel is a fixed lookup of three text summaries; it does not execute .NET commands, start <code>CreateSlimBuilder</code> apps, measure startup, or validate cluster settings.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/native-aot?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Native AOT deployment in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/" target="_blank" rel="noopener noreferrer">Microsoft Learn — Native AOT deployment overview (.NET)</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/docker/publish-as-container" target="_blank" rel="noopener noreferrer">Microsoft Learn — Publish .NET apps as containers with <code>dotnet publish</code></a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/docker/container-images" target="_blank" rel="noopener noreferrer">Microsoft Learn — Container images for .NET</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/proxy-load-balancer?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Configure ASP.NET Core to work with proxy servers and load balancers</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/servers/kestrel/options?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Configure options for the ASP.NET Core Kestrel web server</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/servers/kestrel/request-limits?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Request limits in ASP.NET Core Kestrel</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Host and deploy ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/release-notes/aspnetcore-10.0?view=aspnetcore-10.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — What's new in ASP.NET Core in .NET 10</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/release-notes/aspnetcore-11" target="_blank" rel="noopener noreferrer">Microsoft Learn — What's new in ASP.NET Core in .NET 11</a></li>
+        <li><a href="https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/" target="_blank" rel="noopener noreferrer">Kubernetes Documentation — Configure Liveness, Readiness and Startup Probes</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc7239" target="_blank" rel="noopener noreferrer">IETF RFC 7239 — Forwarded HTTP Extension</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110" target="_blank" rel="noopener noreferrer">IETF RFC 9110 — HTTP Semantics</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>10. Review questions</h2>
+      <ol>
+        <li>What does Native AOT compilation change about how an app runs, and which dynamic features does the .NET Native AOT documentation list as unsupported?</li>
+        <li>Why does an AOT Minimal API configure <code>TypeInfoResolverChain</code> with a <code>JsonSerializerContext</code>, and what happens when a serialized DTO is missing from the context?</li>
+        <li>Which builder does the ASP.NET Core Native AOT template use, and which features does it omit that must be enabled explicitly?</li>
+        <li>What does each of <code>MaxRequestBodySize</code>, <code>MaxConcurrentConnections</code> and <code>RequestHeadersTimeout</code> bound in Kestrel?</li>
+        <li>Why must <code>KnownProxies</code> or <code>KnownNetworks</code> be configured before <code>UseForwardedHeaders</code> is useful, and what is the default trusted network?</li>
+        <li>Where in the middleware pipeline should <code>UseForwardedHeaders</code> run, and why does its position matter to rate limiting and redirects?</li>
+        <li>How is a container image published with the .NET SDK, and which trade-offs come with a chiseled base image?</li>
+        <li>Name three production readiness items from the checklist and the lesson where each is covered.</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

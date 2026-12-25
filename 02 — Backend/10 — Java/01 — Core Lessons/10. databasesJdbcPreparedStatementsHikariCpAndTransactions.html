@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Lesson 10 — Hardened JDBC, HikariCP Pool Sizing &amp; ACID Transactions</title>
+  <title>Lesson 10 — JDBC, prepared statements, connection pools and transactions</title>
   <link rel="stylesheet" href="java-styles.css" />
 </head>
 <body>
@@ -19,116 +19,272 @@
   </header>
 
   <main class="container">
-    <section class="hero">
-      <span class="hero-eyebrow">Lesson 10 · Production Database Engineering on the JVM</span>
-      <h1>Hardened JDBC, HikariCP Connection Pool Math &amp; ACID Transactions</h1>
+<section class="hero">
+      <span class="hero-eyebrow">Lesson 10 · Database access</span>
+      <h1>JDBC, prepared statements, connection pools and transactions</h1>
       <p>
-        Every ORM (Hibernate/JPA, jOOQ, Spring Data JDBC) sits directly on top of <strong>JDBC</strong> and a
-        connection pool like <strong>HikariCP</strong>. Master parameterized queries, leak-proof resource cleanup,
-        why <em>smaller</em> connection pools beat oversized pools, and explicit transaction boundaries.
+        Scope: the Java Database Connectivity (JDBC) API, prepared statements and SQL injection, transaction boundaries,
+        JDBC 4.2 date-time mappings, batching, connection pooling with HikariCP, and how JDBC relates to object-relational
+        mapping (ORM) frameworks. The lesson assumes SQL basics, exceptions and try-with-resources.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. SQL-Injection-Proof JDBC with <code>PreparedStatement</code></h2>
-      <div class="danger-box">
-        <strong>NEVER concatenate user input into SQL</strong> Writing <code>"SELECT * FROM users WHERE email = '" + email + "'"</code> hands attackers full database control via SQL Injection. Always bind parameters with <code>PreparedStatement</code> placeholders (<code>?</code>) — the database compiles the query structure separately from the untrusted data!
-      </div>
-      <pre><code>public Optional&lt;UserRecord&gt; findByEmail(DataSource ds, String email) throws SQLException {
-    String sql = """
-            SELECT id, email, created_at
-            FROM users
-            WHERE email = ?
-            """;
-    try (var conn = ds.getConnection();
-         var ps = conn.prepareStatement(sql)) {
-        ps.setString(1, email);
-        try (var rs = ps.executeQuery()) {
-            if (!rs.next()) return Optional.empty();
-            return Optional.of(new UserRecord(
-                rs.getLong("id"),
-                rs.getString("email"),
-                rs.getTimestamp("created_at").toInstant()
-            ));
-        }
-    }
-}</code></pre>
-    </section>
-
-    <section class="card">
-      <h2>2. ACID Transactions &amp; Batch Operations</h2>
+      <h2>1. JDBC and the core interfaces</h2>
       <p>
-        By default, JDBC runs in <code>autoCommit = true</code> (every statement is its own mini-transaction). For money transfers or multi-table writes that must succeed or fail <strong>atomically</strong>, disable auto-commit, perform all writes, and explicitly <code>commit()</code> or <code>rollback()</code>:
+        <strong>JDBC</strong> (Java Database Connectivity) is the standard API in <code>java.sql</code> for executing SQL
+        against relational databases. A database vendor or open-source project supplies a <strong>JDBC driver</strong>
+        that implements the API; an application depends on the interface and configures a <strong>DataSource</strong>
+        that produces <code>Connection</code> objects. The main types are <code>Connection</code> (a session with the
+        database), <code>PreparedStatement</code> (precompiled SQL with parameters) and <code>ResultSet</code> (a cursor
+        over returned rows).
       </p>
-      <pre><code>public void transfer(DataSource ds, long fromId, long toId, long cents) throws SQLException {
-    try (var conn = ds.getConnection()) {
-        conn.setAutoCommit(false);
-        try {
-            // Lock rows in deterministic ID order to prevent deadlocks!
-            try (var debit = conn.prepareStatement(
-                    "UPDATE accounts SET balance_cents = balance_cents - ? WHERE id = ? AND balance_cents &gt;= ?")) {
-                debit.setLong(1, cents);
-                debit.setLong(2, fromId);
-                debit.setLong(3, cents);
-                if (debit.executeUpdate() != 1) {
-                    throw new IllegalStateException("Insufficient funds or missing account");
-                }
-            }
-            try (var credit = conn.prepareStatement(
-                    "UPDATE accounts SET balance_cents = balance_cents + ? WHERE id = ?")) {
-                credit.setLong(1, cents);
-                credit.setLong(2, toId);
-                if (credit.executeUpdate() != 1) {
-                    throw new IllegalStateException("Destination account not found");
-                }
-            }
-            conn.commit();
-        } catch (Exception ex) {
-            conn.rollback();
-            throw ex;
-        } finally {
-            conn.setAutoCommit(true); // Always restore state before returning to HikariCP!
-        }
-    }
-}</code></pre>
-      <div class="success-box">
-        <strong>Bulk Performance Tip:</strong> Inserting 10,000 rows one-by-one incurs 10,000 network round trips. Use <code>ps.addBatch()</code> + <code>ps.executeBatch()</code> in chunks of 500–1,000 (with <code>reWriteBatchedInserts=true</code> on PostgreSQL) to cut latency by 20–50x!
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>3. HikariCP Connection Pool Sizing (Why 500 Connections Slows Your DB Down!)</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Opening 200 checkout lanes when you only have 4 cashiers (database CPU cores) makes every cashier run frantically between lanes (OS context switching + lock contention) — throughput <em>plummets</em>! Keeping a small pool of active connections lets each DB core finish queries fast and hand the connection straight to the next queued Virtual Thread.
-      </div>
-      <p>
-        The classic PostgreSQL / HikariCP starting formula for total connections across ALL app instances pointing at one DB:
-      </p>
-      <pre><code>// Classic HikariCP starting formula:
-//   total_pool_connections ≈ (db_cpu_cores * 2) + effective_spindle_count (1 for NVMe SSD)
-// Example: 8-core Postgres + 4 Java replicas => ~17–20 total connections => ~5 connections per replica!
-
-HikariConfig cfg = new HikariConfig();
-cfg.setJdbcUrl("jdbc:postgresql://db.internal:5432/orders");
-cfg.setMaximumPoolSize(10);
-cfg.setConnectionTimeout(3_000); // Fail fast in 3s instead of hanging 30s!
-cfg.setMaxLifetime(1_800_000);   // Recycle before DB/firewall kills idle TCP sockets
-cfg.setLeakDetectionThreshold(15_000); // Log stack trace if code forgets to close a connection!</code></pre>
-    </section>
-
-    <section class="card">
-      <h2>4. Choosing Your Java Data Access Layer: JDBC vs jOOQ vs JPA/Hibernate</h2>
       <table>
         <thead>
-          <tr><th>Tool</th><th>Strengths</th><th>Watch-Outs</th></tr>
+          <tr><th>Type</th><th>Role</th><th>Lifecycle</th></tr>
         </thead>
         <tbody>
-          <tr><td><strong>Raw JDBC / Spring <code>JdbcClient</code></strong></td><td>Zero magic, total SQL control, tiny memory overhead, trivial Virtual Thread behavior.</td><td>Manual mapping on very wide tables (though Java Records make it crisp!).</td></tr>
-          <tr><td><strong>jOOQ</strong></td><td>Type-safe SQL DSL generated directly from your real DB schema — catches column typos at compile time!</td><td>Requires schema codegen step in CI; commercial license for proprietary DBs (free for Postgres/MySQL).</td></tr>
-          <tr><td><strong>JPA / Hibernate</strong></td><td>Great for complex domain object graphs, dirty tracking, and rapid CRUD.</td><td>Watch for N+1 lazy-loading queries, accidental Cartesian joins, and holding transactions open during HTTP calls!</td></tr>
+          <tr><td><code>DataSource</code></td><td>Factory for connections, configured with URL, credentials and pool settings</td><td>Long-lived; one per database per application instance</td></tr>
+          <tr><td><code>Connection</code></td><td>A database session that owns transaction state</td><td>Obtained per unit of work and closed to return it to the pool</td></tr>
+          <tr><td><code>PreparedStatement</code></td><td>SQL with <code>?</code> placeholders and bound parameters</td><td>Created from a connection, closed with try-with-resources</td></tr>
+          <tr><td><code>ResultSet</code></td><td>Iterable rows from a query, with typed column accessors</td><td>Consumed and closed before the statement and connection</td></tr>
+          <tr><td><code>SQLException</code></td><td>Checked exception with message, SQLSTATE and vendor error code</td><td>Thrown by JDBC methods; translated or propagated by the caller</td></tr>
         </tbody>
       </table>
+      <pre><code>String sql = "SELECT id, email, created_at FROM users WHERE active = ? ORDER BY id";
+try (Connection conn = dataSource.getConnection();
+     PreparedStatement stmt = conn.prepareStatement(sql)) {
+    stmt.setBoolean(1, true);
+    try (ResultSet rs = stmt.executeQuery()) {
+        while (rs.next()) {
+            String id = rs.getString("id");
+            OffsetDateTime createdAt = rs.getObject("created_at", OffsetDateTime.class);
+            System.out.println(id + " " + createdAt.toInstant());
+        }
+    }
+}
+// Effect: prints one line per active user with the timestamp normalized to UTC.</code></pre>
+      <p>
+        The example relies on the schema having columns <code>id</code>, <code>email</code>, <code>created_at</code> and
+        <code>active</code>, and on a PostgreSQL-compatible driver that maps <code>timestamptz</code> to
+        <code>OffsetDateTime</code>. JDBC 4.2 added <code>getObject</code> and <code>setObject</code> mappings for
+        <code>java.time</code> types; support for individual types varies by driver, so the mapping is documented and
+        tested against the chosen database.
+      </p>
+
+      <h3>1.1 Prepared statements and SQL injection</h3>
+      <p>
+        <strong>SQL injection</strong> occurs when untrusted input changes the structure of a SQL statement. Concatenating
+        input into SQL is the cause; a <strong>prepared statement</strong> sends the statement template with
+        <code>?</code> placeholders separately from the bound values, so input is treated as data and cannot become SQL
+        syntax. Placeholders can bind values only; they cannot bind table names, column names, sort directions or SQL
+        keywords, which must be selected from a fixed allowlist when they come from user input.
+      </p>
+      <pre><code>// Vulnerable: input "x' OR '1'='1" changes the WHERE clause.
+String bad = "SELECT id FROM users WHERE email = '" + email + "'";
+
+// Correct: the driver binds the value as data.
+String good = "SELECT id FROM users WHERE email = ?";
+try (PreparedStatement stmt = conn.prepareStatement(good)) {
+    stmt.setString(1, email);
+    try (ResultSet rs = stmt.executeQuery()) {
+        while (rs.next()) {
+            System.out.println(rs.getString("id"));
+        }
+    }
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Transactions and connection state</h2>
+      <p>
+        A <strong>transaction</strong> is a group of SQL statements that commits as a unit or rolls back completely. In
+        JDBC, a new connection has <code>autoCommit</code> enabled by default: every statement is committed when it
+        completes. A multi-statement transaction disables auto-commit, executes its statements, calls
+        <code>commit()</code>, and calls <code>rollback()</code> if any statement or application step fails before the
+        commit.
+      </p>
+      <table>
+        <thead>
+          <tr><th>State or call</th><th>Effect</th><th>Pitfall</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>autoCommit = true</code> (default)</td><td>Each statement is its own transaction</td><td>Two updates that must be atomic are committed separately</td></tr>
+          <tr><td><code>setAutoCommit(false)</code></td><td>Statements participate in one transaction until commit or rollback</td><td>Forgetting to commit or roll back leaves the connection in an open transaction</td></tr>
+          <tr><td><code>commit()</code></td><td>Persists the transaction and starts a new one on the same connection</td><td>Commit can still fail; do not report success before it returns</td></tr>
+          <tr><td><code>rollback()</code></td><td>Discards the uncommitted changes</td><td>Rollback itself can throw; attach that failure as suppressed to the original</td></tr>
+          <tr><td><code>setTransactionIsolation(...)</code></td><td>Selects read committed, repeatable read, serializable or read uncommitted</td><td>Isolation level and locking depend on the database; verify the engine's behaviour</td></tr>
+          <tr><td>Connection close</td><td>Returns the connection to the pool; HikariCP resets auto-commit and transaction state</td><td>For an unpooled connection, closing with an open transaction typically rolls it back</td></tr>
+        </tbody>
+      </table>
+      <pre><code>// Schema:
+// CREATE TABLE accounts (id text PRIMARY KEY, balance numeric(19,2) NOT NULL CHECK (balance >= 0));
+void transfer(DataSource dataSource, String fromId, String toId, BigDecimal amount) throws SQLException {
+    try (Connection conn = dataSource.getConnection()) {
+        conn.setAutoCommit(false);
+        try (PreparedStatement debit = conn.prepareStatement(
+                     "UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?");
+             PreparedStatement credit = conn.prepareStatement(
+                     "UPDATE accounts SET balance = balance + ? WHERE id = ?")) {
+            debit.setBigDecimal(1, amount);
+            debit.setString(2, fromId);
+            debit.setBigDecimal(3, amount);
+            int debited = debit.executeUpdate();
+            if (debited != 1) {
+                conn.rollback();
+                throw new IllegalStateException("insufficient balance or unknown account: " + fromId);
+            }
+            credit.setBigDecimal(1, amount);
+            credit.setString(2, toId);
+            if (credit.executeUpdate() != 1) {
+                conn.rollback();
+                throw new IllegalStateException("unknown destination account: " + toId);
+            }
+            conn.commit();
+        } catch (SQLException | RuntimeException e) {
+            try {
+                conn.rollback();
+            } catch (SQLException rollbackFailure) {
+                e.addSuppressed(rollbackFailure);
+            }
+            throw e;
+        }
+    }
+}</code></pre>
+      <p>
+        The statements are declared in one try-with-resources block so they close before the connection returns to the
+        pool. The debit uses a conditional update with <code>balance &gt;= ?</code>, which prevents a concurrent debit
+        from driving the balance negative under read-committed isolation. The two updates are not ordered by ID, so
+        concurrent transfers in opposite directions can deadlock; the database detects the deadlock and rolls one
+        transaction back. The caller retries the whole transaction on a recognised deadlock or serialization failure
+        code, with a bounded number of attempts and an idempotency key so a retry cannot double-apply a completed
+        transfer.
+      </p>
+
+      <h3>2.1 Isolation, deadlocks and transaction length</h3>
+      <p>
+        PostgreSQL's default isolation level is read committed; MySQL InnoDB defaults to repeatable read. A
+        <strong>deadlock</strong> occurs when two transactions each hold a lock the other needs; the database aborts one
+        with a deadlock error (PostgreSQL SQLSTATE <code>40P01</code>). A <strong>serialization failure</strong>
+        (SQLSTATE <code>40001</code>) occurs when a transaction cannot be serialised at the requested isolation level.
+        Both are retryable at the transaction boundary, provided the transaction is idempotent. Keeping transactions
+        short, avoiding external HTTP calls inside a transaction and locking rows in a consistent order reduce contention.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. Batching and date-time mapping</h2>
+      <p>
+        <strong>Batching</strong> groups several parameter sets for the same statement and sends them to the database in
+        one round trip via <code>addBatch()</code> and <code>executeBatch()</code>. It reduces network latency for bulk
+        inserts and updates; the database still executes each row, and the driver or server may rewrite the batch into a
+        multi-row statement.
+      </p>
+      <pre><code>try (Connection conn = dataSource.getConnection();
+     PreparedStatement stmt = conn.prepareStatement(
+             "INSERT INTO audit_log (id, actor, created_at) VALUES (?, ?, ?)")) {
+    for (int i = 0; i &lt; 100; i++) {
+        stmt.setString(1, "evt_" + i);
+        stmt.setString(2, "system");
+        stmt.setObject(3, OffsetDateTime.now(ZoneOffset.UTC));
+        stmt.addBatch();
+    }
+    int[] counts = stmt.executeBatch();
+    System.out.println(counts.length); // 100
+}
+// Effect: inserts 100 audit rows in a batched round trip.</code></pre>
+      <p>
+        For PostgreSQL, the JDBC driver option <code>reWriteBatchedInserts=true</code> rewrites simple batches into
+        multi-row <code>INSERT</code> statements. Batch sizes must be bounded: a very large batch increases memory use
+        and lock duration, and an error inside a batch can leave earlier rows applied unless the batch runs inside an
+        explicit transaction. Column values of type <code>timestamptz</code> should be read with
+        <code>getObject(column, OffsetDateTime.class)</code> and written with <code>setObject</code>; converting through
+        <code>getTimestamp</code> or a <code>LocalDateTime</code> can introduce the JVM default time zone or lose the
+        offset.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Connection pools and HikariCP</h2>
+      <p>
+        A <strong>connection pool</strong> keeps a set of open database connections and lends them to application code,
+        so a request does not pay the cost of a new TCP, TLS and authentication handshake. <strong>HikariCP</strong> is a
+        third-party pool that implements <code>DataSource</code>; its <code>HikariDataSource</code> is configured with a
+        JDBC URL, credentials and pool settings. When application code calls <code>Connection.close()</code> on a pooled
+        connection, the pool returns it to the pool instead of closing the database session.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Setting</th><th>Purpose</th><th>Guidance</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>maximumPoolSize</code></td><td>Maximum connections held by this pool instance</td><td>Size from database CPU and measurement; the total across all application instances must stay below the database connection limit</td></tr>
+          <tr><td><code>minimumIdle</code></td><td>Idle connections kept ready</td><td>HikariCP recommends a fixed-size pool; set it equal to <code>maximumPoolSize</code> for predictable latency</td></tr>
+          <tr><td><code>connectionTimeout</code></td><td>Time a caller waits for a connection from the pool</td><td>Bound it; a timeout is a capacity signal, not something to hide with an unbounded wait</td></tr>
+          <tr><td><code>maxLifetime</code></td><td>Maximum age of a pooled connection</td><td>Set shorter than the database, proxy or load balancer idle timeout by a margin</td></tr>
+          <tr><td><code>leakDetectionThreshold</code></td><td>Logs when a connection is held longer than the threshold</td><td>Enable for diagnostics; it is not a fix for a leak</td></tr>
+          <tr><td><code>validationTimeout</code></td><td>Time to validate a connection</td><td>Keep short and below the connection timeout</td></tr>
+        </tbody>
+      </table>
+      <p>
+        A common starting heuristic, documented by HikariCP and the PostgreSQL wiki, is
+        <code>connections = (CPU cores * 2) + effective_spindle_count</code>, where solid-state storage is counted as one
+        effective spindle. It is a starting point, not a law: databases use CPU, memory and locks as well as I/O, and
+        over-provisioned pools increase context switching and lock contention. Fewer connections per instance plus
+        queueing in the application is often faster than hundreds of connections. When many application instances share
+        one database, a server-side pool such as PgBouncer in transaction mode can multiplex connections.
+      </p>
+      <pre><code>HikariConfig config = new HikariConfig();
+config.setJdbcUrl("jdbc:postgresql://db:5432/app");
+config.setUsername("app");
+config.setPassword(System.getenv("DB_PASSWORD"));
+config.setMaximumPoolSize(10);
+config.setMinimumIdle(10);
+config.setConnectionTimeout(3_000);
+config.setMaxLifetime(1_800_000);
+config.setLeakDetectionThreshold(15_000);
+DataSource dataSource = new HikariDataSource(config);</code></pre>
+      <p>
+        Never hold a connection while waiting on an external HTTP call, rendering a template or performing other slow
+        work outside the database. Each such hold removes a connection from the pool and reduces capacity for every
+        other request.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. JDBC, JPA, ORM and jOOQ</h2>
+      <p>
+        <strong>ORM</strong> (object-relational mapping) maps Java objects to relational tables. <strong>JPA</strong>
+        (Jakarta Persistence API) is a specification for ORM; Hibernate is a common implementation. JPA manages entity
+        lifecycle, identity, lazy relationships and dirty checking, but it hides SQL generation, which produces failure
+        modes such as the N+1 query problem and Cartesian products from fetch joins.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Approach</th><th>Strength</th><th>Cost or risk</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Plain JDBC with a pool</td><td>Explicit SQL, full control over statements and transactions</td><td>Manual row mapping; more boilerplate</td></tr>
+          <tr><td>JPA / Hibernate</td><td>Entity mapping, change tracking, portable queries</td><td>N+1, lazy loading outside a session, flush/clear semantics, opaque SQL</td></tr>
+          <tr><td>jOOQ</td><td>Type-safe SQL builder close to the SQL language</td><td>Third-party library; licence terms differ between open-source and commercial databases</td></tr>
+        </tbody>
+      </table>
+      <p>
+        The N+1 defect occurs when a query loads N parent rows and then one additional query per parent to fetch a lazy
+        association. Remedies are an explicit join fetch, a batch fetch size, or a separate query for the children. JPA
+        entities are mutable long-lived objects in a persistence context; do not return them directly from a controller
+        or share them across threads.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>6. Demonstration: pool sizing model</h2>
+      <p>
+        The panel below applies the <code>(cores * 2) + 1</code> heuristic and an assumed 80% connection budget to
+        estimate a per-instance pool size. The heuristic is a starting point, and the 80% budget is an illustrative
+        reserve for migrations, monitoring and administrative sessions. The result must be validated against the
+        database limit and measured under real load.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -151,6 +307,55 @@ cfg.setLeakDetectionThreshold(15_000); // Log stack trace if code forgets to clo
       <div class="output-box" id="poolOut"></div>
     </section>
 
+<section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>SQL injection through string concatenation.</strong> Building a statement with <code>+</code> and user input lets input change SQL structure. Use <code>?</code> placeholders and bind values; this includes <code>ORDER BY</code> and identifiers, which cannot be placeholders and must come from an allowlist.</li>
+        <li><strong>Forgetting to commit or roll back.</strong> With auto-commit disabled, a successful statement path without <code>commit()</code> leaves changes uncommitted, and a failure path without <code>rollback()</code> leaves the connection in an open transaction. Commit on success, roll back on every failure path, and attach a rollback failure as suppressed.</li>
+        <li><strong>Leaving auto-commit enabled for a multi-statement operation.</strong> Each update commits on its own, so a failure after the first update leaves a partial transfer. Disable auto-commit before the first statement and keep the transaction boundary in one method.</li>
+        <li><strong>Calling <code>setAutoCommit(true)</code> in <code>finally</code>.</strong> A reset in <code>finally</code> can throw and replace the original exception, or silently commit depending on the driver. Return the connection to a correctly configured pool that resets state, and let try-with-resources close it.</li>
+        <li><strong>Holding a connection during external calls.</strong> A connection checked out while waiting on HTTP or user input cannot serve other requests, and the pool appears exhausted even though the database is idle. Acquire the connection only around database work.</li>
+        <li><strong>Unbounded pool or oversized pools.</strong> A large <code>maximumPoolSize</code> on every replica multiplies connections across instances and exceeds the database's <code>max_connections</code>. Size from database capacity and monitor wait times; use a server-side pooler when replica counts grow.</li>
+        <li><strong><code>maxLifetime</code> longer than the infrastructure idle timeout.</strong> A load balancer, proxy or database can close an idle connection before the pool does. The pool then hands out a dead connection and the request fails; set <code>maxLifetime</code> shorter than the shortest idle timeout on the path.</li>
+        <li><strong>ResultSet and statement closed in the wrong order.</strong> Closing a connection while a result set is still open can fail or return the connection to the pool with an active cursor. Declare connection, statement and result set in try-with-resources so they close in reverse order.</li>
+        <li><strong>Reading timestamps through the wrong type.</strong> Converting <code>timestamptz</code> through <code>LocalDateTime</code> or <code>getTimestamp</code> without a calendar can shift values by the JVM default time zone. Use <code>OffsetDateTime</code> or <code>Instant</code> through JDBC 4.2 <code>getObject</code>/<code>setObject</code> and verify driver support.</li>
+        <li><strong>Retrying without idempotency.</strong> Retrying a deadlock or timeout is safe only if the transaction did not commit before the error or the operation is idempotent. A transfer retried after an ambiguous commit can apply twice; use an idempotency key and a bounded retry policy.</li>
+        <li><strong>N+1 queries in an ORM.</strong> Lazy loading one association per parent issues one query per row. Detect repeated query patterns with SQL logging and metrics, and use join fetch or batch fetching with pagination.</li>
+        <li><strong>Batch failure recovery.</strong> A batch that fails midway may have applied earlier rows depending on the driver and transaction state. Wrap the batch in a transaction when all-or-nothing is required and keep batch size bounded.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.sql/java/sql/package-summary.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.sql</code> package</a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.sql/java/sql/Connection.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.sql.Connection</code></a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.sql/java/sql/PreparedStatement.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.sql.PreparedStatement</code></a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.sql/java/sql/ResultSet.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>java.sql.ResultSet</code></a></li>
+        <li><a href="https://docs.oracle.com/en/java/javase/27/docs/api/java.sql/javax/sql/DataSource.html" target="_blank" rel="noopener noreferrer">Java SE 27 API — <code>javax.sql.DataSource</code></a></li>
+        <li><a href="https://github.com/brettwooldridge/HikariCP" target="_blank" rel="noopener noreferrer">HikariCP — project documentation and configuration reference</a></li>
+        <li><a href="https://jdbc.postgresql.org/documentation/" target="_blank" rel="noopener noreferrer">PostgreSQL JDBC Driver — documentation</a></li>
+        <li><a href="https://www.postgresql.org/docs/current/transaction-iso.html" target="_blank" rel="noopener noreferrer">PostgreSQL — Transaction Isolation</a></li>
+        <li><a href="https://www.postgresql.org/docs/current/errcodes-appendix.html" target="_blank" rel="noopener noreferrer">PostgreSQL — Error Codes (SQLSTATE)</a></li>
+        <li><a href="https://jakarta.ee/specifications/persistence/" target="_blank" rel="noopener noreferrer">Jakarta Persistence — specification</a></li>
+        <li><a href="https://www.jooq.org/doc/latest/manual/" target="_blank" rel="noopener noreferrer">jOOQ — user manual</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Why does a prepared statement prevent SQL injection for values, and why can it not protect a dynamic table name or sort direction?</li>
+        <li>What is the default value of <code>autoCommit</code> on a new JDBC connection, and what must code do for a multi-statement transaction?</li>
+        <li>Write the failure-handling sequence for a transaction when a statement throws: what is rolled back, what is rethrown, and what happens to a rollback exception?</li>
+        <li>Why must statements and result sets be closed before the connection returns to a pool, and how does try-with-resources enforce the order?</li>
+        <li>State the HikariCP pool-sizing heuristic and two reasons it is only a starting point.</li>
+        <li>Why is holding a pool connection open during an HTTP call harmful to throughput even when the database is idle?</li>
+        <li>Why should a <code>timestamptz</code> be read as <code>OffsetDateTime</code> instead of <code>LocalDateTime</code>?</li>
+        <li>What is the N+1 query problem in an ORM, and name two ways to remove it?</li>
+      </ol>
+    </section>
+
     <footer class="lesson-footer">
       <a href="9.%20ioNio2HttpClientHttp3AndJsonSerialization.html">← Lesson 09: NIO.2, HTTP/3 &amp; JSON</a>
       <a href="11.%20buildToolsMavenGradleModulesJunit5AndTesting.html">Lesson 11: Maven vs Gradle, JUnit 5 &amp; Testcontainers →</a>
@@ -171,13 +376,13 @@ cfg.setLeakDetectionThreshold(15_000); // Log stack trace if code forgets to clo
       const needBouncer = pods * 5 > safeBudget;
 
       document.getElementById("poolOut").textContent =
-        "HikariCP Formula Baseline : (" + cores + " cores * 2) + 1 = ~" + recommendedTotal + " active DB connections\n" +
-        "Safe DB Connection Budget : " + safeBudget + " (80% of max_connections=" + maxConn + ")\n" +
+        "Pool Sizing Heuristic     : (" + cores + " cores * 2) + 1 = ~" + recommendedTotal + " active DB connections (starting point)\n" +
+        "Assumed DB Budget (80%)   : " + safeBudget + " of max_connections=" + maxConn + " (illustrative reserve)\n" +
         "Recommended per-pod pool  : maximumPoolSize = " + perPod + " (" + totalAllocated + " total across " + pods + " pods)\n" +
         "Scaling Advisory          : " + (needBouncer
-          ? "HIGH POD COUNT! Put PgBouncer (transaction pooling) in front of Postgres so " + pods + " replicas don't exhaust DB connections."
-          : "Healthy direct pooling! Never hold a JDBC connection open while making external HTTP calls.") + "\n" +
-        "Recommended Timeouts      : connectionTimeout=3000ms, leakDetectionThreshold=15000ms";
+          ? "High pod count: a server-side pooler such as PgBouncer in transaction mode can multiplex connections across " + pods + " replicas."
+          : "Direct pooling model: do not hold a JDBC connection open during external HTTP calls.") + "\n" +
+        "Example Timeouts          : connectionTimeout=3000ms, leakDetectionThreshold=15000ms (tune for the deployment)";
     }
 
     document.getElementById("runPoolCalc").addEventListener("click", runPoolCalc);

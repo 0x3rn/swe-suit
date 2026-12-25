@@ -21,87 +21,350 @@
   <main class="container">
     <section class="hero">
       <span class="hero-eyebrow">Lesson 04 · Contracts, Validation &amp; Standardized Errors (.NET 10–11)</span>
-      <h1>Built-In Validation, .NET 11 Async Validation, OpenAPI 3.2 &amp; <code>IExceptionHandler</code></h1>
+      <h1>Validation, async validation, OpenAPI 3.2 and Problem Details</h1>
       <p>
-        ASP.NET Core 10 closed the last big Minimal API gap with built-in <strong><code>AddValidation()</code></strong>
-        and <strong>OpenAPI 3.1 + YAML</strong>, and ASP.NET Core 11 leveled up again with native
-        <strong>Asynchronous DataAnnotations Validation</strong> and <strong>OpenAPI 3.2</strong>. Pair that with
-        <strong><code>IExceptionHandler</code></strong> + RFC 9457 <code>ProblemDetails</code> for spotless API contracts.
+        Scope: how ASP.NET Core 10 and 11 validate Minimal API inputs with DataAnnotations, how .NET 11 runs
+        asynchronous validators, how the first-party OpenAPI generator selects specification versions, and how
+        RFC 9457 Problem Details and <code>IExceptionHandler</code> produce consistent error responses. The lesson
+        assumes route handlers and <code>TypedResults</code> from lesson 3 and inspects the code examples without
+        compiling them on this host.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Built-In Minimal API Validation (.NET 10) &amp; Async Validation (.NET 11)</h2>
+      <h2>1. Validation at the request boundary</h2>
+      <p>
+        <strong>Validation</strong> checks that input satisfies declared constraints before domain logic uses it.
+        In ASP.NET Core, <strong>DataAnnotations</strong> are attributes in
+        <code>System.ComponentModel.DataAnnotations</code> such as <code>[Required]</code>,
+        <code>[EmailAddress]</code>, <code>[StringLength]</code>, <code>[Range]</code> and
+        <code>[RegularExpression]</code>. ASP.NET Core 10 added built-in validation for Minimal APIs; the feature
+        is enabled by <code>AddValidation()</code>.
+      </p>
       <pre><code>using System.ComponentModel.DataAnnotations;
 
-// Enable automatic Minimal API validation globally (.NET 10+):
+var builder = WebApplication.CreateBuilder(args);
+
+// .NET 10+: enables automatic validation of Minimal API parameters.
 builder.Services.AddValidation();
+builder.Services.AddProblemDetails();
 
-public sealed record CreateCustomerRequest(
-    [Required, EmailAddress, UniqueEmail] string Email,
-    [Required, StringLength(100, MinimumLength = 2)] string FullName,
-    [Range(1, 1000)] int Seats
-);
+var app = builder.Build();
 
-// .NET 11 Breakthrough — Native Asynchronous ValidationAttribute (non-blocking DB uniqueness check!):
+app.MapPost("/api/v1/customers", (CreateCustomerRequest request, ICustomerService customers, CancellationToken ct) =&gt;
+    customers.CreateAsync(request, ct));
+
+app.Run();
+
+public sealed class CreateCustomerRequest
+{
+    [Required, EmailAddress]
+    public required string Email { get; init; }
+
+    [Required, StringLength(100, MinimumLength = 2)]
+    public required string FullName { get; init; }
+
+    [Range(1, 1000)]
+    public int Seats { get; init; }
+}</code></pre>
+      <p>
+        When validation fails, the framework short-circuits before the handler runs and writes an HTTP
+        <code>400 Bad Request</code> response with <code>Content-Type: application/problem+json</code>. The body is
+        a validation problem document whose <code>errors</code> member maps each invalid field to an array of
+        messages. When validation succeeds, the handler runs normally.
+      </p>
+
+      <h3>1.1 Scope and limits of automatic validation</h3>
+      <ul>
+        <li><strong>Where it runs:</strong> validation applies to bound parameters and request models of Minimal API endpoints, including nested objects and collection elements that carry validation attributes.</li>
+        <li><strong>Assembly discovery:</strong> the validation source generator discovers validatable types in the assembly where <code>AddValidation()</code> is called. Endpoints defined in another assembly need <code>AddValidation()</code> called from that assembly as well.</li>
+        <li><strong>Unmapped JSON members:</strong> <code>System.Text.Json</code> skips unmapped members by default, and Minimal API validation does not reject them. Requests that include unexpected properties are accepted unless <code>JsonSerializerOptions.UnmappedMemberHandling</code> is set to <code>Disallow</code> or the DTO is configured for strict handling.</li>
+        <li><strong>Malformed JSON:</strong> a body that cannot be deserialized fails during binding and produces a <code>400</code> response before validation attributes are evaluated.</li>
+        <li><strong>Business rules:</strong> attributes can check shape and range but cannot guarantee cross-row invariants such as uniqueness unless a database constraint or transaction enforces them. Uniqueness checks in validators race with concurrent requests; the database constraint remains the final guarantee.</li>
+        <li><strong>Authorization:</strong> validation is not access control. A valid payload can still target a resource the caller does not own (lesson 5).</li>
+        <li><strong>Over-posting:</strong> bind request DTOs, not persistence entities. With automatic validation alone, unmapped JSON members are ignored rather than rejected, so entity binding would silently accept whatever members the serializer maps.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>2. Asynchronous validation in .NET 11</h2>
+      <p>
+        Synchronous validation attributes cannot await a database query or remote call; blocking a request thread on
+        such a call reduces throughput. ASP.NET Core 11 adds two asynchronous DataAnnotations contracts that
+        <code>Microsoft.Extensions.Validation</code> runs for Minimal API requests enabled with
+        <code>AddValidation()</code>:
+        <code>AsyncValidationAttribute</code> and <code>IAsyncValidatableObject</code>. Synchronous validation
+        APIs cannot execute them, so each asynchronous implementation also overrides the synchronous member and
+        throws there, making accidental synchronous use fail instead of passing silently.
+      </p>
+      <pre><code>using System.ComponentModel.DataAnnotations;
+using Microsoft.Extensions.DependencyInjection;
+
 public sealed class UniqueEmailAttribute : AsyncValidationAttribute
 {
-    protected override async ValueTask&lt;ValidationResult?&gt; IsValidAsync(
-        object? value, ValidationContext context, CancellationToken ct)
+    // Synchronous IsValid is abstract and cannot await. Fail loudly if it is called.
+    protected override ValidationResult? IsValid(object? value, ValidationContext context) =&gt;
+        throw new InvalidOperationException("Validate this attribute with IsValidAsync.");
+
+    protected override async Task&lt;ValidationResult?&gt; IsValidAsync(
+        object? value, ValidationContext context, CancellationToken cancellationToken)
     {
-        if (value is not string email) return ValidationResult.Success;
-        var repo = context.GetRequiredService&lt;ICustomerRepository&gt;();
-        bool exists = await repo.EmailExistsAsync(email, ct);
-        return exists
+        if (value is not string email)
+        {
+            return ValidationResult.Success;
+        }
+
+        var customers = context.GetRequiredService&lt;ICustomerRepository&gt;();
+        return await customers.EmailExistsAsync(email, cancellationToken)
             ? new ValidationResult("Email is already registered.")
             : ValidationResult.Success;
     }
+}
+
+// Applied to a request model property:
+public sealed class CreateCustomerRequest
+{
+    [Required, EmailAddress, UniqueEmail]
+    public required string Email { get; init; }
 }</code></pre>
-      <div class="success-box">
-        <strong>Zero Boilerplate 400 Responses:</strong> When validation fails, ASP.NET Core automatically short-circuits BEFORE your endpoint runs and emits an RFC 9457 <code>400 Bad Request</code> <code>ValidationProblemDetails</code> JSON response containing per-field errors!
-      </div>
+      <p>
+        <code>IsValidAsync</code> returns <code>Task&lt;ValidationResult?&gt;</code> and receives the request's
+        cancellation token. Services are resolved from the request scope through
+        <code>ValidationContext.GetRequiredService&lt;T&gt;()</code>, which keeps the validator stateless and safe
+        to reuse through an attribute instance.
+      </p>
+      <pre><code>using System.ComponentModel.DataAnnotations;
+using System.Runtime.CompilerServices;
+
+public sealed class ReservationRequest : IAsyncValidatableObject
+{
+    [Required]
+    public string Email { get; set; } = "";
+
+    public DateOnly Date { get; set; }
+
+    // Synchronous IValidatableObject. This type validates asynchronously only.
+    public IEnumerable&lt;ValidationResult&gt; Validate(ValidationContext context) =&gt;
+        throw new InvalidOperationException("Validate this type with ValidateAsync.");
+
+    public async IAsyncEnumerable&lt;ValidationResult&gt; ValidateAsync(
+        ValidationContext context,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var bookings = context.GetRequiredService&lt;IBookingRepository&gt;();
+        var date = new DateTimeOffset(Date.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
+
+        if (await bookings.IsWindowFullAsync(date, cancellationToken))
+        {
+            yield return new ValidationResult(
+                "The selected date is fully booked.",
+                [nameof(Date)]);
+        }
+    }
+}
+
+var app = builder.Build();
+app.MapPost("/reservations", (ReservationRequest request) =&gt; Results.Ok(request));
+app.Run();</code></pre>
+      <table>
+        <thead><tr><th>Contract</th><th>Introduced</th><th>Purpose</th><th>Sync fallback behavior required</th></tr></thead>
+        <tbody>
+          <tr><td><code>AsyncValidationAttribute</code></td><td>.NET 11</td><td>One asynchronous rule on a member.</td><td>Override <code>IsValid</code> and throw when the rule is async-only.</td></tr>
+          <tr><td><code>IAsyncValidatableObject</code></td><td>.NET 11</td><td>Asynchronous rules that compare multiple members or the whole object.</td><td>Implement <code>Validate</code> and throw when the type is async-only.</td></tr>
+          <tr><td>Existing <code>ValidationAttribute</code></td><td>Earlier releases</td><td>Synchronous attribute-based rules.</td><td>Runs synchronously before asynchronous validation completes.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        The validation pipeline runs validators concurrently where possible: asynchronous attributes on the same
+        member start together, collection elements validate in parallel, and the existing ordering between member,
+        type and <code>IValidatableObject</code> validation is preserved. All failures collected for the request
+        are returned together in the <code>errors</code> member of the validation problem response.
+      </p>
     </section>
 
     <section class="card">
-      <h2>2. Built-In OpenAPI 3.1 (.NET 10) &amp; OpenAPI 3.2 (.NET 11) + YAML</h2>
+      <h2>3. OpenAPI document generation</h2>
       <p>
-        You no longer need third-party Swashbuckle to generate OpenAPI specs! Microsoft's first-party <code>Microsoft.AspNetCore.OpenApi</code> generates <strong>OpenAPI 3.1 (.NET 10)</strong> and <strong>OpenAPI 3.2 (.NET 11)</strong> directly (including <code>.yaml</code> endpoints and C# 15 union schemas), viewable with modern UIs like <strong>Scalar</strong>:
+        <strong>OpenAPI</strong> is a specification for machine-readable descriptions of HTTP APIs: paths,
+        operations, parameters, request bodies, response codes and schemas. The
+        <code>Microsoft.AspNetCore.OpenApi</code> package generates such a document from endpoint metadata. Since
+        .NET 10 it is part of the web API templates and supports both the 3.1 and 3.2 versions of the
+        specification; <code>Swagger UI</code> and other interactive documentation pages are separate consumers
+        of the generated document.
       </p>
-      <pre><code>builder.Services.AddOpenApi(); // Serves /openapi/v1.json and /openapi/v1.yaml!
-// ...
+      <pre><code>using Microsoft.OpenApi;
+
+builder.Services.AddOpenApi(); // JSON document at /openapi/{documentName}.json
+
+// .NET 11 generates OpenAPI 3.2 by default. To target OpenAPI 3.1 for older tooling:
+builder.Services.AddOpenApi(options =&gt;
+{
+    options.OpenApiVersion = OpenApiSpecVersion.OpenApi3_1;
+});
+
+var app = builder.Build();
+
 if (app.Environment.IsDevelopment())
 {
-    app.MapOpenApi(); // Never expose internal OpenAPI docs publicly in production without auth!
+    // JSON:  /openapi/v1.json
+    app.MapOpenApi();
+
+    // YAML is available from .NET 10 through the .yaml or .yml suffix:
     app.MapOpenApi("/openapi/{documentName}.yaml");
-}</code></pre>
+}
+
+app.Run();</code></pre>
+      <table>
+        <thead><tr><th>Release</th><th>OpenAPI version generated by default</th><th>Notable additions</th></tr></thead>
+        <tbody>
+          <tr><td>.NET 10</td><td>3.1</td><td>First-party 3.1 support based on JSON Schema draft 2020-12; YAML output served from <code>MapOpenApi</code> with a <code>.yaml</code> or <code>.yml</code> suffix; document transformers and schema transformers; build-time document generation.</td></tr>
+          <tr><td>.NET 11</td><td>3.2</td><td>Streaming event responses described with the 3.2 <code>itemSchema</code> shape; generation for binary file responses; support for the proposed HTTP <code>QUERY</code> method; multiple <code>Produces</code> declarations for one status code; <code>[Obsolete]</code> mapped to <code>deprecated</code>.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>3.1 Exposure and accuracy</h3>
+      <ul>
+        <li><strong>Exposure:</strong> the OpenAPI document lists internal paths, schemas and sometimes examples. Mapping it only in Development, or requiring authorization in deployed environments, avoids publishing an inventory of internal endpoints.</li>
+        <li><strong>Accuracy:</strong> the document reflects declared endpoint metadata, handler return types and attributes. An endpoint that returns <code>IResult</code> without <code>Produces</code> metadata produces a generic document; a handler returning <code>Results&lt;...&gt;</code> or <code>TypedResults</code> gives the generator concrete response types.</li>
+        <li><strong>Version choice:</strong> clients and tooling that do not support OpenAPI 3.2 need <code>OpenApiVersion</code> set explicitly on .NET 11. Code generators may reject documents with an unexpected version.</li>
+        <li><strong>Not a contract test:</strong> the generated document can drift from runtime behavior when middleware rewrites status codes or handlers return undeclared results; contract tests exercise the live pipeline (lesson 10).</li>
+      </ul>
     </section>
 
     <section class="card">
-      <h2>3. Centralized RFC 9457 Error Handling with <code>IExceptionHandler</code></h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Instead of wrapping every endpoint in copy-pasted <code>try/catch</code> blocks, register one or more <code>IExceptionHandler</code> implementations. ASP.NET Core tries each handler in order — mapping domain errors to exact HTTP status codes and standardized <code>application/problem+json</code> payloads while keeping stack traces safely out of production responses!
-      </div>
-      <pre><code>public sealed class DomainExceptionHandler(IProblemDetailsService problemDetails) : IExceptionHandler
+      <h2>4. RFC 9457 Problem Details and <code>IExceptionHandler</code></h2>
+      <p>
+        <strong>Problem Details for HTTP APIs</strong>, specified in RFC 9457 (which obsoletes RFC 7807), defines
+        a standard JSON object for error responses. Its members are <code>type</code> (a URI identifying the
+        problem type), <code>title</code>, <code>status</code> (the HTTP status code duplicated in the body),
+        <code>detail</code> and <code>instance</code>, plus extension members. The media type is
+        <code>application/problem+json</code>. ASP.NET Core represents it with <code>ProblemDetails</code>;
+        validation failures use <code>HttpValidationProblemDetails</code>, which adds an <code>errors</code>
+        dictionary.
+      </p>
+      <table>
+        <thead><tr><th>Situation</th><th>Status</th><th>Body</th><th>Detail content</th></tr></thead>
+        <tbody>
+          <tr><td>Invalid input</td><td><code>400</code></td><td><code>HttpValidationProblemDetails</code> with <code>errors</code></td><td>Field-level messages that are safe to show the caller.</td></tr>
+          <tr><td>Missing or invalid resource</td><td><code>404</code></td><td><code>ProblemDetails</code></td><td>Generic message; do not confirm existence of another tenant's resource.</td></tr>
+          <tr><td>State conflict</td><td><code>409</code></td><td><code>ProblemDetails</code></td><td>Explanation of the conflicting state.</td></tr>
+          <tr><td>Unhandled exception</td><td><code>500</code></td><td><code>ProblemDetails</code></td><td>Generic message. Exception type, message, stack trace and SQL text belong in server logs, correlated by <code>traceId</code>.</td></tr>
+        </tbody>
+      </table>
+      <pre><code>using Microsoft.AspNetCore.Diagnostics;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+
+builder.Services.AddProblemDetails();
+
+// Chain of handlers; each returns true when it has written a response.
+builder.Services.AddExceptionHandler&lt;DomainExceptionHandler&gt;();
+builder.Services.AddExceptionHandler&lt;FallbackExceptionHandler&gt;();
+
+var app = builder.Build();
+app.UseExceptionHandler(); // Must wrap middleware and endpoints that can throw.
+
+// ... endpoints ...
+
+public sealed class DomainExceptionHandler(IProblemDetailsService problemDetails) : IExceptionHandler
 {
-    public async ValueTask&lt;bool&gt; TryHandleAsync(HttpContext ctx, Exception ex, CancellationToken ct)
+    public async ValueTask&lt;bool&gt; TryHandleAsync(
+        HttpContext httpContext,
+        Exception exception,
+        CancellationToken cancellationToken)
     {
-        var (status, title) = ex switch
+        var (status, title, detail) = exception switch
         {
-            NotFoundException =&gt; (StatusCodes.Status404NotFound, "Resource Not Found"),
-            ConflictException =&gt; (StatusCodes.Status409Conflict, "Conflict"),
-            _ =&gt; (StatusCodes.Status500InternalServerError, "Internal Server Error")
+            NotFoundException =&gt;
+                (StatusCodes.Status404NotFound, "Resource not found", exception.Message),
+            ConflictException =&gt;
+                (StatusCodes.Status409Conflict, "Conflict", exception.Message),
+            _ =&gt; (0, "", "")
         };
 
-        ctx.Response.StatusCode = status;
+        if (status == 0)
+        {
+            return false; // Let the next handler try.
+        }
+
+        httpContext.Response.StatusCode = status;
         return await problemDetails.TryWriteAsync(new ProblemDetailsContext
         {
-            HttpContext = ctx,
-            Exception = ex,
-            ProblemDetails = { Status = status, Title = title, Detail = status &lt; 500 ? ex.Message : "Unexpected error" }
+            HttpContext = httpContext,
+            Exception = exception,
+            ProblemDetails = { Status = status, Title = title, Detail = detail }
+        });
+    }
+}
+
+public sealed class FallbackExceptionHandler(
+    IProblemDetailsService problemDetails,
+    ILogger&lt;FallbackExceptionHandler&gt; logger) : IExceptionHandler
+{
+    public async ValueTask&lt;bool&gt; TryHandleAsync(
+        HttpContext httpContext,
+        Exception exception,
+        CancellationToken cancellationToken)
+    {
+        logger.LogError(exception, "Unhandled exception for {Path}", httpContext.Request.Path);
+
+        httpContext.Response.StatusCode = StatusCodes.Status500InternalServerError;
+        return await problemDetails.TryWriteAsync(new ProblemDetailsContext
+        {
+            HttpContext = httpContext,
+            Exception = exception,
+            ProblemDetails =
+            {
+                Status = StatusCodes.Status500InternalServerError,
+                Title = "Internal Server Error",
+                Detail = "An unexpected error occurred."
+            }
         });
     }
 }</code></pre>
+      <p>
+        <code>AddProblemDetails()</code> registers <code>IProblemDetailsService</code> and its default writer.
+        <code>UseExceptionHandler()</code> (with no path) invokes the registered <code>IExceptionHandler</code>
+        implementations in order until one returns <code>true</code>. Returning <code>false</code> from a handler
+        lets the next handler try; returning <code>true</code> when the response has already started or the write
+        failed hides the original exception. When no handler handles the exception, the exception handler
+        middleware produces a generic Problem Details response if the service is registered.
+      </p>
+
+      <h3>4.1 A validation response and a server-error response</h3>
+      <pre><code>HTTP/1.1 400 Bad Request
+Content-Type: application/problem+json
+
+{
+  "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1",
+  "title": "One or more validation errors occurred.",
+  "status": 400,
+  "errors": {
+    "Email": ["Email is already registered."],
+    "Seats": ["The field Seats must be between 1 and 1000."]
+  }
+}
+
+HTTP/1.1 500 Internal Server Error
+Content-Type: application/problem+json
+
+{
+  "type": "https://tools.ietf.org/html/rfc9110#section-15.6.1",
+  "title": "Internal Server Error",
+  "status": 500,
+  "detail": "An unexpected error occurred.",
+  "traceId": "00-9f4a2e8c1b7d3c1a01"
+}</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: validation and exception-handler simulator</h2>
+      <p>
+        The panel models a three-field request for a form-bound subscription and a simulated database failure. It
+        is an illustrative model: it does not run <code>AddValidation()</code> or an ASP.NET Core host, the
+        <code>traceId</code> and messages in its script are illustrative values rather than captured output, and
+        its checks are assumptions, not measurements.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -127,8 +390,57 @@ if (app.Environment.IsDevelopment())
       <div class="output-box" id="valOut"></div>
     </section>
 
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Treating DataAnnotations as a business invariant.</strong> Uniqueness attributes run before insert and race under concurrent requests; without a unique index, two requests can both pass validation.</li>
+        <li><strong>Blocking on asynchronous work inside a synchronous attribute.</strong> Calling <code>.Result</code> or <code>.Wait()</code> in <code>IsValid</code> blocks request threads and can deadlock; .NET 11 async validators exist to avoid that pattern.</li>
+        <li><strong>Implementing only <code>IsValidAsync</code> semantically in the synchronous member.</strong> Returning <code>ValidationResult.Success</code> from <code>IsValid</code> makes synchronous validation report invalid values as valid; throw from the synchronous member so accidental synchronous invocation fails loudly.</li>
+        <li><strong>Forgetting <code>AddValidation()</code> in the assembly that defines the endpoints.</strong> The validation source generator only discovers validatable types in the assembly where the call is made; endpoints in other assemblies are not validated automatically.</li>
+        <li><strong>Accepting unexpected JSON members.</strong> Default serializer options skip unmapped members, so mass-assignment payloads are silently ignored rather than rejected. Set <code>UnmappedMemberHandling</code> to <code>Disallow</code> when strict payloads are required.</li>
+        <li><strong>Returning exception messages in production error bodies.</strong> SQL errors, file paths and stack traces disclose internal structure. Log the exception with an identifier and return a generic <code>detail</code>.</li>
+        <li><strong>Exception handler registered after authentication or endpoints.</strong> Exceptions thrown before the handler is reached bypass every <code>IExceptionHandler</code> and return the server's default <code>500</code>.</li>
+        <li><strong>Writing Problem Details after the response started.</strong> <code>TryWriteAsync</code> returns <code>false</code> when the response cannot be written; the handler must return <code>false</code> or rethrow rather than claim the exception was handled.</li>
+        <li><strong>Exposing <code>MapOpenApi()</code> in production without authorization.</strong> The endpoint publishes every route, schema and constraint; restrict it as an internal documentation surface.</li>
+        <li><strong>Publishing OpenAPI documents with undeclared results.</strong> Handlers typed as <code>IResult</code> or returning results outside the declared union produce incomplete documents.</li>
+        <li><strong>Assuming .NET 10 generates OpenAPI 3.2 or older tooling supports 3.2.</strong> .NET 10 defaults to OpenAPI 3.1 and .NET 11 defaults to 3.2; set <code>OpenApiVersion</code> explicitly when a consumer requires a specific version.</li>
+        <li><strong>Depending on the demonstration trace identifier.</strong> The exhibit's <code>traceId</code> is a constant in the script, not a value generated per request by the framework.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/validation?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Validation in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/release-notes/aspnetcore-11?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — What's new in ASP.NET Core in .NET 11</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/release-notes/aspnetcore-10.0?view=aspnetcore-10.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — What's new in ASP.NET Core in .NET 10</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/openapi/overview?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Overview of OpenAPI support in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/openapi/aspnetcore-openapi?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Generate OpenAPI documents with Microsoft.AspNetCore.OpenApi</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/error-handling-api?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Handle errors in ASP.NET Core APIs</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/fundamentals/error-handling?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Handle errors in ASP.NET Core</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9457" target="_blank" rel="noopener noreferrer">RFC 9457 — Problem Details for HTTP APIs</a></li>
+        <li><a href="https://spec.openapis.org/oas/v3.2.0.html" target="_blank" rel="noopener noreferrer">OpenAPI Specification 3.2.0</a></li>
+        <li><a href="https://spec.openapis.org/oas/v3.1.1.html" target="_blank" rel="noopener noreferrer">OpenAPI Specification 3.1.1</a></li>
+        <li><a href="https://yaml.org/spec/1.2.2/" target="_blank" rel="noopener noreferrer">YAML 1.2.2 Specification</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Which call enables automatic Minimal API validation, and what response does the framework return when a request model is invalid?</li>
+        <li>Why must an <code>AsyncValidationAttribute</code> also override the synchronous <code>IsValid</code> method, and what should that override do?</li>
+        <li>How does an asynchronous validator resolve a scoped repository without capturing it in a singleton attribute instance?</li>
+        <li>What is the difference between <code>AsyncValidationAttribute</code> and <code>IAsyncValidatableObject</code>?</li>
+        <li>State the default OpenAPI version generated by .NET 10 and by .NET 11, and how to target OpenAPI 3.1 on .NET 11.</li>
+        <li>Name the standard members of an RFC 9457 Problem Details object and the media type used for it.</li>
+        <li>What value does <code>IExceptionHandler.TryHandleAsync</code> returns, and what happens when it is <code>false</code>?</li>
+        <li>Why is a unique constraint in the database still required when a request model has a uniqueness validation attribute?</li>
+      </ol>
+    </section>
+
     <footer class="lesson-footer">
-      <a href="3.%20minimalApisRouteGroupsTypedResultsAndControllers.html">← Lesson 03: Minimal APIs &amp; TypedResults</a>
+      <a href="3.%20minimalApisRouteGroupsTypedResultsAndControllers.html">← Lesson 03: Minimal APIs, TypedResults &amp; Controllers</a>
       <a href="5.%20authenticationJwtOidcCookiesPasskeysAndAuthorization.html">Lesson 05: Auth (JWT, BFF, Passkeys), Policies &amp; CSRF →</a>
     </footer>
   </main>

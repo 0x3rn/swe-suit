@@ -21,45 +21,330 @@
   <main class="container">
     <section class="hero">
       <span class="hero-eyebrow">Lesson 08 · Streaming, Bidirectional Push &amp; High-Speed RPC</span>
-      <h1>Real-Time ASP.NET Core: .NET 10 SSE, SignalR Auth Refresh (.NET 11) &amp; gRPC</h1>
+      <h1>Server-Sent Events, SignalR authentication refresh and gRPC</h1>
       <p>
-        Not every real-time feature needs WebSockets! Pick the exact right transport in modern ASP.NET Core:
-        <strong>.NET 10's first-class <code>TypedResults.ServerSentEvents</code></strong> for one-way streams (AI
-        tokens, live feeds), <strong>SignalR</strong> (now with <strong>.NET 11 live credential refresh</strong>) for
-        bidirectional chat/collaboration, and <strong>ASP.NET Core gRPC</strong> for internal microservices.
+        Scope: how to choose between one-way server push, bidirectional hub connections and service-to-service
+        remote procedure calls (RPC); how the .NET 10 <code>TypedResults.ServerSentEvents</code> API streams
+        events over plain HTTP; how SignalR hubs scale out with a backplane and how .NET 11 refreshes
+        authentication without dropping active connections; and how ASP.NET Core hosts gRPC services on Kestrel
+        with HTTP/2 and Protocol Buffers (Protobuf). The lesson builds on Minimal APIs (lesson 3), authentication
+        and authorization (lesson 5) and resilience (lesson 7). Its code is not compiled on this host.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. .NET 10+ First-Class Server-Sent Events (<code>TypedResults.ServerSentEvents</code>)</h2>
+      <h2>1. Choosing a transport</h2>
+      <table>
+        <thead><tr><th>Mechanism</th><th>Direction</th><th>Wire format</th><th>Typical fit</th><th>Main constraints</th></tr></thead>
+        <tbody>
+          <tr><td>Server-Sent Events (SSE)</td><td>Server to client only.</td><td>UTF-8 text in <code>text/event-stream</code> over ordinary HTTP.</td><td>Token streaming, live status updates, dashboards that send input through separate HTTP requests.</td><td>No client-to-server channel on the stream; text only; intermediary buffering and connection limits apply.</td></tr>
+          <tr><td>SignalR hub</td><td>Bidirectional, server can also push to connections and groups.</td><td>JSON or MessagePack hub protocol over WebSockets, with Server-Sent Events and Long Polling fallbacks.</td><td>Chat, collaboration, notifications, server-pushed updates that coexist with client invocations.</td><td>Requires connection state; scale-out needs a backplane or hosted service; transport and auth configuration affect proxies and sticky sessions.</td></tr>
+          <tr><td>gRPC</td><td>Unary and streaming in both directions.</td><td>Binary Protobuf messages framed over HTTP/2.</td><td>Internal service-to-service calls with a shared <code>.proto</code> contract.</td><td>Not directly callable from ordinary browsers (gRPC-Web requires a proxy or middleware adaptation); needs HTTP/2 end to end.</td></tr>
+        </tbody>
+      </table>
       <p>
-        SSE streams events from server → browser over plain HTTP/1.1–3 with automatic browser reconnection (<code>EventSource</code>) and zero WebSocket proxy headaches — ideal for LLM token streaming, live order status updates, and dashboards!
+        The choice follows the communication shape and deployment boundary rather than preference. An HTTP/1.1
+        proxy that buffers responses hides SSE events until the buffer fills; a multi-replica hub needs a shared
+        message backbone for cross-instance delivery; and gRPC needs HTTP/2, which some ingress controllers must
+        be configured to forward.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>2. Server-Sent Events with <code>TypedResults.ServerSentEvents</code></h2>
+      <p>
+        <strong>Server-Sent Events (SSE)</strong> is a browser and HTTP standard for a server to push a sequence
+        of events to a client over one long-lived <code>GET</code> response with media type
+        <code>text/event-stream</code>. The browser's <code>EventSource</code> API parses fields such as
+        <code>event</code>, <code>data</code> and <code>id</code>; each event is separated by a blank line. The
+        connection reconnects automatically and sends <code>Last-Event-ID</code> so the server can resume after a
+        disconnect.
+      </p>
+      <p>
+        ASP.NET Core 10 added first-class support for Minimal APIs and controllers: the
+        <code>TypedResults.ServerSentEvents</code> method returns a <code>ServerSentEvents</code> result whose
+        content is produced from an <code>IAsyncEnumerable&lt;SseItem&lt;T&gt;&gt;</code> (the
+        <code>System.Net.ServerSentEvents</code> types shipped in .NET 9). Each
+        <code>SseItem&lt;T&gt;</code> carries a data payload of type <code>T</code>, an optional event type and an
+        optional event identifier. JSON payloads are serialized by the framework.
       </p>
       <pre><code>using System.Net.ServerSentEvents;
+using System.Runtime.CompilerServices;
 
-// ASP.NET Core 10+ — First-class SSE streaming in 4 lines!
-app.MapGet("/api/orders/{id:guid}/events", (Guid id, IOrderStream stream, CancellationToken ct) =&gt;
-    TypedResults.ServerSentEvents(stream.WatchAsync(id, ct), eventType: "orderUpdate"));</code></pre>
+app.MapGet("/api/orders/{id:guid}/events", (
+    Guid id,
+    ClaimsPrincipal user,
+    IOrderEventFeed feed,
+    CancellationToken ct) =&gt;
+    TypedResults.ServerSentEvents(
+        StreamAsync(id, user.GetSubjectId(), feed, ct),
+        eventType: "orderUpdate"));
+
+static async IAsyncEnumerable&lt;SseItem&lt;OrderStatusUpdate&gt;&gt; StreamAsync(
+    Guid orderId,
+    string customerId,
+    IOrderEventFeed feed,
+    [EnumeratorCancellation] CancellationToken ct)
+{
+    await foreach (var update in feed.WatchAsync(orderId, customerId, ct))
+    {
+        yield return new SseItem&lt;OrderStatusUpdate&gt;(update, eventType: "orderUpdate")
+        {
+            EventId = update.SequenceNumber.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        };
+    }
+}</code></pre>
+
+      <h3>2.1 Operational properties</h3>
+      <ul>
+        <li><strong>Lifetime:</strong> the response stays open until the client disconnects, the server shuts down, or the enumerable completes. The request's cancellation token is the signal that the client went away, and the iterator must observe it so the hub or database subscription is released.</li>
+        <li><strong>No built-in persistence:</strong> SSE sends live events only. If a client misses events while disconnected, the server must replay them using the <code>Last-Event-ID</code> header (the <code>EventId</code>) from a durable buffer or log; otherwise reconnect only resumes future events.</li>
+        <li><strong>Buffering intermediaries:</strong> compression, response buffering and some proxies delay events until their buffer is flushed. Disable response buffering for the stream or send a comment line to force headers out, and test the real ingress path.</li>
+        <li><strong>Connection limits:</strong> browsers limit concurrent HTTP/1.1 connections per origin; HTTP/2 multiplexes streams and removes that constraint. Authentication uses the normal request pipeline because the initial request is an ordinary HTTP request.</li>
+        <li><strong>Payload shape:</strong> event data is text, so JSON is the usual payload. Newlines inside a data value are split across multiple <code>data:</code> lines by the format; binary payloads must be encoded, for example base64.</li>
+        <li><strong>Scale-out:</strong> the open stream lives on the instance that accepted the request. With several replicas, an update produced on one instance must be fanned out to the instances holding streams through a broker, database notification or a SignalR backplane; SSE alone does not cross servers.</li>
+      </ul>
     </section>
 
     <section class="card">
-      <h2>2. SignalR Hubs, Redis Backplane &amp; .NET 11 Live Authentication Refresh</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        SignalR negotiates WebSockets automatically (falling back to SSE/Long Polling if blocked), supports typed client RPCs (<code>Hub&lt;IChatClient&gt;</code>), and lets you group connections by tenant/room. When scaling across 5 Kubernetes pods, attach a <strong>Redis Backplane</strong> (or Azure SignalR Service) so a message published on Pod 1 broadcasts smoothly to users connected to Pod 4!
-      </div>
-      <div class="success-box">
-        <strong>ASP.NET Core 11 Breakthrough — SignalR Live Auth Refresh:</strong> Previously, when a user's short-lived 15-minute JWT expired on a long-lived WebSocket connection, the client had to tear down and reconnect the entire SignalR session! ASP.NET Core 11 allows live <strong>authentication credential refresh</strong> on active SignalR connections (plus configurable policies like <code>CloseOnAuthenticationExpiration</code> to drop unrefreshed sockets automatically!).
-      </div>
-      <div class="warning-box">
-        <strong>Security Note on Browser WebSocket JWTs:</strong> Browsers can't set custom <code>Authorization</code> headers on WebSocket upgrades, so SignalR passes short-lived tokens via query string (<code>?access_token=...</code>) handled in <code>OnMessageReceived</code> — ALWAYS scrub query strings from access logs so tokens never leak!
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>3. ASP.NET Core gRPC (Protobuf + HTTP/2)</h2>
+      <h2>3. SignalR hubs, scaling out and transports</h2>
       <p>
-        For internal service-to-service traffic (e.g., Checkout → Inventory → Fraud), ASP.NET Core's first-party <code>Grpc.AspNetCore</code> runs directly on Kestrel HTTP/2 with binary Protobuf serialization (5–10x smaller &amp; faster than JSON), strong `.proto` contracts across Go/Java/Python/C#, and full Native AOT support!
+        <strong>SignalR</strong> is ASP.NET Core's library for real-time connections between a server and many
+        clients. Clients call methods on a <strong>hub</strong> (<code>ChatHub : Hub</code>) and the server calls
+        methods on connected clients through typed interfaces (<code>Hub&lt;IChatClient&gt;</code>). SignalR
+        chooses the best transport in this order: WebSockets, Server-Sent Events, then HTTP Long Polling, with
+        the options negotiable by the client.
+      </p>
+      <pre><code>using Microsoft.AspNetCore.SignalR;
+using StackExchange.Redis;
+
+// Redis backplane so a broadcast from one instance reaches connections on every instance.
+builder.Services.AddSignalR()
+    .AddStackExchangeRedis(
+        builder.Configuration.GetConnectionString("Redis")!,
+        options =&gt;
+        {
+            options.Configuration.ChannelPrefix = RedisChannel.Literal("orders-api");
+        });
+
+var app = builder.Build();
+
+app.MapHub&lt;ChatHub&gt;("/hubs/chat");
+
+public sealed class ChatHub : Hub&lt;IChatClient&gt;
+{
+    public async Task JoinRoom(string roomId)
+    {
+        // Group membership is tracked by each server; a reconnecting client must rejoin.
+        await Groups.AddToGroupAsync(Context.ConnectionId, $"room:{roomId}");
+    }
+
+    public Task SendMessage(string roomId, string text) =&gt;
+        Clients.Group($"room:{roomId}").ReceiveMessage(Context.UserIdentifier ?? "anonymous", text);
+}
+
+public interface IChatClient
+{
+    Task ReceiveMessage(string user, string text);
+}</code></pre>
+      <table>
+        <thead><tr><th>Topic</th><th>Behavior and requirement</th></tr></thead>
+        <tbody>
+          <tr><td>Transports</td><td>WebSockets is preferred; Server-Sent Events and Long Polling exist as fallbacks when WebSockets is blocked. If the client sets <code>skipNegotiation</code> and <code>transports: HttpTransportType.WebSockets</code>, the connection starts directly with WebSockets.</td></tr>
+          <tr><td>Sticky sessions</td><td>Required when Long Polling or Server-Sent Events is used, because requests and the subsequent updates must reach the same server. WebSocket connections do not need sticky routing after the upgrade, so a WebSockets-only configuration can run without it; the Azure SignalR Service does not require sticky sessions.</td></tr>
+          <tr><td>Redis backplane</td><td>Publishes messages through Redis publish/subscribe so every instance relays them to its local connections. It is a transport, not a queue: it does not store messages, re-deliver to disconnected clients or preserve group membership across reconnects. A <code>ChannelPrefix</code> isolates applications that share a Redis instance.</td></tr>
+          <tr><td>Scale and fan-out</td><td>Every server in the backplane receives every message, so total traffic grows with instance count. Channel names and group membership must be chosen with tenant isolation in mind.</td></tr>
+          <tr><td>Message protocol</td><td>JSON by default; the optional MessagePack protocol reduces payload size for binary-heavy or high-frequency streams. The server and all clients must negotiate the same protocols.</td></tr>
+          <tr><td>Errors and completion</td><td>A hub method throwing a non-<code>HubException</code> yields a generic error to the client unless detailed errors are enabled in development. Streams can complete normally, error, or be cancelled by the client.</td></tr>
+          <tr><td>Authorization</td><td>Hubs use the same <code>RequireAuthorization()</code> and policies as endpoints. In .NET 11 authorization attributes that implement <code>IAuthorizationRequirementData</code> also apply to hubs and hub methods.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>3.1 Browser WebSocket authentication</h3>
+      <p>
+        A browser's WebSocket handshake cannot set an <code>Authorization</code> header. SignalR's JavaScript
+        client therefore sends the bearer token as the <code>access_token</code> query string parameter on the
+        negotiate and WebSocket requests. The server must read it explicitly: configure the JWT bearer handler's
+        <code>OnMessageReceived</code> event so that a token in the query string of a request targeting a hub path
+        is placed into <code>context.Token</code>. Because the token then appears in the request target, URLs
+        recorded by reverse proxies, load balancers and request logging can capture it. Treat such logs as
+        sensitive or scrub query strings for those paths, issue short-lived tokens, and do not log the query
+        string of hub requests.
+      </p>
+      <pre><code>using Microsoft.AspNetCore.Authentication.JwtBearer;
+
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =&gt;
+    {
+        options.Authority = "https://auth.example.com";
+        options.Audience = "orders-api";
+        options.Events = new JwtBearerEvents
+        {
+            OnMessageReceived = context =&gt;
+            {
+                var accessToken = context.Request.Query["access_token"];
+                var path = context.HttpContext.Request.Path;
+                if (!string.IsNullOrEmpty(accessToken) &amp;&amp;
+                    path.StartsWithSegments("/hubs"))
+                {
+                    context.Token = accessToken;
+                }
+
+                return Task.CompletedTask;
+            }
+        };
+    });</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Live authentication refresh in SignalR (.NET 11)</h2>
+      <p>
+        A long-lived connection open for hours outlives a short-lived access token. Before .NET 11, a hub
+        connection authenticated with a bearer token was closed when the token's lifetime expired or the client
+        had to reconnect with a new token, and every reconnect repeats negotiation, authentication and group
+        membership. ASP.NET Core 11 adds <strong>authentication refresh</strong>: the server exposes a
+        <code>/refresh</code> endpoint next to <code>/negotiate</code>, reports the token lifetime in the
+        negotiate response, and lets the client re-authenticate before expiry while keeping the same connection.
+      </p>
+      <pre><code>using System.Security.Claims;
+
+app.MapHub&lt;ChatHub&gt;("/hubs/chat", options =&gt;
+{
+    options.EnableAuthenticationRefresh = true;
+    options.CloseOnAuthenticationExpiration = true;
+
+    // Return false to reject a refreshed identity that does not match the original caller.
+    options.OnAuthenticationRefresh = context =&gt;
+    {
+        var previousSubject = context.PreviousUser.FindFirstValue("sub")
+            ?? context.PreviousUser.FindFirstValue(ClaimTypes.NameIdentifier);
+        var newSubject = context.NewUser.FindFirstValue("sub")
+            ?? context.NewUser.FindFirstValue(ClaimTypes.NameIdentifier);
+
+        return Task.FromResult(
+            previousSubject is not null &amp;&amp;
+            string.Equals(previousSubject, newSubject, StringComparison.Ordinal));
+    };
+});
+
+public sealed class AwaitedChatHub : Hub
+{
+    public override Task OnAuthenticationRefreshedAsync()
+    {
+        // Connection's User now reflects the refreshed token.
+        return Task.CompletedTask;
+    }
+}</code></pre>
+      <p>
+        The .NET client enables automatic refresh by default and exposes
+        <code>WithAuthenticationRefresh(options =&gt; ...)</code> to set how long before expiration it
+        refreshes. <code>RefreshAuthenticationAsync()</code> requests an immediate refresh after the application
+        obtains a token with new claims, and the <code>AuthenticationRefreshed</code> and
+        <code>AuthenticationRefreshFailed</code> events on <code>HubConnection</code> notify the app of the
+        outcome. With <code>CloseOnAuthenticationExpiration</code> enabled, a connection whose token expires
+        without a valid refresh is closed instead of remaining authenticated on stale claims.
+      </p>
+      <table>
+        <thead><tr><th>Concern</th><th>Rule</th></tr></thead>
+        <tbody>
+          <tr><td>Identity continuity</td><td><code>OnAuthenticationRefresh</code> should reject a refresh whose subject differs from the original connection; otherwise a user could swap identities without re-running connection-level checks.</td></tr>
+          <tr><td>Authorization re-evaluation</td><td>A refreshed token can change roles or scopes. Hub methods execute under the refreshed <code>User</code>, but state established at connect time (group membership, subscriptions) must be reviewed in <code>OnAuthenticationRefreshedAsync</code>.</td></tr>
+          <tr><td>Expiration policy</td><td><code>CloseOnAuthenticationExpiration = true</code> bounds the time a connection can operate on expired credentials; with the default the connection behavior depends on the client refreshing in time.</td></tr>
+          <tr><td>Client support</td><td>The automatic refresh described here is client behavior in the .NET SignalR client. Other clients must use the refresh protocol explicitly or reconnect.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>5. gRPC on Kestrel with HTTP/2 and Protobuf</h2>
+      <p>
+        <strong>gRPC</strong> is a language-neutral remote procedure call framework that uses <strong>HTTP/2</strong>
+        for transport and <strong>Protocol Buffers (Protobuf)</strong> as its interface definition language and
+        binary serialization format. A service contract is declared in a <code>.proto</code> file; the build
+        tooling generates strongly typed server base classes and client stubs for many languages from that one
+        file. ASP.NET Core provides the server implementation in the <code>Grpc.AspNetCore</code> package.
+      </p>
+      <pre><code>// inventory.proto
+syntax = "proto3";
+
+option csharp_namespace = "Inventory.Api";
+
+package inventory.v1;
+
+service Inventory {
+  rpc GetStock (GetStockRequest) returns (StockReply);
+  rpc WatchStock (WatchStockRequest) returns (stream StockReply);
+}
+
+message GetStockRequest { string sku = 1; }
+message WatchStockRequest { repeated string skus = 1; }
+message StockReply {
+  string sku = 1;
+  int32 available = 2;
+}</code></pre>
+      <pre><code>// Program.cs
+using Inventory.Api;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddGrpc(options =&gt;
+{
+    options.MaxReceiveMessageSize = 1 * 1024 * 1024; // 1 MB limit per message
+});
+
+// A dedicated HTTP/2 endpoint. Production traffic should use TLS; h2c is for trusted networks or local use.
+builder.WebHost.ConfigureKestrel(kestrel =&gt;
+{
+    kestrel.ListenAnyIP(5001, endpoint =&gt;
+        endpoint.Protocols = HttpProtocols.Http2);
+});
+
+var app = builder.Build();
+
+app.MapGrpcService&lt;InventoryGrpcService&gt;();
+
+public sealed class InventoryGrpcService(IStockStore store) : Inventory.InventoryBase
+{
+    public override async Task&lt;StockReply&gt; GetStock(
+        GetStockRequest request, ServerCallContext context)
+    {
+        var available = await store.GetAvailableAsync(request.Sku, context.CancellationToken);
+        return new StockReply { Sku = request.Sku, Available = available };
+    }
+
+    public override async Task WatchStock(
+        WatchStockRequest request,
+        IServerStreamWriter&lt;StockReply&gt; stream,
+        ServerCallContext context)
+    {
+        await foreach (var level in store.WatchAsync(request.Skus, context.CancellationToken))
+        {
+            await stream.WriteAsync(level, context.CancellationToken);
+        }
+    }
+}</code></pre>
+      <table>
+        <thead><tr><th>Aspect</th><th>Details</th></tr></thead>
+        <tbody>
+          <tr><td>Transport</td><td>gRPC requires HTTP/2. Kestrel in ASP.NET Core 5 and later supports HTTP/2 without TLS when the endpoint is configured as <code>HttpProtocols.Http2</code> (<code>h2c</code>); on the public internet TLS is the norm. Proxies and ingress controllers must forward HTTP/2 (or support gRPC pass-through).</td></tr>
+          <tr><td>Call types</td><td>Unary (one request, one response), server streaming (one request, many responses), client streaming (many requests, one response) and bidirectional streaming. The <code>.proto</code> keyword <code>stream</code> on the request or response selects the type.</td></tr>
+          <tr><td>Serialization</td><td>Field numbers, not names, are on the wire, and fields are binary encoded, so message size and parsing cost differ from JSON. Field numbers are part of the contract and must not be reused for a different meaning once deployed.</td></tr>
+          <tr><td>Contract evolution</td><td>Add new fields with new numbers and never change the type of an existing field. Unknown fields are preserved by Proto3 implementations so new servers and old clients can coexist; removing fields requires reserving their numbers.</td></tr>
+          <tr><td>Deadlines and cancellation</td><td>Clients pass a deadline that becomes <code>ServerCallContext.CancellationToken</code>; handlers must observe it to stop work and release resources. A canceled call returns a gRPC status in the trailers.</td></tr>
+          <tr><td>Error handling</td><td>Errors use gRPC status codes (for example <code>NotFound</code>, <code>InvalidArgument</code>, <code>Unavailable</code>) in HTTP/2 trailers, not HTTP status codes in the body. <code>EnableDetailedErrors</code> is off by default in production because exception messages can reveal internals.</td></tr>
+          <tr><td>Browsers</td><td>Ordinary browser APIs do not expose HTTP/2 trailers or gRPC framing; browser clients need gRPC-Web, which requires a compatible proxy such as Envoy or ASP.NET Core's gRPC-Web middleware, and gRPC-Web does not support all streaming shapes.</td></tr>
+          <tr><td>Native AOT and trimming</td><td>Generated gRPC server types are available under Native AOT in supported .NET versions, but the rest of the app (database drivers, serializers) must also be compatible; see lesson 12.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>6. Demonstration: real-time transport picker model</h2>
+      <p>
+        The panel maps four real-time scenarios to a fixed recommendation. It is an illustrative model: no
+        SignalR hub, SSE stream, gRPC call or Kubernetes cluster runs, and the transport descriptions in its
+        output are scenario summaries rather than observed benchmarks.
       </p>
     </section>
 
@@ -80,6 +365,57 @@ app.MapGet("/api/orders/{id:guid}/events", (Guid id, IOrderStream stream, Cancel
         <button class="btn" id="runRtLab" type="button">Select Best Protocol</button>
       </div>
       <div class="output-box" id="rtOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Ignoring the request cancellation token in an SSE iterator.</strong> When the client disconnects, an iterator that does not observe cancellation keeps running, holds database or broker subscriptions and pins memory for a stream nobody reads.</li>
+        <li><strong>Expecting SSE to recover missed events without an identifier log.</strong> Automatic <code>EventSource</code> reconnection sends <code>Last-Event-ID</code>, but the server can replay only what it stored; events produced during the disconnect are lost otherwise.</li>
+        <li><strong>Streaming through a buffering proxy or compression.</strong> The browser receives nothing until the buffer flushes, which makes the stream look hung; test the deployed ingress path and disable buffering for streaming routes.</li>
+        <li><strong>Sending binary data as raw SSE data.</strong> The event stream is text, so binary must be encoded and decoded by the client, and newline characters in payloads must be handled per the event-stream format.</li>
+        <li><strong>Multi-instance SSE without fan-out.</strong> An event generated on instance A never reaches a browser connected to instance B unless a broker or backplane routes it.</li>
+        <li><strong>Treating the SignalR Redis backplane as reliable messaging.</strong> Messages sent while a client is disconnected are lost, group membership is per server and must be re-established after reconnect, and the backplane adds load to every instance.</li>
+        <li><strong>Deploying Long Polling or Server-Sent Events fallback across replicas without sticky sessions.</strong> Requests land on different instances and connections fail to establish or receive updates.</li>
+        <li><strong>Logging hub URLs with <code>access_token</code>.</strong> Tokens placed in the query string are recorded by reverse-proxy and request logs; scrub them, use short lifetimes and avoid enabling query-string logging on hub paths.</li>
+        <li><strong>Enabling OnMessageReceived token extraction for every path.</strong> Accepting <code>access_token</code> from the query string on ordinary API endpoints expands where tokens may appear; restrict the handler to hub paths.</li>
+        <li><strong>Accepting refreshed SignalR identities without checking the subject.</strong> A refresh that changes <code>sub</code> or <code>NameIdentifier</code> without rejection lets a connection change identity; compare the previous and new subject in <code>OnAuthenticationRefresh</code>.</li>
+        <li><strong>Assuming a refreshed SignalR connection still has valid group access.</strong> Roles or tenants that changed in the new token must be reflected in subscriptions and group membership in <code>OnAuthenticationRefreshedAsync</code>.</li>
+        <li><strong>Calling gRPC through an HTTP/1.1-only path.</strong> The call fails because gRPC requires HTTP/2 end to end; configure Kestrel endpoints and proxies for HTTP/2.</li>
+        <li><strong>Changing a Protobuf field number or type in place.</strong> Existing clients decode the new field with the old meaning and corrupt data; add fields with new numbers and reserve removed numbers.</li>
+        <li><strong>Exposing detailed gRPC errors in production.</strong> Exception text can disclose internal types and paths to callers; keep detailed errors disabled and map expected failures to gRPC status codes.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/release-notes/aspnetcore-10.0?view=aspnetcore-10.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — What's new in ASP.NET Core in .NET 10</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/release-notes/aspnetcore-11?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — What's new in ASP.NET Core in .NET 11</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/signalr/introduction?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — What is ASP.NET Core SignalR</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/signalr/authn-and-authz?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Authentication and authorization in ASP.NET Core SignalR</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/signalr/scale?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — ASP.NET Core SignalR hosting and scaling</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/signalr/redis-backplane?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Redis backplane for ASP.NET Core SignalR</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/grpc/?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Overview for gRPC on .NET</a></li>
+        <li><a href="https://grpc.io/docs/what-is-grpc/introduction/" target="_blank" rel="noopener noreferrer">gRPC — Introduction to gRPC</a></li>
+        <li><a href="https://protobuf.dev/overview/" target="_blank" rel="noopener noreferrer">Protocol Buffers — Overview</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events" target="_blank" rel="noopener noreferrer">MDN — Using server-sent events</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9113" target="_blank" rel="noopener noreferrer">RFC 9113 — HTTP/2</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Which direction does SSE carry data, and how does a client send input back to the server?</li>
+        <li>What does <code>TypedResults.ServerSentEvents</code> accept as its stream argument, and what does each <code>SseItem&lt;T&gt;</code> carry?</li>
+        <li>What must the server implement for SSE reconnection with <code>Last-Event-ID</code> to replay missed events?</li>
+        <li>Which SignalR transports require sticky sessions, and when is sticky routing unnecessary?</li>
+        <li>What does a Redis backplane deliver, and what does it not guarantee?</li>
+        <li>Why does the SignalR browser client send tokens in the query string, and which server event must be configured to accept them?</li>
+        <li>In .NET 11, which hub options enable authentication refresh, and what should <code>OnAuthenticationRefresh</code> verify?</li>
+        <li>Why does gRPC require HTTP/2, and why must existing Protobuf field numbers not be reused?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

@@ -20,35 +20,59 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 12 · Packaging, Startup Speed &amp; Production Excellence</span>
-      <h1>Layered Docker, Buildpacks, Spring AOT + Project Leyden vs GraalVM Native &amp; Ops</h1>
+      <span class="hero-eyebrow">Lesson 12 · Packaging, startup optimization and production operations</span>
+      <h1>Layered container images, buildpacks, AOT caching and native images</h1>
       <p>
-        Shipping Spring Boot 4 to production cleanly means zero-downtime graceful shutdown, fast Docker layer caching
-        via Cloud Native Buildpacks or extracted layered JARs, and knowing exactly when to choose
-        <strong>Spring AOT + Project Leyden AOT Caching</strong> vs <strong>GraalVM Native Image</strong>.
+        Scope: how Spring Boot 4.2 applications are packaged into container images with extracted layered JARs or
+        Cloud Native Buildpacks, how Spring AOT, Class Data Sharing (CDS) and the Java ahead-of-time (AOT) cache
+        affect startup, when GraalVM Native Image is appropriate, and how graceful shutdown and operational
+        settings behave in orchestrators such as Kubernetes. The lesson assumes the configuration, transaction,
+        security and Actuator material from earlier lessons and basic Docker concepts.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Packaging for Docker: Buildpacks vs Layered Extracted JARs</h2>
+      <h2>1. Container images: layered JARs and Cloud Native Buildpacks</h2>
       <p>
-        Never dump a 60 MB fat JAR in a single Docker <code>COPY</code> layer — every 1-line code edit forces Docker to re-upload 60 MB of unchanged dependencies! Instead use either:
+        A <strong>container image</strong> is an immutable, ordered set of filesystem layers plus metadata that a
+        container runtime executes. The <strong>Open Container Initiative (OCI)</strong> publishes the image and
+        runtime specifications that Docker and Kubernetes-compatible runtimes implement. The
+        <strong>Java Virtual Machine (JVM)</strong> is the runtime that executes Java bytecode; a Spring Boot
+        application is commonly packaged as an executable JAR (Java Archive) containing application classes and
+        dependencies.
       </p>
-      <div class="grid-2">
-        <div class="mini-card">
-          <h4>Option A: Cloud Native Buildpacks (Zero Dockerfile!)</h4>
-          <p>Run <code>./mvnw spring-boot:build-image</code> — automatically builds an OCI image with optimal JVM memory calculator, non-root user, security-patched base layers, SBOM, and cached dependency layers!</p>
-        </div>
-        <div class="mini-card">
-          <h4>Option B: Extracted Layered JAR (Boot 3.3+ / 4.x)</h4>
-          <p>Run <code>java -Djarmode=tools -jar app.jar extract --layers --launcher</code> in a multi-stage Dockerfile so <code>dependencies/</code> stays cached across deploys while only tiny <code>application/</code> layers rebuild!</p>
-        </div>
-      </div>
-      <pre><code># Multi-stage Production Dockerfile (Java 25 LTS + Spring Boot 4 Extracted Layers + Non-Root):
+      <p>
+        A conventional executable JAR is a <strong>fat JAR</strong> (also called an uber JAR): dependencies and
+        application classes sit in one archive. When a Dockerfile copies that archive as a single layer, any
+        change to application code produces a new layer containing every dependency, so the registry transfers
+        and the runtime pulls more data on each deployment. Extracted layers separate dependencies that rarely
+        change from application classes that change often. <strong>Cloud Native Buildpacks (CNB)</strong> are a
+        specification and toolchain that build an OCI image from source or a built artifact without a hand-written
+        Dockerfile; the Spring Boot Maven and Gradle plugins can invoke buildpacks and also generate an SBOM
+        (software bill of materials) describing image contents.
+      </p>
+      <table>
+        <thead><tr><th>Packaging approach</th><th>How it works</th><th>Advantages</th><th>Costs and requirements</th></tr></thead>
+        <tbody>
+          <tr><td>Plain fat JAR in one layer</td><td>Dockerfile copies the executable JAR and runs <code>java -jar</code>.</td><td>Simplest Dockerfile; one artifact to copy.</td><td>Every application change invalidates the layer that contains all dependencies; larger registry pushes and pulls.</td></tr>
+          <tr><td>Extracted layered JAR</td><td><code>jarmode=tools extract --layers</code> writes dependency, loader, snapshot and application directories that are copied in order.</td><td>Dependency layers stay cached when only application classes change; works with any base image; the layout is AOT cache and CDS friendly.</td><td>The team maintains the Dockerfile, base image updates, user creation and security patching.</td></tr>
+          <tr><td>Cloud Native Buildpacks</td><td>The Spring Boot plugin runs a buildpack lifecycle that produces an OCI image from the project artifact.</td><td>No project-maintained Dockerfile; the buildpack supplies a layered image, a non-root user and an SBOM; base layers can be rebound and updated.</td><td>Requires a container runtime or remote builder; image behavior is controlled by the builder and buildpack versions; custom OS packages still need a custom builder or Dockerfile.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>1.1 Multi-stage Dockerfile with extracted layers</h3>
+      <p>
+        A <strong>multi-stage build</strong> uses one image stage to extract or compile artifacts and a second,
+        smaller stage as the runtime image. Spring Boot's tools mode is built into the executable JAR when the
+        layered layout is present. The following Dockerfile follows the structure documented by Spring Boot: it
+        extracts into an <code>extracted</code> directory, copies each layer into the runtime image, creates a
+        non-root user and starts the launcher JAR that was copied from the <code>application/</code> directory.
+      </p>
+      <pre><code># Multi-stage Dockerfile using extracted Spring Boot layers and a non-root runtime user.
 FROM eclipse-temurin:25-jre-alpine AS builder
 WORKDIR /app
-COPY target/billing-service.jar app.jar
-RUN java -Djarmode=tools -jar app.jar extract --layers --destination extracted
+COPY target/billing-service.jar application.jar
+RUN java -Djarmode=tools -jar application.jar extract --layers --destination extracted
 
 FROM eclipse-temurin:25-jre-alpine
 RUN addgroup -S spring &amp;&amp; adduser -S spring -G spring
@@ -57,88 +81,285 @@ COPY --from=builder /app/extracted/dependencies/ ./
 COPY --from=builder /app/extracted/spring-boot-loader/ ./
 COPY --from=builder /app/extracted/snapshot-dependencies/ ./
 COPY --from=builder /app/extracted/application/ ./
-USER spring
-ENTRYPOINT ["java", "-XX:+UseCompactObjectHeaders", "-XX:MaxRAMPercentage=75.0", "-XX:+ExitOnOutOfMemoryError", "-jar", "app.jar"]</code></pre>
+USER spring:spring
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-XX:+ExitOnOutOfMemoryError", "-jar", "application.jar"]
+
+# Effect:
+# - dependencies/, spring-boot-loader/ and snapshot-dependencies/ change less often than application/;
+# - Docker and the container registry can reuse unchanged layers from a previous build;
+# - the process runs as user spring, not root;
+# - the copied application/ directory contains application.jar, the launcher that references the extracted layers;
+# - MaxRAMPercentage sizes the Java heap from the container memory limit, while non-heap memory is additional;
+# - ExitOnOutOfMemoryError terminates the JVM after an out-of-memory error so the orchestrator can restart it.
+# The base image tag must be pinned and patched deliberately; a tag such as 25-jre-alpine is mutable.</code></pre>
+      <p>
+        The <code>snapshot-dependencies/</code> layer is empty when the application has no snapshot dependencies.
+        Its layer still exists in the extracted layout, which is why the generic Spring Boot example copies all
+        four directories. If an application uses changing snapshot dependencies, that layer changes on every
+        build and defeats part of the caching; release dependencies should be used in production artifacts.
+      </p>
+
+      <h3>1.2 Buildpack images and verification</h3>
+      <p>
+        The Spring Boot Maven plugin exposes <code>./mvnw spring-boot:build-image</code> and the Gradle equivalent
+        <code>./gradlew bootBuildImage</code>. Both require access to a container daemon or a configured remote
+        builder and pull a builder image from a registry. Buildpacks simplify image maintenance but do not remove
+        the need to pin builder versions, scan the resulting image, inspect its SBOM and test that the application
+        starts with the image's default memory settings.
+      </p>
+      <pre><code># Build the container image with Cloud Native Buildpacks.
+./mvnw spring-boot:build-image -Dspring-boot.build-image.imageName=billing-service:1.0.0
+
+# Run the image locally with an explicit memory limit and a read-only root filesystem where supported.
+docker run --rm -p 8080:8080 --memory=768m --read-only billing-service:1.0.0
+
+# Verify the running container's user, start command and image layers.
+docker inspect billing-service:1.0.0
+docker history billing-service:1.0.0
+
+# Effect: the buildpack creates a layered OCI image with a non-root user and an SBOM.
+# The spring-boot:build-image task fails if no builder or container runtime is available;
+# an SBOM lists components but does not by itself prove that none has a known vulnerability.</code></pre>
+      <div class="warning-box">
+        <strong>Secrets belong outside the image.</strong> Do not copy credentials, private keys or environment
+        files into a build stage or image layer, because any layer can be inspected by a user who can pull the
+        image. Supply secrets at runtime from the orchestrator's secret store or environment configuration as
+        described in lesson 2.
+      </div>
     </section>
 
     <section class="card">
-      <h2>2. Fast Startup Showdown: Spring AOT + Project Leyden vs GraalVM Native Image</h2>
+      <h2>2. Startup optimization: Spring AOT, CDS, the AOT cache and GraalVM Native Image</h2>
+      <p>
+        <strong>Spring AOT</strong> is a build-time processing step in Spring Framework 6 and later that inspects
+        the application and generates Java source code and metadata instead of relying only on runtime reflection
+        and classpath scanning. <strong>GraalVM Native Image</strong> compiles an application ahead of time into a
+        platform-specific executable that does not run on a conventional JVM. <strong>Class Data Sharing
+        (CDS)</strong> is a JVM feature that archives loaded classes so later runs can map them from the archive;
+        the <strong>Java AOT cache</strong> is its successor in Java 25 and later, storing a broader snapshot of
+        the startup state. A <strong>just-in-time (JIT) compiler</strong>, such as HotSpot's C2 compiler, compiles
+        bytecode to native machine code during execution and remains available in JVM deployments that use Spring
+        AOT and the AOT cache.
+      </p>
+      <p>
+        These mechanisms solve different problems. Spring AOT prepares application code at build time and is used
+        by both JVM deployments and native images. The AOT cache and CDS reduce class loading on an ordinary JVM
+        and keep the JIT compiler available. GraalVM Native Image produces a standalone executable with its own
+        build process and reachability requirements. None of these features replaces sound configuration,
+        efficient queries or appropriate resource limits.
+      </p>
       <table>
-        <thead>
-          <tr><th>Mode</th><th>Startup Time</th><th>Peak Throughput (C2 JIT)</th><th>Best Production Fit</th></tr>
-        </thead>
+        <thead><tr><th>Mechanism</th><th>Runtime</th><th>What it changes</th><th>Main constraints</th></tr></thead>
         <tbody>
-          <tr>
-            <td><strong>Standard JVM + Spring AOT + Project Leyden AOT Cache</strong> (Java 25 LTS)</td>
-            <td>~0.4–1.0 s (2–4x faster than cold JVM!)</td>
-            <td><strong>100% Maximum C2 JIT</strong> + full JFR/ZGC/dynamic reflection support</td>
-            <td><strong>Default for 90% of Kubernetes microservices!</strong> Zero GraalVM build headaches and peak throughput.</td>
-          </tr>
-          <tr>
-            <td><strong>GraalVM Native Image</strong> (<code>./mvnw -Pnative native:compile</code>)</td>
-            <td><strong>~30–80 ms</strong> (instant!)</td>
-            <td>Good (~80–90% of C2 peak), tiny RSS (~60 MB)</td>
-            <td>Scale-to-zero Serverless (AWS Lambda / Cloud Run), CLI tools, edge workers with tiny RAM budgets.</td>
-          </tr>
+          <tr><td>Spring AOT processing</td><td>JVM or GraalVM Native Image</td><td>Generates bean definitions and metadata at build time to avoid runtime reflection for known application structures.</td><td>Custom reflection, dynamic proxies and unregistered resources may still need hints or runtime configuration.</td></tr>
+          <tr><td>CDS archive</td><td>JVM before Java 25 and later</td><td>Stores loaded classes in a shared archive for faster startup.</td><td>Training run must use the extracted form of the application; archive must be regenerated after updates or Java version changes.</td></tr>
+          <tr><td>AOT cache</td><td>JVM on Java 25 or later</td><td>Stores a startup snapshot that includes class metadata and other initialized state.</td><td>Requires Java 25 or later and the extracted form; cache must be regenerated when the application or Java version changes.</td></tr>
+          <tr><td>GraalVM Native Image</td><td>Native executable, no JVM</td><td>Performs class initialization and reachability analysis at build time and compiles a standalone binary.</td><td>Dynamic features need reachability metadata; native image compatibility must be tested; JIT-based peak optimizations of a long-running JVM are not available.</td></tr>
         </tbody>
       </table>
+
+      <h3>2.1 Training and running with the AOT cache or CDS</h3>
+      <p>
+        Spring Boot 4.2 documents the AOT cache for Java 25 and later and CDS as its predecessor for earlier Java
+        versions. Both require the extracted form of the application, not the original executable JAR. The
+        training run starts the context and exits on refresh, so the cache reflects the startup path exercised by
+        that run. The generated file is tied to the application contents and the Java version and must be
+        regenerated when either changes.
+      </p>
+      <pre><code># AOT cache (Java 25 or later), run from the directory containing my-app.jar.
+java -Djarmode=tools -jar my-app.jar extract --destination application
+cd application
+java -XX:AOTCacheOutput=app.aot -Dspring.context.exit=onRefresh -jar my-app.jar
+
+# Subsequent starts reuse the cache.
+java -XX:AOTCache=app.aot -jar my-app.jar
+
+# CDS for an earlier Java version.
+java -Djarmode=tools -jar my-app.jar extract --destination application
+cd application
+java -XX:ArchiveClassesAtExit=application.jsa -Dspring.context.exit=onRefresh -jar my-app.jar
+java -XX:SharedArchiveFile=application.jsa -jar my-app.jar
+
+# Effect: the training command writes a cache or archive next to the extracted application.
+# Running the original unextracted my-app.jar with -XX:AOTCache or -XX:SharedArchiveFile has no effect.
+# A cache created with one Java version or application build is not portable to another.</code></pre>
+
+      <h3>2.2 When GraalVM Native Image is justified</h3>
+      <p>
+        GraalVM Native Image is built ahead of time and is closed-world: code reached only through reflection,
+        dynamic proxies, serialization frameworks or resource loading may be removed unless reachability metadata
+        or Spring AOT hints describe it. Spring Boot provides native image support and a native profile, but
+        libraries outside the Spring portfolio may lack metadata. Native images are suited to workloads where
+        rapid start and low memory are the dominant constraints, such as scale-to-zero functions or command-line
+        tools. Long-running API services that benefit from JIT optimization, dynamic agents or the full Java
+        Flight Recorder (JFR) feature set commonly remain on the JVM with Spring AOT and an AOT cache. The choice
+        is a measurement and compatibility decision for each application, not a universal default.
+      </p>
+      <pre><code># Build a native executable with the Spring Boot Maven plugin's native profile (requires a GraalVM JDK).
+./mvnw -Pnative native:compile
+
+# Build a native container image with Buildpacks (requires a container runtime or remote builder).
+./mvnw -Pnative spring-boot:build-image
+
+# Effect: the build performs static analysis and produces a platform-specific executable or image.
+# Reflective access, resources and dynamic proxies not covered by reachability metadata can fail at runtime;
+# run the application's integration and contract tests against the native artifact before adopting it.</code></pre>
     </section>
 
     <section class="card">
-      <h2>3. Graceful Shutdown &amp; Production Go-Live Checklist</h2>
-      <pre><code># application.yaml — Zero-Downtime Rolling Deploys:
+      <h2>3. Graceful shutdown and production operations</h2>
+      <p>
+        <strong>Graceful shutdown</strong> is the orderly stop of an application: it stops accepting new requests,
+        allows in-flight requests to complete within a timeout and then closes application resources. In Spring
+        Boot 4.2, graceful shutdown is enabled by default for the embedded Jetty, Reactor Netty and Tomcat servers
+        in both servlet and reactive web applications. It occurs during application context close in the earliest
+        phase of stopping <code>SmartLifecycle</code> beans. The
+        <code>spring.lifecycle.timeout-per-shutdown-phase</code> property sets the grace period; the
+        <code>server.shutdown=immediate</code> setting disables graceful shutdown.
+      </p>
+      <pre><code># application.yaml — graceful shutdown and a bounded drain period.
 server:
-  shutdown: graceful # Default in Boot 3.4+/4.x: stops accepting new requests &amp; drains in-flight work!
+  shutdown: graceful
+
 spring:
   lifecycle:
-    timeout-per-shutdown-phase: 30s # Must be &lt; Kubernetes terminationGracePeriodSeconds (e.g. 45s)</code></pre>
+    timeout-per-shutdown-phase: 20s
+
+# Effect:
+# - with Embedded Tomcat, Jetty or Reactor Netty, the server stops accepting new requests and drains
+#   in-flight work for up to 20 seconds before the context finishes closing;
+# - 20s must be shorter than the orchestrator's termination grace period, because the orchestrator
+#   sends SIGKILL after that period and kills work that has not finished;
+# - persistent connections (HTTP keep-alive) can affect when clients observe the stop;
+# - stopping from an IDE may be immediate if the IDE does not send a proper SIGTERM signal.</code></pre>
+      <table>
+        <thead><tr><th>Setting</th><th>Purpose</th><th>Operational caution</th></tr></thead>
+        <tbody>
+          <tr><td><code>server.shutdown: graceful</code></td><td>Enables draining; already the default in Spring Boot 4.2 for supported embedded servers.</td><td>Graceful shutdown does not remove a pod from load-balancer endpoints; readiness must fail before or while the pod terminates.</td></tr>
+          <tr><td><code>spring.lifecycle.timeout-per-shutdown-phase</code></td><td>Maximum wait for a shutdown phase, including request draining.</td><td>Keep it below the Kubernetes <code>terminationGracePeriodSeconds</code>, leaving time for other shutdown phases.</td></tr>
+          <tr><td><code>server.shutdown: immediate</code></td><td>Disables graceful draining.</td><td>In-flight requests are interrupted on shutdown; avoid it for user-facing traffic.</td></tr>
+          <tr><td>JVM container flags</td><td><code>-XX:MaxRAMPercentage</code>, <code>-XX:+ExitOnOutOfMemoryError</code> and similar settings.</td><td>The heap is only part of container memory; metaspace, thread stacks, direct buffers and native libraries also count toward the limit.</td></tr>
+          <tr><td>Kubernetes probes and lifecycle</td><td>Liveness, readiness, startup probes and a <code>preStop</code> hook or delay.</td><td>A pod can receive traffic during termination until endpoints propagate; verify probe behavior and termination ordering under load.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>3.1 Production configuration checklist</h3>
+      <p>
+        The items below summarize configuration decisions from this module and are stated as requirements to
+        verify per application, not as proof that a deployment is correct. Each item must be tested in the
+        environment where the application runs.
+      </p>
       <div class="success-box">
-        <strong>Spring Boot 4 Production Checklist:</strong>
-        (1) Java 25 LTS + <code>spring.threads.virtual.enabled=true</code>;
-        (2) <code>spring.jpa.open-in-view=false</code> + <code>ddl-auto=validate</code> + Flyway;
-        (3) <code>@Validated @ConfigurationProperties</code> Records + secrets via env/configtree;
-        (4) <code>RestClient</code>/<code>@HttpExchange</code> timeouts + Boot 4.1 <code>InetAddressFilter</code> SSRF defense + Framework 7 <code>@ConcurrencyLimit</code>;
-        (5) Spring Security 7 default-deny + resource-level <code>@PreAuthorize</code>;
-        (6) Actuator on private port + separate K8s liveness/readiness probes + OTLP OpenTelemetry + ECS JSON logs;
-        (7) Non-root layered container + graceful shutdown + Leyden AOT cache!
+        <strong>Spring Boot 4.2 production checklist (verify each item):</strong>
+        (1) runtime and library versions pinned and supported;
+        (2) <code>spring.jpa.open-in-view=false</code>, <code>spring.jpa.hibernate.ddl-auto=validate</code> and Flyway or another migration tool managing the schema;
+        (3) <code>@Validated</code> <code>@ConfigurationProperties</code> records with secrets supplied at runtime;
+        (4) outbound HTTP clients with timeouts, a resolved-address filter for server-side request forgery protection and bounded concurrency;
+        (5) Spring Security configuration with explicit rules, tested authorization and no publicly exposed management endpoints;
+        (6) Actuator restricted by exposure, access and network controls, with separate liveness and readiness probes and OTLP export tested against a collector;
+        (7) a non-root container image with layered caching, a read-only or minimal filesystem where supported, graceful shutdown verified under load and an AOT cache or native image chosen from measurements.
       </div>
+      <p>
+        <strong>Project Leyden</strong> is the OpenJDK project that delivered ahead-of-time caching and related
+        startup improvements; the AOT cache in Java 25 is the feature an application uses. Spring Boot 4.2
+        supports CDS and the AOT cache, and the documentation recommends the AOT cache whenever Java 25 or later
+        is available. Spring AOT processing and the JVM AOT cache are distinct: Spring AOT generates application
+        code at build time, while the JVM AOT cache stores a startup snapshot for the extracted application.
+      </p>
     </section>
 
     <section class="lab-panel">
       <div class="lab-header">
-        <h3 class="lab-title">Interactive Lab: Spring Boot 4 Deployment Mode Selector</h3>
-        <span class="lab-tag">Cloud Architect</span>
+        <h2 class="lab-title">4. Demonstration: deployment mode selection</h2>
+        <span class="lab-tag">Operations model</span>
       </div>
+      <p>
+        The selector maps a workload profile to a packaging and runtime recommendation with its main trade-off.
+        It is a decision aid based on the constraints in this lesson and does not benchmark startup time, memory
+        use or throughput; those values must be measured for the application.
+      </p>
       <div class="controls">
-        <label>Workload Profile
+        <label>Workload profile
           <select id="depMode">
-            <option value="k8s_steady" selected>Always-on Kubernetes API (high QPS, steady traffic)</option>
-            <option value="serverless">Scale-to-zero Cloud Run / AWS Lambda (strict cold-start SLA)</option>
-            <option value="enterprise_zero_docker">Enterprise CI wanting zero manual Dockerfiles + SBOM</option>
+            <option value="k8s_steady" selected>Always-on Kubernetes API with steady traffic</option>
+            <option value="serverless">Scale-to-zero Cloud Run or AWS Lambda with a cold-start constraint</option>
+            <option value="enterprise_zero_docker">Team that wants Buildpacks without a maintained Dockerfile</option>
           </select>
         </label>
-        <button class="btn" id="runDepLab" type="button">Recommend Deployment Stack</button>
+        <button class="btn" id="runDepLab" type="button">Recommend deployment stack</button>
       </div>
       <div class="output-box" id="depOut"></div>
     </section>
 
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Fat JAR copied as one layer.</strong> Every application change produces a new layer containing all dependencies, increasing registry transfer and pull time. Extract layers with <code>jarmode=tools</code> or use Buildpacks, and keep changing application files in the last layer.</li>
+        <li><strong>Wrong extraction layout or entry point.</strong> The tools extraction requires <code>--destination extracted</code>, and the runtime must copy all extracted directories and start <code>application.jar</code>. A Dockerfile that copies the original fat JAR but runs the extracted launcher, or omits the loader directory, fails at startup.</li>
+        <li><strong>AOT cache used with the unextracted JAR.</strong> Running <code>java -XX:AOTCache=app.aot -jar my-app.jar</code> on the original executable JAR has no effect. Use the extracted form and include the training run in the image build.</li>
+        <li><strong>Stale AOT cache or CDS archive.</strong> A cache or archive created with a different application build or Java version can be rejected or fail to load. Regenerate it in the same build and with the same runtime image that runs the application.</li>
+        <li><strong>Training run does not represent the application.</strong> The documented training run uses <code>-Dspring.context.exit=onRefresh</code>, so the cache reflects context refresh. Codes paths and lazy beans first used under real traffic are not warmed by that run; measure actual startup and request behavior.</li>
+        <li><strong>Native image lacks reachability metadata.</strong> Reflection, dynamic proxies, serialization and resource loading are analyzed at build time and may be removed or fail at runtime. Add metadata or hints for each library and run integration tests against the native binary.</li>
+        <li><strong>Native image chosen without measurement.</strong> Native images trade JIT peak optimization and dynamic JVM tooling for fast start and lower memory. Measure startup, steady-state throughput, memory and build time for the specific workload before switching an existing service.</li>
+        <li><strong>Graceful timeout exceeds the orchestrator grace period.</strong> If <code>timeout-per-shutdown-phase</code> is longer than <code>terminationGracePeriodSeconds</code>, the orchestrator sends <code>SIGKILL</code> while requests are still draining. Keep the application timeout shorter and allow time for other shutdown phases.</li>
+        <li><strong>Traffic continues after termination starts.</strong> Graceful shutdown drains requests that reach the process, but the load balancer may still route new requests until readiness fails and endpoints propagate. Configure readiness and, where needed, a termination delay or <code>preStop</code> hook, and test rolling updates under load.</li>
+        <li><strong>Graceful shutdown assumed during local stops.</strong> Stopping the application from an IDE may be immediate when the IDE does not send a proper <code>SIGTERM</code>. Test shutdown behavior in a container or staging environment rather than relying on IDE behavior.</li>
+        <li><strong>Container memory limit causes an OOM kill.</strong> Setting only <code>-XX:MaxRAMPercentage</code> does not account for metaspace, thread stacks, direct memory and native libraries. Leave headroom in the container limit, monitor memory, and treat an OOM kill as a configuration or leak signal.</li>
+        <li><strong>Container runs as root or exposes secrets.</strong> Omitting <code>USER</code> runs the JVM as root, and copying credentials into build layers bakes them into the image. Use a non-root user, a minimal runtime image and runtime secret injection.</li>
+        <li><strong>Base image or builder is unpinned.</strong> A mutable tag can change the Java or OS packages between deployments without an application change. Pin image builds and rebuild deliberately to receive security patches.</li>
+        <li><strong>Snapshots defeat layer caching.</strong> Changing snapshot dependencies produce a new <code>snapshot-dependencies/</code> layer on every build. Use released dependency versions in production artifacts.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://docs.spring.io/spring-boot/reference/packaging/container-images/dockerfiles.html" target="_blank" rel="noopener noreferrer">Spring Boot — Dockerfiles and extracted layers</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/packaging/container-images/efficient-images.html" target="_blank" rel="noopener noreferrer">Spring Boot — Efficient container images</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/packaging/container-images/cloud-native-buildpacks.html" target="_blank" rel="noopener noreferrer">Spring Boot — Cloud Native Buildpacks</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/packaging/aot-cache.html" target="_blank" rel="noopener noreferrer">Spring Boot — AOT cache and CDS</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/packaging/aot.html" target="_blank" rel="noopener noreferrer">Spring Boot — Ahead-of-time processing with Spring AOT</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/packaging/native-image/introducing-graalvm-native-images.html" target="_blank" rel="noopener noreferrer">Spring Boot — Introducing GraalVM Native Images</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html" target="_blank" rel="noopener noreferrer">Spring Boot — Graceful shutdown</a></li>
+        <li><a href="https://docs.spring.io/spring-boot/appendix/application-properties/index.html" target="_blank" rel="noopener noreferrer">Spring Boot — Application properties reference: server and lifecycle</a></li>
+        <li><a href="https://www.graalvm.org/latest/reference-manual/native-image/" target="_blank" rel="noopener noreferrer">GraalVM — Native Image reference manual</a></li>
+        <li><a href="https://www.graalvm.org/latest/reference-manual/native-image/metadata/" target="_blank" rel="noopener noreferrer">GraalVM — Reachability metadata</a></li>
+        <li><a href="https://buildpacks.io/docs/" target="_blank" rel="noopener noreferrer">Cloud Native Buildpacks — Documentation</a></li>
+        <li><a href="https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/" target="_blank" rel="noopener noreferrer">Kubernetes — Configure liveness, readiness and startup probes</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>Explain why copying an executable fat JAR as one Docker layer makes application changes expensive, and how extracted layers address the problem.</li>
+        <li>What does <code>jarmode=tools extract --layers --destination extracted</code> produce, and which file does the runtime <code>ENTRYPOINT</code> start?</li>
+        <li>Compare extracted layered JARs with Cloud Native Buildpacks by their maintenance costs, customization options and image contents.</li>
+        <li>Distinguish Spring AOT processing, a CDS archive, the Java 25 AOT cache and GraalVM Native Image.</li>
+        <li>List the commands to create and reuse an AOT cache for an extracted Spring Boot application on Java 25, and state two reasons to regenerate the cache.</li>
+        <li>Why is graceful shutdown enabled by default insufficient for zero-downtime rolling deployments without readiness and termination handling?</li>
+        <li>How do <code>spring.lifecycle.timeout-per-shutdown-phase</code> and <code>terminationGracePeriodSeconds</code> interact, and what happens when the first exceeds the second?</li>
+        <li>Name two constraints that can cause a containerized Spring Boot application to be killed for memory even when <code>-XX:MaxRAMPercentage</code> is configured.</li>
+      </ol>
+    </section>
+
     <footer class="lesson-footer">
       <a href="11.%20actuatorOpenTelemetryStructuredLoggingAndHealthProbes.html">← Lesson 11: Actuator &amp; OpenTelemetry</a>
-      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-spring-challenges.html">Next: 02 — Interactive Spring Boot 4 Arcade →</a>
+      <a href="../02%20%E2%80%94%20Practice%20%26%20Challenges/interactive-spring-challenges.html">Next: 02 — Practice &amp; Challenges →</a>
     </footer>
   </main>
 
   <script>
     const depGuide = {
       k8s_steady:
-        "Stack: Java 25 LTS + Spring Boot 4 Extracted Layered JAR + Project Leyden AOT Cache (-XX:AOTCache=app.aot)\n" +
-        "Why  : ~0.5s startup, 100% HotSpot C2 peak throughput, full JFR continuous profiling, Compact Object Headers, and zero GraalVM reflection surprises!",
+        "Stack: JVM runtime on Java 25 LTS or another supported version, extracted layered JAR, and an AOT cache created during the image build.\n" +
+        "Trade-off: the extracted layout keeps dependency layers cached and the AOT cache targets startup; JIT optimization, JFR profiling and dynamic class loading remain available. Startup and memory must be measured for the application.",
       serverless:
-        "Stack: Spring Boot 4 AOT + GraalVM Native Image (./mvnw -Pnative spring-boot:build-image)\n" +
-        "Why  : ~40–70 ms cold start and ~60–90 MB total container RAM — ideal for scale-to-zero serverless containers and fast CLIs.",
+        "Stack: Spring AOT plus GraalVM Native Image, built with the native profile or native Buildpacks.\n" +
+        "Trade-off: the native executable targets fast start and low memory for scale-to-zero workloads; reachability metadata, library compatibility, JIT peak optimization and build time must be evaluated for the application.",
       enterprise_zero_docker:
-        "Stack: Cloud Native Buildpacks (./mvnw spring-boot:build-image)\n" +
-        "Why  : Produces reproducible, non-root, layered OCI images with built-in JVM memory calculator, SBOM attestation, and automatic base OS patching."
+        "Stack: Cloud Native Buildpacks through the Spring Boot Maven or Gradle plugin.\n" +
+        "Trade-off: produces a layered OCI image with a non-root user and an SBOM without a maintained Dockerfile; builder versions must be pinned, custom OS packages may require a custom builder, and the image still needs scanning and runtime testing."
     };
     function renderDep() {
       document.getElementById("depOut").textContent = depGuide[document.getElementById("depMode").value];

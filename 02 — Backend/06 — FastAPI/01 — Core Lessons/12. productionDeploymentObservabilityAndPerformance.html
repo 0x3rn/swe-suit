@@ -18,49 +18,58 @@
 
   <main class="container">
     <section class="hero">
-      <span class="hero-eyebrow">Lesson 12 · Going Live Safely</span>
-      <h1>Production Deployment, Observability &amp; Performance</h1>
+      <span class="hero-eyebrow">Lesson 12 · Production Operations</span>
+      <h1>Deploying FastAPI: workers, containers, proxy headers, health checks and telemetry</h1>
       <p>
-        Ship FastAPI with confidence: size Uvicorn/Gunicorn workers properly for VPS vs Kubernetes,
-        build lean multi-stage Docker images with <code>uv</code>, instrument structured logs &amp; OpenTelemetry traces,
-        and separate liveness from readiness health probes.
+        Scope: how to choose worker processes for a virtual private server (VPS) versus Kubernetes or another container orchestrator, how to build a multi-stage container image with <code>uv</code>, how Uvicorn treats <code>X-Forwarded-*</code> headers behind a reverse proxy, how to separate liveness from readiness probes, and how to collect structured logs and OpenTelemetry telemetry. The lesson assumes the async model from lesson 6, database pools from lesson 7, security keys from lesson 8, lifespan handling from lesson 9 and settings from lesson 11.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Multi-Worker Strategy: VPS vs Kubernetes</h2>
-      <p>
-        One Python process runs one event loop on one CPU core. To use all CPU cores, run multiple worker processes—but
-        <em>where</em> you replicate depends on your infrastructure:
-      </p>
+      <h2>1. Worker processes for a VPS and for containers</h2>
+      <p>A <strong>worker process</strong> is an operating-system process running its own Python interpreter, event loop and application state. Uvicorn can start several workers behind one listening socket so that requests are distributed across central processing unit (CPU) cores. Each worker has separate memory: module-level caches, in-memory WebSocket registries and open connections are not shared between workers. A <strong>container orchestrator</strong> such as Kubernetes schedules containers, restarts failed ones and scales replicas horizontally; in that setup the official FastAPI documentation recommends running one Uvicorn process per container and scaling the number of containers instead of adding workers inside each container.</p>
       <table>
         <thead>
-          <tr><th>Environment</th><th>Recommended Command</th><th>Why?</th></tr>
+          <tr>
+            <th>Environment</th>
+            <th>Starting command</th>
+            <th>Reasoning</th>
+          </tr>
         </thead>
         <tbody>
           <tr>
-            <td><strong>Single VM / VPS (4 vCPU)</strong></td>
-            <td><code>fastapi run src/main.py --workers 4</code><br/>or <code>gunicorn src.main:app -w 4 -k uvicorn.workers.UvicornWorker</code></td>
-            <td>Spawns 4 OS worker processes behind one port so all 4 CPU cores stay busy.</td>
+            <td>Single VPS or virtual machine with several virtual central processing units (vCPUs)</td>
+            <td><code>fastapi run src/main.py --host 0.0.0.0 --port 8000 --workers 4</code></td>
+            <td>Starts several Uvicorn workers in one machine. One worker per available CPU core is a common starting point; measure with a load test and adjust. The <code>--reload</code> option cannot be combined with <code>--workers</code>.</td>
           </tr>
           <tr>
-            <td><strong>Kubernetes / Cloud Run / ECS</strong></td>
-            <td><code>fastapi run src/main.py --port 8000</code> (<strong>1 worker per container</strong>, scale replicas horizontally!)</td>
-            <td>Official FastAPI Docker guide recommends 1 process per container when an orchestrator manages replication, rolling restarts, and OOM restarts cleanly.</td>
+            <td>Kubernetes, Cloud Run, Amazon Elastic Container Service (ECS) or another container platform</td>
+            <td><code>fastapi run src/main.py --host 0.0.0.0 --port 8000</code> (one worker per container)</td>
+            <td>Let the platform handle replication, rolling updates and restarting unhealthy instances. Extra process managers inside the container add complexity and compete with platform health checks.</td>
+          </tr>
+          <tr>
+            <td>Existing Gunicorn-based deployment</td>
+            <td><code>gunicorn src.main:app -w 4 -k uvicorn_worker.UvicornWorker</code></td>
+            <td>Gunicorn manages the processes and Uvicorn supplies the worker class. The <code>uvicorn-worker</code> package provides <code>uvicorn_worker.UvicornWorker</code>; the older <code>uvicorn.workers</code> module is deprecated.</td>
+          </tr>
+          <tr>
+            <td>Development on a laptop</td>
+            <td><code>fastapi dev src/main.py</code></td>
+            <td>Starts a reloading development server. Do not use the development server or <code>--reload</code> in production.</td>
           </tr>
         </tbody>
       </table>
+      <p>Uvicorn also accepts the environment variable <code>WEB_CONCURRENCY</code> as the default for <code>--workers</code> when the option is not passed (default <code>1</code>). That variable is easy to set accidentally in a platform environment, so check which value is in effect when diagnosing worker counts.</p>
 
-      <div class="warning-box">
-        <strong>Database Connection Pool Math</strong>
-        If you run <strong>8 pods × 2 workers × <code>pool_size=20</code></strong>, your app can open <strong>320+ PostgreSQL connections</strong>!
-        Always calculate <code>total_workers × (pool_size + max_overflow)</code> and put <strong>PgBouncer</strong> in front of Postgres at scale.
-      </div>
+      <h3>1.1 Size the connection pools against the database limit</h3>
+      <p>Each worker process owns one connection pool per configured engine. A SQLAlchemy pool configured with <code>pool_size=10</code> and <code>max_overflow=20</code> can open up to 30 connections per worker. PostgreSQL's default <code>max_connections</code> setting is 100 (the server administrator can change it), and a few slots are reserved for superuser connections. The arithmetic in the lab is illustrative for that default: if eight containers each run one worker and each worker can open 30 connections, the application can request 240 connections, which exceeds the default limit and causes connection errors under load. A <strong>connection pooler</strong> such as PgBouncer sits between the application and PostgreSQL and multiplexes many client connections onto fewer server connections; the other levers are fewer workers, smaller per-worker pools and lower concurrency.</p>
     </section>
 
     <section class="card">
-      <h2>2. Fast, Secure Multi-Stage Dockerfile (with <code>uv</code>)</h2>
-      <pre><code>FROM python:3.13-slim AS builder
+      <h2>2. A multi-stage container image with <code>uv</code></h2>
+      <p>A <strong>container image</strong> is an immutable filesystem and process configuration packaged by Docker or a compatible builder. A <strong>multi-stage build</strong> uses one stage to resolve and install dependencies and a second, smaller stage that copies only the built virtual environment and application source. <code>uv</code> is a Python package and project manager that installs dependencies from a lock file; <code>UV_COMPILE_BYTECODE=1</code> precompiles bytecode and <code>UV_LINK_MODE=copy</code> copies files instead of using hard links across stages.</p>
+      <pre><code># Dockerfile — multi-stage image for the src/ layout from lesson 11
+FROM python:3.13-slim AS builder
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
@@ -76,37 +85,171 @@ COPY --from=builder /app/src /app/src
 ENV PATH="/app/.venv/bin:$PATH"
 USER appuser
 EXPOSE 8000
-HEALTHCHECK --interval=30s --timeout=3s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live')"
-CMD ["fastapi", "run", "src/main.py", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]</code></pre>
-      <p>
-        Notice <strong><code>--proxy-headers</code></strong>: when running behind Nginx, Traefik, Cloudflare, or AWS ALB,
-        this tells Uvicorn to trust <code>X-Forwarded-Proto</code> and <code>X-Forwarded-For</code> (lock down <code>--forwarded-allow-ips</code> to your load balancer CIDR in production!).
-      </p>
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2)"
+# Replace 10.0.0.10 with the reverse proxy's address or network range.
+CMD ["fastapi", "run", "src/main.py", "--host", "0.0.0.0", "--port", "8000", \
+     "--proxy-headers", "--forwarded-allow-ips", "10.0.0.10"]</code></pre>
+      <p>Effect: the builder stage installs only production dependencies from the pinned lock file into <code>/app/.venv</code>. The runtime stage copies that virtual environment and the source, creates an unprivileged <code>appuser</code>, and starts one FastAPI command-line interface (CLI) process running Uvicorn on port 8000. The container health check calls <code>/health/live</code> and fails the check if the process does not answer within the timeout. Build the image with <code>docker build -t shop-api:1.0 .</code> and run it with the environment variables the settings class requires (lesson 11), for example via <code>docker run --env-file .env.production -p 8000:8000 shop-api:1.0</code>. Secrets belong in the platform's secret mechanism or an environment file that is not committed to the image.</p>
+      <div class="warning-box">
+        <strong>Proxy headers are trusted only from configured addresses.</strong> Uvicorn enables <code>--proxy-headers</code> by default, but it applies <code>X-Forwarded-For</code>, <code>X-Forwarded-Proto</code> and <code>X-Forwarded-Host</code> only when the direct connecting Internet Protocol (IP) address is listed in <code>--forwarded-allow-ips</code>. That option defaults to the <code>FORWARDED_ALLOW_IPS</code> environment variable if set, otherwise <code>127.0.0.1</code> and <code>::1</code>. The literal <code>*</code> trusts every connecting address.
+      </div>
     </section>
 
     <section class="card">
-      <h2>3. Observability, Health Probes &amp; Performance Tuning</h2>
-      <div class="grid-3">
-        <div class="mini-card">
-          <h4>Liveness vs Readiness</h4>
-          <p><code>/health/live</code> returns <code>200</code> immediately (proves event loop isn't deadlocked). <code>/health/ready</code> runs <code>SELECT 1</code> on Postgres/Redis so load balancers stop routing traffic if DB is unreachable.</p>
-        </div>
-        <div class="mini-card">
-          <h4><code>ORJSONResponse</code></h4>
-          <p>Set <code>FastAPI(default_response_class=ORJSONResponse)</code> for 3x–10x faster JSON encoding on large list endpoints with native <code>UUID</code> and <code>datetime</code> serialization.</p>
-        </div>
-        <div class="mini-card">
-          <h4>Structured Logs + OTel</h4>
-          <p>Emit JSON logs (<code>structlog</code>) carrying <code>request_id</code>, <code>user_id</code>, <code>status</code>, and <code>duration_ms</code>—never passwords or tokens! Pair with OpenTelemetry (<code>opentelemetry-instrumentation-fastapi</code>).</p>
-        </div>
-      </div>
+      <h2>3. Reverse proxy headers and client address handling</h2>
+      <p>A <strong>reverse proxy</strong> (for example Nginx, Traefik, Cloudflare or an Amazon Web Services (AWS) Application Load Balancer) accepts client connections and forwards them to the application. It records the original client information in <code>X-Forwarded-For</code> (client IP address chain), <code>X-Forwarded-Proto</code> (the original scheme, <code>http</code> or <code>https</code>) and <code>X-Forwarded-Host</code> (the original host name). These headers are ordinary request headers and can be sent by any client. If the application trusts them from untrusted addresses, an attacker can spoof their IP address, scheme or host, poisoning logs, rate limits, redirects and absolute Uniform Resource Locators (URLs).</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Setting</th>
+            <th>Default</th>
+            <th>Correct production use</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>--proxy-headers</code> / <code>--no-proxy-headers</code></td><td>Enabled</td><td>Keep enabled when behind a proxy; disable only when the app is reached directly by clients that must not influence forwarded values.</td></tr>
+          <tr><td><code>--forwarded-allow-ips</code></td><td><code>FORWARDED_ALLOW_IPS</code> if set, otherwise <code>127.0.0.1</code> and <code>::1</code></td><td>List the proxy's IP address or network range, for example the load balancer subnet. Use <code>*</code> only when the application port is reachable exclusively by the trusted proxy.</td></tr>
+          <tr><td>Client IP in the application</td><td><code>request.client.host</code> reflects the direct peer unless Uvicorn rewrote it from trusted forwarded headers</td><td>Read <code>request.client.host</code> after verification; never parse <code>X-Forwarded-For</code> manually without knowing the trusted proxy chain.</td></tr>
+          <tr><td>Proxy-level header handling</td><td>Proxy-dependent</td><td>Configure the proxy to overwrite or sanitize incoming <code>X-Forwarded-*</code> headers from clients instead of appending to attacker-controlled values.</td></tr>
+        </tbody>
+      </table>
+      <p>FastAPI also supports a root path when the application is served under a URL prefix by a proxy, configured through the <code>root_path</code> setting described in the FastAPI behind-a-proxy documentation. For redirects, the <code>X-Forwarded-Proto: https</code> value from a trusted proxy lets the application generate <code>https</code> redirect targets instead of <code>http</code> ones.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Health probes, structured logs and OpenTelemetry</h2>
+      <p>Observability is the ability to infer the internal state of a running system from its outputs. Its three common signal types are logs (timestamped event records), metrics (numeric measurements aggregated over time, such as request counts and durations) and traces (records of one request's operations, where each timed unit is a span). <strong>Structured logs</strong> are log entries written as machine-parsable fields (usually JavaScript Object Notation (JSON)) rather than free text, so a log system can filter and aggregate by <code>request_id</code>, <code>user_id</code>, <code>status</code> and <code>duration_ms</code>.</p>
+
+      <h3>4.1 Liveness and readiness endpoints</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Probe</th>
+            <th>Question it answers</th>
+            <th>Checks</th>
+            <th>Failure reaction</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Liveness (<code>/health/live</code>)</td><td>Is the process alive and able to respond?</td><td>Returns a small <code>200</code> response. It does not call the database or other external dependencies.</td><td>The orchestrator restarts the container. If liveness checked the database, a database outage would restart healthy application containers in a loop.</td></tr>
+          <tr><td>Readiness (<code>/health/ready</code>)</td><td>Can this instance serve traffic right now?</td><td>Runs a bounded dependency check, for example <code>SELECT 1</code> on the database or a ping to a required service.</td><td>The load balancer stops sending new requests to the instance; the process is not restarted. Existing connections may be drained.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># health_demo.py — complete and runnable with fastapi 0.168.3
+from fastapi import FastAPI, Response, status
+from fastapi.testclient import TestClient
+
+app = FastAPI()
+
+# A stand-in for a real database ping such as session.execute(text("SELECT 1")).
+database_available = True
+
+async def ping_database() -&gt; bool:
+    return database_available
+
+@app.get("/health/live")
+async def live() -&gt; dict[str, str]:
+    return {"status": "ok"}
+
+@app.get("/health/ready")
+async def ready(response: Response) -&gt; dict[str, str]:
+    if not await ping_database():
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return {"status": "unavailable", "dependency": "database"}
+    return {"status": "ready", "dependency": "database"}
+
+with TestClient(app) as client:
+    live_response = client.get("/health/live")
+    print(live_response.status_code, live_response.json())  # 200 {'status': 'ok'}
+    print(client.get("/health/ready").status_code)  # 200
+    database_available = False
+    print(client.get("/health/ready").status_code)  # 503
+    print(client.get("/health/live").status_code)  # 200: liveness stays independent</code></pre>
+      <p>Effect: liveness always returns <code>200</code> while the event loop can answer. Readiness returns <code>200</code> when the dependency check passes and <code>503 Service Unavailable</code> when it fails; the load balancer then removes the instance from rotation without restarting it. In a real application, wrap dependency checks in a short timeout so a hung database does not make the readiness endpoint hang, and keep health endpoints free of authentication but limited to non-sensitive status information.</p>
+
+      <h3>4.2 Structured logging and OpenTelemetry</h3>
+      <p><strong>OpenTelemetry (OTel)</strong> is a vendor-neutral set of specifications and libraries for producing, exporting and correlating traces, metrics and logs. FastAPI 0.168.3 includes native OpenTelemetry support (added in 0.142.0): request traces include spans for dependencies, the path operation, response serialization and background tasks, and WebSocket connections produce spans and logs. Since 0.143.0 the automatic exporter setup is opt-in. In a project installed with <code>fastapi[standard]</code>, setting <code>FASTAPI_OTEL_AUTO_CONFIGURE=true</code>, <code>OTEL_SERVICE_NAME</code> and <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> sends telemetry to a collector that accepts the OpenTelemetry Protocol (OTLP), and <code>FastAPI(telemetry={...})</code> accepts explicit providers or options such as <code>operation_spans=False</code>.</p>
+      <pre><code># Telemetry configuration for an app installed with `fastapi[standard]` (0.168.3)
+# Environment, not code: set these in the container or platform configuration.
+# FASTAPI_OTEL_AUTO_CONFIGURE=true
+# OTEL_SERVICE_NAME=shop-api
+# OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example.com
+# OTEL_EXPORTER_OTLP_HEADERS=api-key=REPLACE_WITH_SECRET
+
+from fastapi import FastAPI
+
+app = FastAPI()  # native request spans, metrics and logs are collected and exported
+# When another library already configures OpenTelemetry exporters to the same
+# destination, leave FASTAPI_OTEL_AUTO_CONFIGURE unset or set it to false to avoid
+# sending duplicate telemetry.
+
+# Structured logging in application code: stdlib logging configured to emit JSON.
+import json
+import logging
+import time
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -&gt; str:
+        payload = {
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        for key in ("request_id", "status", "duration_ms"):
+            value = getattr(record, key, None)
+            if value is not None:
+                payload[key] = value
+        return json.dumps(payload)
+
+handler = logging.StreamHandler()
+handler.setFormatter(JsonFormatter())
+logger = logging.getLogger("shop")
+logger.addHandler(handler)
+logger.setLevel(logging.INFO)
+
+@app.get("/work")
+async def work() -&gt; dict[str, bool]:
+    started = time.perf_counter()
+    # ... endpoint work ...
+    duration_ms = round((time.perf_counter() - started) * 1000, 2)
+    logger.info("request handled", extra={"request_id": "req-1", "status": 200, "duration_ms": duration_ms})
+    return {"ok": True}
+
+# Output on stdout when the route is called:
+# {"level": "INFO", "logger": "shop", "message": "request handled", "request_id": "req-1", "status": 200, "duration_ms": 0.02}</code></pre>
+      <p>Effect: the logging configuration writes one JSON object per log record with the message and optional request fields, which log aggregation systems can index without regular-expression parsing. Never log passwords, tokens, cookies, the <code>Authorization</code> header or full request bodies that may contain personal data. The duration value in the example output is illustrative; actual elapsed milliseconds depend on the work performed. For production, add a request identifier in middleware (lesson 9) and attach it to every log record so logs and traces can be correlated.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Performance options and what to measure</h2>
+      <p>Performance changes should follow measurement: collect request rate, latency percentiles and error rate, find the limiting resource (CPU, event loop blocking, database time, connection pool waits or external calls), and change one factor before measuring again. The table lists options already introduced in earlier lessons and the conditions under which they help.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Option</th>
+            <th>What it changes</th>
+            <th>When it helps</th>
+            <th>Caveats</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Async libraries and non-blocking endpoints</td><td>Allows one worker to overlap many input/output (I/O) waits.</td><td>Many concurrent waits on network or database I/O.</td><td>Blocking calls inside <code>async def</code> stall the whole worker (lesson 6).</td></tr>
+          <tr><td>Multiple workers or replicas</td><td>Uses more CPU cores and processes.</td><td>CPU-bound JSON handling or encryption, or one event loop is saturated.</td><td>Multiplies memory and database connections; in-memory state is not shared (section 1).</td></tr>
+          <tr><td>Response models and selected columns</td><td>Serializes fewer fields and avoids constructing hidden data in the first place.</td><td>Large objects are built and then filtered by <code>response_model</code>.</td><td>Hidden fields are still processed during serialization (lesson 4); shape queries around the response data transfer object (DTO).</td></tr>
+          <tr><td>Custom JSON response class with <code>orjson</code></td><td>Uses the third-party <code>orjson</code> library for JSON encoding when installed (<code>pip install orjson</code>).</td><td>Large JSON responses where encoding appears in profiles; verify with measurements.</td><td>Adds a dependency. FastAPI deprecated its built-in <code>ORJSONResponse</code> and <code>UJSONResponse</code> classes in 0.130.0; the current documentation shows a custom <code>Response</code> subclass using <code>orjson</code>, and notes that using a response model is often the better performance path. No fixed speed-up is guaranteed.</td></tr>
+          <tr><td>Database indexes, eager loading and keyset pagination</td><td>Reduces query count and rows scanned (lesson 7).</td><td>Slow queries, N+1 patterns and deep offset pages.</td><td>Indexes add write cost and storage; verify query plans.</td></tr>
+          <tr><td>Short-lived access tokens and password hashing offloaded to threads</td><td>Keeps CPU-heavy hashing off the event loop (lesson 8).</td><td>Login and token verification endpoints under load.</td><td>Hashing cost is intentional security work; do not lower it to win a benchmark.</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section class="lab-panel">
       <div class="lab-header">
         <h3 class="lab-title">Interactive Lab: Worker &amp; PostgreSQL Connection Pool Calculator</h3>
-        <span class="lab-tag">Production Planner</span>
+        <span class="lab-tag">Browser Model</span>
       </div>
+      <p>Enter a deployment target, instance count, vCPUs per instance and maximum pool connections per worker to model the worker count and worst-case database connections. The calculator uses one worker per vCPU for a VPS and one worker per container for Kubernetes, which is a starting heuristic rather than a measured rule. Compare the total with the database server's actual <code>max_connections</code> setting; 100 is PostgreSQL's default.</p>
       <div class="controls">
         <label>Deployment Target
           <select id="deployEnv">
@@ -120,12 +263,67 @@ CMD ["fastapi", "run", "src/main.py", "--host", "0.0.0.0", "--port", "8000", "--
         <label>vCPUs per Instance
           <input id="cpus" type="number" value="2" min="1" max="32" />
         </label>
-        <label>SQLAlchemy pool_size + max_overflow
+        <label>SQLAlchemy pool_size + max_overflow per worker
           <input id="poolMax" type="number" value="15" min="2" max="100" />
         </label>
         <button class="btn" onclick="calcProd()">Calculate Topology</button>
       </div>
       <div id="prodOut" class="output-box"></div>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Trusting <code>X-Forwarded-*</code> headers without proxy configuration.</strong> If <code>--forwarded-allow-ips</code> is left at its default <code>127.0.0.1</code> and <code>::1</code>, headers sent through a proxy on another address are ignored, so logs record the proxy IP address and Hypertext Transfer Protocol Secure (HTTPS) redirects may use the wrong scheme. If it is set to <code>*</code> on an address that clients can reach directly, any client can forge <code>X-Forwarded-For</code> and <code>X-Forwarded-Proto</code>, spoofing IP-based rate limits and audit logs. Restrict the trusted list to the actual proxy addresses and configure the proxy to overwrite client-supplied forwarded headers.</li>
+        <li><strong>Running <code>--reload</code> or multiple workers incorrectly in containers.</strong> <code>--reload</code> watches files for changes and is not valid with <code>--workers</code>; using it in production adds overhead and unexpected restarts. Containers managed by an orchestrator should run one process, with replicas handled outside. Check <code>WEB_CONCURRENCY</code> because it silently changes the worker count when <code>--workers</code> is omitted.</li>
+        <li><strong>Exceeding PostgreSQL <code>max_connections</code>.</strong> The total worst-case connections are <code>replicas × workers per replica × (pool_size + max_overflow)</code>. Comparing that product with the server's configured <code>max_connections</code> (100 by default, with superuser-reserved slots) avoids <code>too many clients already</code> errors. Reduce pools, use fewer workers or put PgBouncer in front of the database.</li>
+        <li><strong>Running migrations inside every application worker.</strong> Four workers starting at once and each running <code>alembic upgrade head</code> race on the same schema (lesson 7). Run migrations once as a release job or platform step before the new containers receive traffic.</li>
+        <li><strong>Liveness checks that depend on the database.</strong> If <code>/health/live</code> queries PostgreSQL and the database has a brief outage, the orchestrator restarts every container, adding load during recovery. Keep liveness local and minimal, and put dependency checks in the readiness probe.</li>
+        <li><strong>Readiness without timeouts or with side effects.</strong> A readiness check that waits indefinitely on an unreachable dependency consumes probe slots and delays recovery; a check that writes data or sends e-mail is not a health check. Use a short timeout and a read-only query such as <code>SELECT 1</code>.</li>
+        <li><strong>Using the deprecated Gunicorn worker path.</strong> Commands copied from older tutorials use <code>-k uvicorn.workers.UvicornWorker</code>. Current Uvicorn documentation directs Gunicorn users to the separate <code>uvicorn-worker</code> package and <code>uvicorn_worker.UvicornWorker</code>; the old module is deprecated and may be removed in a future release.</li>
+        <li><strong>Copying secrets or development files into the image.</strong> A Dockerfile that runs <code>COPY . .</code> can bake <code>.env</code>, local databases, Secure Shell (SSH) keys and tests into the image layers. Use a <code>.dockerignore</code> and copy only <code>pyproject.toml</code>, <code>uv.lock</code> and <code>src/</code>, inject secrets at runtime through the platform's secret mechanism and run as a non-root user.</li>
+        <li><strong>Reliance on deprecated <code>ORJSONResponse</code> or on unmeasured JSON speed claims.</strong> FastAPI deprecated <code>ORJSONResponse</code> and <code>UJSONResponse</code> in 0.130.0, and <code>orjson</code> is an optional dependency that must be installed separately. A custom <code>Response</code> class using <code>orjson</code> is still possible, but any gain depends on payload size and shape; the documented advice is to use response models to avoid generating unneeded data, and to measure before switching.</li>
+        <li><strong>Logging sensitive data or using unstructured messages only.</strong> Access logs and error trackers can capture query strings with tokens, login form bodies or <code>Authorization</code> headers. Structured logs should include a request identifier, route template (not raw path with secrets), status and duration, and must exclude credentials, cookies and personal data. Logging every request body in production is both a privacy and a cost risk.</li>
+        <li><strong>Leaving OpenTelemetry automatic exporter setup duplicated.</strong> If another library already configures exporters to the same OTLP endpoint, enabling <code>FASTAPI_OTEL_AUTO_CONFIGURE=true</code> can add duplicate telemetry. Configure one exporter path, or set the variable to false when the application configures OpenTelemetry itself.</li>
+        <li><strong>Storing per-request or per-worker state in module globals.</strong> Counters, caches and user maps in module globals are not shared between workers and are lost on restart. Under multiple Uvicorn workers, an in-memory rate limit is per process and allows several times the intended request rate; use a shared store such as Redis when limits must hold across workers (lessons 8 and 10).</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://fastapi.tiangolo.com/deployment/" target="_blank" rel="noopener noreferrer">FastAPI — Deployment</a></li>
+        <li><a href="https://fastapi.tiangolo.com/deployment/server-workers/" target="_blank" rel="noopener noreferrer">FastAPI — Server Workers (Uvicorn with workers)</a></li>
+        <li><a href="https://fastapi.tiangolo.com/deployment/docker/" target="_blank" rel="noopener noreferrer">FastAPI — FastAPI in Containers (Docker)</a></li>
+        <li><a href="https://fastapi.tiangolo.com/deployment/cloud/" target="_blank" rel="noopener noreferrer">FastAPI — Deploy FastAPI on Cloud Providers</a></li>
+        <li><a href="https://fastapi.tiangolo.com/advanced/behind-a-proxy/" target="_blank" rel="noopener noreferrer">FastAPI — Behind a Proxy</a></li>
+        <li><a href="https://fastapi.tiangolo.com/advanced/opentelemetry/" target="_blank" rel="noopener noreferrer">FastAPI — OpenTelemetry</a></li>
+        <li><a href="https://fastapi.tiangolo.com/fastapi-cli/" target="_blank" rel="noopener noreferrer">FastAPI CLI documentation</a></li>
+        <li><a href="https://uvicorn.dev/settings/" target="_blank" rel="noopener noreferrer">Uvicorn — Settings (proxy headers, workers, forwarded IPs)</a></li>
+        <li><a href="https://pypi.org/project/uvicorn-worker/" target="_blank" rel="noopener noreferrer">PyPI — uvicorn-worker package</a></li>
+        <li><a href="https://gunicorn.org/" target="_blank" rel="noopener noreferrer">Gunicorn documentation</a></li>
+        <li><a href="https://docs.docker.com/build/building/multi-stage/" target="_blank" rel="noopener noreferrer">Docker documentation — Multi-stage builds</a></li>
+        <li><a href="https://docs.astral.sh/uv/" target="_blank" rel="noopener noreferrer">uv documentation</a></li>
+        <li><a href="https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/" target="_blank" rel="noopener noreferrer">Kubernetes documentation — Liveness, Readiness and Startup Probes</a></li>
+        <li><a href="https://www.postgresql.org/docs/current/runtime-config-connection.html" target="_blank" rel="noopener noreferrer">PostgreSQL documentation — Connections and Authentication (<code>max_connections</code>)</a></li>
+        <li><a href="https://www.pgbouncer.org/" target="_blank" rel="noopener noreferrer">PgBouncer documentation</a></li>
+        <li><a href="https://opentelemetry.io/docs/" target="_blank" rel="noopener noreferrer">OpenTelemetry documentation</a></li>
+        <li><a href="https://fastapi.tiangolo.com/release-notes/" target="_blank" rel="noopener noreferrer">FastAPI release notes (0.130.0 deprecated <code>ORJSONResponse</code>/<code>UJSONResponse</code>, 0.142.0 native OpenTelemetry, 0.143.0 opt-in exporter setup; checked through 0.168.3)</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Why does the FastAPI documentation recommend one Uvicorn process per container on Kubernetes instead of <code>--workers 4</code> inside each container, and how does shared in-memory state differ between four workers on one VPS and four containers each running one worker?</li>
+        <li>Which worker class and package replace <code>uvicorn.workers.UvicornWorker</code> for Gunicorn deployments?</li>
+        <li>Explain what each stage of the multi-stage Dockerfile contributes, and why <code>uv.lock</code> is copied before the source code.</li>
+        <li>Uvicorn's <code>--proxy-headers</code> is enabled by default. Which addresses are trusted by default, and what are the two failure modes of leaving <code>--forwarded-allow-ips</code> at <code>127.0.0.1</code> or setting it to <code>*</code>?</li>
+        <li>Distinguish a liveness probe from a readiness probe and state what happens when each fails.</li>
+        <li>How is the maximum number of database connections computed for a deployment, and which factor is most often forgotten?</li>
+        <li>Why are the built-in <code>ORJSONResponse</code> and <code>UJSONResponse</code> classes no longer the recommended default in current FastAPI versions, and what does the documentation suggest instead?</li>
+        <li>Which FastAPI release added native OpenTelemetry support, and which environment variable enables automatic exporter configuration in current releases?</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">
@@ -141,23 +339,26 @@ CMD ["fastapi", "run", "src/main.py", "--host", "0.0.0.0", "--port", "8000", "--
       const cpus = Math.max(1, Number(document.getElementById("cpus").value) || 1);
       const poolMax = Math.max(2, Number(document.getElementById("poolMax").value) || 15);
 
-      const workersPerInst = env === "k8s" ? 1 : Math.min(cpus * 2, cpus + 2);
+      const workersPerInst = env === "k8s" ? 1 : cpus;
       const totalWorkers = pods * workersPerInst;
       const maxDbConns = totalWorkers * poolMax;
-      const pgbouncerAdvice = maxDbConns > 100
-        ? "⚠️ HIGH DB CONNECTION COUNT (>100)! Put PgBouncer (transaction pooling) in front of Postgres OR reduce pool_size."
-        : "✅ SAFE DB CONNECTION BUDGET for a standard PostgreSQL instance (default max_connections=100).";
+      const limitNote = maxDbConns >= 100
+        ? "AT OR ABOVE DEFAULT LIMIT: the modeled total of " + maxDbConns + " connections reaches or exceeds PostgreSQL's default max_connections of 100. Put a pooler such as PgBouncer in front of Postgres, reduce per-worker pool_size, or reduce workers."
+        : maxDbConns >= 80
+          ? "NEAR DEFAULT LIMIT: the modeled total of " + maxDbConns + " connections is close to PostgreSQL's default max_connections of 100. Leave headroom for reserved and administrative connections and verify the server's configured limit."
+          : "BELOW DEFAULT LIMIT: the modeled total of " + maxDbConns + " connections is below PostgreSQL's default max_connections of 100. Verify the actual server setting and other clients before relying on this number.";
 
       const cmd = env === "k8s"
-        ? "fastapi run src/main.py --host 0.0.0.0 --port 8000 --proxy-headers"
-        : `fastapi run src/main.py --host 0.0.0.0 --port 8000 --workers ${workersPerInst} --proxy-headers`;
+        ? "fastapi run src/main.py --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips <proxy-ip-or-cidr>"
+        : "fastapi run src/main.py --host 0.0.0.0 --port 8000 --workers " + workersPerInst + " --proxy-headers --forwarded-allow-ips <proxy-ip-or-cidr>";
 
       document.getElementById("prodOut").textContent = [
-        `Workers per Instance : ${workersPerInst} (${env === "k8s" ? "1 worker/container lets K8s handle scaling & restarts" : "multi-worker utilizes all VPS cores"})`,
-        `Total Uvicorn Workers: ${totalWorkers}`,
-        `Peak DB Connections  : ${maxDbConns} (${totalWorkers} workers × ${poolMax} max pool)`,
-        `DB Pool Assessment   : ${pgbouncerAdvice}`,
-        `Start Command        : ${cmd}`
+        "Workers per Instance : " + workersPerInst + " (" + (env === "k8s" ? "1 worker per container; the orchestrator handles replication and restarts" : "one worker per vCPU as a starting heuristic; measure before tuning") + ")",
+        "Total Uvicorn Workers: " + totalWorkers,
+        "Peak DB Connections  : " + maxDbConns + " (" + totalWorkers + " workers x " + poolMax + " max pool per worker)",
+        "Pool Assessment      : " + limitNote,
+        "Start Command        : " + cmd,
+        "Note: illustrative arithmetic model; verify max_connections on the actual database server."
       ].join("\n");
     }
     calcProd();

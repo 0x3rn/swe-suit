@@ -21,57 +21,309 @@
   <main class="container">
     <section class="hero">
       <span class="hero-eyebrow">Lesson 05 · Zero-Trust Security in ASP.NET Core 10 &amp; 11</span>
-      <h1>Authentication (JWT, BFF, Passkeys), Resource Authorization, CORS &amp; CSRF</h1>
+      <h1>Authentication, passkeys, authorization, CORS and CSRF protection</h1>
       <p>
-        Secure your ASP.NET Core APIs like a staff security engineer: JWT Bearer / OIDC, BFF HttpOnly Cookies,
-        <strong>.NET 10 Identity Passkeys (WebAuthn/FIDO2)</strong>, resource-level
-        <strong><code>IAuthorizationService</code></strong> (preventing IDOR!), safe CORS, and
-        <strong>.NET 11 Fetch Metadata CSRF defenses</strong>.
+        Scope: how ASP.NET Core 10 and 11 authenticate callers with JSON Web Tokens (JWT), cookies and
+        passkeys; how authorization policies, a fallback policy and resource-based checks make access decisions;
+        and how Cross-Origin Resource Sharing (CORS) and Cross-Site Request Forgery (CSRF) protection work in the
+        request pipeline. The lesson assumes HTTP routing and middleware order from lesson 1 and does not cover
+        OAuth 2.0 authorization server implementation.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. JWT Bearer Auth + Default-Deny Fallback Policy</h2>
-      <pre><code>builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+      <h2>1. Authentication, authorization and JWT bearer tokens</h2>
+      <p>
+        <strong>Authentication</strong> establishes who is calling and produces a <code>ClaimsPrincipal</code>
+        containing claims. <strong>Authorization</strong> decides whether that principal may perform an operation
+        or access a resource. ASP.NET Core separates the two: authentication schemes populate
+        <code>HttpContext.User</code>; authorization policies evaluate that principal. A failed authentication
+        produces a challenge response, normally <code>401 Unauthorized</code>, while a failed authorization for
+        an authenticated caller produces <code>403 Forbidden</code>.
+      </p>
+      <p>
+        A <strong>JSON Web Token (JWT)</strong>, defined in RFC 7519, is a compact claims token with a header, a
+        payload and a signature. Most access tokens issued by an identity provider are signed with the JSON Web
+        Signature (JWS) format in RFC 7515. A signed JWT is <em>not encrypted</em>: anyone holding it can decode
+        its payload. Encryption uses JSON Web Encryption (JWE) as described in RFC 7516. An application
+        programming interface (API) therefore treats a JWT as a bearer credential, stores it only in places that
+        resist cross-site scripting (XSS), and never places secrets in its claims.
+      </p>
+      <pre><code>using Microsoft.AspNetCore.Authentication.JwtBearer;
+
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =&gt;
     {
+        // OpenID Connect (OIDC) metadata at {Authority}/.well-known/openid-configuration
+        // supplies the issuer and the JSON Web Key Set (JWKS) used to verify signatures.
         options.Authority = "https://auth.example.com";
         options.Audience = "orders-api";
         options.RequireHttpsMetadata = !builder.Environment.IsDevelopment();
     });
 
 builder.Services.AddAuthorizationBuilder()
-    // Default DENY: EVERY endpoint requires auth unless explicitly marked .AllowAnonymous()!
     .SetFallbackPolicy(new AuthorizationPolicyBuilder()
         .RequireAuthenticatedUser()
         .Build())
-    .AddPolicy("BillingAdmin", p =&gt; p
+    .AddPolicy("BillingAdmin", policy =&gt; policy
         .RequireRole("Admin")
         .RequireClaim("scope", "billing:write"));</code></pre>
-      <div class="success-box">
-        <strong>.NET 10 Breakthrough — Native Passkeys (WebAuthn / FIDO2) in ASP.NET Core Identity:</strong>
-        Users can register and sign in with phishing-resistant device biometrics (Face ID, Touch ID, Windows Hello, YubiKey) using public-key cryptography directly via ASP.NET Core Identity — eliminating credential stuffing and SMS OTP phishing!
-      </div>
+      <p>
+        <strong>OpenID Connect (OIDC)</strong> is an identity layer on top of the <strong>OAuth 2.0</strong>
+        authorization framework; the authority URL publishes signing keys and issuer metadata. The JWT bearer
+        handler fetches that metadata, verifies the signature, issuer, audience and lifetime, and rejects tokens
+        that fail validation. The default allowable clock skew between the token issuer and the API is five
+        minutes, which can be tightened for environments with synchronized clocks. Because validation is
+        self-contained, revoking an unexpired access token before it expires requires short token lifetimes or a
+        denylist checked by the application.
+      </p>
     </section>
 
     <section class="card">
-      <h2>2. Resource-Based Authorization (Stopping Horizontal IDOR Attacks!)</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        <code>.RequireAuthorization()</code> proves the guest walked in through the hotel lobby with a valid keycard (Authentication). Resource-Based Authorization (<code>IAuthorizationService</code>) verifies that their keycard actually matches <em>Room 402</em> before unlocking the door — preventing Guest A from reading Guest B's invoice!
-      </div>
-      <pre><code>// Enforcing ownership via IAuthorizationService inside an endpoint:
-var authResult = await authorizationService.AuthorizeAsync(user, invoice, "MustOwnInvoice");
-if (!authResult.Succeeded) return TypedResults.Forbid();</code></pre>
+      <h2>2. Cookie authentication and the Backend-for-Frontend pattern</h2>
+      <p>
+        In cookie authentication, the server issues a cookie that carries a protected authentication ticket and
+        the browser sends it automatically on matching requests. This suits same-origin browser applications,
+        including the <strong>Backend-for-Frontend (BFF)</strong> pattern, in which a server-side component
+        completes the OIDC sign-in flow, keeps access tokens on the server, and authenticates the browser with an
+        <code>HttpOnly</code> cookie.
+      </p>
+      <pre><code>using Microsoft.AspNetCore.Authentication.Cookies;
+
+builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
+    .AddCookie(options =&gt;
+    {
+        options.Cookie.HttpOnly = true;
+        options.Cookie.SecurePolicy = CookieSecurePolicy.Always;
+        options.Cookie.SameSite = SameSiteMode.Lax;
+        options.LoginPath = "/account/login";
+    });</code></pre>
+      <table>
+        <thead><tr><th>Cookie attribute</th><th>Effect</th><th>Limit</th></tr></thead>
+        <tbody>
+          <tr><td><code>HttpOnly</code></td><td>Scripts cannot read the cookie through <code>document.cookie</code>.</td><td>Does not prevent script from making requests that carry the cookie, and does not mitigate CSRF.</td></tr>
+          <tr><td><code>Secure</code></td><td>The browser sends the cookie only over HTTPS.</td><td>Does not stop cross-site requests to the HTTPS origin.</td></tr>
+          <tr><td><code>SameSite=Lax</code></td><td>Withholds the cookie on cross-site subrequests and unsafe cross-site requests; sends it on top-level safe navigation. This is the default for ASP.NET Core cookie authentication and in modern browsers.</td><td>Top-level <code>GET</code> navigation still carries the cookie, so state-changing <code>GET</code> endpoints remain exploitable.</td></tr>
+          <tr><td><code>SameSite=Strict</code></td><td>Withholds the cookie on all cross-site requests, including link navigation.</td><td>Breaks some inbound link and SSO flows; still defense in depth, not a complete CSRF control alone.</td></tr>
+          <tr><td><code>SameSite=None</code></td><td>Allows cross-site cookie sending; requires <code>Secure</code>.</td><td>Exposes CSRF surface; use only when a cross-site cookie is genuinely required and pair it with token or origin defenses.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Bearer tokens stored in browser memory or local storage are not sent automatically by the browser, so
+        classic CSRF does not apply to them; the trade-off is exposure to XSS, which can read local storage and
+        send the token to an attacker. Cookie-based sessions avoid script access through <code>HttpOnly</code> but
+        require CSRF defenses described in section 5.
+      </p>
     </section>
 
     <section class="card">
-      <h2>3. CORS, Cookie CSRF &amp; .NET 11 Fetch Metadata Defenses</h2>
-      <ul>
-        <li><strong>CORS Rule:</strong> NEVER combine <code>AllowAnyOrigin()</code> with <code>AllowCredentials()</code> (ASP.NET Core rejects it at runtime because it allows any malicious site to steal authenticated responses!). Explicitly list <code>WithOrigins("https://app.example.com")</code>.</li>
-        <li><strong>Cookie Auth + CSRF:</strong> For browser cookies (BFF / Blazor / Razor), use <code>HttpOnly</code>, <code>Secure</code>, <code>SameSite=Lax</code> cookies + Antiforgery tokens + <strong>ASP.NET Core 11's automated Fetch Metadata (<code>Sec-Fetch-Site</code>) CSRF checks</strong>!</li>
-        <li><strong>Never Trust Client Claims/Tenant IDs:</strong> Always read <code>User.FindFirstValue("sub")</code> and <code>User.FindFirstValue("tenant_id")</code> from the cryptographically verified <code>ClaimsPrincipal</code> — never from JSON request bodies!</li>
-      </ul>
+      <h2>3. Passkeys with ASP.NET Core Identity</h2>
+      <p>
+        A <strong>passkey</strong> is a discoverable credential based on the <strong>Web Authentication
+        (WebAuthn)</strong> API standardized by the World Wide Web Consortium (W3C) and the FIDO2
+        specifications. The authenticator, such as a device platform authenticator or a hardware security key,
+        creates a public-private key pair bound to the application's origin. The server stores the public key and
+        metadata; sign-in verifies a signature over a server-generated random challenge. ASP.NET Core 10 adds
+        passkey support to ASP.NET Core Identity, and the Blazor Web App template includes passkey management and
+        sign-in.
+      </p>
+      <table>
+        <thead><tr><th>Property</th><th>Consequence</th></tr></thead>
+        <tbody>
+          <tr><td>Origin-bound credential</td><td>A signature created for the genuine origin cannot be produced by a look-alike site, which removes the classic credential-phishing path for the WebAuthn assertion itself.</td></tr>
+          <tr><td>No shared secret</td><td>The server stores only a public key, so a database disclosure does not reveal a reusable password or authentication code.</td></tr>
+          <tr><td>Signature counter and challenge</td><td>Challenges are single-use and verified server-side; cloned authenticators with static counters are a known detection and design consideration in the WebAuthn specification.</td></tr>
+          <tr><td>Phishing resistance is not immunity</td><td>XSS on the legitimate origin, session theft after sign-in, malicious browser extensions, compromised devices and weak account-recovery flows remain separate risks.</td></tr>
+          <tr><td>Recovery design</td><td>Account recovery is the usual weakest link; it must not bypass the stronger authentication factor it is meant to recover.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Passkeys are an authentication factor rather than a replacement for authorization. After sign-in, the
+        application still issues its own cookie or token session and applies the policies below. The linked
+        Microsoft Learn passkey documentation covers registration, management and the Identity storage schema.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>4. Authorization policies, fallback policy and resource checks</h2>
+      <p>
+        An <strong>authorization policy</strong> is a named requirement set such as "authenticated and in role
+        Admin and carrying scope <code>billing:write</code>". Roles are represented as claims; the role check is a
+        convenience over claim evaluation. <code>.RequireAuthorization()</code> on an endpoint or route group
+        applies either the default policy (authenticated user) or a named policy.
+      </p>
+      <pre><code>var adminGroup = app.MapGroup("/api/v1/billing")
+    .RequireAuthorization("BillingAdmin");
+
+adminGroup.MapGet("/invoices", ListAllInvoicesAsync);
+
+// The fallback policy requires authentication for every endpoint with no
+// authorization metadata. Public endpoints must opt out explicitly:
+app.MapGet("/health", () =&gt; TypedResults.Ok()).AllowAnonymous();</code></pre>
+      <p>
+        The <strong>fallback policy</strong> set with <code>SetFallbackPolicy</code> applies to endpoints that
+        have no authorization metadata of their own. It is a default-deny measure against forgetting
+        <code>RequireAuthorization()</code> on a new endpoint; endpoints marked <code>AllowAnonymous()</code> or
+        mapped outside the application's main tree still bypass it. Any public endpoint, including health probes,
+        must opt out deliberately.
+      </p>
+
+      <h3>4.1 Resource-based authorization</h3>
+      <p>
+        A policy on a route proves only that the caller may call that route. It does not prove that the caller
+        owns the specific record identified by the route value; failing to check ownership is an object-level
+        authorization defect, commonly called insecure direct object reference (IDOR). Resource-based
+        authorization evaluates the caller against the loaded resource with <code>IAuthorizationService</code>.
+      </p>
+      <pre><code>using System.Security.Claims;
+using Microsoft.AspNetCore.Authorization;
+
+public sealed record Invoice(Guid Id, string OwnerId, decimal Amount);
+
+public sealed class SameOwnerRequirement : IAuthorizationRequirement { }
+
+public sealed class SameOwnerHandler : AuthorizationHandler&lt;SameOwnerRequirement, Invoice&gt;
+{
+    protected override Task HandleRequirementAsync(
+        AuthorizationHandlerContext context,
+        SameOwnerRequirement requirement,
+        Invoice resource)
+    {
+        var userId = context.User.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (userId is not null &amp;&amp;
+            string.Equals(userId, resource.OwnerId, StringComparison.Ordinal))
+        {
+            context.Succeed(requirement);
+        }
+
+        return Task.CompletedTask;
+    }
+}
+
+// Registration:
+builder.Services.AddSingleton&lt;IAuthorizationHandler, SameOwnerHandler&gt;();
+
+// Endpoint:
+app.MapGet("/api/v1/invoices/{id:guid}", async (
+    Guid id,
+    ClaimsPrincipal user,
+    IInvoiceRepository invoices,
+    IAuthorizationService authorization,
+    CancellationToken ct) =&gt;
+{
+    var invoice = await invoices.FindAsync(id, ct);
+    if (invoice is null)
+    {
+        return TypedResults.NotFound();
+    }
+
+    var result = await authorization.AuthorizeAsync(user, invoice, new SameOwnerRequirement());
+    return result.Succeeded
+        ? TypedResults.Ok(invoice)
+        : TypedResults.Forbid();
+});</code></pre>
+      <p>
+        When an unauthenticated caller fails authorization, the framework normally returns a challenge
+        (<code>401</code>); an authenticated caller who fails the ownership requirement receives
+        <code>403 Forbidden</code>. Returning <code>404 Not Found</code> instead of <code>403</code> for records
+        the caller does not own is a common choice that avoids confirming the record exists. Either policy must be
+        applied consistently on read, update and delete operations.
+      </p>
+
+      <h3>4.2 Claims come from the verified principal</h3>
+      <p>
+        The authenticated <code>ClaimsPrincipal</code> is produced by token or cookie validation and is the only
+        trustworthy source of user and tenant identity. A user identifier, role, tenant identifier or price in a
+        JSON body is caller-controlled input. Services read identity from the principal, load the resource, and
+        compare ownership or membership against stored data.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>5. CORS, CSRF and automatic Fetch Metadata protection</h2>
+      <h3>5.1 Cross-Origin Resource Sharing</h3>
+      <p>
+        Browsers enforce the <strong>same-origin policy</strong>, which restricts script on one origin from reading
+        responses from another origin. <strong>CORS</strong> is the HTTP mechanism by which a server declares
+        which origins may read its responses and which methods and headers may be used. For non-simple requests,
+        browsers send a preflight <code>OPTIONS</code> request carrying
+        <code>Access-Control-Request-Method</code>; the server answers with
+        <code>Access-Control-Allow-Origin</code> and related headers. CORS is a browser read restriction, not
+        server-side access control: tools such as <code>curl</code> ignore it, and it does not authorize callers.
+      </p>
+      <pre><code>builder.Services.AddCors(options =&gt;
+{
+    options.AddPolicy("FrontendPolicy", policy =&gt;
+    {
+        policy.WithOrigins("https://app.example.com")
+              .AllowAnyHeader()
+              .AllowAnyMethod()
+              .AllowCredentials();
+    });
+});
+
+var app = builder.Build();
+app.UseCors("FrontendPolicy"); // After UseRouting and before UseAuthentication/UseAuthorization.
+app.UseAuthentication();
+app.UseAuthorization();</code></pre>
+      <p>
+        Combining <code>AllowAnyOrigin()</code> with <code>AllowCredentials()</code> is invalid: the CORS
+        protocol does not allow a wildcard origin together with credentials, and ASP.NET Core throws an
+        <code>InvalidOperationException</code> instead of emitting an insecure policy. Wildcard subdomain
+        matching (<code>SetIsOriginAllowedToAllowWildcardSubdomains</code>) trusts every matching subdomain; it is
+        unsafe when subdomains are user-controlled or third-party hosted.
+      </p>
+
+      <h3>5.2 Token-based antiforgery and the automatic middleware in .NET 11</h3>
+      <p>
+        <strong>CSRF</strong> is an attack in which a malicious site makes the browser send a state-changing
+        request to a site that authenticates requests with ambient credentials such as cookies. Two mechanisms in
+        ASP.NET Core address it, and they coexist. Each records a verdict on
+        <code>IAntiforgeryValidationFeature</code>, which form consumers enforce.
+      </p>
+      <table>
+        <thead><tr><th>Aspect</th><th>Token-based antiforgery</th><th>Automatic CSRF protection middleware</th></tr></thead>
+        <tbody>
+          <tr><td>Introduced</td><td>ASP.NET Core 2.0 and later.</td><td>.NET 11.</td></tr>
+          <tr><td>Activation</td><td>Opt-in: <code>app.UseAntiforgery()</code> (implicit in some templates); MVC and Razor Pages validate tokens with built-in filters.</td><td>Registered automatically by <code>WebApplication.CreateBuilder</code>; placed after authentication and authorization.</td></tr>
+          <tr><td>Signal validated</td><td>A synchronized token pair: a cookie plus a form field or request header.</td><td>Fetch Metadata headers <code>Sec-Fetch-Site</code> and <code>Origin</code>, with the resolved CORS policy as the trust list for cross-origin form posts.</td></tr>
+          <tr><td>Endpoints covered</td><td>Endpoints with antiforgery metadata, including MVC actions protected by <code>[ValidateAntiForgeryToken]</code> or <code>[AutoValidateAntiforgeryToken]</code> and Minimal API form binding when the middleware runs.</td><td>Endpoints carrying <code>IAntiforgeryMetadata</code> with <code>RequiresValidation = true</code>: Minimal API form binding, protected MVC actions and Blazor static server-side rendering.</td></tr>
+          <tr><td>Failure behavior</td><td>Token validation fails and the form consumer returns <code>400 Bad Request</code>.</td><td>A denied verdict is recorded; the form consumer returns <code>400 Bad Request</code> when it reads the form.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        The automatic middleware in .NET 11 allows safe methods (<code>GET</code>, <code>HEAD</code>,
+        <code>OPTIONS</code>, <code>TRACE</code>), requests with <code>Sec-Fetch-Site: same-origin</code> or
+        <code>none</code>, and cross-origin form posts from an origin trusted by the endpoint's resolved CORS
+        policy when that policy also calls <code>AllowCredentials()</code>. It denies other <code>same-site</code>
+        or <code>cross-site</code> requests; when <code>Sec-Fetch-Site</code> is absent and <code>Origin</code> is
+        present, it compares <code>Origin</code> with the request scheme, host and port. Requests with neither
+        header, such as <code>curl</code> or server-to-server traffic, pass because CSRF is a browser attack.
+        Because validation is deferred to the form consumer, endpoints that bind a JSON body are not rejected by
+        this middleware; cookie-authenticated APIs still rely on <code>SameSite</code>, token checks or explicit
+        origin policy.
+      </p>
+      <pre><code>// Token-based antiforgery remains available and is additive:
+builder.Services.AddAntiforgery();
+...
+app.UseAntiforgery();
+
+// Opting a single endpoint out of both systems is appropriate only for endpoints
+// that are not browser-reachable with cookie credentials, such as webhooks
+// verified by a signature:
+app.MapPost("/api/webhooks/payment", HandlePaymentWebhookAsync)
+   .DisableAntiforgery()
+   .AllowAnonymous();</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>6. Demonstration: authorization and CORS evaluator model</h2>
+      <p>
+        The panel maps four security scenarios to a short classification. It is an illustrative model: it
+        evaluates fixed cases by lookup, does not run authentication handlers, policies or browsers, and does not
+        prove that any application is secure. Any claims in its script output are summaries of the scenario, not
+        observed runtime results.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -91,6 +343,62 @@ if (!authResult.Succeeded) return TypedResults.Forbid();</code></pre>
         <button class="btn" id="runAuthLab" type="button">Evaluate Policy</button>
       </div>
       <div class="output-box" id="authOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>7. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Treating a JWT as encrypted.</strong> A signed JWT payload is only encoded. Secrets, internal identifiers or personal data in the payload are readable by anyone holding the token; use opaque tokens or JWE when confidentiality from the client is required.</li>
+        <li><strong>Skipping issuer, audience or lifetime validation.</strong> A token minted for another API or an expired token is accepted if validation is disabled or misconfigured. Keep the default validation parameters and configure <code>Authority</code> and <code>Audience</code>.</li>
+        <li><strong>Returning <code>401</code> where <code>403</code> is required or accepting an anonymous principal.</strong> <code>RequireAuthorization()</code> before authentication runs (lesson 1 ordering) rejects valid tokens; a resource check that runs without confirming the caller is authenticated can compare a null owner identifier.</li>
+        <li><strong>Checking ownership on only one operation.</strong> An ownership check on <code>GET</code> that is missing on <code>PUT</code> or <code>DELETE</code> leaves object-level authorization open.</li>
+        <li><strong>Trusting a user or tenant identifier from the request body.</strong> The client can alter it. Derive identity from the verified <code>ClaimsPrincipal</code> and load ownership from storage.</li>
+        <li><strong>Using CORS as access control.</strong> CORS only restricts browser script; any non-browser client can call the endpoint. Authorization policies must still protect the endpoint.</li>
+        <li><strong>Combining <code>AllowAnyOrigin()</code> with <code>AllowCredentials()</code>.</strong> ASP.NET Core throws <code>InvalidOperationException</code>; replacing it with a wildcard subdomain or reflected origin also trusts unintended sites.</li>
+        <li><strong>Placing <code>UseCors</code> after authorization or output caching.</strong> Preflight requests fail with <code>401</code> or cached responses lack the required CORS headers (lesson 1).</li>
+        <li><strong>Relying on <code>SameSite</code> alone.</strong> Top-level <code>GET</code> navigation sends <code>SameSite=Lax</code> cookies, and non-browser HTTP clients ignore the attribute; state-changing <code>GET</code> endpoints and missing token or origin checks remain vulnerabilities.</li>
+        <li><strong>Treating the .NET 11 automatic CSRF middleware as covering JSON endpoints.</strong> Its verdict is enforced only when a form consumer reads the request; JSON-body endpoints do not trigger that enforcement.</li>
+        <li><strong>Disabling antiforgery on cookie-authenticated browser endpoints.</strong> <code>DisableAntiforgery()</code> and <code>[IgnoreAntiforgeryToken]</code> opt out of both token and automatic checks and are appropriate only for non-browser or non-cookie endpoints.</li>
+        <li><strong>Describing passkeys as immune to phishing and impersonation.</strong> Passkeys prevent replay of the WebAuthn assertion at another origin, but XSS on the real origin, stolen sessions, compromised devices and weak recovery flows remain viable attack paths.</li>
+        <li><strong>Leaving <code>RequireHttpsMetadata</code> disabled outside Development.</strong> OIDC metadata fetched over plain HTTP can be tampered with, allowing an attacker to substitute signing keys.</li>
+        <li><strong>Assuming the demonstration proves security.</strong> The panel is a four-case lookup with script-authored answers; it executes no authentication, authorization, browser or CORS code.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/security/authentication/?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Overview of ASP.NET Core authentication</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/security/authentication/identity?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Introduction to Identity on ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/security/authentication/passkeys?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Enable Web Authentication (WebAuthn) passkeys in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/security/authentication/passkeys/blazor?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Implement passkeys in ASP.NET Core Blazor Web Apps</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/security/authentication/cookie?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Use cookie authentication without ASP.NET Core Identity</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/security/anti-request-forgery?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Prevent Cross-Site Request Forgery (XSRF/CSRF) attacks in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/security/cors?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Enable Cross-Origin Requests (CORS) in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/security/authorization/policies?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Policy-based authorization in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/security/authorization/resource-based?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Resource-based authorization in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/security/samesite?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Work with SameSite cookies in ASP.NET Core</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc7519" target="_blank" rel="noopener noreferrer">RFC 7519 — JSON Web Token (JWT)</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc8725" target="_blank" rel="noopener noreferrer">RFC 8725 — JSON Web Token Best Current Practices</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9700" target="_blank" rel="noopener noreferrer">RFC 9700 — Best Current Practice for OAuth 2.0 Security</a></li>
+        <li><a href="https://www.w3.org/TR/webauthn-2/" target="_blank" rel="noopener noreferrer">W3C — Web Authentication: An API for accessing Public Key Credentials Level 2</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Cheat Sheet Series — Cross-Site Request Forgery Prevention</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Cheat Sheet Series — Authorization</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>9. Review questions</h2>
+      <ol>
+        <li>Distinguish authentication from authorization and name the framework component each produces or evaluates.</li>
+        <li>Why is a signed JWT not confidential, and which format provides encryption instead?</li>
+        <li>How does <code>SameSite=Lax</code> affect cross-site requests, and why does it not protect an endpoint that changes state on <code>GET</code>?</li>
+        <li>What makes a WebAuthn passkey resistant to a look-alike phishing site, and name two residual account risks that passkeys do not remove.</li>
+        <li>What does a fallback authorization policy cover, and how does an endpoint opt out of it?</li>
+        <li>Why is a route-level authorization policy insufficient for <code>GET /api/invoices/{id}</code>, and which service evaluates the loaded invoice?</li>
+        <li>Why does ASP.NET Core reject <code>AllowAnyOrigin()</code> together with <code>AllowCredentials()</code>?</li>
+        <li>In .NET 11, which headers does the automatic CSRF middleware inspect, and why does it not reject a cross-origin request that binds a JSON body?</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

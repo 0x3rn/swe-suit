@@ -1,26 +1,103 @@
-# 07 — Django Coverage Audit
+# Audit — 07 Django
 
-**Reference Baseline:** Official Django Documentation (`docs.djangoproject.com`, Django 5.1, 5.2 LTS, 6.0, and 6.1.x), Django REST Framework (`drf-spectacular`), Django Ninja (Pydantic v2), `psycopg[pool]`, Celery.
+Audit date: 2026-12-21
 
-## Curriculum Coverage Matrix
+Auditor: agent-led documentation rewrite; no independent human review
 
-| Area | Official Django Doc Topics Covered | Location | Status |
-| :--- | :--- | :--- | :--- |
-| **Core & MVT** | Batteries-included philosophy, MVT vs MVC, Project vs Apps, Django 5.2 LTS (to Apr 2028) vs 6.0/6.1 (Python 3.12+–3.15), auto-imported `manage.py shell` (5.2+) | Lesson 1, Q1–15 | Covered |
-| **URLs & Middleware** | `path()`, converters, `include()`, `reverse()`, FBVs vs CBVs, Middleware onion order, `HttpRequest`/`HttpResponse`/`StreamingHttpResponse` | Lesson 2, Q16–30, Lab 1 & 2 | Covered |
-| **Models & Migrations** | Fields, `on_delete`, `CompositePrimaryKey` (5.2+), `GeneratedField`, `db_default`, `CheckConstraint`/`UniqueConstraint`, `makemigrations`/`migrate`, Expand-and-Contract | Lesson 3, Q31–45 | Covered |
-| **ORM & Transactions** | Lazy QuerySets, `select_related`, `prefetch_related`, `Prefetch`, Django 6.1 `fetch_mode` (`FETCH_ONE`, `FETCH_PEERS`, `FETCH_RAISE` -> `FieldFetchBlocked`), `F`, `Q`, `Subquery`/`OuterRef`, `transaction.atomic`, `select_for_update`, `on_commit` | Lesson 4, Q46–65, Lab 3, 4 & 5 | Covered |
-| **Templates & Forms** | DTL inheritance, XSS auto-escaping, Django 6.0 Template Partials (`{% partialdef %}`, `{% partial %}`, `template.html#name`), HTMX, `Form`/`ModelForm`, `clean()` | Lesson 5, Q66–80, Lab 6 | Covered |
-| **Django Admin** | `ModelAdmin`, `list_display`, `list_select_related`, `autocomplete_fields`, `inlines`, custom `@admin.action`, admin security hardening | Lesson 6, Q81–90 | Covered |
-| **Auth & Security** | Custom `AUTH_USER_MODEL` BEFORE first migration, `LoginRequiredMiddleware` + `@login_not_required` (5.1+), `Argon2PasswordHasher`, CSRF, Django 6.0 Native CSP (`ContentSecurityPolicyMiddleware`, `SECURE_CSP`, `CSP.NONCE`), IDOR/ownership checks | Lesson 7, Q91–125, Lab 2, 7 & 8 | Covered |
-| **APIs (DRF & Ninja)** | DRF (`ModelSerializer`, `ModelViewSet`, `drf-spectacular`, throttling, permissions) vs Django Ninja (Pydantic v2, async-first, native OpenAPI), dual mounting | Lesson 8, Q126–145 | Covered |
-| **Async & Tasks** | ASGI (`asgi.py`), async views, async ORM (`aget`, `afilter`, `acreate`, `async for`), `sync_to_async`, Django 6.0 native `django.tasks` (`@task`, `.enqueue()`), Celery + `transaction.on_commit()` | Lesson 9, Q146–165, Lab 5 & 9 | Covered |
-| **Caching, Storage & Pools** | Redis cache (`django.core.cache`), Signals pitfalls vs service layers, `STORAGES`, WhiteNoise, native PostgreSQL `psycopg[pool]` (`CONN_MAX_AGE=0`) | Lesson 10, Q166–180 | Covered |
-| **Architecture & Testing** | Services & Selectors, `TestCase` vs `TransactionTestCase`, `Client` (`response.text` in 5.2+), `assertNumQueries()`, `@override_settings`, `pytest-django` | Lesson 11, Q181–190 | Covered |
-| **Production & Ops** | `manage.py check --deploy`, Gunicorn/Uvicorn, `ALLOWED_HOSTS`, HTTPS cookies, HSTS, Docker multi-stage builds, OpenTelemetry/Sentry | Lesson 12, Q191–200, Lab 10 | Covered |
+Scope: the twelve core lessons, `index.html`, `README.md`, `AUDIT.md` and `PROJECT.md` in this module directory
 
-## Critical Modern Gotchas Highlighted
-- Never enable `OPTIONS: {"pool": True}` together with `CONN_MAX_AGE > 0` (raises `ImproperlyConfigured`).
-- Always place `LoginRequiredMiddleware` AFTER `AuthenticationMiddleware` and decorate login/public views with `@login_not_required`.
-- Always create your custom `AUTH_USER_MODEL` BEFORE running your very first `manage.py migrate`.
-- Always wrap background task enqueuing (`task.enqueue()` / `celery.delay()`) inside `transaction.on_commit(...)` when called inside `transaction.atomic()`.
+Standard: `_PLATFORM/CONTENT_STANDARD.md` and the module rewrite brief
+
+Out of scope: `_PLATFORM/**`, the platform build and content index, other modules, `02 — Practice & Challenges/**`, `03 — Interview Prep/**`, `04 — Runnable Python Labs/**` and `01 — Core Lessons/django-styles.css`
+
+This audit records the files changed, the factual corrections made, the verification that was run and the items that remain unverified. It does not claim complete coverage of Django or production engineering.
+
+## 1. Files reviewed and changed
+
+| File | State | Notes |
+| --- | --- | --- |
+| `index.html` | Rewritten | Kept the existing head, stylesheet, topbar, hero, statistics, lesson-grid and call-to-action structure. Added purpose, prerequisites, outcomes, a linked lesson table, practice and supporting assets, coverage notes, out-of-scope notes and document links. Corrected supporting-asset descriptions and removed absolute offline and setup-free claims. |
+| `01 — Core Lessons/1. whatIsDjangoMvtProjectsAppsAndSetup.html` | Rewritten | Scope, MVT and model-template-view distinctions, project and app layout, settings, management commands, default primary-key behavior and version support. Head, inline script, identifiers and navigation preserved. Demonstration heading and badge copy reworded. |
+| `01 — Core Lessons/2. urlsViewsMiddlewareAndRequestResponse.html` | Rewritten | URL dispatcher, converters, named routes, function and class-based views, method resolution order, request and response objects, middleware ordering and CSRF. Head, inline script, identifiers and navigation preserved. Demonstration heading and badge copy reworded. |
+| `01 — Core Lessons/3. modelsFieldsConstraintsAndMigrations.html` | Rewritten | Model fields, constraints, generated fields, composite primary keys, migration operations, concurrent index creation, expand-and-contract and data migrations. |
+| `01 — Core Lessons/4. deepOrmQuerysetsOptimizationAndTransactions.html` | Rewritten | QuerySet evaluation, relation loading, `Prefetch`, fetch modes, expressions, transactions, row locks and commit callbacks. |
+| `01 — Core Lessons/5. templatesPartialsFormsAndHtmx.html` | Rewritten | Template language, escaping, partials, forms, validation, CSRF and HTMX request and response patterns. |
+| `01 — Core Lessons/6. djangoAdminMasteryAndPerformance.html` | Rewritten | Admin registration, changelist configuration, related loading, autocomplete fields, inlines, actions and performance. Corrected the related-admin prerequisite for autocomplete fields. |
+| `01 — Core Lessons/7. authenticationCustomUserPermissionsAndSecurity.html` | Rewritten | Custom user model, authentication backends, password hashing, permissions, object-level authorization, middleware, CSRF and Content Security Policy settings and nonces. |
+| `01 — Core Lessons/8. apisWithDjangoRestFrameworkAndDjangoNinja.html` | Rewritten | API concepts, status codes, DRF serializers, viewsets, authentication, permissions, throttling, pagination, schema generation, Django Ninja schemas and operations, and framework selection criteria. |
+| `01 — Core Lessons/9. asyncDjangoBackgroundTasksAndCelery.html` | Rewritten | Asynchronous views and ORM, WSGI and ASGI deployment, `django.tasks` backends and semantics, Celery, scheduling, commit callbacks, outbox and idempotency. |
+| `01 — Core Lessons/10. cachingSignalsFileStorageAndPerformance.html` | Rewritten | Cache backends, key design and invalidation, signals and their limits, static and media storage, WhiteNoise and psycopg connection pooling. |
+| `01 — Core Lessons/11. testingArchitectureAndServiceLayerPatterns.html` | Rewritten | Service and selector structure, test base classes, shared test data, query-count assertions, commit callbacks, test settings, parallel execution and test design. Aligned examples with the Lesson 3 order model and Lesson 8 refund flow. |
+| `01 — Core Lessons/12. productionDeploymentCheckDeployAndScaling.html` | Rewritten | Deployment checks, security check identifiers, production settings, TLS proxy trust, HSTS, application servers, static files, containers, release jobs, scaling, logs and health checks. Corrected the demonstration's check-label mismatch in prose. |
+| `README.md` | Rewritten | Contents, use, documentation baseline dated 2026-12-21, coverage matrix, known gaps and decisions, verification performed and explicit not-verified section. No coverage percentage claims. |
+| `AUDIT.md` | Rewritten | This file. |
+| `PROJECT.md` | Added | One practice brief and one capstone brief with context, functional requirements, constraints and observable acceptance criteria mapped to lessons. |
+| `01 — Core Lessons/django-styles.css` | Unchanged | Visual design preserved. |
+| `02 — Practice & Challenges/**` | Unchanged | Existing arcade with a 20-question quiz, 10 bug-hunt levels and a seed/code generator; not rewritten or audited for factual accuracy. |
+| `03 — Interview Prep/**` | Unchanged | Existing `1. DjangoBasic.js` and `2. DjangoAdvanced.js`, 100 entries each; not rewritten or audited for factual accuracy. |
+| `04 — Runnable Python Labs/test_django_labs.py` | Unchanged | Existing 10 `unittest` test functions; not rewritten or executed in this pass. |
+
+No write operation was issued outside the module directory by this rewrite. Unrelated changes already present in the working tree were not touched.
+
+## 2. Documentation and package versions checked
+
+The documentation baseline was checked on 2026-12-21.
+
+| Source | Version and date | URL | Use in the module |
+| --- | --- | --- | --- |
+| Django documentation | 6.1 current stable; `https://docs.djangoproject.com/en/stable/` redirected to version 6.1 during the check. Django 6.1.4 was the latest 6.1 patch. Mainstream support runs to April 2027 and extended support to December 2027. | `https://docs.djangoproject.com/en/stable/` and `https://docs.djangoproject.com/en/6.1/` | Lessons 1–12, including fetch modes, template partials, tasks, CSP, testing and deployment checks. |
+| Django release and support context | Django 6.1 supports Python 3.12–3.15. Django 6.0.11 supports Python 3.12–3.14 with extended support to April 2027. Django 5.2.20 supports Python 3.10–3.14 with extended support to April 2028. | `https://docs.djangoproject.com/en/6.1/releases/` and `https://www.djangoproject.com/download/` | Lesson 1 and README version notes. |
+| Django REST Framework | 3.18.3, released 2026-10-06; requires Python 3.10 or newer and supports Django 5.2, 6.0 and 6.1. Built-in schema generation is deprecated in favor of `drf-spectacular`. | `https://www.django-rest-framework.org/` and `https://pypi.org/project/djangorestframework/` | Lessons 8 and 12; README and PROJECT baseline. |
+| Django Ninja | 1.8.0, uploaded 2026-11-08; requires Django 3.1 or newer, Python 3.7 or newer and Pydantic 2.x. Authentication guide is at `/guide/authentication/`. | `https://django-ninja.dev/`, `https://django-ninja.dev/guide/authentication/` and `https://pypi.org/project/django-ninja/` | Lesson 8 and PROJECT alternatives. |
+| Celery | 5.7.0 | `https://pypi.org/project/celery/` and `https://docs.celeryq.dev/en/stable/` | Lesson 9 and PROJECT alternatives. |
+| Django security checks source | `django/core/checks/security/base.py`, `sessions.py` and `csrf.py` on tag `stable/6.1.x` | Django source repository | Lesson 12 check identifiers W003–W025 and their conditions. |
+| Gunicorn, Uvicorn, uv and WhiteNoise documentation | Current documentation on the check date | `https://gunicorn.org/reference/settings/`, `https://uvicorn.dev/deployment/`, `https://docs.astral.sh/uv/guides/integration/docker/`, `https://whitenoise.readthedocs.io/en/stable/` | Lesson 10 and Lesson 12 deployment guidance. |
+| HackSoft Django Styleguide | Repository README on `master` | `https://github.com/HackSoftware/Django-Styleguide` | Lesson 11, labelled as a community convention rather than official Django documentation. |
+
+Python package versions are baseline facts, not dependency pins. Real projects should pin exact patch releases and check release notes before upgrading.
+
+## 3. Corrections made
+
+| Area | Previous claim or defect | Correction |
+| --- | --- | --- |
+| Lesson 6 admin example | `OrderAdmin` set `autocomplete_fields = ["customer"]`, and `OrderItemInline` set `autocomplete_fields = ["product"]`, without registering related admin classes that define `search_fields`. Django admin system checks raise `admin.E039` when the related model has no admin and `admin.E040` when the related admin has no `search_fields`. | Registered `CustomerAdmin` and `ProductAdmin` with `search_fields`, and stated that autocomplete widgets depend on those registrations. |
+| Lesson 7 authorization guidance | The original lesson covered `AUTH_USER_MODEL`, `LoginRequiredMiddleware` and permissions but did not state that Django's default `ModelBackend` has no object argument and cannot enforce per-object ownership or tenant access on its own. | Added tenant-scoped `get_queryset()` code, `PermissionRequiredMixin` with `raise_exception=True` (without it, an authenticated user lacking permission gets a redirect rather than a denial), and a clear split between view permission and object-level filtering. Also distinguished Django 6.0 CSP middleware and settings from the Django 6.1 nonce attribute template tag and the required CSP context processor. Clarified that switching user models requires migrating references and clearing existing sessions. |
+| Lesson 8 framework comparison | The comparison table stated that Pydantic v2 is "5x–20x faster" as a general fact. The Django Ninja code used `request.auth` without configuring an authentication object on `NinjaAPI`. | Removed the unsupported speed multiplier and described Pydantic v2 role without a benchmark claim. Added `auth=django_auth` to the Ninja API so the authenticated user is available. Added DRF's actual defaults: `AllowAny` permissions, `SessionAuthentication` and `BasicAuthentication`, and documented `drf-spectacular` because built-in DRF schema generation is deprecated in 3.18.3. |
+| Lesson 9 task backends | The comparison table listed "django.tasks + Production DB/Worker Backend (e.g., django-tasks DB worker)" beside built-in options without stating that Django does not supply a production worker. | Stated that Django 6.1 ships `ImmediateBackend` and `DummyBackend`; `ImmediateBackend` executes synchronously and `DummyBackend` records tasks without executing them. Background execution requires external infrastructure or a third-party or custom backend and worker. |
+| Lesson 10 signals and pooling | The lesson framed signals mainly as a hidden performance problem and did not clearly separate suitable signal uses from transaction-sensitive side effects. | Distinguished signals used for low-risk cross-app notification from workflow side effects that belong in services and `transaction.on_commit()`. Kept the verified rule that psycopg native pooling (`OPTIONS["pool"]`) requires `CONN_MAX_AGE = 0`; setting both raises `ImproperlyConfigured`. |
+| Lesson 11 test claims and model mismatch | The original text called `TestCase` "95% of all Django tests" and described speedups such as "super fast"; these numbers are unsupported. The test and service examples used an `owner` field that does not exist on the `Order` model defined in Lesson 3. | Removed the percentage and unmeasured speed claims. Documented verified behavior: `setUpTestData()` runs once per class in an atomic block and deep-copies class attributes; `captureOnCommitCallbacks(execute=True)` runs captured callbacks on exit only when no exception occurred; `assertNumQueries()` counts statements on a selected database alias; `--parallel` defaults to one process per CPU core. Rewrote examples against `Order.customer`, `Order.Status.PAID` and `REFUNDED`, `subtotal_cents`, and a refund flow that matches lessons 3, 4 and 8. |
+| Lesson 12 deployment demonstration | The fixed demonstration script labels `ALLOWED_HOSTS = ["*"]` as `security.W020` and combines cookie checks as `W012 / W016`. In Django 6.1, `W020` fires when `ALLOWED_HOSTS` is empty; a wildcard list is not empty and passes that check even though it is unsafe. Secure-cookie checks span `W010`–`W012` for `SESSION_COOKIE_SECURE`, `W013`–`W015` for `SESSION_COOKIE_HTTPONLY`, and `W016` for `CSRF_COOKIE_SECURE`. | Preserved the demonstration script byte-for-byte as required, and added prose that explicitly identifies the panel as a heuristic and states the real check behavior. Added the verified check mapping, `--fail-level` default and choices, production validation that rejects empty or wildcard hosts and scheme-less origins, `SECRET_KEY_FALLBACKS`, HSTS progression, proxy header trust limits, Gunicorn and Uvicorn worker settings, WhiteNoise `collectstatic`, and single release-job migration guidance. |
+| Module documents and index | The original README and index used absolute offline and setup-free claims and described the supporting labs as "Verified" or test-proving material without a recorded run. | Removed absolute offline claims and unverified "verified lab" wording. Described the supporting assets by their actual contents: 20 quiz questions, 10 bug-hunt levels, 100 entries in each of two interview banks and 10 `unittest` functions. Stated that supporting assets were not rewritten, audited or executed in this pass. Replaced the coverage summary with a matrix that names documentation sections and lessons, and recorded known gaps and unverified items. |
+
+Lessons 1–5 were rewritten for structure, terminology, version labels and completeness. No specific prior false factual claim was identified in those lessons beyond the voice and structure problems corrected throughout. The code examples in Lessons 1–5 were not executed; see "Not verified".
+
+## 4. Verification performed
+
+The final checks were run from the project root after the content edits.
+
+- Module validator: `node apply-lessons.mjs --track backend --module "07 — Django" --no-build --no-report`. Final output: `PASS 02 — Backend / 07 — Django — 12 lesson(s), 0 error(s), 0 warning(s)`.
+- Structure: all 12 lessons have a document type and language, exactly one sentence-case `h1`, a `Scope:` paragraph immediately after it, at least four numbered `h2` sections, a `Failure modes and edge cases` section, a numbered `References` section with external links marked `target="_blank" rel="noopener noreferrer"`, and a numbered `Review questions` section with 5–8 list items and no list items afterward. Every reference list is numbered. The validator and a separate structural script both checked the required elements.
+- Preservation: for every lesson, the `<head>`, topbar, footer navigation and inline script were compared with the version in Git `HEAD` and matched. All demonstration element identifiers were preserved. Every `getElementById` reference in the scripts resolves to an element in the same page. The demonstration header text in Lessons 1 and 2 was reworded; its controls, identifiers and script are unchanged.
+- JavaScript syntax: each inline script was extracted to a temporary file and checked with `node --check`. All 12 scripts passed.
+- Links in the module: every local `href` and `src` outside code samples resolves to an existing file. Every lesson and the index load `django-styles.css`. Previous and next links chain through the lesson order: Lesson 1's previous target is the index, each lesson links to its adjacent lessons, and Lesson 12's next target is the practice arcade page as preserved from the original navigation. Every lesson link appears in `index.html`, and the document links to `README.md`, `AUDIT.md` and `PROJECT.md` resolve.
+- External links: every unique external URL used in lesson markup, `index.html`, `README.md`, `AUDIT.md` and `PROJECT.md` was requested with `curl` following redirects and using a browser user agent on 2026-12-21. All returned HTTP 200. This verified status, not the full text of each destination.
+- Documentation metadata: the redirect from `https://docs.djangoproject.com/en/stable/` to the 6.1 documentation, the Django 6.1 and support pages, the DRF 3.18.3 documentation and PyPI metadata, Django Ninja 1.8.0 metadata, Celery 5.7.0 metadata, and the current Gunicorn, Uvicorn, uv and WhiteNoise paths were checked. Legacy Gunicorn paths at `docs.gunicorn.org` returned 404 and were not used; the non-resolving `uvicorn.org` host was not used.
+- Supporting material: file presence and counts were inspected directly. The arcade contains 20 quiz objects and 10 bug-hunt levels. Each interview bank contains 100 question entries. The test file contains 10 `unittest` functions. These assets were not rewritten, executed or audited for version accuracy.
+- Module documentation: `README.md` records documentation sources and versions, module use, a coverage matrix, known gaps with decisions, verification performed and an explicit not-verified section. `PROJECT.md` contains practice and capstone briefs with context, requirements, constraints and testable acceptance criteria mapped to lessons. Neither document makes a coverage percentage claim.
+
+The temporary verification scripts and extracted JavaScript files were deleted after the checks. Verification did not modify any file outside the module.
+
+## 5. Not verified
+
+| Item | Why it is unverified | What would verify it |
+| --- | --- | --- |
+| Python, SQL, template, settings and management-command examples | No Django installation or Django project was available, and the rewrite produced documentation only. Code blocks were checked for completeness and internal consistency against documentation, not executed. | Create a Django 6.1 project with the stated models and settings, run the snippets, and record actual outputs and errors. |
+| Database behavior in Lessons 3, 4, 10 and 11 | No PostgreSQL or SQLite database was started. `CompositePrimaryKey`, `GeneratedField`, constraints, `select_for_update()`, concurrent index builds, pool configuration and query counts were not executed. | Run migrations and tests against supported Django 6.1 database configurations and compare query counts and constraint errors. |
+| Cache, session and task backend behavior | No Redis, message broker, task worker or `django.tasks` backend was run. | Start local Redis and the chosen broker or task backend, execute enqueue and consume paths, and confirm idempotency and rollback behavior. |
+| API behavior in Lesson 8 | No DRF or Django Ninja runtime was installed. Status codes, serializer behavior, throttling, schema output and permission checks were checked against documentation only. | Run the example endpoints under DRF 3.18.3 and Django Ninja 1.8.0, including unauthenticated, invalid-input and throttled requests. |
+| Container image and application servers | The Dockerfile was not built and Gunicorn, Uvicorn, uv and WhiteNoise were not started. | Build the image in a pinned environment, inspect its user and layers, start the web process behind a TLS proxy, and run liveness, readiness and static-file requests. |
+| Browser rendering and demonstration interaction | The pages were not opened in a browser and no browser automation was run. Structure, identifiers and script syntax were checked, not visual layout or click behavior. | Open each lesson and `index.html` in current Chromium, Firefox and WebKit builds, check responsive layout and exercise the demonstrations. |
+| Supporting practice, interview and lab material | These files were out of scope and were not rewritten. Only presence and counts were checked; the lab tests were not executed and neither the quiz answers nor interview answers were audited. | Run the lab test file in a controlled environment and review the quiz and interview answers against the lesson references. |
+| HTML conformance | No Nu HTML Checker or W3C validator run was recorded. Custom structural checks do not cover every HTML conformance rule. | Run a current HTML conformance checker against each page. |
+| Destination page content after the check date | External links returned HTTP 200 on 2026-12-21; documentation can change later. | Re-check links and relevant sections when maintaining the module. |
+| Independent human review and platform build | The rewrite and checks were performed by one agent. Platform code, generated content index and site integration were outside scope. | Have a second reviewer compare the lessons against Django 6.1 documentation, then run the platform build and acceptance checks separately. |

@@ -12,65 +12,223 @@
     <div class="nav-links">
       <a href="15. testingPytestFixturesMockingAndPropertyTesting.html">&larr; Prev</a>
       <span>Lesson 16 of 16</span>
-      <a href="../02 — Practice & Challenges/interactive-python-challenges.html">Practice Arcade &rarr;</a>
+      <a href="../02 — Practice &amp; Challenges/interactive-python-challenges.html">Practice Arcade &rarr;</a>
     </div>
   </nav>
 
   <main class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 16 &bull; Senior Python Mastery</span>
-      <h1>Python Security Pitfalls, Profiling &amp; CPython Internals</h1>
-      <p>Eliminate catastrophic Python RCE bugs (<code>pickle</code>, <code>yaml.load</code>, <code>eval</code>), profile bottlenecks with real evidence, and understand CPython bytecode &amp; the new JIT.</p>
+      <span class="lesson-badge">Lesson 16 &middot; Security, profiling and internals</span>
+      <h1>Security boundaries, profiling evidence and CPython bytecode</h1>
+      <p>Scope: Python-specific security failures at trust boundaries, the difference between an assertion and an authorization check, safe serialization and secret generation, profiling with evidence instead of guesses, and how CPython compiles, specializes, and experimentally compiles bytecode with a just-in-time compiler. The lesson assumes exceptions, modules, decorators, and context managers from lessons 7 through 12. Python examples were run on CPython 3.15.2; the PyYAML example was run with PyYAML 6.0.5 in a temporary virtual environment, because PyYAML is a third-party package.</p>
     </header>
 
     <section class="card">
-      <h2>1. The Top 5 Python-Specific Security Traps</h2>
-      <table>
-        <thead>
-          <tr><th>Dangerous Code</th><th>Why It's Critical</th><th>Safe Production Fix</th></tr>
-        </thead>
-        <tbody>
-          <tr><td><code>pickle.loads(untrusted_bytes)</code></td><td><strong>Instant Remote Code Execution (RCE)!</strong> Pickle executes arbitrary code via <code>__reduce__</code>.</td><td>Use <code>json.loads()</code> or Pydantic/MessagePack for untrusted data!</td></tr>
-          <tr><td><code>yaml.load(text)</code></td><td>Arbitrary Python object instantiation (RCE!).</td><td>ALWAYS use <strong><code>yaml.safe_load(text)</code></strong>!</td></tr>
-          <tr><td><code>eval(expr)</code> / <code>exec(code)</code></td><td>Full arbitrary code execution.</td><td>Use <code>ast.literal_eval()</code> for safe Python literals, or JSON!</td></tr>
-          <tr><td><code>random.choice(...)</code> for tokens</td><td>Mersenne Twister is predictable—NOT cryptographic!</td><td>ALWAYS use <strong><code>secrets.token_urlsafe(32)</code></strong>!</td></tr>
-          <tr><td><code>sig == expected</code></td><td>Timing attack leaks signature bytes!</td><td>ALWAYS use <strong><code>hmac.compare_digest(sig, expected)</code></strong>!</td></tr>
-        </tbody>
-      </table>
-      <div class="tip">
-        <strong>NEVER Use <code>assert</code> for Security Checks in Production!</strong> Running Python with <code>python -O</code> (optimize flag) <strong>completely strips all <code>assert</code> statements</strong>! Always write explicit <code>if not user.is_admin: raise PermissionError(...)</code>!
-      </div>
+      <h2>1. Security defects at input boundaries</h2>
+      <p>A <strong>trust boundary</strong> is a point where data or control moves from a less trusted source to a component with more privileges, such as an HTTP request body entering an application, a cookie entering an API, or a file uploaded by a user. Validation at the boundary converts or rejects data before it reaches interpreters, serializers, shells, or queries. The defects in this section occur when Python constructs that execute code or load arbitrary objects are applied to data that an attacker can influence.</p>
+
+      <h3>1.1 Untrusted serialization: <code>pickle</code> and YAML</h3>
+      <p><strong>Serialization</strong> converts objects into a byte or text stream, and <strong>deserialization</strong> reconstructs them. The <code>pickle</code> module serializes Python objects using a protocol whose streams contain instructions to import callables and construct objects. Unpickling data is therefore code execution: an attacker who controls the bytes can invoke any importable callable reachable through its <code>__reduce__</code> method. <strong>YAML</strong> (YAML Ain't Markup Language) is a text serialization format supported for Python by the third-party PyYAML library; unsafe loaders honor tags such as <code>!!python/object/apply</code> that construct arbitrary Python objects.</p>
+      <pre><code>import ast
+import pickle
+
+class Payload:
+    def __reduce__(self):
+        return (print, ("pickle executed arbitrary code",))
+
+data = pickle.dumps(Payload())
+print(len(data) &gt; 0)
+pickle.loads(data)
+
+print(ast.literal_eval("{'qty': 2, 'tags': ['a']}"))
+try:
+    ast.literal_eval("__import__('os').getcwd()")
+except (ValueError, SyntaxError) as err:
+    print(type(err).__name__)</code></pre>
+      <p>Output on CPython 3.15.2:</p>
+      <pre><code>True
+pickle executed arbitrary code
+{'qty': 2, 'tags': ['a']}
+ValueError</code></pre>
+      <p>The <code>Payload</code> object's <code>__reduce__</code> names the built-in <code>print</code> and its argument; <code>pickle.loads</code> calls <code>print</code> while reconstructing it. The example prints a message, but the same mechanism calls any callable the attacker names. Do not unpickle untrusted bytes; use JSON or another data-only format, and if a signed token must carry data, verify an HMAC before parsing it. <code>ast.literal_eval</code> evaluates only Python literal syntax, so it parses dictionaries, lists, numbers, and strings and rejects calls such as <code>__import__('os').getcwd()</code> with <code>ValueError</code>; it is not a general parser for untrusted structured formats. <code>eval</code> and <code>exec</code> execute arbitrary Python expressions and statements and must not receive untrusted input.</p>
+      <p>The safe YAML loader rejects Python-specific tags instead of constructing objects. The following example was run with PyYAML 6.0.5:</p>
+      <pre><code>import yaml
+
+print(yaml.safe_load("name: order\ncount: 3\n"))
+try:
+    yaml.safe_load("!!python/object/apply:os.system ['echo unsafe']")
+except yaml.YAMLError as err:
+    print(type(err).__name__)</code></pre>
+      <p>Output on CPython 3.15.2 with PyYAML 6.0.5:</p>
+      <pre><code>{'name': 'order', 'count': 3}
+ConstructorError</code></pre>
+      <p><code>yaml.safe_load</code> parses the first document into a dictionary and raises <code>ConstructorError</code> for the Python object tag. Passing <code>Loader=yaml.Loader</code> to <code>yaml.load</code>, or calling <code>yaml.unsafe_load</code>, enables constructors that can execute code. Even a safe parser can consume excessive memory or recursion depth on a large or alias-heavy document, so limit request size and nesting before parsing YAML from external sources; JSON with a size limit is the narrower format when YAML features are not needed.</p>
+
+      <h3>1.2 Secret generation and constant-time comparison</h3>
+      <p>The <code>random</code> module implements a <strong>pseudorandom number generator</strong> (PRNG) based on the Mersenne Twister algorithm. Its output is statistically uniform for simulations and games, but the internal state can be reconstructed from enough observed outputs, so tokens, password reset links, session identifiers, and API keys must not come from <code>random</code>. The <code>secrets</code> module draws from the operating system's <strong>cryptographically secure pseudorandom number generator</strong> (CSPRNG) intended for security-sensitive values.</p>
+      <pre><code>import hmac
+import secrets
+
+token = secrets.token_urlsafe(32)
+print(len(token), hmac.compare_digest(token, token), hmac.compare_digest(token, token + "x"))</code></pre>
+      <p>Output on CPython 3.15.2:</p>
+      <pre><code>43 True False</code></pre>
+      <p><code>secrets.token_urlsafe(32)</code> returns a URL-safe text token with 32 bytes of randomness, which is 43 characters after encoding; only its length is printed because the value changes every run. <code>hmac.compare_digest</code> compares two byte strings or ASCII-only text strings in a way designed not to exit early at the first differing byte, so verification of MACs, signatures, and tokens does not leak timing information through early returns. Ordinary <code>==</code> is not designed for that property. Comparing tokens in constant time is one part of token handling; passwords still require a slow key derivation function such as <code>hashlib.scrypt</code> or Argon2 with a unique salt, not encryption or a fast hash.</p>
+
+      <h3>1.3 Assertions and interpreter optimization</h3>
+      <p>An <code>assert</code> statement is a debugging aid, not an access control or input validation mechanism. The interpreter removes <code>assert</code> statements when it runs with the <code>-O</code> optimization flag or with <code>PYTHONOPTIMIZE</code> set in the environment, so a check written only as an assertion disappears in optimized production runs.</p>
+      <pre><code>def require_admin(role):
+    assert role == "admin", "admins only"
+    return True
+
+print(require_admin("guest"))</code></pre>
+      <p>Running the script normally raises <code>AssertionError: admins only</code>. Running <code>python -O script.py</code> prints the following on CPython 3.15.2:</p>
+      <pre><code>True</code></pre>
+      <p>The optimized interpreter has no assertion left to fail, so the function accepts a guest role. Use an explicit conditional with <code>if</code> and <code>raise</code>, such as <code>if role != "admin": raise PermissionError("admins only")</code>, for security decisions and input checks. Keep <code>assert</code> for tests and internal invariants that should already hold, and remember that pytest rewrites assertions during test collection for reporting while production scripts do not.</p>
     </section>
 
     <section class="card">
-      <h2>2. Performance Profiling &amp; CPython Internals</h2>
-      <ul>
-        <li><strong>Measure Before Optimizing:</strong> Use <code>python -m cProfile -s cumtime app.py</code>, <code>py-spy</code> (zero-overhead production flamegraphs!), and built-in <code>tracemalloc</code> for pinpointing exact lines leaking memory!</li>
-        <li><strong>How CPython Executes Your Code:</strong> Source <code>.py</code> &rarr; AST &rarr; <strong>Bytecode</strong> (cached in <code>__pycache__/*.pyc</code>; inspect any function with <code>import dis; dis.dis(fn)</code>!) &rarr; Adaptive Specializing Interpreter (3.11+) + experimental Copy-and-Patch <strong>JIT Compiler (PEP 744 in 3.13/3.14+)</strong>!</li>
-        <li><strong>High-Impact Python Speed Wins:</strong> (1) Fix <code>O(n^2)</code> list lookups with <code>set</code>/<code>dict</code>, (2) Move work into C-speed built-ins (<code>sum</code>, <code>"".join</code>, comprehensions, <code>itertools</code>), (3) Vectorize numerical loops with NumPy/Polars, (4) Use <code>slots=True</code> on millions of objects.</li>
-      </ul>
+      <h2>2. Profiling before optimizing</h2>
+      <p><strong>Profiling</strong> measures where a program spends time or memory so that optimization targets evidence instead of guesses. A <strong>deterministic profiler</strong> records every function call or allocator event, which gives exact call counts at the cost of runtime overhead; a <strong>sampling profiler</strong> periodically records the current call stack with lower overhead but does not count every call. The standard library provides <code>cProfile</code>, <code>pstats</code>, <code>timeit</code>, and <code>tracemalloc</code>.</p>
+
+      <h3>2.1 Call counts with <code>cProfile</code> and allocation tracking</h3>
+      <p><code>cProfile</code> records calls made during a run, and <code>pstats</code> formats the results by total time, internal time, or call count. Internal time (<code>tottime</code>) excludes time spent in subcalls; cumulative time (<code>cumtime</code>) includes it. Allocation tracking through <code>tracemalloc</code> records Python memory blocks allocated while tracing is active and reports current and peak sizes in bytes.</p>
+      <pre><code>import cProfile
+import pstats
+import tracemalloc
+
+def square_sum(n):
+    return sum(i * i for i in range(n))
+
+profiler = cProfile.Profile()
+profiler.runcall(square_sum, 1000)
+stats = pstats.Stats(profiler)
+for func, values in stats.stats.items():
+    if func[2] == "square_sum":
+        print("recorded calls:", values[0])
+
+tracemalloc.start()
+block = bytearray(1_000_000)
+current, peak = tracemalloc.get_traced_memory()
+print(current &gt;= 1_000_000, peak &gt;= current)
+del block
+print(tracemalloc.get_traced_memory()[0] &lt; current)
+tracemalloc.stop()</code></pre>
+      <p>Output on CPython 3.15.2:</p>
+      <pre><code>recorded calls: 1
+True True
+True</code></pre>
+      <p>The dictionary <code>stats.stats</code> maps a function identifier to recorded values, including the primitive call count, total call count, and timings; the loop selects the entry for <code>square_sum</code> to print a deterministic count instead of a machine-dependent timing. In typical debugging, call <code>pstats.Stats(profiler).sort_stats("cumtime").print_stats(20)</code> to see the hottest cumulative functions. The profiler's per-call hook adds overhead, so very small functions appear disproportionately expensive under <code>cProfile</code>; use its numbers to find candidates and measure real end-to-end runs before and after a change. <code>tracemalloc</code> tracks allocations made through Python's memory allocators; the exact byte count includes allocator overhead and varies with the object and interpreter version, so the example checks bounds rather than printing a fixed total.</p>
+
+      <h3>2.2 Microbenchmarks with <code>timeit</code></h3>
+      <p>A <strong>microbenchmark</strong> measures a small code fragment in isolation to compare alternative implementations or estimate constant factors. <code>timeit.timeit</code> executes a statement repeatedly and returns elapsed seconds, reducing timer resolution noise through repetition. Results depend on the interpreter build, CPU, loaded libraries, cache state, and garbage collector, so a single number is not evidence of a general speedup.</p>
+      <pre><code>import timeit
+
+setup = "data = list(range(1000))"
+list_seconds = timeit.timeit("[x * x for x in data]", setup=setup, number=500)
+gen_seconds = timeit.timeit("list(x * x for x in data)", setup=setup, number=500)
+print(list_seconds &gt; 0, gen_seconds &gt; 0)
+print(type(list_seconds).__name__)</code></pre>
+      <p>Output on CPython 3.15.2:</p>
+      <pre><code>True True
+float</code></pre>
+      <p>The script reports only that both timings are positive floats; the actual values differ on every run and across machines. To compare two implementations, repeat the measurement, report a median and spread, and verify the difference on a representative workload. A list comprehension and an equivalent generator wrapped in <code>list()</code> allocate in different places and have different constant factors; the faster one in a toy benchmark may not be the bottleneck in an application. Measure the application with a profiler first, then keep a benchmark that reproduces the hot path.</p>
     </section>
 
     <section class="card">
-      <h2>3. Live Demo: Python Security &amp; Internals Code Auditor</h2>
-      <p>Select a subtle Python code snippet to audit its hidden security or production risk:</p>
+      <h2>3. CPython compilation, bytecode and the experimental JIT</h2>
+      <p>The <strong>CPython compiler</strong> translates Python source into a code object containing bytecode instructions, constants, names, and line tables for a specific interpreter version. The <strong>evaluation loop</strong> executes those instructions and handles object allocation, calls, and exceptions. Bytecode is an implementation detail of CPython rather than part of the language specification, and other implementations such as PyPy compile Python differently.</p>
+
+      <h3>3.1 Inspecting code objects and <code>dis</code></h3>
+      <p>The <code>dis</code> module disassembles CPython code objects into readable instruction names. A function's <code>__code__</code> attribute exposes compile-time metadata such as <code>co_varnames</code>, <code>co_argcount</code>, and <code>co_consts</code>. The output is specific to the running CPython version and build and can change between patch releases as the compiler and instruction set evolve.</p>
+      <pre><code>import dis
+
+def add(a, b):
+    return a + b
+
+print(add.__code__.co_varnames, add.__code__.co_argcount)
+dis.dis(add)</code></pre>
+      <p>Output on CPython 3.15.2:</p>
+      <pre><code>('a', 'b') 2
+  3           RESUME                   0
+
+  4           LOAD_FAST_BORROW_LOAD_FAST_BORROW 1 (a, b)
+              BINARY_OP                0 (+)
+              RETURN_VALUE</code></pre>
+      <p>The code object records the parameter names and argument count, and <code>dis.dis</code> shows a combined load instruction followed by <code>BINARY_OP</code> and <code>RETURN_VALUE</code>; the combined instruction and its mnemonic are specific to this CPython 3.15.2 build. Reading disassembly helps when diagnosing behavior such as default-argument evaluation or exception table layout, but application code must not depend on instruction names or offsets.</p>
+
+      <h3>3.2 The adaptive specializing interpreter and the JIT</h3>
+      <p>Since Python 3.11, CPython's evaluation loop includes an <strong>adaptive specializing interpreter</strong>: after a bytecode instruction has executed several times with the same operand types, the interpreter replaces it with a specialized form that handles that type combination with fewer checks, while retaining a fallback for other types. Specialization is internal and guarded by type checks, so it does not change Python semantics. The bytecode shown by a static disassembly is the generic form; the <code>dis</code> module can show adaptive forms for code that has warmed up, and those forms are version-specific implementation details.</p>
+      <p>A <strong>just-in-time (JIT) compiler</strong> translates frequently executed bytecode into native machine code while the program runs. Python Enhancement Proposal (PEP) 744 specifies an experimental copy-and-patch JIT compiler for CPython; it is available in some official builds as an experimental feature and is not required to run Python programs. Its availability and behavior depend on the build configuration and platform, and performance must be measured for a specific workload and build rather than assumed from the feature name. The language-level guidance in this module does not depend on the JIT: algorithm and data-structure choices from lessons 3 and 4, I/O handling from lesson 14, and evidence from the profilers in section 2 affect far more programs than the compiler tier.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Demonstration: security defect lookup model</h2>
+      <p>The demonstration displays fixed guidance for four defects: an authorization check written with <code>assert</code>, <code>pickle</code> on untrusted input, <code>random</code> used for a security token, and an unsafe YAML loader. It is a lookup table of text strings in the page script and executes no attack or Python code. The mechanisms behind each entry were tested separately in section 1; the output's uppercase warnings are fixed strings from the original page, not measurements.</p>
       <div class="demo-box">
         <div class="controls">
           <select id="audSel">
-            <option value="assert">assert user.role == "admin", "Admins only"</option>
-            <option value="pickle">session = pickle.loads(base64.b64decode(cookie))</option>
-            <option value="rand">token = "".join(random.choices(string.ascii_letters, k=32))</option>
-            <option value="yaml">cfg = yaml.load(user_uploaded_yaml)</option>
+            <option value="assert">if user.role &ne; "admin": assert False</option>
+            <option value="pickle">pickle.loads(request.cookies["session"])</option>
+            <option value="rand">reset_token = str(random.randint(100000, 999999))</option>
+            <option value="yaml">yaml.load(request.body, Loader=yaml.Loader)</option>
           </select>
-          <button class="btn" id="audBtn" type="button">Audit Python Snippet</button>
+          <button class="btn" id="audBtn" type="button">Audit Snippet</button>
         </div>
         <div id="audOut" class="output-panel"></div>
       </div>
     </section>
 
+    <section class="card">
+      <h2>5. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Using <code>assert</code> for authorization or input validation.</strong> <code>python -O</code> removes the assertion and the check disappears; use an explicit conditional that raises an exception.</li>
+        <li><strong>Deserializing untrusted <code>pickle</code> data.</strong> The stream can name any importable callable and run it during unpickling. Use JSON or a verified signature over data parsed by a non-executing format.</li>
+        <li><strong>Calling <code>yaml.load</code> with an unsafe loader or <code>yaml.unsafe_load</code>.</strong> Python tags construct arbitrary objects. Use <code>yaml.safe_load</code> and bound document size and nesting before parsing untrusted input.</li>
+        <li><strong>Passing user input to <code>eval</code> or <code>exec</code>.</strong> Both execute arbitrary Python. Parse literals with <code>ast.literal_eval</code> or structured data with <code>json.loads</code>, with size limits.</li>
+        <li><strong>Generating tokens with <code>random</code>.</strong> The Mersenne Twister state is predictable from observed outputs. Use <code>secrets</code> for security tokens; use <code>random</code> only for simulations and non-security choices.</li>
+        <li><strong>Comparing secrets with <code>==</code>.</strong> Ordinary equality can stop at the first differing byte. Use <code>hmac.compare_digest</code> for tokens and MACs, and store passwords through a slow salted key derivation function.</li>
+        <li><strong>Treating <code>repr</code> or <code>pprint</code> as an output sanitizer.</strong> Formatting for developers does not escape HTML, SQL, shell syntax, or log injection characters and can expose secrets. Encode for the specific destination and redact sensitive fields.</li>
+        <li><strong>Optimizing before profiling.</strong> Changing a function based on intuition can leave the actual hot path untouched or make code less clear. Profile a representative workload, change one measured bottleneck, and compare before and after results.</li>
+        <li><strong>Relying on one microbenchmark or profiler timing.</strong> Timings vary with hardware, caching, garbage collection, and profiler overhead. Repeat measurements, report spread, and verify with end-to-end tests; treat specialization and JIT behavior as experimental, version-specific details.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. References</h2>
+      <ul>
+        <li><a href="https://docs.python.org/3/library/pickle.html" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>pickle</code>: Python object serialization</a></li>
+        <li><a href="https://docs.python.org/3/library/pickle.html#restricting-globals" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>pickle</code>: Restricting globals and security warnings</a></li>
+        <li><a href="https://docs.python.org/3/library/ast.html#ast.literal_eval" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>ast.literal_eval</code></a></li>
+        <li><a href="https://docs.python.org/3/library/secrets.html" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>secrets</code>: Generating random numbers for managing secrets</a></li>
+        <li><a href="https://docs.python.org/3/library/random.html" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>random</code>: Generate pseudo-random numbers</a></li>
+        <li><a href="https://docs.python.org/3/library/hmac.html" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>hmac</code>: Keyed-Hashing for Message Authentication</a></li>
+        <li><a href="https://docs.python.org/3/library/profile.html" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>profile</code> and <code>cProfile</code>: Python profilers</a></li>
+        <li><a href="https://docs.python.org/3/library/timeit.html" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>timeit</code>: Measure execution time of small code snippets</a></li>
+        <li><a href="https://docs.python.org/3/library/tracemalloc.html" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>tracemalloc</code>: Trace memory allocations</a></li>
+        <li><a href="https://docs.python.org/3/library/dis.html" target="_blank" rel="noopener noreferrer">Python Standard Library — <code>dis</code>: Disassembler for Python bytecode</a></li>
+        <li><a href="https://peps.python.org/pep-0744/" target="_blank" rel="noopener noreferrer">PEP 744 — JIT Compilation</a></li>
+        <li><a href="https://pyyaml.org/wiki/PyYAMLDocumentation" target="_blank" rel="noopener noreferrer">PyYAML documentation — Loading YAML safely</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. Review questions</h2>
+      <ol>
+        <li>Why is unpickling untrusted data equivalent to executing code, and which method in the <code>Payload</code> example makes that possible?</li>
+        <li>What does <code>yaml.safe_load</code> do when it encounters a <code>!!python/object/apply</code> tag, and what exception did the example report?</li>
+        <li>What does <code>ast.literal_eval</code> allow and reject compared with <code>eval</code>?</li>
+        <li>Why must security tokens come from <code>secrets</code> rather than <code>random</code>, and why does token comparison use <code>hmac.compare_digest</code>?</li>
+        <li>What happens to <code>assert role == "admin"</code> when a script runs under <code>python -O</code>, and how should the role check be written instead?</li>
+        <li>What is the difference between <code>tottime</code> and <code>cumtime</code> in a <code>cProfile</code> report, and why does the lesson print a call count instead of profiler timings?</li>
+        <li>Why is a single <code>timeit</code> result insufficient evidence that one implementation is faster in an application?</li>
+        <li>What does the adaptive specializing interpreter change after warm-up, and why is the experimental JIT not required for language-level performance reasoning?</li>
+      </ol>
+    </section>
+
     <nav class="lesson-footer">
-      <a href="15. testingPytestFixturesMockingAndPropertyTesting.html">&larr; Lesson 15: Testing With pytest</a>
-      <a href="../02 — Practice & Challenges/interactive-python-challenges.html">Launch Python Interactive Arcade &rarr;</a>
+      <a href="15. testingPytestFixturesMockingAndPropertyTesting.html">&larr; Lesson 15: Testing &amp; Mocking</a>
+      <a href="../02 — Practice &amp; Challenges/interactive-python-challenges.html">Launch Python Interactive Arcade &rarr;</a>
     </nav>
   </main>
 

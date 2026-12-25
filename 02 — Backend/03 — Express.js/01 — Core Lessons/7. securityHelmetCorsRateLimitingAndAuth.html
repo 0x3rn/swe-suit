@@ -18,60 +18,216 @@
 
   <main class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 7 &bull; Production Hardening</span>
-      <h1>Helmet, Strict CORS, Rate Limiting, Trust Proxy &amp; Auth Middleware</h1>
-      <p>Out of the box, Express is intentionally barebones. Apply these 6 mandatory security layers on every production Express API.</p>
+      <span class="lesson-badge">Lesson 7 &bull; Hardening the HTTP boundary</span>
+      <h1>Security headers, CORS, proxy trust, rate limiting and authentication middleware</h1>
+      <p>Scope: the Express middleware controls that harden the HTTP boundary — Helmet security headers, Cross-Origin Resource Sharing (CORS) configuration, the <code>trust proxy</code> setting, rate limiting, authentication and authorization middleware, and webhook signature checks. The lesson assumes the middleware ordering from lesson 3 and the raw-body handling from lesson 2; it does not replace a full application-security audit.</p>
     </header>
 
     <section class="card">
-      <h2>1. The 6 Essential Express Security Controls</h2>
-      <pre><code>import helmet from 'helmet';
-import cors from 'cors';
-import rateLimit from 'express-rate-limit';
-
-app.disable('x-powered-by');
-app.set('trust proxy', 1); // ONLY exact hop count behind Nginx/Cloudflare/ALB (NEVER true blindly!)
-
-app.use(helmet()); // Sets HSTS, X-Content-Type-Options, Frame-Ancestors, CSP defaults
-app.use(cors({
-  origin: ['https://app.example.com'], // NEVER origin: '*' with credentials: true!
-  credentials: true
-}));
-
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 20,              // Stricter cap on /login &amp; /reset-password!
-  standardHeaders: 'draft-8',
-  legacyHeaders: false
-});
-app.use('/v1/auth', authLimiter);</code></pre>
-      <div class="warn">
-        <strong>Why <code>app.set('trust proxy', true)</code> Is Dangerous!</strong><br>
-        Setting <code>trust proxy</code> to boolean <code>true</code> trusts ANY <code>X-Forwarded-For</code> header sent directly by an attacker—letting bots spoof a brand-new IP on every request and completely bypass <code>express-rate-limit</code>! Always pass the exact proxy hop count (e.g., <code>1</code> behind Cloudflare or ALB).
-      </div>
+      <h2>1. Which control addresses which threat</h2>
+      <p>No single middleware secures an Express API. Each control below addresses a specific class of request or browser behaviour, and each fails in a characteristic way when it is omitted or configured incorrectly. <strong>Cross-Origin Resource Sharing</strong> (CORS) is a browser mechanism that lets a server tell a browser which other origins may read its responses. <strong>Cross-Site Request Forgery</strong> (CSRF) is an attack in which a hostile site causes a logged-in user's browser to send a state-changing request to another site. <strong>Cross-Site Scripting</strong> (XSS) is the injection of executable script into pages viewed by other users. <strong>Content Security Policy</strong> (CSP) is a response header that restricts which sources of script, style and other content a browser will load, and HTTP Strict Transport Security (HSTS) is a header that makes a browser use HTTPS for a host for a stated period.</p>
+      <table>
+        <thead><tr><th>Control</th><th>Threat it reduces</th><th>What it does not do</th></tr></thead>
+        <tbody>
+          <tr><td>Helmet response headers</td><td>XSS impact through script-source restrictions, MIME-type sniffing, framing and referrer leakage</td><td>Validate input or authorize requests</td></tr>
+          <tr><td>CORS allowlist</td><td>Reads of API responses by scripts running on other origins in a browser</td><td>Stop CSRF, curl, server-to-server calls or direct navigation; authenticate a caller</td></tr>
+          <tr><td>Correct <code>trust proxy</code> setting</td><td>Spoofed client IP addresses through forged forwarding headers</td><td>Trust the proxy itself; proxies must overwrite the forwarding headers</td></tr>
+          <tr><td>Rate limiting</td><td>Brute force, credential stuffing and request floods from one key</td><td>Stop distributed attacks or large single requests (body limits do that)</td></tr>
+          <tr><td>Authentication and authorization</td><td>Unauthenticated access and access to resources the caller does not own</td><td>Protect public routes or replace input validation</td></tr>
+          <tr><td>Raw-body HMAC verification</td><td>Forged webhook events</td><td>Make the event unique; replay protection needs a timestamp or event identifier check</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section class="card">
-      <h2>2. Composable Auth &amp; Role Middleware</h2>
-      <pre><code>export function requireRole(...allowedRoles) {
-  return (_req, res, next) => {
-    const user = res.locals.user;
-    if (!user) return next(new AppError(401, 'Authentication required'));
-    if (!allowedRoles.includes(user.role)) return next(new AppError(403, 'Forbidden'));
-    next();
+      <h2>2. Security headers with Helmet</h2>
+      <p><strong>Helmet</strong> is an npm middleware collection that sets HTTP response headers with security-related defaults. At the audit date its readme states that <code>helmet()</code> sets 13 response headers, including <code>Content-Security-Policy</code>, <code>Strict-Transport-Security</code>, <code>X-Content-Type-Options</code>, <code>Cross-Origin-Resource-Policy</code>, <code>Cross-Origin-Opener-Policy</code>, <code>Referrer-Policy</code> and <code>X-Frame-Options</code>. The defaults are a starting point, not a universal policy: the default CSP permits only same-origin scripts, so a page that uses inline scripts or third-party scripts needs an explicit policy (nonces, hashes or listed sources) rather than a disabled header. Each header can be configured or disabled individually with the options object.</p>
+      <pre><code>import express from 'express';
+import helmet from 'helmet';
+
+const app = express();
+app.disable('x-powered-by'); // removes the default X-Powered-By: Express header
+
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      // Keep Helmet's defaults and permit images from one CDN.
+      "img-src": ["'self'", 'data:', 'https://cdn.example.com'],
+    },
+  },
+}));
+// Effect: responses include the Helmet headers; a page loading a script from an unlisted origin is blocked by the browser.
+// For an HTTPS deployment, Helmet's Strict-Transport-Security header is meaningful only once the client is on HTTPS (or after a redirect).</code></pre>
+      <p>Two limits matter in practice. Helmet sets headers on HTTP responses; it cannot repair an XSS vulnerability in an application that renders untrusted input into HTML. And the headers apply to browser behaviour only: an API client that ignores CSP and HSTS is unaffected. Helmet belongs near the top of the middleware stack so that error and rate-limit responses carry the headers too.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. CORS configuration</h2>
+      <p>A browser treats two URLs as <strong>different origins</strong> when their scheme, host or port differs. By default, script in a page on one origin cannot read the response of a cross-origin request. CORS lets the server opt in by returning <code>Access-Control-Allow-Origin</code> and related headers. For requests that are not "simple" — those with an <code>Authorization</code> header, a JSON content type or certain methods — the browser first sends a preflight <code>OPTIONS</code> request asking which methods and headers are allowed. The <code>cors</code> npm package implements the response headers and answers preflight requests when mounted before the routes.</p>
+      <pre><code>import cors from 'cors';
+
+const allowedOrigins = new Set(['https://app.example.com', 'https://admin.example.com']);
+
+app.use(cors({
+  origin(origin, callback) {
+    // Requests without an Origin header (curl, same-origin navigation, server-to-server) have origin === undefined.
+    if (!origin || allowedOrigins.has(origin)) return callback(null, true);
+    return callback(new AppError(403, 'cors_origin_denied', 'Origin not allowed'));
+  },
+  credentials: true,                       // allows cookies and Authorization credentials in cross-origin requests
+  methods: ['GET', 'POST', 'PATCH', 'DELETE'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
+  maxAge: 600,                             // seconds the browser may cache the preflight result
+}));
+// Effect: https://app.example.com receives Access-Control-Allow-Origin: https://app.example.com and Vary: Origin;
+// any other browser origin is rejected by the origin callback.</code></pre>
+      <table>
+        <thead><tr><th>Setting</th><th>Behaviour</th><th>Risk</th></tr></thead>
+        <tbody>
+          <tr><td><code>origin: ['https://app.example.com']</code></td><td>Only listed origins receive the CORS headers; the matched origin is reflected.</td><td>Low, provided the list contains only origins the application controls.</td></tr>
+          <tr><td><code>origin: '*'</code></td><td>Any origin may read responses without credentials.</td><td>Public read endpoints only. Browsers refuse <code>Access-Control-Allow-Origin: *</code> together with <code>credentials: true</code>.</td></tr>
+          <tr><td><code>origin: true</code></td><td>Reflects whatever <code>Origin</code> the request carries.</td><td>With <code>credentials: true</code>, any website can make credentialed cross-origin requests and read the responses. Equivalent to disabling the allowlist.</td></tr>
+          <tr><td>No <code>allowedHeaders</code> for a custom header</td><td>Preflight does not list the header.</td><td>The browser blocks the real request even though the server would accept it.</td></tr>
+          <tr><td><code>credentials: true</code> with cookie authentication</td><td>Permits <code>Set-Cookie</code> and cookie sending across origins.</td><td>Needs an exact origin allowlist; also review <code>SameSite</code> cookie attributes.</td></tr>
+        </tbody>
+      </table>
+      <p>CORS is enforced by browsers, not by servers. A command-line client, a server-side script or a hostile site posting a form sends the request regardless of CORS; the browser only prevents a script on another origin from reading the response. That is why CORS neither authenticates callers nor prevents CSRF. For cookie-authenticated state-changing endpoints, CSRF protection comes from <code>SameSite</code> cookies plus a CSRF token or an equivalent check on a header the browser cannot add cross-site without a preflight.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. <code>trust proxy</code> and client address spoofing</h2>
+      <p>The <code>trust proxy</code> application setting tells Express whether to derive the client's Internet Protocol (IP) address, protocol and host from forwarding headers such as <code>X-Forwarded-For</code>, <code>X-Forwarded-Proto</code> and <code>X-Forwarded-Host</code>. Those headers are ordinary request headers: unless the nearest trusted proxy removes or overwrites them, a client can send any value. With the default <code>trust proxy</code> of <code>false</code>, Express ignores them and uses the socket address as <code>req.ip</code>. With <code>true</code>, Express takes the left-most entry in <code>X-Forwarded-For</code>, which a direct client can set to any value.</p>
+      <table>
+        <thead><tr><th>Setting</th><th>Address used for <code>req.ip</code></th><th>When it is correct</th></tr></thead>
+        <tbody>
+          <tr><td><code>false</code> (default)</td><td>Socket address of the immediate peer</td><td>The application receives traffic directly, with no reverse proxy in front.</td></tr>
+          <tr><td><code>true</code></td><td>Left-most entry of <code>X-Forwarded-For</code></td><td>Only when the last proxy overwrites the header and no client can reach the application directly. Otherwise any client can claim any IP.</td></tr>
+          <tr><td><code>1</code> (hop count)</td><td>One hop from the socket, read from the right of <code>X-Forwarded-For</code></td><td>Exactly one trusted proxy sits in front of every request. Wrong if some clients reach the application through fewer or more hops.</td></tr>
+          <tr><td>IP, subnet or list, for example <code>'loopback'</code></td><td>First address in the chain that is not a trusted proxy</td><td>The proxy addresses are fixed and known (the recommended form when practical).</td></tr>
+          <tr><td>Function <code>(ip, hop) =&gt; boolean</code></td><td>Determined by the function</td><td>Custom topology that the built-in forms cannot express.</td></tr>
+        </tbody>
+      </table>
+      <p>The Express "behind proxies" guide warns that the hop count must match the actual topology on every path, including health checks and alternate deployments. If a request can reach the application with fewer hops than configured, the client controls the leftover entries. The setting affects <code>req.ip</code>, <code>req.ips</code>, <code>req.protocol</code>, <code>req.hostname</code> and <code>req.subdomains</code>, and the rate limiter keys its counters on the resolved client address. An incorrectly high trust setting therefore lets an attacker rotate a fake IP per request and bypass IP-based limits.</p>
+      <pre><code>// One reverse proxy (for example an application load balancer) in front, and the application is not reachable directly.
+app.set('trust proxy', 1);
+
+// More precise: trust only the proxy addresses or ranges.
+app.set('trust proxy', ['loopback', '10.0.0.0/8']);
+
+// Request through that proxy with: X-Forwarded-For: 203.0.113.9, 198.51.100.7
+// req.ip    =&gt; '203.0.113.9'  (the left-hand value is not trusted unless it follows the trusted chain)
+// req.ips   =&gt; ['203.0.113.9', '198.51.100.7']</code></pre>
+    </section>
+
+    <section class="card">
+      <h2>5. Rate limiting with <code>express-rate-limit</code></h2>
+      <p><strong>Rate limiting</strong> caps how many requests a key may make in a time window. <code>express-rate-limit</code> is the npm middleware used in this module; its options include <code>windowMs</code> (window length in milliseconds), <code>limit</code> (maximum requests per window per key, the option that replaced <code>max</code>), <code>standardHeaders</code> to emit the IETF <code>RateLimit</code> header fields, <code>legacyHeaders</code> and <code>store</code>. When the limit is exceeded it responds with <code>429 Too Many Requests</code> and a <code>Retry-After</code> header. The default key is the client IP address derived from <code>req.ip</code>, which is why the <code>trust proxy</code> setting must be correct before the limiter is enabled.</p>
+      <pre><code>import rateLimit from 'express-rate-limit';
+
+// General API limiter.
+const apiLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 120,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+});
+
+// Stricter limiter for credential endpoints.
+const authLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  limit: 20,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+});
+
+app.use('/v1', apiLimiter);
+app.use('/v1/auth', authLimiter);</code></pre>
+      <p>The default store keeps counters in the memory of one process. With four application instances behind a load balancer, a client can make up to four times the configured number of requests, and a restart resets every counter. A shared store, such as a Redis-backed store for <code>express-rate-limit</code>, keeps one counter across instances. The limiter also exposes the headers listed above on allowed responses, so clients can back off before reaching <code>429</code>.</p>
+    </section>
+
+    <section class="card">
+      <h2>6. Authentication and authorization middleware</h2>
+      <p><strong>Authentication</strong> establishes who the caller is. <strong>Authorization</strong> decides whether that caller may perform the requested operation on the specific resource. A <strong>JSON Web Token</strong> (JWT) is a compact claims format defined by RFC 7519; the common signed form is a JSON Web Signature (JWS, RFC 7515), which is signed and readable by anyone, not encrypted. Confidentiality requires a JSON Web Encryption (JWE, RFC 7516) token or transport security and careful storage. A server verifying a JWT must restrict accepted algorithms to an allowlist, verify the signature before reading claims, and check <code>exp</code>, <code>iss</code> and <code>aud</code>. RFC 8725 collects these token best practices.</p>
+      <pre><code>// requireAuth.mjs — verifies a JWS-signed access token and stores the caller on res.locals.
+import { jwtVerify } from 'jose'; // Web Crypto based JWT library
+
+const issuer = 'https://auth.example.com';
+const audience = 'https://api.example.com';
+const key = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+
+export async function requireAuth(req, res, next) {
+  const header = req.get('authorization') ?? '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return res.status(401).json({ error: 'authentication_required' });
+  try {
+    const { payload } = await jwtVerify(token, key, {
+      algorithms: ['ES256'],       // allowlist: never accept the token's own alg header
+      issuer,
+      audience,
+      clockTolerance: 30,          // seconds of allowed clock skew
+    });
+    res.locals.auth = { userId: payload.sub, role: payload.role };
+    return next();
+  } catch {
+    return res.status(401).json({ error: 'invalid_token' });
+  }
+}
+
+// requireRole.mjs — coarse-grained authorization; ownership is still checked per resource in the service.
+export function requireRole(...allowed) {
+  return (req, res, next) => {
+    const user = res.locals.auth;
+    if (!user) return next(new AppError(401, 'authentication_required', 'Authentication required'));
+    if (!allowed.includes(user.role)) return next(new AppError(403, 'forbidden', 'Forbidden'));
+    return next();
   };
 }
 
-// Clean declarative route protection:
 adminRouter.delete('/users/:id', requireAuth, requireRole('admin'), deleteUser);</code></pre>
-      <div class="tip">
-        <strong>Stripe / GitHub Webhooks in Express:</strong> Mount <code>app.post('/webhooks/stripe', express.raw({ type: 'application/json' }), verifyWebhookSignature)</code> <strong>BEFORE</strong> <code>app.use(express.json())</code> so HMAC verification sees the exact unmodified raw bytes!
-      </div>
+      <p>Role checks alone are not object-level authorization. A route such as <code>GET /v1/orders/:id</code> available to any customer must verify that the order belongs to <code>res.locals.auth.userId</code>, typically by including the owner in the database query. The OWASP API Security Top 10 (2023 edition) lists broken object-level authorization as API1, the most common API risk. For browser clients, session identifiers stored in cookies should be <code>httpOnly</code>, <code>secure</code> in production and <code>sameSite</code> set, and state-changing requests need CSRF protection when the browser sends the cookie automatically. Storing a bearer token in <code>localStorage</code> makes it readable by any script that achieves XSS, which is why <code>httpOnly</code> cookies with CSRF protection are the safer default for browser sessions.</p>
     </section>
 
     <section class="card">
-      <h2>3. Live Demo: Interactive Express Security Audit</h2>
-      <p>Check off each production Express security control below to evaluate your server's hardening score:</p>
+      <h2>7. Webhook signature verification</h2>
+      <p>A <strong>webhook</strong> is an HTTP request that a provider sends to notify the application of an event. Because anyone can send a request to a public URL, authenticity is established with a <strong>Hash-based Message Authentication Code</strong> (HMAC): a keyed digest of the exact request bytes using a secret shared with the provider. The route must read the raw bytes with <code>express.raw()</code> before any JSON parser runs, recompute the digest and compare it with the signature header in constant time using <code>crypto.timingSafeEqual()</code>. That function throws a <code>RangeError</code> when the two buffers have different lengths, so the lengths must be compared first.</p>
+      <pre><code>import { createHmac, timingSafeEqual } from 'node:crypto';
+
+const secret = Buffer.from(process.env.WEBHOOK_SIGNING_SECRET, 'utf8');
+const MAX_SKEW_SECONDS = 300;
+
+function verifyWebhook(header, rawBody, nowSeconds = Math.floor(Date.now() / 1000)) {
+  if (typeof header !== 'string') return false;
+  const match = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(header);
+  if (!match) return false;
+  const timestamp = Number(match[1]);
+  if (!Number.isSafeInteger(timestamp) || Math.abs(nowSeconds - timestamp) &gt; MAX_SKEW_SECONDS) return false;
+  const expected = createHmac('sha256', secret)
+    .update(`${timestamp}.`)
+    .update(rawBody)
+    .digest();                                      // Buffer, 32 bytes
+  const received = Buffer.from(match[2], 'hex');
+  return received.length === expected.length &amp;&amp; timingSafeEqual(received, expected);
+}
+
+// Registered before app.use(express.json()):
+app.post('/webhooks/payments', express.raw({ type: 'application/json', limit: '1mb' }), async (req, res, next) =&gt; {
+  if (!verifyWebhook(req.get('x-webhook-signature'), req.body)) {
+    return res.status(400).json({ error: 'invalid_signature' });
+  }
+  try {
+    const event = JSON.parse(req.body.toString('utf8'));
+    await webhookService.handle(event);             // deduplicate by event.id in the service
+    return res.status(202).json({ received: true });
+  } catch (err) {
+    return next(err);
+  }
+});</code></pre>
+      <p>Signing the timestamp together with the body limits replay of an old signed payload to the tolerance window; deduplicating by the provider's event identifier in durable storage prevents the same event from being applied twice within that window. Both checks are required: a valid signature only proves the provider created the message, not that it arrives once.</p>
+    </section>
+
+    <section class="card">
+      <h2>8. Demonstration: security control checklist</h2>
+      <p>The checklist counts how many of six controls are marked as configured. It is a self-assessment list, not a scanner: the score reflects only the boxes selected and does not inspect an application. The controls are the ones described in sections 2 to 7.</p>
       <div class="demo-box">
         <div style="display:flex; flex-direction:column; gap:8px;">
           <label><input type="checkbox" class="secChk" checked> <code>app.disable('x-powered-by')</code> + <code>helmet()</code> mounted</label>
@@ -83,6 +239,63 @@ adminRouter.delete('/users/:id', requireAuth, requireRole('admin'), deleteUser);
         </div>
         <div id="secScore" class="output-panel"></div>
       </div>
+      <p>The third box combines two settings: the hop count must match the deployment, and the Redis store is needed only when more than one instance handles requests. With a single instance the default in-memory store is sufficient for correctness, though it resets on restart.</p>
+    </section>
+
+    <section class="card">
+      <h2>9. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong><code>trust proxy</code> set to <code>true</code> or to the wrong hop count.</strong> When clients can reach the application directly or through a different number of hops, they choose the <code>X-Forwarded-For</code> value. IP-based rate limits are bypassed and logs record false addresses. Set the exact proxy addresses or the hop count that holds for every path.</li>
+        <li><strong>A proxy that appends instead of overwriting forwarding headers.</strong> If the trusted edge proxy forwards a client-supplied <code>X-Forwarded-For</code>, the left-most entries are attacker-controlled. The outermost trusted proxy must remove or replace <code>X-Forwarded-For</code>, <code>X-Forwarded-Host</code> and <code>X-Forwarded-Proto</code>.</li>
+        <li><strong><code>origin: true</code> or a reflecting callback with <code>credentials: true</code>.</strong> Every origin is echoed back in <code>Access-Control-Allow-Origin</code>, so any website can make authenticated cross-origin requests. Use an allowlist of exact origins.</li>
+        <li><strong><code>origin: '*'</code> together with <code>credentials: true</code>.</strong> Browsers reject the response for credentialed requests, so cookies never work; developers sometimes "fix" it by reflecting the request origin, which creates the previous defect.</li>
+        <li><strong>Preflight blocked by missing allowed headers or methods.</strong> <code>Authorization</code>, <code>Content-Type</code> and custom headers such as <code>Idempotency-Key</code> must appear in <code>allowedHeaders</code>, and the method must be listed in <code>methods</code>. Mounting <code>cors()</code> after the routes leaves <code>OPTIONS</code> unhandled.</li>
+        <li><strong>Treating CORS as CSRF protection or authentication.</strong> Non-browser clients ignore CORS entirely, and a cross-site HTML form can send a POST without reading the response. Cookie-based state-changing endpoints need <code>SameSite</code> cookies and CSRF tokens or an origin check.</li>
+        <li><strong>Disabling Helmet's CSP instead of configuring it.</strong> Setting <code>contentSecurityPolicy: false</code> removes the main script-injection control. If a page needs inline or third-party scripts, configure nonces, hashes or explicit sources for that page's policy.</li>
+        <li><strong>In-memory rate-limit store behind a load balancer.</strong> Each instance counts separately, so the effective limit is the configured limit multiplied by the instance count, and restarts reset counters. Use a shared store and keep the limiter before expensive middleware.</li>
+        <li><strong>Rate limiting keyed on a spoofable address.</strong> With <code>trust proxy</code> set to <code>true</code>, a bot that sends a new <code>X-Forwarded-For</code> value on each request receives a fresh bucket. Fix the trust setting first; the limiter's own validation warns about an overly permissive setting.</li>
+        <li><strong>Accepting a JWT without verification or algorithm pinning.</strong> Decoding the payload without checking the signature, accepting the token's <code>alg</code> header, or omitting <code>exp</code>, <code>iss</code> and <code>aud</code> checks lets forged or expired tokens authenticate. Use a library that verifies and pass an explicit algorithm allowlist.</li>
+        <li><strong>Assuming a signed JWT is confidential.</strong> A JWS token is base64url-encoded and readable by anyone who holds it. Do not place secrets in its claims, and store it where XSS cannot read it.</li>
+        <li><strong>Role checks without resource ownership.</strong> A handler that verifies <code>role === 'customer'</code> but loads <code>GET /v1/orders/:id</code> by identifier alone lets one customer read another customer's order. Include the owner in the lookup or compare it before returning data.</li>
+        <li><strong>Verifying a webhook over the parsed object.</strong> Re-serialized JSON can differ in key order and whitespace. Register <code>express.raw()</code> before the global JSON parser and digest the original buffer.</li>
+        <li><strong>Comparing signatures with <code>===</code>, or calling <code>timingSafeEqual</code> on different lengths.</strong> String comparison leaks timing information about a valid prefix; <code>timingSafeEqual</code> throws a <code>RangeError</code> when buffer lengths differ, turning a forged signature into a <code>500</code>. Compare lengths first and handle a malformed header as an invalid signature.</li>
+        <li><strong>Verifying a signature without checking time or duplicates.</strong> A captured payload stays valid forever unless the timestamp is covered and bounded, and the same event can be delivered more than once. Enforce a tolerance window and deduplicate by event identifier.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>10. References</h2>
+      <ul>
+        <li><a href="https://expressjs.com/en/guide/behind-proxies.html" target="_blank" rel="noopener noreferrer">Express guide — Express behind proxies (<code>trust proxy</code> values and warnings)</a></li>
+        <li><a href="https://expressjs.com/en/5x/api/application/" target="_blank" rel="noopener noreferrer">Express 5.x API — Application settings (<code>trust proxy</code>, <code>x-powered-by</code>)</a></li>
+        <li><a href="https://expressjs.com/en/5x/api/request/" target="_blank" rel="noopener noreferrer">Express 5.x API — Request (<code>req.ip</code>, <code>req.ips</code>, <code>req.protocol</code>, <code>req.hostname</code>)</a></li>
+        <li><a href="https://helmetjs.github.io/" target="_blank" rel="noopener noreferrer">Helmet documentation (headers, defaults and configuration)</a></li>
+        <li><a href="https://github.com/expressjs/cors" target="_blank" rel="noopener noreferrer">cors — Readme (options, preflight, credentials)</a></li>
+        <li><a href="https://github.com/express-rate-limit/express-rate-limit" target="_blank" rel="noopener noreferrer">express-rate-limit — Readme (options, stores, proxy configuration)</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS" target="_blank" rel="noopener noreferrer">MDN — Cross-Origin Resource Sharing (CORS)</a></li>
+        <li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/CSP" target="_blank" rel="noopener noreferrer">MDN — Content Security Policy (CSP)</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc7519" target="_blank" rel="noopener noreferrer">RFC 7519 — JSON Web Token (JWT)</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc8725" target="_blank" rel="noopener noreferrer">RFC 8725 — JSON Web Token Best Current Practices</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110" target="_blank" rel="noopener noreferrer">RFC 9110 — HTTP Semantics (429 and authentication fields)</a></li>
+        <li><a href="https://owasp.org/API-Security/editions/2023/en/0x11-t10/" target="_blank" rel="noopener noreferrer">OWASP API Security Top 10 — 2023</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Cheat Sheet Series — Cross-Site Request Forgery Prevention</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Webhook_Security_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Cheat Sheet Series — Webhook Security</a></li>
+        <li><a href="https://nodejs.org/api/crypto.html" target="_blank" rel="noopener noreferrer">Node.js documentation — <code>node:crypto</code> (<code>createHmac</code>, <code>timingSafeEqual</code>)</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>11. Review questions</h2>
+      <ol>
+        <li>Why does CORS not prevent CSRF, and which controls do protect a cookie-authenticated state-changing endpoint?</li>
+        <li>What is the difference between <code>trust proxy</code> set to <code>false</code>, <code>true</code> and <code>1</code>, and which values of <code>req.ip</code> does each produce for a direct client that sends <code>X-Forwarded-For: 1.2.3.4</code>?</li>
+        <li>Explain why <code>origin: true</code> with <code>credentials: true</code> is a CORS misconfiguration.</li>
+        <li>Why does the default <code>express-rate-limit</code> store undercount the effective limit across four application instances, and what fixes it?</li>
+        <li>What must be configured in <code>allowedHeaders</code> for a browser request that sends <code>Authorization</code> and <code>Idempotency-Key</code> headers?</li>
+        <li>Why is a JWS-signed JWT not confidential, and which checks must a verifier perform before trusting its claims?</li>
+        <li>Why must a webhook route use <code>express.raw()</code> before <code>express.json()</code>, and why is the length check needed before <code>timingSafeEqual()</code>?</li>
+        <li>A handler checks <code>requireRole('customer')</code> and then loads an order by its identifier. Which OWASP API risk remains, and how is it fixed?</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">

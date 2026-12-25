@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lesson 7: Auth Guards, @Roles() Reflector, @Public() &amp; Throttler</title>
+  <title>Lesson 7 — Authentication guards, RBAC and rate limiting | NestJS</title>
   <link rel="stylesheet" href="nestjs-styles.css">
 </head>
 <body>
@@ -18,47 +18,239 @@
 
   <main class="container">
     <header class="lesson-header">
-      <span class="lesson-badge">Lesson 7 &bull; Secure-by-Default NestJS</span>
-      <h1>Global Auth Guards, <code>@Public()</code>, <code>@Roles()</code> &amp; <code>@nestjs/throttler</code></h1>
-      <p>Lock down every route by default using <code>APP_GUARD</code> so a developer can NEVER forget to protect a new endpoint—then explicitly opt public routes in with <code>@Public()</code>!</p>
+      <span class="lesson-badge">Lesson 7 &bull; Guards, RBAC and rate limiting</span>
+      <h1>Authentication guards, role-based access control and rate limiting</h1>
+      <p>Scope: how NestJS guards distinguish authentication from authorization, how a global authentication guard leaves routes public through custom metadata, how role checks read handler metadata with <code>Reflector</code>, why registration order matters when several guards protect every route, and how <code>@nestjs/throttler</code> limits request rates. The lesson assumes the guard stage and global enhancer binding from lesson 4 and the decorator metadata model from lesson 2.</p>
     </header>
 
     <section class="card">
-      <h2>1. Secure-by-Default Pattern: Global <code>APP_GUARD</code> + <code>@Public()</code></h2>
-      <p>If you manually paste <code>@UseGuards(JwtAuthGuard)</code> onto 80 routes, sooner or later someone will forget it on route #81 and expose private customer data! Instead, register <code>JwtAuthGuard</code> globally via <code>{ provide: APP_GUARD, useClass: JwtAuthGuard }</code> in <code>AppModule</code>, and explicitly mark login/health routes with <code>@Public()</code>:</p>
-      <pre><code>export const IS_PUBLIC_KEY = 'isPublic';
+      <h2>1. Authentication guards and default-closed routes</h2>
+      <p><strong>Authentication</strong> is the process of verifying who is making a request. <strong>Authorization</strong> is the process of deciding whether that identity may perform the requested operation on the requested resource. In NestJS, both run in guards: a guard is a class implementing <code>CanActivate</code> whose <code>canActivate(context)</code> returns a boolean or a promise of one, where returning <code>true</code> lets the request continue and returning <code>false</code> makes the framework throw <code>ForbiddenException</code> (Hypertext Transfer Protocol (HTTP) status <code>403</code>). A guard that rejects a missing or invalid credential throws <code>UnauthorizedException</code> (HTTP <code>401</code>) itself, because <code>false</code> would report the wrong condition.</p>
+      <p>A common credential is a <strong>JSON Web Token (JWT)</strong>, a signed, base64url-encoded string whose payload contains <strong>claims</strong> such as the subject identifier and roles. The client sends it in the <code>Authorization: Bearer &lt;token&gt;</code> header, which makes the token a <strong>bearer token</strong>: whoever presents it is treated as its owner, so it must be transmitted only over encrypted connections and kept out of logs. The official <code>@nestjs/jwt</code> package provides <code>JwtService</code> for signing and verifying tokens.</p>
+      <p><strong>Default-closed</strong> means every route requires authentication unless it is explicitly marked as public. This is achieved by registering the authentication guard globally with the <code>APP_GUARD</code> token and reading a custom metadata key that marks public handlers. A new route is protected the moment it is added, and a route that should be reachable without a token must say so.</p>
+      <pre><code>// auth.decorators.ts
+import { SetMetadata } from '@nestjs/common';
+
+export const IS_PUBLIC_KEY = 'isPublic';
 export const Public = () =&gt; SetMetadata(IS_PUBLIC_KEY, true);
+
+// jwt-auth.guard.ts
+import {
+  CanActivate,
+  ExecutionContext,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { JwtService } from '@nestjs/jwt';
 
 @Injectable()
 export class JwtAuthGuard implements CanActivate {
-  constructor(private jwt: JwtService, private reflector: Reflector) {}
+  constructor(
+    private readonly jwt: JwtService,
+    private readonly reflector: Reflector,
+  ) {}
 
-  async canActivate(ctx: ExecutionContext): Promise&lt;boolean&gt; {
+  async canActivate(context: ExecutionContext): Promise&lt;boolean&gt; {
     const isPublic = this.reflector.getAllAndOverride&lt;boolean&gt;(IS_PUBLIC_KEY, [
-      ctx.getHandler(),
-      ctx.getClass(),
+      context.getHandler(),
+      context.getClass(),
     ]);
-    if (isPublic) return true;
-    // Verify Bearer token / HttpOnly cookie -> attach req.user -> return true or throw UnauthorizedException
+    if (isPublic) {
+      return true;
+    }
+
+    const request = context.switchToHttp().getRequest();
+    const header: string | undefined = request.headers.authorization;
+    const token = header?.startsWith('Bearer ') ? header.slice(7) : undefined;
+    if (!token) {
+      throw new UnauthorizedException('Missing access token');
+    }
+
+    try {
+      const payload = await this.jwt.verifyAsync(token);
+      request.user = { id: payload.sub, roles: payload.roles ?? [] };
+      return true;
+    } catch {
+      throw new UnauthorizedException('Invalid or expired access token');
+    }
   }
 }</code></pre>
+      <p>Effect: a request to a protected route without a token receives <code>401</code> and the handler never runs. A request with a valid, correctly signed token receives the verified claims attached as <code>request.user</code>. A route decorated with <code>@Public()</code>, such as a login or health endpoint, passes the guard without a token and the guard does not attempt to verify one. <code>Reflector.getAllAndOverride(key, [handler, class])</code> returns the metadata on the handler when present, otherwise the metadata on the controller class, so <code>@Public()</code> can be placed on either level and a handler-level decorator overrides a class-level one.</p>
+      <table>
+        <thead>
+          <tr><th>Situation</th><th>Result</th><th>Reason</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Route marked <code>@Public()</code></td><td>Request continues</td><td><code>Reflector</code> finds the metadata on the handler or its controller class.</td></tr>
+          <tr><td>No token on a protected route</td><td><code>401 Unauthorized</code></td><td>The guard throws <code>UnauthorizedException</code> before any pipe or handler runs.</td></tr>
+          <tr><td>Expired, malformed or wrongly signed token</td><td><code>401 Unauthorized</code></td><td><code>verifyAsync()</code> rejects and the guard converts the rejection into <code>UnauthorizedException</code>.</td></tr>
+          <tr><td>Valid token</td><td>Request continues with <code>request.user</code></td><td>Verified claims are stored on the request for later guards and parameter decorators.</td></tr>
+          <tr><td>Guard returns <code>false</code></td><td><code>403 Forbidden</code></td><td>The framework raises <code>ForbiddenException</code>. Use this only for an authenticated caller who lacks permission.</td></tr>
+        </tbody>
+      </table>
       <div class="tip">
-        <strong>Why Register Global Guards via <code>APP_GUARD</code> Instead of <code>app.useGlobalGuards()</code>?</strong><br>
-        <code>app.useGlobalGuards(new MyGuard())</code> sits OUTSIDE the DI container so it cannot inject <code>Reflector</code>, <code>JwtService</code>, or <code>ConfigService</code> cleanly! Using <code>{ provide: APP_GUARD, useClass: MyGuard }</code> inside a module gives full Dependency Injection!
+        <strong>Where the guard runs.</strong> Guards run before pipes. The guard sees headers and any already-parsed body as raw values, so it must base its decision on verified token claims, session records or data loaded by the guard itself, never on unvalidated body fields such as <code>role</code> or <code>tenantId</code> (lesson 4).
       </div>
     </section>
 
     <section class="card">
-      <h2>2. Declarative RBAC With <code>@Roles()</code> &amp; Rate Limiting</h2>
-      <ul>
-        <li><strong><code>@Roles('admin', 'billing')</code> + <code>RolesGuard</code>:</strong> Reads required roles from <code>Reflector.getAllAndOverride()</code> and checks <code>req.user.role</code> (returning <code>403 Forbidden</code> if unauthorized). Always still enforce <strong>resource ownership</strong> inside Services!</li>
-        <li><strong><code>@nestjs/throttler</code>:</strong> Built-in official NestJS rate-limiting guard with per-route overrides like <code>@Throttle({ default: { limit: 5, ttl: 60_000 } })</code> on login routes and Redis storage support for multi-instance clusters!</li>
-      </ul>
+      <h2>2. Role-based access control with <code>@Roles()</code> and <code>Reflector</code></h2>
+      <p><strong>Role-based access control (RBAC)</strong> is an authorization model in which permissions are attached to named roles and each authenticated user holds one or more roles. In NestJS, the roles required by a handler are stored as <strong>metadata</strong>, which here means data attached to a class or method by a decorator and read at runtime through the <code>Reflector</code> service. Metadata can be defined with the low-level <code>SetMetadata(key, value)</code> decorator or with the typed <code>Reflector.createDecorator&lt;T&gt;()</code> helper; both store the value under a key that <code>Reflector</code> can retrieve.</p>
+      <pre><code>// roles.decorator.ts
+import { SetMetadata } from '@nestjs/common';
+
+export const ROLES_KEY = 'roles';
+export const Roles = (...roles: string[]) =&gt; SetMetadata(ROLES_KEY, roles);
+
+// roles.guard.ts
+import {
+  CanActivate,
+  ExecutionContext,
+  ForbiddenException,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { ROLES_KEY } from './roles.decorator';
+
+@Injectable()
+export class RolesGuard implements CanActivate {
+  constructor(private readonly reflector: Reflector) {}
+
+  canActivate(context: ExecutionContext): boolean {
+    const required = this.reflector.getAllAndOverride&lt;string[] | undefined&gt;(
+      ROLES_KEY,
+      [context.getHandler(), context.getClass()],
+    );
+    if (!required || required.length === 0) {
+      return true;
+    }
+
+    const user = context.switchToHttp().getRequest().user;
+    if (!user) {
+      throw new UnauthorizedException();
+    }
+    if (!required.some((role) =&gt; user.roles.includes(role))) {
+      throw new ForbiddenException('Insufficient role');
+    }
+    return true;
+  }
+}
+
+// orders.controller.ts
+@Post(':id/refund')
+@Roles('admin', 'billing')
+refund(@Param('id', ParseUUIDPipe) id: string, @CurrentUser('id') userId: string) {
+  return this.ordersService.refund(id, userId);
+}</code></pre>
+      <p>Effect: an authenticated user with the role <code>billing</code> or <code>admin</code> reaches the refund handler. An authenticated user with only the role <code>customer</code> receives <code>403 Forbidden</code>. A handler without <code>@Roles()</code> passes this guard and is still subject to <code>JwtAuthGuard</code>, which requires a token unless the route is public. Because the role guard reads <code>request.user</code>, the authentication guard must have run first.</p>
+      <table>
+        <thead>
+          <tr><th>Question the guard answers</th><th>Correct place to enforce it</th><th>Why not in <code>RolesGuard</code></th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Is the caller authenticated?</td><td>Authentication guard (<code>JwtAuthGuard</code>)</td><td>It produces <code>401</code> before role checks are meaningful.</td></tr>
+          <tr><td>Does the caller hold a required role?</td><td><code>RolesGuard</code> reading <code>@Roles()</code></td><td>Role membership is a property of the caller, known from verified claims.</td></tr>
+          <tr><td>Does the caller own or belong to this specific record?</td><td>The service method, after loading the record</td><td>A guard would have to load the record itself, and the rule depends on resource data such as <code>order.userId</code>.</td></tr>
+        </tbody>
+      </table>
+      <div class="warn">
+        <strong>Roles are not ownership.</strong> A role such as <code>customer</code> says what kind of user the caller is, not which rows the caller may read. <code>GET /v1/orders/:id</code> must still load the order and reject the request when <code>order.userId !== request.user.id</code>, usually with <code>NotFoundException</code> so that the response does not reveal whether another user's order exists. Enforcing ownership in the service also protects background jobs, message handlers and other callers that bypass HTTP guards.
+      </div>
     </section>
 
     <section class="card">
-      <h2>3. Live Demo: Global <code>APP_GUARD</code> + <code>@Public()</code> + <code>@Roles()</code> Simulator</h2>
-      <p>Test how NestJS evaluates Guard metadata and user credentials on a controller route:</p>
+      <h2>3. Registering guards globally and controlling their order</h2>
+      <p>Global guards are registered in a module's <code>providers</code> array with the <code>APP_GUARD</code> token from <code>@nestjs/core</code>, or on the application instance with <code>app.useGlobalGuards()</code>. Registering through <code>APP_GUARD</code> gives the guard dependency injection (DI) and makes it part of any testing module that compiles <code>AppModule</code>. When several guards are registered with <code>APP_GUARD</code>, all of them run for each request in registration order, and the first guard that throws or returns <code>false</code> stops the chain.</p>
+      <pre><code>// app.module.ts
+import { APP_GUARD } from '@nestjs/core';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+
+@Module({
+  imports: [
+    JwtModule.registerAsync({
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) =&gt; ({
+        secret: config.getOrThrow&lt;string&gt;('JWT_SECRET'),
+        signOptions: { expiresIn: '15m' },
+      }),
+    }),
+    ThrottlerModule.forRoot({
+      throttlers: [{ name: 'default', ttl: 60_000, limit: 100 }],
+    }),
+  ],
+  providers: [
+    JwtAuthGuard,
+    RolesGuard,
+    { provide: APP_GUARD, useExisting: JwtAuthGuard },
+    { provide: APP_GUARD, useClass: RolesGuard },
+    { provide: APP_GUARD, useClass: ThrottlerGuard },
+  ],
+})
+export class AppModule {}</code></pre>
+      <p>Effect: each request first passes <code>JwtAuthGuard</code>, then <code>RolesGuard</code>, then <code>ThrottlerGuard</code>, before the controller's own guards, interceptors, pipes and handler. <code>JwtAuthGuard</code> is declared as a normal provider and referenced with <code>useExisting</code>, so NestJS creates one instance and <code>APP_GUARD</code> aliases it. This matters in tests: lesson 9 shows that <code>.overrideProvider(JwtAuthGuard).useClass(MockAuthGuard)</code> replaces the guard only when the global registration points at the same provider with <code>useExisting</code>; <code>{ provide: APP_GUARD, useClass: JwtAuthGuard }</code> creates a separate instance that <code>overrideProvider(JwtAuthGuard)</code> does not replace.</p>
+      <table>
+        <thead>
+          <tr><th>Registration form</th><th>Dependency injection</th><th>Order</th><th>Test replacement</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>{ provide: APP_GUARD, useClass: JwtAuthGuard }</code></td><td>Yes</td><td>Position in the <code>providers</code> array.</td><td>Must override the <code>APP_GUARD</code> token, or the guard must be registered with <code>useExisting</code>.</td></tr>
+          <tr><td><code>JwtAuthGuard</code> provider plus <code>{ provide: APP_GUARD, useExisting: JwtAuthGuard }</code></td><td>Yes</td><td>Position of the <code>APP_GUARD</code> entry; the extra provider entry does not register a guard.</td><td><code>.overrideProvider(JwtAuthGuard)</code> replaces the instance used by the alias.</td></tr>
+          <tr><td><code>app.useGlobalGuards(new Guards())</code></td><td>No. Constructed outside the module context.</td><td>Runs after every <code>APP_GUARD</code>.</td><td>Invisible to a testing module that compiles <code>AppModule</code> without executing <code>main.ts</code>.</td></tr>
+          <tr><td><code>@UseGuards(RolesGuard)</code> on a controller or route</td><td>Class form: yes. Instance form: no.</td><td>Runs after global guards.</td><td>Scoped to the decorated controller or handler.</td></tr>
+        </tbody>
+      </table>
+      <p>Order is part of the security rule. An authorization guard that reads <code>request.user</code> requires the authentication guard to run first. Register authentication before authorization, or bind only the role guard on routes where authentication is handled elsewhere. A request-scoped guard registered with <code>APP_GUARD</code> runs after singleton global guards; the documentation therefore recommends registering authentication and authorization guards as singletons, because a guard with request scope is instantiated per request and adds allocation to every request (lesson 3).</p>
+    </section>
+
+    <section class="card">
+      <h2>4. Rate limiting with <code>@nestjs/throttler</code></h2>
+      <p><strong>Rate limiting</strong> restricts how many requests a client may send in a period, which slows password guessing, credential stuffing and abusive scraping. <strong>Time to live (TTL)</strong> in this context is the length of the counting window in milliseconds. <code>@nestjs/throttler</code> is the official package that supplies <code>ThrottlerModule</code> for configuration and <code>ThrottlerGuard</code>, a global guard that counts requests per client and throws <code>HttpException</code> with status <code>429 Too Many Requests</code> when a limit is exceeded.</p>
+      <pre><code>// app.module.ts (excerpt)
+ThrottlerModule.forRoot({
+  throttlers: [{ name: 'default', ttl: 60_000, limit: 100 }],
+  errorMessage: 'Too many requests, try again later',
+})
+
+// auth.controller.ts
+@Controller('v1/auth')
+export class AuthController {
+  @Public()
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  @Post('login')
+  @HttpCode(HttpStatus.OK)
+  login(@Body() dto: LoginDto) {
+    return this.authService.login(dto);
+  }
+
+  @Public()
+  @SkipThrottle()
+  @Get('health')
+  health() {
+    return { ok: true };
+  }
+}</code></pre>
+      <p>Effect: with <code>ThrottlerGuard</code> registered through <code>APP_GUARD</code>, every route allows at most 100 requests per client per 60 seconds by default. <code>POST /v1/auth/login</code> allows 5 requests per client per 60 seconds and answers the sixth with <code>429</code>. The health route is exempt because <code>@SkipThrottle()</code> applies to the default throttler. Both decorators also accept objects keyed by throttler name when several named limits are configured.</p>
+      <table>
+        <thead>
+          <tr><th>Concern</th><th>Rule</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Where the counts live</td><td>The built-in storage is an in-memory map. Each application instance has its own counts, so with several replicas a client effectively gets the limit multiplied by the number of replicas. For distributed deployments, pass a custom <code>ThrottlerStorage</code> implementation, such as a shared Redis store, through the <code>storage</code> option.</td></tr>
+          <tr><td>Client identity</td><td>The tracker is the client network address as reported by the HTTP adapter. Behind a reverse proxy, all clients can appear as the proxy address unless proxy trust is configured on the adapter; a number passed as Fastify or Node adapter <code>trustProxy</code> trusts no proxy, so pass the proxy address or range such as <code>'loopback'</code>.</td></tr>
+          <tr><td>Order with authentication</td><td><code>ThrottlerGuard</code> runs after the guards registered before it. Put it before authentication when the goal is to stop cheap floods before token verification, or after authentication when limits differ per user.</td></tr>
+          <tr><td>Per-route overrides</td><td><code>@Throttle()</code> replaces the limit and TTL for the decorated handler or controller. <code>@SkipThrottle()</code> disables throttling for the default set; pass <code>{ default: false }</code> on a handler to re-enable it inside a skipped controller.</td></tr>
+        </tbody>
+      </table>
+      <div class="tip">
+        <strong>Throttling is not authentication.</strong> Rate limiting reduces the rate of abuse but does not prove identity. Pair it with a strong password hash and token verification, and apply the strictest per-route limits to endpoints that accept credentials, issue tokens or send recovery messages.
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: guard evaluation model</h2>
+      <p>The panel is a browser model, not a running NestJS application. It evaluates the checks in the order from sections 1 to 3: the metadata check for <code>@Public()</code> first, then token validity with <code>401</code> on failure, then role membership with <code>403</code> on failure. The controller runs only when every check passes. The output names <code>JwtAuthGuard</code>, <code>RolesGuard</code> and the route outcome for each combination of inputs; it does not model throttling, pipes, interceptors or ownership checks, which are described in section 4 and in the surrounding lessons. The final line about verifying resource ownership in the service is a reminder, not a runtime check performed by the panel.</p>
       <div class="demo-box">
         <div class="controls">
           <label><input type="checkbox" id="gPub"> Route has <code>@Public()</code></label>
@@ -79,6 +271,55 @@ export class JwtAuthGuard implements CanActivate {
         </div>
         <div id="gOut" class="output-panel"></div>
       </div>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Forgetting to register the guard globally.</strong> A decorated <code>JwtAuthGuard</code> class that is not registered through <code>APP_GUARD</code> or <code>@UseGuards()</code> never runs, and <code>@Public()</code> metadata has no effect. A route that looks protected in code is open until the guard is bound.</li>
+        <li><strong>Registering the role guard before the authentication guard.</strong> <code>RolesGuard</code> then runs while <code>request.user</code> is still <code>undefined</code> and rejects every guarded request with <code>401</code>. Register <code>APP_GUARD</code> entries in the intended order, authentication first.</li>
+        <li><strong>Returning <code>false</code> for a missing token.</strong> Returning <code>false</code> produces <code>403 Forbidden</code>, which tells the client its identity is known but insufficient. Throw <code>UnauthorizedException</code> for missing or invalid credentials and reserve <code>false</code> or <code>ForbiddenException</code> for authenticated callers lacking a role.</li>
+        <li><strong>Trusting claims that the application never verified.</strong> Roles read from a decoded but unverified token payload, or from headers such as <code>x-role</code>, can be set by any client. Always verify the signature, expiry and issuer, then read roles from the verified payload or the stored user record.</li>
+        <li><strong>Relying on <code>@Roles()</code> as the only access check.</strong> A role guard cannot tell whether the caller owns a particular order, document or account. A <code>customer</code> with a valid token can still request another customer's identifier; enforce ownership in the service for every record.</li>
+        <li><strong>Reading <code>request.body</code> in a guard for authorization.</strong> Guards run before pipes, so body fields are unvalidated. A guard that grants access based on a client-supplied <code>role</code>, <code>isAdmin</code> or <code>ownerId</code> field can be bypassed by editing the payload.</li>
+        <li><strong>Using <code>app.useGlobalGuards()</code> for guards with dependencies.</strong> The guard is created outside the module context, so <code>Reflector</code>, <code>JwtService</code> and configuration are <code>undefined</code> unless wired manually. It also runs after every <code>APP_GUARD</code> and is missing from tests that compile <code>AppModule</code>.</li>
+        <li><strong>Global guard registered with <code>useClass</code> in tests.</strong> <code>.overrideProvider(JwtAuthGuard)</code> does not replace the separate instance created by <code>{ provide: APP_GUARD, useClass: JwtAuthGuard }</code>. Register the guard as a normal provider and use <code>{ provide: APP_GUARD, useExisting: JwtAuthGuard }</code>, or override the <code>APP_GUARD</code> provider explicitly.</li>
+        <li><strong>Per-instance throttling in a cluster.</strong> The default in-memory storage counts per process. Four replicas give a client four times the configured limit. Use a shared <code>ThrottlerStorage</code> implementation when more than one instance serves traffic.</li>
+        <li><strong>Counting the proxy address instead of the client.</strong> Without trusted proxy configuration, every request arrives from the reverse proxy and all clients share a single throttle bucket. Configure the adapter's proxy trust with the proxy address or range; on Fastify v5.12.1 and later and the Node adapter, a numeric hop count trusts no proxy at all.</li>
+        <li><strong>Very long or very loose limits on login.</strong> A global default suitable for reads can allow thousands of password attempts per minute on the login route. Override <code>@Throttle()</code> on credential endpoints with a small limit and count by a meaningful key.</li>
+        <li><strong>Relying on throttling for account lockout.</strong> Rate limiting is per client address or tracker, and an attacker with many addresses can spread attempts. Combine it with account-level controls where the risk requires them.</li>
+        <li><strong>Storing tokens where scripts can read them.</strong> A bearer token kept in <code>localStorage</code> is readable by any injected script. Prefer an <code>HttpOnly</code>, <code>Secure</code>, <code>SameSite</code> cookie or a memory-held short-lived token with refresh rotation, and keep access tokens short-lived.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://docs.nestjs.com/guards" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Guards</a></li>
+        <li><a href="https://docs.nestjs.com/security/authentication" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Authentication</a></li>
+        <li><a href="https://docs.nestjs.com/security/authorization" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Authorization</a></li>
+        <li><a href="https://docs.nestjs.com/security/rate-limiting" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Rate limiting</a></li>
+        <li><a href="https://docs.nestjs.com/fundamentals/execution-context" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Execution context</a></li>
+        <li><a href="https://docs.nestjs.com/security/helmet" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; Helmet</a></li>
+        <li><a href="https://docs.nestjs.com/security/cors" target="_blank" rel="noopener noreferrer">NestJS documentation &mdash; CORS</a></li>
+        <li><a href="https://datatracker.ietf.org/doc/html/rfc7519" target="_blank" rel="noopener noreferrer">RFC 7519 &mdash; JSON Web Token (JWT)</a></li>
+        <li><a href="https://datatracker.ietf.org/doc/html/rfc6750" target="_blank" rel="noopener noreferrer">RFC 6750 &mdash; The OAuth 2.0 Authorization Framework: Bearer Token Usage</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Authorization Cheat Sheet</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>State the difference between authentication and authorization, and name the HTTP status code for each failure.</li>
+        <li>Why does <code>JwtAuthGuard</code> use <code>Reflector.getAllAndOverride()</code> with both <code>context.getHandler()</code> and <code>context.getClass()</code>?</li>
+        <li>A handler returns <code>false</code> from <code>canActivate()</code> for a request with no token. What status does the client receive, and what should the guard have done instead?</li>
+        <li>Why must <code>{ provide: APP_GUARD, useExisting: JwtAuthGuard }</code> be paired with a normal <code>JwtAuthGuard</code> provider entry, and what does that enable in tests?</li>
+        <li>Why can <code>RolesGuard</code> not enforce that a customer may read only their own order, and where does that check belong?</li>
+        <li>What is the default storage for <code>ThrottlerGuard</code>, and why does it under-protect an application running four replicas?</li>
+        <li>What does <code>@Throttle({ default: { limit: 5, ttl: 60_000 } })</code> change on a login handler, and what decorator exempts a route from the default throttler?</li>
+        <li>What must be configured before <code>ThrottlerGuard</code> can distinguish clients behind a reverse proxy, and what happens to a numeric <code>trustProxy</code> value on the Fastify and Node adapters in current versions?</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">

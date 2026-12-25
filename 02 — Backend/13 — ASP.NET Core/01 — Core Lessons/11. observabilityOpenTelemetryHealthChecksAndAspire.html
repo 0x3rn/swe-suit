@@ -21,55 +21,239 @@
   <main class="container">
     <section class="hero">
       <span class="hero-eyebrow">Lesson 11 · Production Telemetry &amp; Distributed Cloud Development</span>
-      <h1>OpenTelemetry, <code>[LoggerMessage]</code>, K8s Health Checks &amp; <code>.NET Aspire</code></h1>
+      <h1>OpenTelemetry, structured logging, health probes and <code>.NET Aspire</code></h1>
       <p>
-        ASP.NET Core is instrumented natively with <strong><code>System.Diagnostics.Activity</code></strong> and
-        <strong><code>Meter</code></strong> — meaning zero-overhead <strong>OpenTelemetry (OTLP)</strong> traces,
-        metrics, and structured JSON logs across Kestrel, HttpClient, EF Core, and Redis, made faster locally by
-        <strong>.NET Aspire</strong>!
+        Scope: how traces, metrics and logs produced from the built-in <code>System.Diagnostics.Activity</code>
+        and <code>System.Diagnostics.Metrics.Meter</code> instrumentation are exported over the OpenTelemetry
+        Protocol (OTLP), how source-generated <code>[LoggerMessage]</code> logging keeps messages structured, how
+        Kubernetes liveness and readiness probes answer different questions, and how <code>.NET Aspire</code>
+        models a multi-service application for local development. The lesson assumes dependency injection
+        (lesson 2), hosted services (lesson 9), integration testing (lesson 10) and resilience (lesson 7). Its
+        configuration and C# examples are not compiled on this host.
       </p>
     </section>
 
     <section class="card">
-      <h2>1. Native OpenTelemetry + Zero-Allocation <code>[LoggerMessage]</code></h2>
-      <pre><code>// Wire full OTLP Traces + Metrics + Logs (standard .NET Aspire ServiceDefaults pattern!):
-builder.Services.AddOpenTelemetry()
-    .WithTracing(t =&gt; t.AddAspNetCoreInstrumentation().AddHttpClientInstrumentation().AddOtlpExporter())
-    .WithMetrics(m =&gt; m.AddAspNetCoreInstrumentation().AddRuntimeInstrumentation().AddOtlpExporter());
+      <h2>1. Traces, metrics and logs with OpenTelemetry</h2>
+      <p>
+        <strong>OpenTelemetry (OTel)</strong> is a vendor-neutral standard and set of libraries for producing and
+        collecting telemetry. Its three signal types are <strong>traces</strong> (timed spans linked into a
+        request's call tree), <strong>metrics</strong> (aggregated counters, gauges and histograms) and
+        <strong>logs</strong> (timestamped records, often carrying trace identifiers). The
+        <strong>OpenTelemetry Protocol (OTLP)</strong> defines the wire format used to send them to a collector
+        or backend. ASP.NET Core, Kestrel, <code>HttpClient</code> and the .NET runtime already publish
+        instrumentation through <code>ActivitySource</code> and <code>Meter</code>; the OpenTelemetry .NET
+        packages subscribe to those sources and export the data.
+      </p>
+      <pre><code>using OpenTelemetry.Logs;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 
-// Source-Generated zero-allocation structured logging (never interpolate strings in logs!):
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddOpenTelemetry()
+    .ConfigureResource(resource =&gt; resource.AddService("orders-api"))
+    .WithTracing(tracing =&gt; tracing
+        .AddSource("Microsoft.AspNetCore")          // set explicitly in .NET 11
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation()
+        .AddOtlpExporter())
+    .WithMetrics(metrics =&gt; metrics
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation()
+        .AddRuntimeInstrumentation()
+        .AddOtlpExporter());
+
+builder.Logging.AddOpenTelemetry(logging =&gt;
+{
+    logging.IncludeFormattedMessage = true;
+    logging.IncludeScopes = true;
+    logging.AddOtlpExporter();
+});</code></pre>
+      <ul>
+        <li><strong>What ASP.NET Core emits natively:</strong> an <code>Activity</code> for each HTTP request (with parent context parsed from the W3C Trace Context <code>traceparent</code> and <code>tracestate</code> headers), Kestrel connection and request metrics, and log records through <code>ILogger</code>.</li>
+        <li><strong>.NET 11 change:</strong> ASP.NET Core now adds OpenTelemetry semantic convention attributes directly to the server request activity and publishes them on the <code>Microsoft.AspNetCore</code> activity source. According to the .NET 11 release notes, adding <code>AddSource("Microsoft.AspNetCore")</code> is sufficient and the <code>OpenTelemetry.Instrumentation.AspNetCore</code> library is no longer required for those attributes; applications can suppress the extra attributes with the <code>Microsoft.AspNetCore.Hosting.SuppressActivityOpenTelemetryData</code> <code>AppContext</code> switch.</li>
+        <li><strong>Export:</strong> <code>AddOtlpExporter()</code> sends data using OTLP; the default endpoint is <code>http://localhost:4317</code> (gRPC) unless configured by environment variable or options. In production the endpoint is normally an OpenTelemetry Collector that forwards to one or more backends, so application code does not depend on a specific vendor.</li>
+        <li><strong>Batching and failure:</strong> exporters batch telemetry and retry or drop according to exporter settings. A telemetry backend outage should not block requests; <code>Simple</code> processors or synchronous exporters on the request path can add latency when the collector is slow.</li>
+        <li><strong>Cost and privacy:</strong> every span and log record has a storage cost. Sampling (for example a parent-based ratio sampler or tail sampling in the collector) controls volume. Attributes can contain personal data, tokens or query strings, so redact before export.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>2. Structured logging and <code>[LoggerMessage]</code></h2>
+      <p>
+        <strong>Structured logging</strong> stores each log record as a message template plus named properties,
+        so a backend can filter and group on fields such as <code>OrderId</code> instead of searching text. In
+        message-template logging, <code>logger.LogInformation("Order {OrderId} paid", orderId)</code> records
+        <code>OrderId</code> as a property. String interpolation, by contrast,
+        <code>logger.LogInformation($"Order {orderId} paid")</code>, produces a different rendered string for
+        every identifier, destroys field extraction, and allocates the interpolated string even when the log
+        level is disabled.
+      </p>
+      <p>
+        The <code>[LoggerMessage]</code> attribute makes the compiler generate a strongly typed logging method.
+        The template is a constant on the attribute, placeholders become named parameters in the generated
+        method, and the generated code checks whether the log level is enabled before building the log entry.
+      </p>
+      <pre><code>using Microsoft.Extensions.Logging;
+
 public static partial class OrderLogs
 {
-    [LoggerMessage(Level = LogLevel.Information, Message = "Order {OrderId} paid for {Amount} {Currency}")]
-    public static partial void OrderPaid(this ILogger logger, Guid orderId, decimal amount, string currency);
+    [LoggerMessage(
+        EventId = 1001,
+        Level = LogLevel.Information,
+        Message = "Order {OrderId} paid {Amount} {Currency}")]
+    public static partial void OrderPaid(
+        this ILogger logger, Guid orderId, decimal amount, string currency);
+
+    [LoggerMessage(
+        EventId = 2001,
+        Level = LogLevel.Error,
+        Message = "Payment capture failed for order {OrderId} with code {FailureCode}")]
+    public static partial void PaymentCaptureFailed(
+        this ILogger logger, Guid orderId, string failureCode, Exception exception);
+}
+
+// Usage:
+public sealed class PaymentService(ILogger&lt;PaymentService&gt; logger)
+{
+    public void RecordPaid(Guid orderId, decimal amount, string currency) =&gt;
+        logger.OrderPaid(orderId, amount, currency);
 }</code></pre>
-      <div class="warning-box">
-        <strong>NEVER Use String Interpolation in Log Calls</strong> Writing <code>logger.LogInformation($"Order {id} paid")</code> breaks structured JSON indexing (every log looks like a unique template!) and allocates strings even when Information logs are disabled. Always use named placeholders or <code>[LoggerMessage]</code>!
-      </div>
+      <ul>
+        <li><strong>Exception placement:</strong> when using <code>[LoggerMessage]</code>, pass the exception as the last parameter and omit the exception from the message template; the generated method records it in the standard exception field.</li>
+        <li><strong>Level checks:</strong> the generated method wraps its work in an <code>IsEnabled</code> check, so declaring a high-volume trace message costs little when that level is disabled.</li>
+        <li><strong>What not to log:</strong> passwords, tokens, authorization headers, full payment details, connection strings and personal data. Log identifiers or hashed references instead, and configure the logging provider to redact known sensitive headers.</li>
+        <li><strong>Scopes and correlation:</strong> <code>ILogger.BeginScope</code> and ASP.NET Core's request scope add structured properties such as trace and span identifiers to the log records emitted during a request when <code>IncludeScopes</code> is enabled on the provider.</li>
+        <li><strong>Log levels in production:</strong> <code>Information</code> for meaningful business events, <code>Warning</code> for recoverable anomalies and <code>Error</code> for failures that need attention; per-category level configuration avoids turning on verbose framework logging in production.</li>
+      </ul>
     </section>
 
     <section class="card">
-      <h2>2. Separate Kubernetes Liveness &amp; Readiness Health Checks</h2>
-      <pre><code>builder.Services.AddHealthChecks()
+      <h2>3. Liveness and readiness health probes</h2>
+      <p>
+        <strong>Health checks</strong> expose the application's health through HTTP endpoints that hosting
+        platforms query. ASP.NET Core registers checks with <code>AddHealthChecks()</code> and maps endpoints
+        with <code>MapHealthChecks()</code>. Each check returns <code>Healthy</code>, <code>Degraded</code> or
+        <code>Unhealthy</code>; the default endpoint writer responds with plain text and maps
+        <code>Healthy</code> and <code>Degraded</code> to <code>200</code> and <code>Unhealthy</code> to
+        <code>503</code>.
+      </p>
+      <pre><code>using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+
+var builder = WebApplication.CreateBuilder(args);
+var dbConnection = builder.Configuration.GetConnectionString("OrdersDb")!;
+var redisConnection = builder.Configuration.GetConnectionString("Redis")!;
+
+builder.Services.AddHealthChecks()
+    // Liveness: the process can serve requests; no external dependency.
     .AddCheck("self", () =&gt; HealthCheckResult.Healthy(), tags: ["live"])
-    .AddNpgSql(connString, tags: ["ready"])
-    .AddRedis(redisConn, tags: ["ready"]);
+    // Readiness: dependencies required to serve traffic correctly.
+    .AddNpgSql(dbConnection, name: "postgres", tags: ["ready"], timeout: TimeSpan.FromSeconds(3))
+    .AddRedis(redisConnection, name: "redis", tags: ["ready"], timeout: TimeSpan.FromSeconds(2));
 
-// Liveness: ONLY checks JVM/CLR process self-health (NEVER DB!)
-app.MapHealthChecks("/health/live", new HealthCheckOptions { Predicate = r =&gt; r.Tags.Contains("live") })
-   .AllowAnonymous();
+var app = builder.Build();
 
-// Readiness: checks DB &amp; Redis before Kubernetes routes live HTTP traffic!
-app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = r =&gt; r.Tags.Contains("ready") })
-   .AllowAnonymous();</code></pre>
+app.MapHealthChecks("/health/live", new HealthCheckOptions
+{
+    Predicate = registration =&gt; registration.Tags.Contains("live"),
+    ResultStatusCodes =
+    {
+        [HealthStatus.Healthy] = StatusCodes.Status200OK,
+        [HealthStatus.Degraded] = StatusCodes.Status200OK,
+        [HealthStatus.Unhealthy] = StatusCodes.Status503ServiceUnavailable
+    }
+}).AllowAnonymous();
+
+app.MapHealthChecks("/health/ready", new HealthCheckOptions
+{
+    Predicate = registration =&gt; registration.Tags.Contains("ready")
+}).AllowAnonymous();</code></pre>
+      <table>
+        <thead><tr><th>Probe</th><th>Question it answers</th><th>Failure consequence</th><th>Should include</th><th>Should exclude</th></tr></thead>
+        <tbody>
+          <tr><td>Liveness</td><td>Is the process alive and able to make progress, or must it be restarted?</td><td>Kubernetes kills and restarts the container.</td><td>The process itself, a self-check, maybe a deadlock detector.</td><td>Databases, caches, message brokers and other shared dependencies; their outage would restart every replica at once.</td></tr>
+          <tr><td>Readiness</td><td>Should this instance receive traffic now?</td><td>Kubernetes removes the pod from Service endpoints without restarting it.</td><td>Critical dependencies and startup migrations, with short timeouts.</td><td>Non-critical optional features that would cause unnecessary removal.</td></tr>
+          <tr><td>Startup</td><td>Has slow initialization finished before liveness starts running?</td><td>Liveness checks are delayed while the startup probe runs; a failed startup probe restarts the container.</td><td>One-time initialization milestones.</td><td>Long-running steady-state checks.</td></tr>
+        </tbody>
+      </table>
+      <pre><code># Kubernetes pod probe excerpt
+livenessProbe:
+  httpGet:
+    path: /health/live
+    port: 8080
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 3
+readinessProbe:
+  httpGet:
+    path: /health/ready
+    port: 8080
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 2</code></pre>
+      <p>
+        The probe configuration and the application must agree. Short dependency timeouts keep readiness
+        failures responsive; a health check that hangs for thirty seconds delays the probe result and can make
+        Kubernetes declare the pod unhealthy only after several probe periods. Health endpoints written with a
+        predicate still execute every matching check in parallel, and each check should return quickly. Mapping
+        health endpoints with <code>AllowAnonymous()</code> lets the kubelet call them without credentials, while
+        some deployments restrict the health port to cluster-internal traffic instead.
+      </p>
     </section>
 
     <section class="card">
-      <h2>3. <code>.NET Aspire</code> — Local Distributed Orchestration &amp; Telemetry Dashboard</h2>
-      <div class="analogy">
-        <strong>Concept Overview:</strong>
-        Instead of maintaining fragile 400-line <code>docker-compose.yml</code> files and pasting connection strings manually, <strong>.NET Aspire</strong> lets you declare your APIs, Workers, PostgreSQL, Redis, and Kafka in strongly typed C# (<code>AppHost</code>) — automatically wiring service discovery, health checks, resilience, and a live local OpenTelemetry Dashboard showing distributed traces across every hop!
-      </div>
+      <h2>4. <code>.NET Aspire</code> for local orchestration</h2>
+      <p>
+        <strong>.NET Aspire</strong> is an opinionated stack for building distributed .NET applications. Its
+        <strong>AppHost</strong> project is a C# program that models the application's projects, containers and
+        services, their dependencies and their connection information. In local development the AppHost starts
+        those resources, injects service discovery and connection information, and hosts a dashboard showing
+        structured logs, traces and metrics for every resource. A <strong>Service Defaults</strong> project
+        typically bundles the shared configuration: OpenTelemetry export, health check endpoints, resilience
+        handlers for <code>HttpClient</code> and service discovery.
+      </p>
+      <pre><code>// Orders.AppHost/Program.cs
+using Aspire.Hosting;
+
+var builder = DistributedApplication.CreateBuilder(args);
+
+var postgres = builder.AddPostgres("postgres")
+    .WithDataVolume()
+    .AddDatabase("ordersdb");
+
+var redis = builder.AddRedis("redis");
+
+builder.AddProject&lt;Projects.Orders_Api&gt;("orders-api")
+    .WithReference(postgres)
+    .WithReference(redis)
+    .WithHttpHealthCheck("/health/ready");
+
+builder.Build().Run();</code></pre>
+      <pre><code>// Orders.Api/Program.cs (using a Service Defaults project)
+builder.AddServiceDefaults(); // OpenTelemetry, health checks, resilience, service discovery
+
+var app = builder.Build();
+app.MapDefaultEndpoints();
+app.Run();</code></pre>
+      <ul>
+        <li><strong>Scope:</strong> the AppHost is a development-time and manifest tool. Production orchestration remains with Kubernetes, a container platform or a platform-as-a-service; Aspire's SDK version and resource APIs evolve between releases, so pin the version and check the current documentation.</li>
+        <li><strong>Dashboard:</strong> the developer dashboard collects telemetry because the Service Defaults configure an OTLP endpoint and the OpenTelemetry exporter from the resources; it is intended for local development and is not a production telemetry backend.</li>
+        <li><strong>Service discovery:</strong> references from the AppHost become environment variables and service-discovery names consumed by the typed <code>HttpClient</code> configuration, so code calls logical names instead of hard-coded ports.</li>
+        <li><strong>Not a production dependency:</strong> an application should still run when started without the AppHost, using standard configuration and connection strings. Keep production settings in the deployment platform rather than only in the AppHost.</li>
+        <li><strong>Complements lessons 9–10:</strong> the dashboard surfaces the trace identifiers, health state and logs of background workers and integration tests when those resources are modeled in the AppHost.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>5. Demonstration: observability audit model</h2>
+      <p>
+        The panel maps four observability practices to a fixed audit verdict. It is an illustrative model: it
+        does not collect telemetry, run health probes or restart a pod, and its verdicts are authored summaries
+        rather than observed production behavior.
+      </p>
     </section>
 
     <section class="lab-panel">
@@ -81,7 +265,7 @@ app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = r =&gt
         <label>Observability Practice to Check
           <select id="obCase">
             <option value="live_db">Liveness probe includes AddNpgSql() check</option>
-            <option value="split_probes" selected>Separate /health/live (self only) &amp; /health/ready (Postgres + Redis)</option>
+            <option value="split_probes" selected>Separate /health/live (self only) & /health/ready (Postgres + Redis)</option>
             <option value="interp_log">_logger.LogInformation($"Paid order {id}")</option>
             <option value="src_log">[LoggerMessage] + OpenTelemetry OTLP + Activity traceId</option>
           </select>
@@ -89,6 +273,56 @@ app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = r =&gt
         <button class="btn" id="runObLab" type="button">Audit Telemetry</button>
       </div>
       <div class="output-box" id="obOut"></div>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Including the database in the liveness probe.</strong> A brief database outage makes every replica fail liveness and restart at once, turning a recoverable dependency problem into a cluster-wide restart loop. Keep liveness limited to process health.</li>
+        <li><strong>Omitting readiness checks for critical dependencies.</strong> A pod that cannot reach its database still receives traffic if readiness only checks liveness; callers see errors instead of the platform routing around the unhealthy instance.</li>
+        <li><strong>Using a slow check without a timeout.</strong> A health check that waits thirty seconds blocks the probe response beyond Kubernetes' timeout and triggers failures even when the dependency would recover; give each check a short timeout.</li>
+        <li><strong>Leaving health endpoints without authentication in a public ingress.</strong> Even if they reveal little, they are an extra surface and can be abused for reconnaissance; restrict the path at the ingress or serve them on an internal port.</li>
+        <li><strong>Interpolated log messages.</strong> <code>$"Paid order {id}"</code> creates a new message template per order, makes <code>OrderId</code> unqueryable as a field and allocates the string before the level check; use named placeholders.</li>
+        <li><strong>Logging exceptions and secrets together.</strong> A caught exception message may contain SQL, file paths or connection details, and request logging may include tokens in headers or query strings (lesson 8); configure redaction and log identifiers rather than raw values.</li>
+        <li><strong>Sending telemetry synchronously from the request path.</strong> A console or OTLP exporter that blocks on a slow collector adds latency to every request; use batched processors and keep telemetry export off the critical path.</li>
+        <li><strong>Exporting every trace in a high-traffic service.</strong> Unsampled export multiplies storage cost and network traffic; configure sampling appropriate to the backend and debugging needs.</li>
+        <li><strong>Assuming telemetry is correlated without enabling scopes or log export.</strong> Traces, metrics and logs are separate signals; the OTLP log exporter and scope inclusion are needed to attach trace identifiers to log records.</li>
+        <li><strong>Forgetting to subscribe to an <code>ActivitySource</code>.</strong> Activities emitted on a source that no listener subscribes to are not recorded; custom or .NET 11 native sources such as <code>Microsoft.AspNetCore</code> must be added in tracing configuration.</li>
+        <li><strong>Treating the Aspire dashboard as a production monitoring system.</strong> It is a local development surface; production needs a durable telemetry backend, retention and alerting.</li>
+        <li><strong>Adding an AppHost as a runtime dependency.</strong> An app that only starts with its AppHost cannot be deployed independently; keep configuration in standard environment settings and connection strings.</li>
+        <li><strong>Assuming the demonstration's probe verdicts reflect a real cluster.</strong> The panel is a fixed lookup; it executes no health checks, exporter or Kubernetes API.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/diagnostics/observability-with-otel" target="_blank" rel="noopener noreferrer">Microsoft Learn — .NET observability with OpenTelemetry</a></li>
+        <li><a href="https://opentelemetry.io/docs/languages/dotnet/" target="_blank" rel="noopener noreferrer">OpenTelemetry — .NET documentation</a></li>
+        <li><a href="https://opentelemetry.io/docs/specs/otlp/" target="_blank" rel="noopener noreferrer">OpenTelemetry — OTLP specification</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/release-notes/aspnetcore-11?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — What's new in ASP.NET Core in .NET 11</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/core/extensions/logging" target="_blank" rel="noopener noreferrer">Microsoft Learn — Logging in .NET</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/health-checks?view=aspnetcore-11.0" target="_blank" rel="noopener noreferrer">Microsoft Learn — Health checks in ASP.NET Core</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/dotnet/aspire/get-started/aspire-overview" target="_blank" rel="noopener noreferrer">Microsoft Learn — .NET Aspire overview</a></li>
+        <li><a href="https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/" target="_blank" rel="noopener noreferrer">Kubernetes Documentation — Configure Liveness, Readiness and Startup Probes</a></li>
+        <li><a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/" target="_blank" rel="noopener noreferrer">Kubernetes Documentation — Pod Lifecycle</a></li>
+        <li><a href="https://www.w3.org/TR/trace-context/" target="_blank" rel="noopener noreferrer">W3C — Trace Context</a></li>
+        <li><a href="https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">OWASP Cheat Sheet Series — Logging</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Name the three OpenTelemetry signal types and the protocol used to export them.</li>
+        <li>What does .NET 11 change about ASP.NET Core server activity attributes, and which source must be subscribed?</li>
+        <li>Why is string interpolation harmful in log calls, and what does <code>[LoggerMessage]</code> generate instead?</li>
+        <li>What is the difference between a liveness probe and a readiness probe, and what does each failure cause in Kubernetes?</li>
+        <li>Why should a liveness probe not run a database health check, and what should happen when the database becomes unreachable?</li>
+        <li>What roles do the AppHost and Service Defaults projects play in a .NET Aspire application?</li>
+        <li>Why is the Aspire dashboard unsuitable as a production telemetry backend, and how should production telemetry be exported?</li>
+        <li>Name three telemetry privacy rules for logs and traces.</li>
+      </ol>
     </section>
 
     <footer class="lesson-footer">

@@ -19,64 +19,165 @@
   <main class="container">
     <header class="lesson-header">
       <span class="lesson-badge">Lesson 10 &bull; Shipping Express v5</span>
-      <h1>Pino Logging, Graceful Shutdown &amp; Express 4 &rarr; 5 Migration</h1>
-      <p>Finish with battle-tested production operations: fast structured Pino logging with redaction, clean <code>SIGTERM</code> shutdown, and the complete Express 4 to 5 migration guide.</p>
+      <h1>Production logging, server timeouts, graceful shutdown and the Express 4 to 5 migration</h1>
+      <p>Scope: the operational concerns that surround an Express application after its routes work — structured request logging with <code>pino-http</code>, Node.js HTTP server timeouts and their relation to a load balancer, graceful shutdown on <code>SIGTERM</code>, and the changes required to move an application from Express 4 to Express 5. The lesson assumes lessons 1 to 9; it does not cover container orchestration or cloud-specific deployment procedures.</p>
     </header>
 
     <section class="card">
-      <h2>1. Structured HTTP Logging With <code>pino-http</code></h2>
-      <p>Replace plain-text <code>morgan</code> / <code>console.log</code> with <strong>Pino</strong>—one of the fastest JSON loggers in Node, complete with automatic request IDs and built-in secret redaction:</p>
-      <pre><code>import pinoHttp from 'pino-http';
-import crypto from 'node:crypto';
+      <h2>1. Structured request logging with <code>pino-http</code></h2>
+      <p><strong>Structured logging</strong> writes each log record as a machine-readable object, typically one JSON (JavaScript Object Notation) document per line, instead of a formatted sentence. Fields can then be filtered and aggregated by name. <strong>Pino</strong> is a JSON logger for Node.js; <code>pino-http</code> is the middleware that writes one record per completed request with the request method, URL, status code, response time and a request identifier. Log consumers parse the fields rather than the message text.</p>
+      <pre><code>// app.mjs — logging middleware placed first so it sees every request
+import { randomUUID } from 'node:crypto';
+import pinoHttp from 'pino-http';
+
+const REQUEST_ID = /^[A-Za-z0-9_-]{8,64}$/;
 
 app.use(pinoHttp({
-  genReqId: (req) => req.headers['x-request-id'] || crypto.randomUUID(),
-  redact: ['req.headers.authorization', 'req.headers.cookie', 'res.headers["set-cookie"]']
+  genReqId(req) {
+    const supplied = req.get('x-request-id');
+    return supplied &amp;&amp; REQUEST_ID.test(supplied) ? supplied : randomUUID();
+  },
+  redact: {
+    paths: [
+      'req.headers.authorization',
+      'req.headers.cookie',
+      'req.headers["x-api-key"]',
+      'res.headers["set-cookie"]',
+    ],
+    censor: '[redacted]',
+  },
+  customProps(req) {
+    return { requestId: req.id, userId: req.res?.locals?.auth?.userId ?? null };
+  },
 }));</code></pre>
+      <p><code>genReqId</code> produces the identifier stored on <code>req.id</code>. Accepting a client-supplied <code>X-Request-Id</code> header lets a caller correlate its logs with the server's, but the value must be validated against a strict pattern so that arbitrary text does not enter every log line. A value that fails the pattern is replaced with a generated <strong>UUID</strong> (Universally Unique Identifier) from <code>randomUUID()</code>. Later log statements, such as the error handler in lesson 4, include the same identifier so that all records for one request can be joined.</p>
+      <p>The <code>redact</code> option replaces the configured paths before serialization, so credentials do not appear in logs. Redaction paths depend on the shape of the serialized object; headers that are not configured, query strings carrying tokens, and bodies logged manually are not covered automatically. For that reason, request and response bodies should not be logged by default, and a password or token field in a body must never be passed to a logger.</p>
+      <p>Log injection is the attempt to forge or corrupt log records through values the client controls. Structured logging reduces it because a newline inside a JSON string is escaped by the serializer, but a value placed in the message argument or used as a field name can still mislead readers or indexers. Log fixed message strings with variable values as separate fields, as in <code>req.log.warn({ orderId }, 'order_not_found')</code>. Log files and streams should be shipped to a collector with access control, because request paths and error stacks may contain personal data.</p>
     </section>
 
     <section class="card">
-      <h2>2. Complete Express Production Server Entrypoint (<code>server.ts</code>)</h2>
-      <pre><code>import { createServer } from 'node:http';
-import { createApp } from './app.js';
-import { pool } from './db/pool.js';
+      <h2>2. Node.js server timeouts and load balancers</h2>
+      <p>A production Express application usually sits behind a reverse proxy or load balancer. Two independent sets of timeouts then interact: the Node.js HTTP server's own limits and the proxy's timeouts for idle connections and request processing. A mismatch shows up as intermittently reset connections or gateway errors under keep-alive traffic, not as an application exception. The Node.js defaults on the audit date are listed below.</p>
+      <table>
+        <thead><tr><th>Setting</th><th>Node.js default</th><th>What it limits</th><th>Operational note</th></tr></thead>
+        <tbody>
+          <tr><td><code>server.keepAliveTimeout</code></td><td>5000 ms</td><td>How long an idle keep-alive connection stays open after a response</td><td>Should be longer than the load balancer's idle timeout so the proxy does not reuse a connection the server closes at that moment.</td></tr>
+          <tr><td><code>server.headersTimeout</code></td><td><code>min(60000, requestTimeout)</code> ms</td><td>Time allowed to receive the complete request headers</td><td>Must be greater than <code>keepAliveTimeout</code>.</td></tr>
+          <tr><td><code>server.requestTimeout</code></td><td>300000 ms (Node.js 18 and later)</td><td>Time allowed to receive the entire request, body included</td><td>Lower it to match the slowest legitimate upload; a stalled client otherwise holds a socket for five minutes.</td></tr>
+          <tr><td>Load balancer idle timeout</td><td>Vendor setting; AWS ALB (Application Load Balancer) default is 60 seconds</td><td>Idle time on the proxy-to-client and proxy-to-target connection</td><td>A server keep-alive timeout shorter than this value allows the proxy to reuse a connection at the moment it closes.</td></tr>
+        </tbody>
+      </table>
+      <p>The example in section 3 sets <code>keepAliveTimeout</code> to 65 seconds and <code>headersTimeout</code> to 66 seconds. Those values are a choice for a proxy whose idle timeout is the 60-second ALB default; they are not universal. The rule is to read the proxy's configured idle timeout and choose a server keep-alive timeout above it, then verify the proxy still has a shorter idle timeout than any upstream network idle limit. Idle connections are also what graceful shutdown must close, as section 3 describes.</p>
+    </section>
 
-const app = createApp({ pool });
+    <section class="card">
+      <h2>3. Graceful shutdown on <code>SIGTERM</code></h2>
+      <p><strong>Graceful shutdown</strong> is the sequence that stops a process from accepting new work, lets in-flight work finish, releases external resources and then exits. <strong>SIGTERM</strong> is the POSIX signal that orchestration platforms and process managers send to ask a process to terminate; <code>SIGINT</code> is the signal sent for an interactive interrupt. The default action for both in Node.js is immediate termination, so the application must install handlers to finish current requests first.</p>
+      <p>Orchestrators send <code>SIGTERM</code> after removing the instance from the set of endpoints that receive new traffic, but routing updates and the signal can arrive in either order. Two endpoints describe instance state. A <strong>readiness probe</strong> reports whether the instance can receive traffic; a failing readiness check removes it from the load balancer. A <strong>liveness probe</strong> reports whether the process is still healthy enough to keep running; failing it restarts the process. On shutdown the readiness endpoint should start failing while the liveness endpoint stays successful, so in-flight requests are not cut short by a restart.</p>
+      <pre><code>// server.mjs — full production entry point
+import { createServer } from 'node:http';
+import { createApp } from './app.mjs';
+import { config } from './config/env.mjs';
+import { createPool } from './db/pool.mjs';
+import { receiptWorker, closeQueues } from './modules/orders/receipts.queue.mjs';
+
+const pool = createPool(config.databaseUrl);
+const lifecycle = { ready: true };                 // read by GET /readyz in app.mjs
+const app = createApp({ pool, config, lifecycle });
 const server = createServer(app);
-server.keepAliveTimeout = 65_000;  // Higher than ALB/Nginx 60s idle timeout!
-server.headersTimeout = 66_000;
 
-server.listen(Number(process.env.PORT) || 3000, '0.0.0.0');
+// Chosen for a proxy with a 60-second idle timeout (for example the AWS ALB default).
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;                    // must exceed keepAliveTimeout
+server.requestTimeout = 30_000;
+
+let shuttingDown = false;
 
 function shutdown(signal) {
-  console.log(`Shutting down on ${signal}...`);
-  server.close(async () => {
-    await pool.end();
-    process.exit(0);
+  if (shuttingDown) return;                        // a second signal does not restart shutdown
+  shuttingDown = true;
+  lifecycle.ready = false;                         // readiness now fails; stop new routed traffic
+  console.log({ signal }, 'shutdown started');
+
+  const deadline = setTimeout(() =&gt; {
+    console.error('shutdown deadline exceeded; closing remaining connections');
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    process.exit(1);
+  }, 15_000);
+  deadline.unref();
+
+  // Stop accepting connections. On Node.js 19+ close() also closes idle keep-alive sockets.
+  server.close(async (closeError) =&gt; {
+    if (closeError) console.error({ err: closeError }, 'server close failed');
+    try {
+      await receiptWorker.close();                 // finish the active job, take no new jobs
+      await closeQueues();                         // close producer connections
+      await pool.end();                            // wait for checked-out clients, close the pool
+      clearTimeout(deadline);
+      process.exit(closeError ? 1 : 0);
+    } catch (err) {
+      console.error({ err }, 'shutdown cleanup failed');
+      process.exit(1);
+    }
   });
-  server.closeIdleConnections();
-  setTimeout(() => process.exit(1), 15_000).unref();
+
+  // Node.js 18 does not close idle keep-alive sockets inside close(); do it explicitly.
+  if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
 }
-process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));</code></pre>
+
+process.on('SIGTERM', () =&gt; shutdown('SIGTERM'));
+process.on('SIGINT', () =&gt; shutdown('SIGINT'));
+
+server.on('error', (error) =&gt; {
+  console.error({ err: error }, 'server error');
+  process.exit(1);
+});
+server.listen(config.port, () =&gt; console.log({ port: config.port }, 'listening'));</code></pre>
+      <table>
+        <thead><tr><th>Shutdown step</th><th>Purpose</th><th>What goes wrong if it is skipped or reordered</th></tr></thead>
+        <tbody>
+          <tr><td>Mark readiness as failing</td><td>The load balancer stops opening new requests on this instance</td><td>New requests keep arriving while the server closes and fail at the proxy.</td></tr>
+          <tr><td>Stop accepting sockets with <code>server.close()</code></td><td>Waiting for in-flight requests while refusing new connections</td><td>In-flight responses are truncated, and writes to an ended pool fail.</td></tr>
+          <tr><td>Close idle keep-alive connections</td><td>Idle sockets would otherwise keep <code>server.close()</code> waiting</td><td>The shutdown callback is delayed until the keep-alive timeout; on Node.js 19+ <code>close()</code> performs this step itself.</td></tr>
+          <tr><td>Close workers and queue clients</td><td>Workers finish the active job and stop taking new ones; producers flush commands</td><td>A job is interrupted mid-run and retried, or a Redis command is lost.</td></tr>
+          <tr><td>End the database pool</td><td>Checked-out clients finish, idle connections close</td><td>Open connections delay process exit and consume the server's connection slots.</td></tr>
+          <tr><td>Deadline timer and forced exit</td><td>Bounds the total wait so the orchestrator's kill timer is not reached first</td><td>A hung request keeps the process alive until the platform sends <code>SIGKILL</code>.</td></tr>
+        </tbody>
+      </table>
+      <p><code>server.close()</code> stops new connections but an open keep-alive socket that is idle is not an active request; Node.js versions before 19 therefore need <code>server.closeIdleConnections()</code>, added in Node.js 18.2.0, to close them. Node.js 19 changed <code>close()</code> to close idle connections itself before waiting for the callback, and Express 5 requires Node.js 18 or later, so the explicit call is retained for Node.js 18 and harmless on later releases. <code>server.closeAllConnections()</code> exists from Node.js 18.2.0 and is used only in the deadline path, where finishing the response politely is no longer possible. The 15-second deadline is a value that must fit inside the orchestrator's termination grace period; if the platform allows only 10 seconds before <code>SIGKILL</code>, the deadline must be shorter.</p>
+      <p>Persistent connections need separate attention. An open SSE stream or WebSocket (lesson 9) is an active connection, so <code>server.close()</code> waits for it. The shutdown sequence should end or refuse long-lived streams and close WebSocket servers before starting the deadline, or set the deadline below the orchestrator's grace period and accept that streams are cut at that point. The application must also decide what its shutdown code does with <code>process.exit()</code>: logging must flush before it, and a second signal during shutdown is usually treated as a request for immediate exit.</p>
     </section>
 
     <section class="card">
-      <h2>3. Express 4 &rarr; Express 5 Migration Cheat Sheet</h2>
-      <p>Run the official codemod first: <code>npx @expressjs/codemod upgrade</code>, then audit these key breaking changes manually:</p>
-      <ul>
-        <li>Requires <strong>Node 18+</strong>.</li>
-        <li>Replace bare wildcards <code>*</code> with named wildcards <code>/*splat</code> and optional <code>:id?</code> with <code>{/:id}</code>.</li>
-        <li>Remove inline regexes inside string route paths; validate params in middleware/Zod.</li>
-        <li>Stop mutating <code>req.query</code> (now a read-only getter) and handle <code>req.body === undefined</code> when no parser ran.</li>
-        <li>Replace removed <code>app.del()</code>, <code>req.param()</code>, <code>res.send(204)</code>, and <code>res.json(obj, 201)</code>.</li>
-        <li>Delete redundant <code>express-async-handler</code> wrappers—Express 5 catches async rejections natively!</li>
-      </ul>
+      <h2>4. Express 4 to Express 5 migration</h2>
+      <p>A <strong>codemod</strong> is a program that rewrites source code automatically. The Express project publishes a migration recipe that runs codemods for known breaking changes. The command documented for Express 5 is <code>npx codemod@latest @expressjs/v5-migration-recipe</code>; the older <code>npx @expressjs/codemod upgrade</code> command shown in early drafts of this module is not the current form. Individual codemods, such as <code>@expressjs/route-del-to-delete</code>, can be run separately. Automated rewriting handles mechanical renames; the changes in the table below concern behaviour and must be reviewed by reading the diff.</p>
+      <table>
+        <thead><tr><th>Area</th><th>Express 4 code or behaviour</th><th>Express 5 form or behaviour</th></tr></thead>
+        <tbody>
+          <tr><td>Runtime</td><td>Older Node.js releases supported</td><td>Node.js 18 or later is required.</td></tr>
+          <tr><td>Wildcard and optional routes</td><td><code>/*</code>, <code>/files/*</code>, <code>/users/:id?</code>, inline regex such as <code>/:id(\\d+)</code></td><td><code>/*splat</code>, <code>/files/*splat</code> (<code>/files{/*splat}</code> to include the collection root), <code>/users{/:id}</code>; validate values in middleware instead of a regex in the path.</td></tr>
+          <tr><td>Removed aliases</td><td><code>app.del()</code>, <code>req.param(name)</code>, <code>res.sendfile()</code>, and the singular forms of three pluralized helpers <code>req.acceptsCharset()</code>, <code>req.acceptsEncoding()</code>, <code>req.acceptsLanguage()</code></td><td><code>app.delete()</code>; read <code>req.params</code>, <code>req.query</code> or <code>req.body</code> explicitly; <code>res.sendFile()</code>; <code>req.acceptsCharsets()</code>, <code>req.acceptsEncodings()</code>, <code>req.acceptsLanguages()</code>.</td></tr>
+          <tr><td>Removed response signatures</td><td><code>res.send(204)</code>, <code>res.send(body, status)</code>, <code>res.json(obj, status)</code>, <code>res.jsonp(obj, status)</code>, <code>res.redirect(url, status)</code></td><td><code>res.sendStatus(204)</code>, <code>res.status(status).send(body)</code>, <code>res.status(status).json(obj)</code>, <code>res.jsonp</code> only with <code>res.status()</code>, and <code>res.redirect(status, url)</code>.</td></tr>
+          <tr><td>Redirect keyword</td><td><code>res.redirect('back')</code></td><td>Removed; use <code>res.redirect(req.get('Referrer') || '/')</code>.</td></tr>
+          <tr><td>Asynchronous errors</td><td>Rejected promises are not caught; wrappers such as <code>express-async-handler</code> or <code>try/catch</code> are needed</td><td>A rejected promise returned from middleware or a handler is forwarded to error-handling middleware; remove wrappers from functions that return their promise.</td></tr>
+          <tr><td><code>req.body</code></td><td>Defaults to <code>{}</code></td><td><code>undefined</code> until a body parser runs.</td></tr>
+          <tr><td><code>req.query</code></td><td>Writable property; default <code>query parser</code> is <code>"extended"</code> (<code>qs</code>)</td><td>Read-only getter; default <code>query parser</code> is <code>"simple"</code> (Node.js <code>querystring</code>). Set the setting explicitly to keep nested parsing.</td></tr>
+          <tr><td><code>express.urlencoded()</code></td><td><code>extended: true</code> by default</td><td><code>extended: false</code> by default.</td></tr>
+          <tr><td>Status codes</td><td>Any value passed to <code>res.status()</code></td><td>Integer from 100 to 999 only; a non-integer throws <code>TypeError</code>, an out-of-range integer throws <code>RangeError</code>.</td></tr>
+          <tr><td><code>req.host</code></td><td>Host name without the port</td><td>Includes the port; <code>req.hostname</code> remains the name without port.</td></tr>
+          <tr><td>Cookies</td><td><code>res.clearCookie()</code> could pass <code>maxAge</code> or <code>expires</code></td><td>Those options are ignored by <code>res.clearCookie()</code>; set matching <code>path</code>, <code>domain</code> and other attributes.</td></tr>
+          <tr><td>Static files and <code>res.sendFile</code></td><td><code>hidden</code> and <code>from</code> options; a hidden directory segment in a <code>res.sendFile()</code> path was served by default; <code>express.static.mime</code> exists</td><td><code>dotfiles</code> (default <code>"ignore"</code>, so dot-directories such as <code>/.well-known</code> need <code>dotfiles: 'allow'</code>) and <code>root</code>; <code>express.static.mime</code> is removed.</td></tr>
+          <tr><td>Parameter callbacks</td><td><code>router.param(fn)</code>; <code>router.param(name, fn)</code> accepted an array of names</td><td><code>router.param(fn)</code> removed; <code>router.param(name, fn)</code> requires a string name and throws <code>TypeError</code> for anything else (<code>app.param()</code> still accepts an array of names).</td></tr>
+          <tr><td><code>res.vary()</code></td><td>Missing field was silently ignored</td><td>Throws when the field argument is missing.</td></tr>
+          <tr><td>Server listening</td><td><code>app.listen()</code> callback received no arguments</td><td>The callback receives an error such as <code>EADDRINUSE</code>; check the argument before reporting that the server is listening.</td></tr>
+        </tbody>
+      </table>
+      <p>Two further changes are less obvious. <code>req.query</code> is evaluated on each access and cannot be modified in place, so code that parsed and reassigned it must store the parsed result in <code>res.locals</code> (lesson 2). And the body parsers accept Brotli-compressed requests by default; <code>zstd</code> request bodies are supported on Node.js <code>^22.15.0</code> or <code>&gt;= 23.8.0</code> and rejected with status <code>415</code> on older releases. The Express migration guide is the authority for the complete list, including smaller changes not relevant to this module's example code.</p>
     </section>
 
     <section class="card">
-      <h2>4. Live Demo: Express 4 &rarr; Express 5 Code Upgrader</h2>
-      <p>Select a legacy Express 4 snippet below to see the exact Express v5 replacement:</p>
+      <h2>5. Demonstration: Express 4 to Express 5 code upgrader</h2>
+      <p>The demonstration maps five legacy Express 4 snippets to their Express 5 replacements. The mapping is a fixed lookup table that matches the rules in section 4; it does not parse source code. Its output shows the original form, whether it throws or fails at request time, and the replacement.</p>
       <div class="demo-box">
         <div class="controls">
           <select id="migSel">
@@ -90,6 +191,59 @@ process.on('SIGINT', () => shutdown('SIGINT'));</code></pre>
         </div>
         <div id="migOut" class="output-panel"></div>
       </div>
+      <p>The wildcard and optional-segment entries fail when the route is registered, the response-signature entry fails when the method is called, and the <code>req.query</code> assignment fails at request time in strict mode. The async entry is a simplification: the removal of the wrapper is correct only when the handler returns or awaits the promise that can reject (lesson 4).</p>
+    </section>
+
+    <section class="card">
+      <h2>6. Failure modes and edge cases</h2>
+      <ul>
+        <li><strong>Unredacted credentials in logs.</strong> Authorization headers, cookies and <code>Set-Cookie</code> values appear in plain text in request logs. Configure redaction paths for every header and field that can carry a secret, and do not log bodies containing them.</li>
+        <li><strong>An unvalidated client <code>X-Request-Id</code>.</strong> Any text the client sends is copied into every log record, corrupting log queries and allowing forged correlation. Validate the format and generate an identifier when it does not match.</li>
+        <li><strong>A server keep-alive timeout below the proxy idle timeout.</strong> The proxy tries to reuse a connection as the server closes it, producing intermittent 502 responses from the proxy. Set the server timeout above the proxy idle timeout and keep <code>headersTimeout</code> above <code>keepAliveTimeout</code>.</li>
+        <li><strong>A default <code>requestTimeout</code> with slow uploads.</strong> A client that sends headers and then stalls holds a connection for the default five minutes. Set a request timeout matched to the slowest legitimate upload and rely on body limits for size.</li>
+        <li><strong>Calling <code>process.exit()</code> directly in the signal handler.</strong> In-flight requests are terminated mid-response and database writes can be abandoned. Start shutdown by failing readiness and closing the server.</li>
+        <li><strong>No deadline on shutdown.</strong> A stuck request or dependency keeps the process alive until the orchestrator sends <code>SIGKILL</code>, and no cleanup runs. Bound the wait with a timer shorter than the termination grace period.</li>
+        <li><strong>Closing the database pool before the HTTP server finishes.</strong> A request still executing when <code>pool.end()</code> runs receives a "cannot use a pool after calling end" error. Close the server, wait for the callback, then close workers, queues and the pool.</li>
+        <li><strong>Forgetting idle connections on Node.js 18.</strong> <code>server.close()</code> waits for idle keep-alive sockets; without <code>server.closeIdleConnections()</code> the callback is delayed until the keep-alive timeout. Call it explicitly when Node.js 18 is supported.</li>
+        <li><strong>Open streams and WebSocket connections during shutdown.</strong> They count as active connections, so <code>server.close()</code> waits for them. End them or force-close them at the deadline.</li>
+        <li><strong>Ignoring the <code>app.listen</code> error argument in Express 5.</strong> A port conflict is delivered to the callback instead of being thrown, and a callback without a parameter reports a listening server that never bound. Check the argument.</li>
+        <li><strong>Relying on the codemod alone.</strong> It renames calls and paths but cannot decide whether a handler returns its promise, whether a client depends on nested query objects, or whether an error handler still reads <code>req.body</code> without a parser. Review every behavioural row in section 4.</li>
+        <li><strong>Keeping <code>express-async-handler</code> wrappers after upgrading.</strong> The wrapper is unnecessary on Express 5 and can hide the returned promise from the router. Remove it where the wrapped function is returned directly.</li>
+        <li><strong>Leaving the default <code>query parser</code> change unnoticed.</strong> Clients that relied on <code>filter[status]=paid</code> becoming <code>req.query.filter.status</code> receive a flat key under the default <code>"simple"</code> parser. Decide explicitly to set <code>"extended"</code> or to migrate the client and validate the flat shape.</li>
+        <li><strong>Static files under dot-prefixed paths.</strong> With the <code>dotfiles</code> default of <code>"ignore"</code>, files under a dot directory such as <code>/.well-known</code> return 404. Configure <code>dotfiles: 'allow'</code> for specifically intended paths rather than exposing all dot files.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>7. References</h2>
+      <ul>
+        <li><a href="https://expressjs.com/en/guide/migrating-5.html" target="_blank" rel="noopener noreferrer">Express guide — Moving to Express 5 (breaking changes, Node.js 18+, codemod command)</a></li>
+        <li><a href="https://expressjs.com/en/5x/api/application/" target="_blank" rel="noopener noreferrer">Express 5.x API — Application (<code>app.listen</code> callback, settings)</a></li>
+        <li><a href="https://expressjs.com/en/5x/api/response/" target="_blank" rel="noopener noreferrer">Express 5.x API — Response (<code>res.status</code>, <code>res.redirect</code>, <code>res.clearCookie</code>, <code>res.vary</code>)</a></li>
+        <li><a href="https://nodejs.org/api/http.html#serverkeepalivetimeout" target="_blank" rel="noopener noreferrer">Node.js documentation — <code>server.keepAliveTimeout</code>, <code>headersTimeout</code>, <code>requestTimeout</code></a></li>
+        <li><a href="https://nodejs.org/api/http.html#serverclosecallback" target="_blank" rel="noopener noreferrer">Node.js documentation — <code>server.close()</code>, <code>closeIdleConnections()</code>, <code>closeAllConnections()</code></a></li>
+        <li><a href="https://nodejs.org/api/process.html#signal-events" target="_blank" rel="noopener noreferrer">Node.js documentation — Signal events (<code>SIGTERM</code>, <code>SIGINT</code>)</a></li>
+        <li><a href="https://github.com/pinojs/pino-http" target="_blank" rel="noopener noreferrer">pino-http — Readme (<code>genReqId</code>, <code>redact</code>, serializers)</a></li>
+        <li><a href="https://github.com/pinojs/pino/blob/main/docs/redaction.md" target="_blank" rel="noopener noreferrer">Pino — Log redaction (paths and censoring)</a></li>
+        <li><a href="https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-target-group-attributes.html" target="_blank" rel="noopener noreferrer">AWS — Application Load Balancer target group attributes (idle timeout default)</a></li>
+        <li><a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#container-probes" target="_blank" rel="noopener noreferrer">Kubernetes documentation — Liveness, readiness and startup probes</a></li>
+        <li><a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination" target="_blank" rel="noopener noreferrer">Kubernetes documentation — Pod termination and termination grace period</a></li>
+        <li><a href="https://www.rfc-editor.org/rfc/rfc9110" target="_blank" rel="noopener noreferrer">RFC 9110 — HTTP Semantics</a></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>8. Review questions</h2>
+      <ol>
+        <li>Why does <code>genReqId</code> validate an incoming <code>X-Request-Id</code> header before using it, and what does it generate when the header is absent or invalid?</li>
+        <li>Name three request or response fields that <code>pino-http</code> redaction should cover and explain why request bodies are not logged by default.</li>
+        <li>State the Node.js defaults for <code>server.keepAliveTimeout</code>, <code>server.headersTimeout</code> and <code>server.requestTimeout</code>, and explain the rule that relates <code>keepAliveTimeout</code> to a load balancer's idle timeout.</li>
+        <li>What is the difference between a readiness probe and a liveness probe, and which one should fail first during shutdown?</li>
+        <li>Why is <code>server.closeIdleConnections()</code> still called in the shutdown example when Express 5 requires Node.js 18 or later?</li>
+        <li>Give the order of operations in the graceful-shutdown example and state what fails if <code>pool.end()</code> runs before <code>server.close()</code> finishes.</li>
+        <li>What is the documented command for running the Express 5 migration codemod, and which Express 4 forms of wildcard, optional-parameter and inline-regex routes must be rewritten?</li>
+        <li>List four Express 5 changes that a codemod cannot fix by itself, and the replacement for each.</li>
+      </ol>
     </section>
 
     <nav class="lesson-footer">
